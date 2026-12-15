@@ -28,8 +28,9 @@ for (const id of ['claude', 'codex', 'agy', 'agy-app']) {
     common: root,
     id,
     entries,
+    ...(id === 'agy' && { version: '0.2.0' }),
     ...(id === 'agy-app' && {
-      version: '0.3.0',
+      version: '0.3.1',
       exports: { '.': './index.js', './sidecar': './sidecar.js' },
     }),
     pack,
