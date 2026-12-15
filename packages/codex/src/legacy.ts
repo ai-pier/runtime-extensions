@@ -1,0 +1,226 @@
+import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import { PierError } from '@ai-pier/core';
+import { rolloutFile } from './activity.ts';
+import type { FullThread, Thread } from './protocol.ts';
+
+type Item = FullThread['turns'][number]['items'][number];
+const rolloutTools = new WeakSet<Item>();
+export const isRolloutTool = (item: Item) => rolloutTools.has(item);
+interface Call {
+  chatOffset: number;
+  item: Item;
+}
+interface AssistantRecord {
+  text: string;
+  id?: string;
+}
+interface TurnFacts {
+  calls: Map<string, Call>;
+  assistant: AssistantRecord[];
+}
+
+function argumentsOf(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+/** Legacy chat items use generated IDs and omit recorded function/custom calls.
+ * The original message identities and tool results are in the native rollout.
+ */
+export class LegacyHistory {
+  private readonly home: string;
+  private readonly cache = new Map<string, { revision: string; turns: Map<string, TurnFacts> }>();
+
+  constructor(home: string) {
+    this.home = home;
+  }
+
+  private async facts(t: Thread) {
+    if (t.historyMode !== 'legacy' || !t.path) return;
+    let file;
+    try {
+      file = await rolloutFile(this.home, t);
+    } catch (error) {
+      if (['ENOENT', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? ''))
+        return;
+      throw error;
+    }
+    if (!file) return;
+    const st = await stat(file, { bigint: true });
+    const revision = [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join('.');
+    const previous = this.cache.get(file);
+    let byTurn: Map<string, TurnFacts>;
+    if (previous?.revision === revision) byTurn = previous.turns;
+    else {
+      byTurn = await readLegacyHistory(file, t.id, Number(st.size));
+      // Only retain a bounded working set of transcripts with expanded rich history.
+      if (this.cache.size >= 24) this.cache.delete(this.cache.keys().next().value!);
+      this.cache.set(file, { revision, turns: byTurn });
+    }
+    return byTurn;
+  }
+
+  async readItem(t: Thread, turnId: string, itemId: string) {
+    return (await this.facts(t))?.get(turnId)?.calls.get(itemId)?.item;
+  }
+
+  async project(t: FullThread): Promise<FullThread> {
+    if (!t.turns.length) return t;
+    const byTurn = await this.facts(t);
+    if (!byTurn) return t;
+    return {
+      ...t,
+      turns: t.turns.map((turn) => {
+        const facts = byTurn.get(turn.id);
+        if (!facts) return turn;
+        const { calls, assistant } = facts;
+        const projected = turn.items.filter(({ type }) => type === 'agentMessage');
+        // Both projections must describe the same ordered messages. Equal text may
+        // occur more than once, and is never used to find an item outside its position.
+        const sameOrder =
+          projected.length === assistant.length &&
+          projected.every((item, index) => item.text === assistant[index].text);
+        const nativeIds = new Set(turn.items.map((i) => i.id));
+        const missing = [...calls.values()].filter((c) => !nativeIds.has(c.item.id));
+        let chat = 0;
+        let index = 0;
+        let answer = 0;
+        const items: Item[] = [];
+        const insertBeforeNextMessage = () => {
+          while (index < missing.length && missing[index].chatOffset <= chat) {
+            items.push(missing[index++].item);
+          }
+        };
+        for (const item of turn.items) {
+          if (item.type === 'userMessage' || item.type === 'agentMessage') {
+            insertBeforeNextMessage();
+            chat++;
+          }
+          const sourceMessageId =
+            sameOrder && item.type === 'agentMessage' ? assistant[answer++].id : undefined;
+          items.push(sourceMessageId ? { ...item, sourceMessageId } : item);
+        }
+        items.push(...missing.slice(index).map((c) => c.item));
+        return { ...turn, items };
+      }),
+    };
+  }
+}
+
+async function readLegacyHistory(file: string, nativeId: string, end: number) {
+  const byTurn = new Map<string, TurnFacts>();
+  if (!end) return byTurn;
+  // Consume only newline-terminated facts. The writer can be in the middle of appending its next record.
+  const stream = createReadStream(file, { encoding: 'utf8', start: 0, end: end - 1 });
+  let carry = '';
+  let identified = false;
+  let turnId = '';
+  let facts: TurnFacts | undefined;
+  let emittedAssistant: AssistantRecord | undefined;
+  let chat = 0;
+  for await (const chunk of stream) {
+    const rows = (carry + chunk).split('\n');
+    carry = rows.pop()!;
+    for (const row of rows) {
+      if (!row.trim()) continue;
+      const record = JSON.parse(row);
+      const p = record?.payload;
+      const previousAssistant = emittedAssistant;
+      emittedAssistant = undefined;
+      if (!identified) {
+        if (record?.type !== 'session_meta' || p?.id !== nativeId)
+          throw new PierError('codex_identity', 'Codex rollout 与原生会话标识不一致。', 502);
+        identified = true;
+        continue;
+      }
+      if (
+        (record.type === 'event_msg' && p?.type === 'task_started') ||
+        record.type === 'turn_context'
+      ) {
+        if (typeof p?.turn_id === 'string' && p.turn_id !== turnId) {
+          turnId = p.turn_id;
+          chat = 0;
+          facts = byTurn.get(turnId) ?? { calls: new Map(), assistant: [] };
+          byTurn.set(turnId, facts);
+        }
+        continue;
+      }
+      if (!facts) continue;
+      if (record.type === 'event_msg') {
+        if (p?.type === 'user_message' || p?.type === 'agent_message') chat++;
+        if (p?.type === 'agent_message' && typeof p.message === 'string') {
+          emittedAssistant = { text: p.message };
+          facts.assistant.push(emittedAssistant);
+        }
+        if (p?.type === 'task_complete' || p?.type === 'turn_aborted') {
+          turnId = '';
+          chat = 0;
+          facts = undefined;
+        }
+        continue;
+      }
+      if (record.type !== 'response_item') continue;
+      if (
+        previousAssistant &&
+        p?.type === 'message' &&
+        p.role === 'assistant' &&
+        typeof p.id === 'string' &&
+        p.id &&
+        Array.isArray(p.content)
+      ) {
+        // Legacy emits the visible agent_message followed by its persisted model response.
+        const parts: { type?: string; text?: string }[] = p.content;
+        const text = parts
+          .map((part) =>
+            part?.type === 'output_text' && typeof part.text === 'string' ? part.text : '',
+          )
+          .join('');
+        if (text && text === previousAssistant.text) previousAssistant.id = p.id;
+      }
+      if (typeof p?.call_id !== 'string') continue;
+      const { calls } = facts;
+      if (p.type === 'function_call' || p.type === 'custom_tool_call') {
+        const args = argumentsOf(p.type === 'function_call' ? p.arguments : p.input);
+        const item: Item = {
+          id: p.call_id,
+          type: 'dynamicToolCall',
+          tool: p.name,
+          namespace: p.namespace,
+          arguments: args,
+        };
+        if (p.name === 'exec_command' && args && typeof args === 'object' && 'cmd' in args) {
+          Object.assign(item, {
+            type: 'commandExecution',
+            command: args.cmd,
+            cwd: 'workdir' in args ? args.workdir : undefined,
+          });
+        }
+        const at = Date.parse(record.timestamp);
+        if (Number.isFinite(at)) item.startedAtMs = at;
+        rolloutTools.add(item);
+        calls.set(p.call_id, { chatOffset: chat, item });
+      } else if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') {
+        const call = calls.get(p.call_id);
+        if (!call) continue;
+        const item = call.item;
+        const output = p.output;
+        if (item.type === 'commandExecution') item.aggregatedOutput = output;
+        else item.contentItems = output;
+        // Tool output is a recorded result. A shell's nested process outcome needs a native exit code.
+        if (
+          item.tool === 'update_plan' &&
+          typeof output === 'string' &&
+          output.trim() === 'Plan updated'
+        ) {
+          item.status = 'completed';
+        }
+      }
+    }
+  }
+  return byTurn;
+}

@@ -1,0 +1,271 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { realpath, stat } from 'node:fs/promises';
+import { join, isAbsolute } from 'node:path';
+import { createInterface } from 'node:readline';
+import { channel } from 'node:diagnostics_channel';
+import WebSocket from 'ws';
+import { JSONRPCClient } from 'json-rpc-2.0';
+import { PierError } from '@ai-pier/core';
+
+export interface CodexRpc {
+  request(method: string, params: Record<string, unknown>): Promise<unknown>;
+  observe?(listener: (frame: unknown) => void): () => void;
+  openObserver?(disconnected: () => void): Promise<CodexRpc>;
+  respond?(id: number | string, result: unknown): Promise<void>;
+  close?(): Promise<void>;
+}
+
+export interface ConnectionOptions {
+  home: string;
+  executable: string;
+  endpoint?: string;
+  experimentalApi?: boolean;
+  extraArgs?: readonly string[];
+  extraEnv?: Readonly<Record<string, string>>;
+  forceStdio?: boolean;
+}
+
+const TIMEOUT_MS = 30_000;
+const diagnostics = channel('ai-pier.codex.transport');
+
+async function nativeEndpoint(options: ConnectionOptions) {
+  if (options.forceStdio) return 'stdio://';
+  if (options.endpoint) return options.endpoint;
+  const socket = join(options.home, 'app-server-control', 'app-server-control.sock');
+  try {
+    if (!(await stat(socket)).isSocket()) throw new Error('control path is not a Unix socket');
+    return 'unix://' + socket;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'stdio://';
+    throw error;
+  }
+}
+
+function websocketEndpoint(endpoint: string) {
+  if (endpoint.startsWith('unix://')) {
+    const socket = endpoint.slice('unix://'.length);
+    if (isAbsolute(socket) && !socket.includes(':')) return 'ws+unix://' + socket + ':/';
+  } else {
+    const url = new URL(endpoint);
+    if (
+      url.protocol === 'ws:' &&
+      ['127.0.0.1', '[::1]'].includes(url.hostname) &&
+      !url.username &&
+      !url.password
+    )
+      return url.href;
+  }
+  throw new PierError(
+    'codex_endpoint',
+    'Codex endpoint must be a local Unix socket or loopback WebSocket.',
+    400,
+  );
+}
+
+interface Wire {
+  send(frame: string): Promise<void>;
+  stop(): void | Promise<void>;
+}
+
+async function openWire(
+  options: ConnectionOptions,
+  endpoint: string,
+  onFrame: (frame: string) => void,
+  onEnd: () => void,
+  pending: () => { method: string; threadId?: string }[],
+): Promise<Wire> {
+  if (endpoint === 'stdio://') {
+    const child = spawn(
+      options.executable,
+      ['app-server', ...(options.extraArgs ?? []), '--listen', 'stdio://'],
+      {
+        env: { ...process.env, CODEX_HOME: options.home, ...(options.extraEnv ?? {}) },
+        stdio: ['pipe', 'pipe', 'ignore'],
+      },
+    );
+    const stopped = new Promise<void>((resolve) => {
+      child.once('close', () => resolve());
+    });
+    child.on('error', onEnd);
+    child.on('close', onEnd);
+    child.stdin.on('error', onEnd);
+    createInterface({ input: child.stdout }).on('line', onFrame);
+    await once(child, 'spawn');
+    return {
+      send: (frame) =>
+        new Promise((resolve, reject) => {
+          child.stdin.write(frame + '\n', (error) => (error ? reject(error) : resolve()));
+        }),
+      stop: () => {
+        child.stdin.end();
+        child.kill();
+        return stopped;
+      },
+    };
+  }
+  const socket = new WebSocket(websocketEndpoint(endpoint), { handshakeTimeout: 5_000 });
+  socket.on('error', (error) => {
+    diagnostics.publish({
+      stage: 'socket-error',
+      code: 'code' in error ? error.code : error.name,
+      pending: pending(),
+    });
+    onEnd();
+  });
+  socket.on('close', (code) => {
+    diagnostics.publish({ stage: 'socket-close', code });
+    onEnd();
+  });
+  socket.on('message', (data) => onFrame(data.toString()));
+  await once(socket, 'open');
+  return {
+    send: (frame) =>
+      new Promise((resolve, reject) =>
+        socket.send(frame, (error) => (error ? reject(error) : resolve())),
+      ),
+    stop: () => socket.close(),
+  };
+}
+
+/** One initialized connection per adapter. Pending calls are never replayed after transport loss. */
+export async function connectCodex(
+  options: ConnectionOptions,
+  disconnected: () => void,
+): Promise<CodexRpc> {
+  let wire: Wire | undefined;
+  let ended = false;
+  const requests = new Map<number, { method: string; threadId?: string }>();
+  let requestNumber = 0;
+  const observers = new Set<(frame: unknown) => void>();
+  const client = new JSONRPCClient((message) => {
+    if (ended || !wire) throw new Error('Codex transport is closed');
+    // Codex uses JSON-RPC envelopes without a jsonrpc marker.
+    const { jsonrpc: _version, ...native } = message;
+    return wire.send(JSON.stringify(native));
+  });
+  const onEnd = () => {
+    if (ended) return;
+    ended = true;
+    client.rejectAllPendingRequests('Codex transport disconnected');
+    for (const observer of observers) observer(null);
+    observers.clear();
+    disconnected();
+  };
+  const onFrame = (frame: string) => {
+    try {
+      const msg = JSON.parse(frame);
+      if (msg && typeof msg.method === 'string') {
+        for (const observer of observers) observer(msg);
+      } else if (
+        msg &&
+        msg.id !== undefined &&
+        !msg.method &&
+        ('result' in msg || 'error' in msg)
+      ) {
+        client.receive({ ...msg, jsonrpc: '2.0' });
+      }
+    } catch (error) {
+      diagnostics.publish({
+        stage: 'frame-processing',
+        code: error instanceof Error ? error.name : 'unknown',
+        ...(error && typeof error === 'object' && 'code' in error
+          ? { nativeCode: String(error.code) }
+          : {}),
+      });
+      onEnd();
+      void wire?.stop();
+    }
+  };
+  const rpc: CodexRpc = {
+    async request(method, params) {
+      if (ended)
+        throw new PierError('codex_disconnected', 'Codex app-server connection was closed.', 503);
+      const request = ++requestNumber;
+      requests.set(request, {
+        method,
+        ...(typeof params.threadId === 'string' && { threadId: params.threadId }),
+      });
+      try {
+        return await client.timeout(TIMEOUT_MS).request(method, params);
+      } catch (error) {
+        const code = (error as { code?: number }).code;
+        const detail = error instanceof Error ? error.message : 'RPC failed';
+        // json-rpc-2.0 uses code 0 for local disconnect, timeout and write errors.
+        if (
+          ['turn/start', 'turn/steer', 'turn/interrupt'].includes(method) &&
+          (code === 0 || code == null)
+        ) {
+          throw new PierError(
+            'delivery_unknown',
+            '提交操作后未收到 Codex 原生回执，请核对原会话',
+            502,
+          );
+        }
+        if (
+          method === 'thread/read' &&
+          /thread not found|no rollout found|unknown thread/i.test(detail)
+        ) {
+          throw new PierError('session_not_found', '没有找到这段 Codex 会话。', 404);
+        }
+        if (method === 'thread/resume' && /already has an active writer/i.test(detail))
+          throw new PierError(
+            'codex_writer_busy',
+            '原 Codex 客户端仍持有这段会话，请在那里继续。',
+            409,
+          );
+        throw new PierError(
+          'codex_rpc',
+          `Codex ${method} failed (${code ?? 'transport'}): ${detail}`,
+          502,
+        );
+      } finally {
+        requests.delete(request);
+      }
+    },
+    observe(listener) {
+      observers.add(listener);
+      return () => {
+        observers.delete(listener);
+      };
+    },
+    async respond(id, result) {
+      if (!wire || ended) throw new PierError('codex_disconnected', '审批连接已关闭。', 503);
+      await wire.send(JSON.stringify({ id, result }));
+    },
+    async close() {
+      onEnd();
+      await wire?.stop();
+    },
+  };
+  try {
+    const endpoint = await nativeEndpoint(options);
+    wire = await openWire(options, endpoint, onFrame, onEnd, () => [...requests.values()]);
+    const hello = await rpc.request('initialize', {
+      clientInfo: { name: 'ai_pier', version: '0.1.0' },
+      ...(options.experimentalApi ? { capabilities: { experimentalApi: true } } : {}),
+    });
+    const actual = (hello as { codexHome?: string })?.codexHome;
+    if (!actual || (await realpath(actual)) !== (await realpath(options.home))) {
+      throw new PierError(
+        'codex_home_mismatch',
+        'Codex app-server belongs to a different CODEX_HOME.',
+        503,
+      );
+    }
+    await wire.send(JSON.stringify({ method: 'initialized' }));
+    if (endpoint !== 'stdio://') {
+      rpc.openObserver = (onClose) => connectCodex({ ...options, endpoint }, onClose);
+    }
+    return rpc;
+  } catch (error) {
+    onEnd();
+    await wire?.stop();
+    if (error instanceof PierError) throw error;
+    throw new PierError(
+      'codex_unavailable',
+      `无法连接本机 Codex：${(error as Error).message}`,
+      503,
+    );
+  }
+}

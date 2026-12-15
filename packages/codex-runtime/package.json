@@ -1,0 +1,26 @@
+{
+  "name": "@ai-pier/codex-runtime",
+  "version": "0.1.0",
+  "description": "Codex app-server launch configuration and native protocol facts",
+  "license": "MIT",
+  "type": "commonjs",
+  "exports": {
+    "./launch": {
+      "types": "./launch.d.ts",
+      "default": "./launch.js"
+    },
+    "./protocol": {
+      "types": "./protocol.d.ts",
+      "default": "./protocol.js"
+    }
+  },
+  "files": [
+    "launch.js",
+    "launch.d.ts",
+    "protocol.js",
+    "protocol.d.ts"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

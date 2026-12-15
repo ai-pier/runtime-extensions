@@ -1,0 +1,66 @@
+import { z } from 'zod';
+import { PierError } from '@ai-pier/core';
+import type { NativeSession } from '@ai-pier/core';
+
+export const thread = z.object({
+  id: z.string(),
+  path: z.string().nullish(),
+  cwd: z.string(),
+  updatedAt: z.number(),
+  name: z.string().nullish(),
+  preview: z.string(),
+  historyMode: z.enum(['legacy', 'paginated']).optional(),
+  status: z.object({ type: z.string(), activeFlags: z.array(z.string()).optional() }),
+  ephemeral: z.boolean().optional(),
+  canAcceptDirectInput: z.boolean().nullish(),
+  parentThreadId: z.string().nullish(),
+  sessionId: z.string().optional(),
+  modelProvider: z.string().nullish(),
+  model: z.string().nullish(),
+  reasoningEffort: z.string().nullish(),
+});
+export const nativeModel = z.object({
+  model: z.string(),
+  displayName: z.string(),
+  hidden: z.boolean().optional(),
+  supportedReasoningEfforts: z.array(
+    z.object({ reasoningEffort: z.string(), description: z.string() }),
+  ),
+  defaultReasoningEffort: z.string().nullish(),
+  inputModalities: z.array(z.string()).optional(),
+});
+export const item = z.looseObject({ id: z.string(), type: z.string() });
+export const turn = z.object({
+  id: z.string(),
+  status: z.string(),
+  items: z.array(item),
+  itemsView: z.enum(['notLoaded', 'summary', 'full']).optional(),
+  startedAt: z.number().nullish(),
+  completedAt: z.number().nullish(),
+  durationMs: z.number().nonnegative().nullish(),
+  error: z.unknown().optional(),
+});
+export const fullThread = thread.extend({ turns: z.array(turn) });
+export type Thread = z.infer<typeof thread>;
+export type FullThread = z.infer<typeof fullThread>;
+
+export function decode<T>(schema: z.ZodType<T>, value: unknown, method: string): T {
+  const result = schema.safeParse(value);
+  if (!result.success) {
+    const path = result.error.issues[0]?.path.join('.') || 'result';
+    if (method === 'turn/start' || method === 'turn/steer') {
+      throw new PierError('delivery_unknown', 'Codex 回执缺少 ' + path + '，请核对原会话', 502);
+    }
+    throw new PierError('codex_protocol', `Invalid Codex ${method} response at ${path}.`, 502);
+  }
+  return result.data;
+}
+
+export function summary(data: Thread): NativeSession {
+  return {
+    nativeId: data.id,
+    title: data.name || data.preview.slice(0, 180) || `Codex · ${data.id.slice(0, 8)}`,
+    cwd: data.cwd,
+    updatedAt: new Date(data.updatedAt * 1000).toISOString(),
+  };
+}

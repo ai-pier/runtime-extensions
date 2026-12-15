@@ -1,0 +1,178 @@
+import { randomUUID } from 'node:crypto';
+import { EventEmitter, once } from 'node:events';
+import { codexTurnEnd } from '@ai-pier/codex-runtime/protocol';
+import { PierError } from '@ai-pier/core';
+import type { NativeChange, NativeLiveText, NativeTransition } from '@ai-pier/core';
+import { z } from 'zod';
+import type { CodexRpc } from './transport.ts';
+
+const notice = z.object({
+  method: z.string(),
+  params: z.object({
+    threadId: z.string().optional(),
+    turnId: z.string().optional(),
+    itemId: z.string().optional(),
+    delta: z.string().optional(),
+    turn: z.object({ id: z.string(), status: z.string() }).optional(),
+    item: z
+      .object({
+        id: z.string(),
+        type: z.string(),
+        phase: z.enum(['commentary', 'final_answer']).nullish(),
+      })
+      .optional(),
+    thread: z.object({ id: z.string() }).optional(),
+  }),
+});
+
+/** Install before turn/start so that an early native input event cannot be lost. */
+export function observeFirstInput(rpc: CodexRpc, nativeId: string) {
+  if (!rpc.observe) throw new PierError('codex_protocol', 'Codex 连接不提供原生会话事件。', 502);
+  const readableTurns = new Set<string>();
+  const events = new EventEmitter();
+  let waitingFor: string | undefined;
+  let disconnected = false;
+  const stop = rpc.observe((frame) => {
+    if (frame === null) {
+      disconnected = true;
+      events.emit('ready');
+      return;
+    }
+    const result = notice.safeParse(frame);
+    if (!result.success) return;
+    const { method, params } = result.data;
+    if (params.threadId !== nativeId) return;
+    const turnId =
+      method === 'item/completed' && params.item?.type === 'userMessage'
+        ? params.turnId
+        : codexTurnEnd(method, params)?.turnId;
+    if (!turnId) return;
+    readableTurns.add(turnId);
+    if (turnId === waitingFor) events.emit('ready');
+  });
+  return {
+    async wait(turnId: string) {
+      waitingFor = turnId;
+      if (!disconnected && !readableTurns.has(turnId))
+        await once(events, 'ready', { signal: AbortSignal.timeout(15_000) });
+      if (disconnected) throw new PierError('codex_disconnected', 'Codex 在确认历史前断开。', 503);
+    },
+    close: stop,
+  };
+}
+
+function transition(
+  method: string,
+  params: z.infer<typeof notice>['params'],
+): NativeTransition | undefined {
+  if (params.turn && method === 'turn/started')
+    return { type: 'turn.started', turnId: params.turn.id };
+  const end = codexTurnEnd(method, params);
+  if (end && end.status !== 'unknown') return { type: `turn.${end.status}`, turnId: end.turnId };
+  if (params.turnId && params.item && (method === 'item/started' || method === 'item/completed')) {
+    return {
+      type: method === 'item/started' ? 'item.started' : 'item.completed',
+      turnId: params.turnId,
+      itemId: params.item.id,
+      nativeType: params.item.type,
+    };
+  }
+}
+
+const itemKey = (threadId: string, turnId: string, itemId: string) =>
+  JSON.stringify([threadId, turnId, itemId]);
+
+/** Codex emits text on the notification stream before it writes the completed history item. */
+export function changes(rpc: CodexRpc, publish: (hint: NativeChange) => void) {
+  const observerId = randomUUID();
+  const items = new Map<string, { nativeId: string; sample: NativeLiveText }>();
+  const changed = new Set<string>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  function flush() {
+    const keys = [...changed];
+    changed.clear();
+    for (const key of keys) {
+      const entry = items.get(key);
+      if (entry?.sample.text)
+        publish({ nativeId: entry.nativeId, scope: 'messages', liveText: { ...entry.sample } });
+    }
+  }
+  const stop = rpc.observe?.((frame) => {
+    const parsed = notice.safeParse(frame);
+    if (!parsed.success) return;
+    const { method, params } = parsed.data;
+    const id = method === 'thread/started' ? params.thread?.id : params.threadId;
+    if (!id) return;
+    if (method === 'item/agentMessage/delta' && params.turnId && params.itemId && params.delta) {
+      const key = itemKey(id, params.turnId, params.itemId);
+      let entry = items.get(key);
+      if (!entry) {
+        if (items.size >= 256) return;
+        entry = {
+          nativeId: id,
+          sample: {
+            turnId: params.turnId,
+            itemId: params.itemId,
+            observerId,
+            fromStart: false,
+            text: '',
+          },
+        };
+        items.set(key, entry);
+      }
+      if (entry.sample.text.length + params.delta.length > 4_000_000) return;
+      entry.sample.text += params.delta;
+      changed.add(key);
+      timer ??= setTimeout(() => {
+        timer = undefined;
+        flush();
+      }, 60).unref();
+      return;
+    }
+    if (params.turnId && params.item?.type === 'agentMessage') {
+      const key = itemKey(id, params.turnId, params.item.id);
+      if (method === 'item/started' && !items.has(key) && items.size < 256) {
+        items.set(key, {
+          nativeId: id,
+          sample: {
+            turnId: params.turnId,
+            itemId: params.item.id,
+            observerId,
+            fromStart: true,
+            text: '',
+            phase: params.item.phase ?? undefined,
+          },
+        });
+      } else if (method === 'item/completed') {
+        flush();
+        items.delete(key);
+      }
+    }
+    const terminal = codexTurnEnd(method, params);
+    if (terminal || method === 'thread/closed') {
+      flush();
+      for (const [key, entry] of items) {
+        if (entry.nativeId === id && (!terminal || entry.sample.turnId === terminal.turnId))
+          items.delete(key);
+      }
+    }
+    if (method.startsWith('item/') || method.startsWith('turn/') || method === 'thread/reverted') {
+      const event = transition(method, params);
+      publish({
+        nativeId: id,
+        scope: 'messages',
+        ...(event && { transition: event }),
+        ...(params.turnId && { changedTurn: params.turnId }),
+        ...(method === 'thread/reverted' && { historyRewritten: true }),
+      });
+    } else if (method.startsWith('thread/') || method === 'serverRequest/resolved') {
+      publish({ nativeId: id, scope: 'session' });
+    }
+  });
+  return () => {
+    stop?.();
+    clearTimeout(timer);
+    flush();
+    items.clear();
+  };
+}

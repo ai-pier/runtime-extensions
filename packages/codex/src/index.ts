@@ -1,0 +1,1180 @@
+import { channel } from 'node:diagnostics_channel';
+import { createHash } from 'node:crypto';
+import { realpath, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
+import { z } from 'zod';
+import { PierError, nativeProviderId, validateReplySettings } from '@ai-pier/core';
+import type {
+  Access,
+  Adapter,
+  HistoryObservation,
+  HistoryObservationRequest,
+  HistoryRequest,
+  NativeChange,
+  ProviderProfile,
+  ReplyModels,
+  ResolvedProvider,
+  SessionMcpProvider,
+  SessionProviderResolver,
+  TranscriptPage,
+  TurnSummary,
+} from '@ai-pier/core';
+import { createCodexLaunchPreset } from '@ai-pier/codex-runtime/launch';
+import { changes, observeFirstInput } from './notifications.ts';
+import { readVisualization } from './visualization.ts';
+import { readNativeImage } from './images.ts';
+import { LegacyHistory } from './legacy.ts';
+import { history, readToolBody } from './messages.ts';
+import { ActivityReader } from './activity.ts';
+import { connectCodex } from './transport.ts';
+import type { CodexRpc } from './transport.ts';
+import { decode, fullThread, item, nativeModel, summary, thread, turn } from './protocol.ts';
+import type { FullThread } from './protocol.ts';
+import { liveApproval, waitingForApproval } from './approvals.ts';
+
+export type { CodexRpc } from './transport.ts';
+export interface CodexOptions {
+  home?: string;
+  executable?: string;
+  endpoint?: string;
+  rpc?: CodexRpc;
+  proxyRpc?(resolved: ResolvedProvider): Promise<CodexRpc> | CodexRpc;
+  mcp?: SessionMcpProvider;
+  providers?: SessionProviderResolver;
+}
+
+const codexPermissionModes = [
+  {
+    id: 'ask-user',
+    label: '请求批准',
+    description: '在工作区内运行，超出沙箱的操作由你审批。',
+  },
+  {
+    id: 'auto-review',
+    label: '帮我批准',
+    description: '在工作区内运行，超出沙箱的操作由 Codex 自动评审。',
+  },
+  {
+    id: 'full-access',
+    label: '完全访问',
+    description: '允许 Agent 执行操作，无需逐项授权。',
+    requiresConfirmation: true,
+  },
+];
+function codexPermissionSettings(mode?: string) {
+  if (!mode) return {};
+  if (mode === 'full-access')
+    return {
+      approvalPolicy: 'never',
+      approvalsReviewer: 'user',
+      sandboxPolicy: { type: 'dangerFullAccess' },
+    };
+  if (mode === 'ask-user' || mode === 'auto-review')
+    return {
+      approvalPolicy: 'on-request',
+      approvalsReviewer: mode === 'ask-user' ? 'user' : 'auto_review',
+      sandboxPolicy: {
+        type: 'workspaceWrite',
+        writableRoots: [],
+        networkAccess: false,
+        excludeTmpdirEnvVar: false,
+        excludeSlashTmp: false,
+      },
+    };
+  throw new PierError('permission_mode_unavailable', 'Codex 不支持此权限模式。', 409);
+}
+
+type ThreadHeader = z.infer<typeof thread>;
+type ThreadHistory = FullThread &
+  Pick<TranscriptPage, 'history'> & { observation?: HistoryObservation };
+type ReplyRoute =
+  | { mode: 'start' }
+  | { mode: 'resume'; cwd: string }
+  | { mode: 'steer'; turnId: string }
+  | { mode: 'read-only'; reason: string };
+const notAttached = '这段会话尚未连接到当前共享 Codex 实例，只能查看历史。';
+
+async function readPage<T>(
+  rpc: CodexRpc,
+  method: string,
+  params: Record<string, unknown>,
+  schema: z.ZodType<T>,
+  limit: number,
+  cursor?: string | null,
+) {
+  return decode(
+    z.object({ data: z.array(schema), nextCursor: z.string().nullish() }),
+    await rpc.request(method, { ...params, limit, ...(cursor != null && { cursor }) }),
+    method,
+  );
+}
+
+async function pageAll<T>(
+  rpc: CodexRpc,
+  method: string,
+  params: Record<string, unknown>,
+  schema: z.ZodType<T>,
+  limit = 100,
+) {
+  const entries: T[] = [];
+  const cursors = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const page: { data: T[]; nextCursor?: string | null } = await readPage(
+      rpc,
+      method,
+      params,
+      schema,
+      limit,
+      cursor,
+    );
+    entries.push(...page.data);
+    cursor = page.nextCursor ?? null;
+    if (cursor !== null) {
+      if (cursors.has(cursor))
+        throw new PierError('codex_protocol', 'Codex returned a repeated pagination cursor.', 502);
+      cursors.add(cursor);
+    }
+  } while (cursor !== null);
+  return entries;
+}
+
+async function readThread<T extends ThreadHeader>(
+  rpc: CodexRpc,
+  nativeId: string,
+  schema: z.ZodType<T>,
+  includeTurns: boolean,
+) {
+  const method = 'thread/read';
+  const result = decode(
+    z.object({ thread: schema }),
+    await rpc.request(method, { threadId: nativeId, includeTurns }),
+    method,
+  );
+  if (result.thread.id !== nativeId)
+    throw new PierError('codex_identity', 'Codex 返回了其他会话。', 502);
+  return result.thread;
+}
+
+const turnItem = z.object({
+  turnId: z.string(),
+  item,
+  startedAtMs: z.number().nullish(),
+  completedAtMs: z.number().nullish(),
+});
+function planObservation(
+  turns: FullThread['turns'],
+  request: HistoryObservationRequest,
+): HistoryObservation {
+  const inventory = turns.map(({ items: _items, itemsView: _view, ...header }) => ({
+    id: header.id,
+    revision: createHash('sha256').update(JSON.stringify(header)).digest('hex'),
+  }));
+  if (new Set(inventory.map(({ id }) => id)).size !== inventory.length)
+    throw new PierError('codex_protocol', 'Codex 返回了重复的轮次。', 502);
+  const checkpoint = request.checkpoint ?? [];
+  const reshaped = inventory.some(
+    ({ id }, index) => checkpoint[index] && checkpoint[index].id !== id,
+  );
+  if (request.rewritten || reshaped)
+    return { turns: inventory, readTurns: inventory.map(({ id }) => id) };
+  const dirty = new Set(request.changedTurns);
+  const readTurns = inventory.flatMap(({ id, revision }, index) =>
+    checkpoint[index]?.revision !== revision ||
+    index === inventory.length - 1 ||
+    turns[index].status === 'inProgress' ||
+    dirty.has(id)
+      ? [id]
+      : [],
+  );
+  return { turns: inventory, readTurns };
+}
+
+async function readTurns(
+  rpc: CodexRpc,
+  nativeId: string,
+  request:
+    | 'full'
+    | 'control'
+    | 'approval'
+    | (Omit<HistoryRequest, 'before'> & { before?: string })
+    | { observe: HistoryObservationRequest },
+  onMetadata?: (metadata: ThreadHeader) => void,
+): Promise<ThreadHistory> {
+  const metadata = await readThread(rpc, nativeId, thread, false);
+  onMetadata?.(metadata);
+  if (
+    request === 'control' &&
+    (metadata.status.type === 'idle' ||
+      metadata.status.type === 'systemError' ||
+      (metadata.status.type === 'notLoaded' && metadata.path))
+  ) {
+    // Starting an idle turn needs only native ownership and the thread header.
+    // Steering still reads the active turn ID from the source.
+    return { ...metadata, turns: [] };
+  }
+  if (metadata.historyMode === undefined) {
+    // Older app-servers did not advertise history modes or the corresponding read API.
+    if (typeof request === 'object' && 'before' in request && request.before)
+      throw new PierError('history_unavailable', '此会话不提供历史分页。', 409);
+    return readThread(rpc, nativeId, fullThread, true);
+  }
+
+  const legacyMode = metadata.historyMode === 'legacy';
+  const entireHistory = request === 'full' || (typeof request === 'object' && 'observe' in request);
+  // Legacy accepts full turn pages but has no lookup for a particular turn's items.
+  // Full historical reads keep the native bulk projection, including for observation.
+  if (legacyMode && entireHistory) return readThread(rpc, nativeId, fullThread, true);
+
+  const method = 'thread/turns/list';
+  const params = {
+    threadId: nativeId,
+    itemsView: legacyMode && request !== 'control' ? 'full' : 'notLoaded',
+  };
+  let history: TranscriptPage['history'];
+  let observation: HistoryObservation | undefined;
+  let turns: FullThread['turns'];
+  if (request === 'full' || (typeof request === 'object' && 'observe' in request)) {
+    turns = await pageAll(rpc, method, { ...params, sortDirection: 'asc' }, turn);
+    if (typeof request === 'object') observation = planObservation(turns, request.observe);
+  } else {
+    const latestOnly = request === 'control' || request === 'approval';
+    const prefix = nativeId + '.';
+    const before = latestOnly ? undefined : request.before;
+    if (before && (!before.startsWith(prefix) || before.length === prefix.length))
+      throw new PierError('invalid_request', '历史游标不属于这段会话。', 400);
+    const cursor = before?.slice(prefix.length);
+    const page = await readPage(
+      rpc,
+      method,
+      { ...params, sortDirection: 'desc' },
+      turn,
+      latestOnly ? 1 : request.turns,
+      cursor,
+    );
+    turns = page.data.reverse();
+    if (!latestOnly) {
+      if (page.nextCursor && (page.nextCursor === cursor || !turns.length))
+        throw new PierError('codex_protocol', 'Codex 返回了无效的历史游标。', 502);
+      history = page.nextCursor ? { before: prefix + page.nextCursor } : {};
+    }
+  }
+  if (!legacyMode && request !== 'control') {
+    const read = observation && new Set(observation.readTurns);
+    for (const current of read ? turns.filter(({ id }) => read.has(id)) : turns) {
+      const items = await pageAll(
+        rpc,
+        'thread/items/list',
+        { threadId: nativeId, turnId: current.id, sortDirection: 'asc' },
+        turnItem,
+        10,
+      );
+      if (items.some((row) => row.turnId !== current.id))
+        throw new PierError('codex_identity', 'Codex 返回了其他轮次的记录。', 502);
+      current.items = items.map((row) => ({
+        ...row.item,
+        ...(row.startedAtMs != null && { startedAtMs: row.startedAtMs }),
+        ...(row.completedAtMs != null && { completedAtMs: row.completedAtMs }),
+      }));
+      current.itemsView = 'full';
+    }
+  }
+  return { ...metadata, turns, history, observation };
+}
+
+function summarizeTurns(t: FullThread): TurnSummary[] {
+  return t.turns.map((turn) => ({
+    id: turn.id,
+    status:
+      turn.status === 'inProgress'
+        ? 'running'
+        : turn.status === 'completed' || turn.status === 'failed' || turn.status === 'interrupted'
+          ? turn.status
+          : 'unknown',
+    ...(turn.startedAt != null && { startedAt: new Date(turn.startedAt * 1000).toISOString() }),
+    ...(turn.completedAt != null && {
+      completedAt: new Date(turn.completedAt * 1000).toISOString(),
+    }),
+    ...(turn.durationMs != null && { durationMs: turn.durationMs }),
+  }));
+}
+
+function projectObservedTurn<T extends FullThread>(t: T, activeTurnId?: string): T {
+  if (!activeTurnId) return t;
+  // A reader outside the writer can infer interruption from an unfinished rollout. The
+  // writer lock and an open native event for this exact turn provide the current state.
+  const turns = t.turns.map((turn) =>
+    turn.id === activeTurnId && turn.status === 'interrupted' && turn.completedAt == null
+      ? { ...turn, status: 'inProgress', error: undefined }
+      : turn,
+  );
+  return { ...t, turns };
+}
+
+async function owned(rpc: CodexRpc, nativeId: string) {
+  const loaded = await pageAll(rpc, 'thread/loaded/list', {}, z.string());
+  return loaded.includes(nativeId);
+}
+
+async function originalDirectory(cwd: string) {
+  if (!isAbsolute(cwd)) return;
+  try {
+    const path = await realpath(cwd);
+    if ((await stat(path)).isDirectory()) return path;
+  } catch (error) {
+    if (
+      !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(
+        (error as NodeJS.ErrnoException).code ?? '',
+      )
+    )
+      throw error;
+  }
+}
+
+async function replyRoute(
+  rpc: CodexRpc,
+  t: FullThread,
+  activity: ActivityReader,
+  writerHeld?: boolean,
+): Promise<ReplyRoute> {
+  if (
+    t.ephemeral ||
+    t.canAcceptDirectInput === false ||
+    (t.parentThreadId && t.canAcceptDirectInput !== true)
+  ) {
+    return { mode: 'read-only', reason: '该会话的输入由原生父会话管理。' };
+  }
+  if (t.status.type === 'systemError')
+    return { mode: 'read-only', reason: 'Codex 原生会话报告运行错误。' };
+  if (t.status.type === 'notLoaded') {
+    const cwd = await originalDirectory(t.cwd);
+    if (!cwd) return { mode: 'read-only', reason: '原项目目录不可用，当前仅可查看历史。' };
+    if (!t.path && !t.turns.length)
+      return { mode: 'read-only', reason: '原生会话没有可恢复的历史记录。' };
+    if (writerHeld ?? (await activity.hasWriter(t.id)))
+      return { mode: 'read-only', reason: '原 Codex 客户端仍持有这段会话，请在那里继续。' };
+    return { mode: 'resume', cwd };
+  }
+  if (!['active', 'idle'].includes(t.status.type))
+    return { mode: 'read-only', reason: notAttached };
+  if (t.status.activeFlags?.length)
+    return { mode: 'read-only', reason: 'Codex 正在等待原生审批或用户输入。' };
+  if (!(await owned(rpc, t.id))) return { mode: 'read-only', reason: notAttached };
+  if (t.status.type === 'idle') return { mode: 'start' };
+  const current = t.turns.findLast((turn) => turn.status === 'inProgress');
+  return current
+    ? { mode: 'steer', turnId: current.id }
+    : { mode: 'read-only', reason: '当前执行轮次尚未确认，请稍后查看。' };
+}
+
+async function startModels(rpc: CodexRpc, t?: FullThread): Promise<ReplyModels> {
+  // This app-server version lists models for the server's configured provider.
+  if (t?.modelProvider) {
+    const { config } = decode(
+      z.object({ config: z.object({ model_provider: z.string().nullish() }) }),
+      await rpc.request('config/read', {}),
+      'config/read',
+    );
+    if ((config.model_provider ?? 'openai') !== t.modelProvider)
+      throw new PierError(
+        'reply_settings_unavailable',
+        '当前 Codex 实例的模型供应商与原会话不同。',
+        409,
+      );
+  }
+  const entries = await pageAll(rpc, 'model/list', { includeHidden: false }, nativeModel);
+  const models = new Map<string, ReplyModels['models'][number]>();
+  for (const entry of entries) {
+    if (entry.hidden || models.has(entry.model)) continue;
+    models.set(entry.model, {
+      id: entry.model,
+      name: entry.displayName,
+      efforts: entry.supportedReasoningEfforts.map((effort) => ({
+        id: effort.reasoningEffort,
+        description: effort.description,
+      })),
+      ...(entry.defaultReasoningEffort && { defaultEffort: entry.defaultReasoningEffort }),
+      acceptsImages: !entry.inputModalities || entry.inputModalities.includes('image'),
+    });
+  }
+  return {
+    controls: { model: true, effort: true },
+    ...(t?.model && {
+      current: { model: t.model, ...(t.reasoningEffort && { effort: t.reasoningEffort }) },
+    }),
+    models: [...models.values()],
+  };
+}
+
+export function createCodexAdapter(options: CodexOptions = {}): Adapter {
+  const mcp = options.mcp;
+  const providers = options.providers;
+  const launchPreset = createCodexLaunchPreset();
+  const config = {
+    home: resolve(options.home ?? process.env.CODEX_HOME ?? join(homedir(), '.codex')),
+    endpoint: options.endpoint ?? process.env.PIER_CODEX_ENDPOINT,
+    executable: options.executable ?? 'codex',
+    experimentalApi: true,
+  };
+  const activity = new ActivityReader(config.home);
+  const legacy = new LegacyHistory(config.home);
+  const listeners = new Set<(hint: NativeChange) => void>();
+  let connection: Promise<CodexRpc> | undefined;
+  let observedRpc: CodexRpc | undefined;
+  let stopObserving: (() => void) | undefined;
+  let peer: Promise<CodexRpc> | undefined;
+  let stopPeer: (() => void) | undefined;
+  const proxyPool = new Map<
+    string,
+    {
+      fingerprint: string;
+      rpc: Promise<CodexRpc>;
+      stopObserving?: () => void;
+      release?: () => void | Promise<void>;
+    }
+  >();
+  const controlSubscriptions = new Set<string>();
+  const joined = new Map<string, symbol>();
+  const publish = (hint: NativeChange) => {
+    for (const listener of listeners) listener(hint);
+  };
+  function closePeer() {
+    const active = peer;
+    peer = undefined;
+    stopPeer?.();
+    stopPeer = undefined;
+    joined.clear();
+    return active?.then((link) => link.close?.()).catch(() => {});
+  }
+  async function closeProxyEntry(
+    providerId: string,
+    entry: {
+      rpc: Promise<CodexRpc>;
+      stopObserving?: () => void;
+      release?: () => void | Promise<void>;
+    },
+  ) {
+    if (proxyPool.get(providerId) === entry) proxyPool.delete(providerId);
+    entry.stopObserving?.();
+    entry.stopObserving = undefined;
+    try {
+      const rpc = await entry.rpc;
+      await rpc.close?.();
+    } catch {
+      /* Ignore already-closed proxy connections. */
+    } finally {
+      await entry.release?.();
+    }
+  }
+  const open = async () => {
+    if (!connection) {
+      const next = options.rpc
+        ? Promise.resolve(options.rpc)
+        : connectCodex(config, () => {
+            if (connection === next) connection = undefined;
+          });
+      connection = next;
+    }
+    const rpc = await connection;
+    if (listeners.size && observedRpc !== rpc) {
+      stopObserving?.();
+      observedRpc = rpc;
+      controlSubscriptions.clear();
+      void closePeer();
+      stopObserving = changes(rpc, publish);
+    }
+    return rpc;
+  };
+  async function openForProvider(providerId?: string): Promise<{
+    rpc: CodexRpc;
+    providerId: string;
+    isProxy: boolean;
+    profile?: ProviderProfile;
+  }> {
+    const requested = providerId ?? nativeProviderId;
+    if (requested === nativeProviderId) {
+      return { rpc: await open(), providerId: nativeProviderId, isProxy: false };
+    }
+    if (!providers) {
+      throw new PierError('provider_unavailable', '当前 Codex 来源未配置模型通道管理器。', 409);
+    }
+    const resolved = await providers.resolve(requested, ['openai-responses']);
+    if (resolved.profile.mode === 'native') {
+      await resolved.release?.();
+      return { rpc: await open(), providerId: nativeProviderId, isProxy: false };
+    }
+    const fingerprint = createHash('sha256')
+      .update(
+        JSON.stringify([
+          resolved.profile.id,
+          resolved.profile.baseUrl,
+          resolved.profile.defaultModel,
+          resolved.profile.publicHeaders,
+          resolved.apiKey ?? '',
+        ]),
+      )
+      .digest('hex');
+    const existing = proxyPool.get(resolved.profile.id);
+    if (existing && existing.fingerprint === fingerprint) {
+      // Reuse pooled proxy server; release duplicate translator handle if created.
+      await resolved.release?.();
+      const rpc = await existing.rpc;
+      if (listeners.size && !existing.stopObserving) existing.stopObserving = changes(rpc, publish);
+      return { rpc, providerId: resolved.profile.id, isProxy: true, profile: resolved.profile };
+    }
+    if (existing) await closeProxyEntry(resolved.profile.id, existing);
+
+    let prepared: { clientArgs: string[]; childOnlyEnv: Readonly<Record<string, string>> };
+    try {
+      const envKey = resolved.apiKey ? 'PIER_CODEX_PROVIDER_KEY' : undefined;
+      prepared = launchPreset.prepare(
+        {
+          mode: 'override',
+          model: resolved.profile.defaultModel ?? 'gpt-5.4',
+          providerId: resolved.profile.id,
+          providerName: resolved.profile.label,
+          baseUrl: resolved.profile.baseUrl!,
+          wireApi: 'responses',
+          ...(envKey && { apiKeyEnv: envKey }),
+          requiresOpenAiAuth: false,
+          supportsWebSockets: false,
+          streamMaxRetries: 0,
+          ...(resolved.profile.publicHeaders && { publicHeaders: resolved.profile.publicHeaders }),
+        },
+        resolved.apiKey ? { apiKey: resolved.apiKey } : undefined,
+      );
+    } catch (error) {
+      await resolved.release?.();
+      throw new PierError(
+        'invalid_provider',
+        error instanceof Error ? `代理通道配置无效：${error.message}` : '代理通道配置无效。',
+        400,
+      );
+    }
+
+    const entry: {
+      fingerprint: string;
+      rpc: Promise<CodexRpc>;
+      stopObserving?: () => void;
+      release?: () => void | Promise<void>;
+    } = {
+      fingerprint,
+      release: resolved.release,
+      rpc: Promise.resolve(undefined as unknown as CodexRpc),
+    };
+    const nextRpc = options.proxyRpc
+      ? Promise.resolve(options.proxyRpc(resolved))
+      : options.rpc
+        ? Promise.resolve(options.rpc)
+        : connectCodex(
+            {
+              ...config,
+              endpoint: undefined,
+              forceStdio: true,
+              extraArgs: prepared.clientArgs,
+              extraEnv: prepared.childOnlyEnv,
+            },
+            () => {
+              if (proxyPool.get(resolved.profile.id) === entry) {
+                proxyPool.delete(resolved.profile.id);
+                entry.stopObserving?.();
+                void entry.release?.();
+              }
+            },
+          );
+    entry.rpc = nextRpc;
+    proxyPool.set(resolved.profile.id, entry);
+    try {
+      const rpc = await nextRpc;
+      if (listeners.size && !entry.stopObserving) entry.stopObserving = changes(rpc, publish);
+      return { rpc, providerId: resolved.profile.id, isProxy: true, profile: resolved.profile };
+    } catch (error) {
+      if (proxyPool.get(resolved.profile.id) === entry) proxyPool.delete(resolved.profile.id);
+      await resolved.release?.();
+      throw error;
+    }
+  }
+  async function readRpcFor(nativeId: string): Promise<CodexRpc> {
+    const assigned = providers?.assigned(nativeId);
+    if (assigned && assigned !== nativeProviderId) {
+      const pooled = proxyPool.get(assigned);
+      if (pooled) {
+        try {
+          return await pooled.rpc;
+        } catch {
+          /* Fall back to native read if pooled proxy restarted. */
+        }
+      }
+    }
+    return open();
+  }
+  function observeLoaded(control: CodexRpc, metadata: ThreadHeader) {
+    if (observedRpc !== control || !control.openObserver) return;
+    if (metadata.status.type === 'notLoaded') {
+      joined.delete(metadata.id);
+      controlSubscriptions.delete(metadata.id);
+    }
+    if (
+      metadata.status.type !== 'active' ||
+      joined.has(metadata.id) ||
+      controlSubscriptions.has(metadata.id)
+    )
+      return;
+    const { id, cwd } = metadata;
+    const join = Symbol();
+    joined.set(id, join);
+    void (async () => {
+      if (!peer) {
+        const opening = control.openObserver!(() => {
+          if (peer !== opening) return;
+          stopPeer?.();
+          stopPeer = undefined;
+          peer = undefined;
+          joined.clear();
+        }).then((link) => {
+          if (peer === opening) stopPeer = changes(link, publish);
+          return link;
+        });
+        peer = opening;
+      }
+      const current = peer;
+      const rpc = await current;
+      const loaded = await owned(rpc, id);
+      if (peer !== current || joined.get(id) !== join || !loaded) return;
+      const { thread: joinedThread } = decode(
+        z.object({ thread }),
+        await rpc.request('thread/resume', { threadId: id, excludeTurns: true }),
+        'thread/resume',
+      );
+      if (
+        joinedThread.id !== id ||
+        joinedThread.cwd !== cwd ||
+        joinedThread.status.type !== 'active'
+      ) {
+        // The native turn can finish between the loaded check and resume.
+        // Release this observation subscription independently of the control connection.
+        await rpc.request('thread/unsubscribe', { threadId: joinedThread.id });
+        if (joined.get(id) === join) joined.delete(id);
+        if (joinedThread.id === id && joinedThread.cwd === cwd) return;
+        throw new PierError('codex_identity', '观察端返回了其他会话。', 502);
+      }
+    })().catch((error) => {
+      if (joined.get(id) === join) joined.delete(id);
+      channel('ai-pier.codex.observation').publish({
+        stage: 'join-loaded',
+        threadId: id,
+        code: error instanceof PierError ? error.code : 'codex_unavailable',
+      });
+    });
+  }
+  // One native full read for simultaneous image requests. Nothing survives a completed read or native edit.
+  const mediaReads = new Map<string, Promise<FullThread>>();
+  const mediaThread = (nativeId: string) => {
+    let snapshot = mediaReads.get(nativeId);
+    if (!snapshot) {
+      snapshot = open()
+        .then((rpc) => readTurns(rpc, nativeId, 'full'))
+        .finally(() => mediaReads.delete(nativeId));
+      mediaReads.set(nativeId, snapshot);
+    }
+    return snapshot;
+  };
+  const review = async (id: string, decision?: { key: string; choice: 'accept' | 'decline' }) => {
+    const assigned = providers?.assigned(id);
+    if (assigned && assigned !== nativeProviderId) {
+      const pooled = proxyPool.get(assigned);
+      if (!pooled) {
+        if (decision)
+          throw new PierError('approval_stale', '该会话的原生审批已结束或执行实例已变更。', 409);
+        return [];
+      }
+      const rpc = await pooled.rpc;
+      const t = await readTurns(rpc, id, 'approval');
+      if (!waitingForApproval(t) || !(await owned(rpc, id))) {
+        if (decision)
+          throw new PierError('approval_stale', '该会话的原生审批已结束或执行实例已变更。', 409);
+        return [];
+      }
+      return await liveApproval(rpc, t, decision);
+    }
+    // A separate observer performs a fresh warm join: pending request IDs are scoped to this live owner.
+    const rpc = options.rpc ?? (await connectCodex({ ...config, experimentalApi: true }, () => {}));
+    try {
+      const t = await readTurns(rpc, id, 'approval');
+      if (!waitingForApproval(t) || !(await owned(rpc, id))) {
+        if (decision)
+          throw new PierError('approval_stale', '该会话的原生审批已结束或执行实例已变更。', 409);
+        return [];
+      }
+      return await liveApproval(rpc, t, decision);
+    } finally {
+      if (!options.rpc) await rpc.close?.();
+    }
+  };
+  async function detail(rpc: CodexRpc, source: ThreadHistory, toolBodies?: 'on-demand') {
+    const observed = await activity.observe(source);
+    const t = projectObservedTurn(source, observed.activeTurnId);
+    const read = t.observation && new Set(t.observation.readTurns);
+    const messages = history(
+      await legacy.project(read ? { ...t, turns: t.turns.filter(({ id }) => read.has(id)) } : t),
+      toolBodies,
+    );
+    const route = await replyRoute(rpc, t, activity, observed.writerHeld);
+    const access: Access = route.mode === 'read-only' ? route : { mode: 'reply' };
+    const canReview = waitingForApproval(t) && (await owned(rpc, t.id));
+    return {
+      session: { ...summary(t), activity: observed.activity },
+      access,
+      messages,
+      turns: summarizeTurns(t),
+      ...(t.history && { history: t.history }),
+      canReview,
+      ...(t.model && {
+        replySelection: { model: t.model, effort: t.reasoningEffort ?? undefined },
+      }),
+      ...((route.mode === 'start' || route.mode === 'resume') && { canConfigureReply: true }),
+      ...(route.mode === 'resume' && { resumesOnSend: true }),
+      ...(route.mode === 'steer' && { interruptibleTurnId: route.turnId }),
+    };
+  }
+  return {
+    agent: 'codex',
+    supportsImageInput: true,
+    supportedWireApis: ['openai-responses'],
+    forkRequiresPrompt: false,
+    sessionProvider: (nativeId) => providers?.assigned(nativeId),
+    async locate(nativeId) {
+      const { id, cwd } = await readThread(await readRpcFor(nativeId), nativeId, thread, false);
+      return { nativeId: id, cwd };
+    },
+    async permissionModes() {
+      return codexPermissionModes;
+    },
+    async createModels() {
+      return startModels(await open());
+    },
+    supportsPierMcp: !!mcp,
+    pierMcpAccess: (nativeId) => mcp?.access(nativeId),
+    async create(cwd, text, images = [], settings, creation) {
+      const access = creation?.pierMcp;
+      if (access && !mcp)
+        throw new PierError('pier_mcp_unavailable', '当前 Codex 来源未配置 Pier MCP。', 409);
+      const servers = access && mcp?.servers(access);
+      const permission = codexPermissionSettings(settings?.permissionMode);
+      const target = await openForProvider(settings?.provider);
+      if (!target.isProxy && (settings?.model || settings?.effort))
+        validateReplySettings(await startModels(target.rpc), settings, images.length > 0);
+      const effectiveModel =
+        settings?.model ?? (target.isProxy ? target.profile?.defaultModel : undefined);
+      const rpc = target.rpc;
+      const started = decode(
+        z.object({ thread }),
+        await rpc.request('thread/start', {
+          cwd,
+          historyMode: 'legacy',
+          ...(target.isProxy && { modelProvider: target.providerId }),
+          ...(effectiveModel && { model: effectiveModel }),
+          ...(servers && { config: { mcp_servers: servers } }),
+        }),
+        'thread/start',
+      );
+      if ((await originalDirectory(started.thread.cwd)) !== cwd)
+        throw new PierError('codex_identity', '新会话的工作目录与请求不一致。', 502);
+      const nativeId = started.thread.id;
+      if (access) mcp!.remember(nativeId, access);
+      if (target.isProxy) providers!.remember(nativeId, target.providerId);
+      if (observedRpc === rpc) controlSubscriptions.add(nativeId);
+      const firstInput = observeFirstInput(rpc, nativeId);
+      let acceptedTurn: string | undefined;
+      try {
+        const result = decode(
+          z.object({ turn: z.object({ id: z.string() }) }),
+          await rpc.request('turn/start', {
+            threadId: nativeId,
+            ...permission,
+            ...(effectiveModel && { model: effectiveModel }),
+            ...(settings?.effort && { effort: settings.effort }),
+            input: [
+              ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
+              ...images.map((i) => ({
+                type: 'image',
+                url: 'data:' + i.mediaType + ';base64,' + i.data,
+              })),
+            ],
+          }),
+          'turn/start',
+        );
+        acceptedTurn = result.turn.id;
+        // Admission is earlier than publishing the first input to native history. Opening the
+        // new chat requires both facts, especially on app-servers with an asynchronous rollout.
+        await firstInput.wait(acceptedTurn);
+        const stored = await readThread(rpc, nativeId, fullThread, true);
+        if (
+          !stored.turns.some(
+            (t) => t.id === acceptedTurn && t.items.some((i) => i.type === 'userMessage'),
+          )
+        )
+          throw new PierError('codex_creation_history', '新会话尚未记录首条输入。', 502);
+        return { nativeId, turnId: acceptedTurn };
+      } catch (error) {
+        if (acceptedTurn) {
+          channel('ai-pier.codex.observation').publish({
+            stage: 'creation-history',
+            threadId: nativeId,
+            turnId: acceptedTurn,
+            code:
+              error instanceof PierError
+                ? error.code
+                : error instanceof Error
+                  ? error.name
+                  : 'unknown',
+          });
+          throw new PierError(
+            'delivery_unknown',
+            `Codex 已接收首条消息，但新会话 ${nativeId} 的历史暂未能确认。请核对原会话，避免重复发送。`,
+            502,
+          );
+        }
+        throw new PierError(
+          'delivery_unknown',
+          `已创建 Codex 会话 ${nativeId}，首条消息的投递状态未确认，请在会话列表中核对。`,
+          502,
+        );
+      } finally {
+        firstInput.close();
+      }
+    },
+    async fork(nativeId, forkOptions) {
+      const sourceThread = await readThread(await readRpcFor(nativeId), nativeId, thread, false);
+      const cwd = await originalDirectory(sourceThread.cwd);
+      if (!cwd)
+        throw new PierError('invalid_directory', '原会话的工作目录不可访问，无法 Fork。', 409);
+      const { text, images = [], settings, pierMcp, requestId } = forkOptions;
+      const targetProviderId =
+        settings?.provider ?? providers?.assigned(nativeId) ?? nativeProviderId;
+      const target = await openForProvider(targetProviderId);
+      const permission = codexPermissionSettings(settings?.permissionMode);
+      if (!target.isProxy && (settings?.model || settings?.effort))
+        validateReplySettings(await startModels(target.rpc), settings, images.length > 0);
+      const effectiveModel =
+        settings?.model ?? (target.isProxy ? target.profile?.defaultModel : undefined);
+      const inheritedMcp = pierMcp ?? mcp?.access(nativeId);
+      if (inheritedMcp && !mcp)
+        throw new PierError('pier_mcp_unavailable', '当前 Codex 来源未配置 Pier MCP。', 409);
+      const servers = inheritedMcp ? mcp!.servers(inheritedMcp) : undefined;
+      const forked = decode(
+        z.object({ thread }),
+        await target.rpc.request('thread/fork', {
+          threadId: nativeId,
+          cwd,
+          excludeTurns: true,
+          ...(target.isProxy && { modelProvider: target.providerId }),
+          ...(effectiveModel && { model: effectiveModel }),
+          ...(servers && { config: { mcp_servers: servers } }),
+        }),
+        'thread/fork',
+      );
+      if (forked.thread.id === nativeId)
+        throw new PierError('codex_identity', 'Codex Fork 未生成独立的新会话标识。', 502);
+      const forkedId = forked.thread.id;
+      if (inheritedMcp) mcp!.remember(forkedId, inheritedMcp);
+      if (target.isProxy) providers!.remember(forkedId, target.providerId);
+      if (observedRpc === target.rpc) controlSubscriptions.add(forkedId);
+
+      if (!text?.trim() && !images.length) {
+        return { nativeId: forkedId };
+      }
+      const identity = requestId ? { clientMessageId: requestId } : {};
+      const result = decode(
+        z.object({ turn: z.object({ id: z.string() }) }),
+        await target.rpc.request('turn/start', {
+          threadId: forkedId,
+          ...permission,
+          ...(effectiveModel && { model: effectiveModel }),
+          ...(settings?.effort && { effort: settings.effort }),
+          ...(requestId && { clientUserMessageId: requestId }),
+          input: [
+            ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
+            ...images.map((i) => ({
+              type: 'image',
+              url: 'data:' + i.mediaType + ';base64,' + i.data,
+            })),
+          ],
+        }),
+        'turn/start',
+      );
+      return { nativeId: forkedId, turnId: result.turn.id, ...identity };
+    },
+    async observe(listener) {
+      listeners.add(listener);
+      for (const entry of proxyPool.values()) {
+        if (!entry.stopObserving) {
+          void entry.rpc
+            .then((rpc) => {
+              if (listeners.size && !entry.stopObserving)
+                entry.stopObserving = changes(rpc, publish);
+            })
+            .catch(() => {});
+        }
+      }
+      try {
+        await open();
+      } catch (error) {
+        // The subscription belongs to this adapter. A later independent catalog/read can establish
+        // the transport after the native owner starts. No native call is replayed.
+        channel('ai-pier.codex.observation').publish({
+          stage: 'connect',
+          code: error instanceof PierError ? error.code : 'codex_unavailable',
+        });
+      }
+      return () => {
+        listeners.delete(listener);
+        if (!listeners.size) {
+          stopObserving?.();
+          stopObserving = undefined;
+          observedRpc = undefined;
+          for (const entry of proxyPool.values()) {
+            entry.stopObserving?.();
+            entry.stopObserving = undefined;
+          }
+          void closePeer();
+        }
+      };
+    },
+    async lookup(nativeId) {
+      return (
+        await activity.sessions([await readThread(await open(), nativeId, thread, false)])
+      )[0];
+    },
+    inspectApprovals: (id) => review(id),
+    async decideApproval(id, key, decision) {
+      await review(id, { key, choice: decision });
+    },
+    async list(_reportIssue, scan) {
+      const rpc = await open();
+      const threads = await pageAll(
+        rpc,
+        'thread/list',
+        {
+          sortKey: 'updated_at',
+          modelProviders: [],
+          sourceKinds: ['cli', 'vscode', 'exec', 'appServer', 'unknown'],
+          ...(scan === 'indexed' && { useStateDbOnly: true }),
+        },
+        thread,
+      );
+      return activity.sessions(threads.filter((t) => !t.ephemeral));
+    },
+    async read(nativeId, options) {
+      const rpc = await readRpcFor(nativeId);
+      const t = await readTurns(
+        rpc,
+        nativeId,
+        options?.recentTurns !== undefined ? { turns: options.recentTurns } : 'full',
+        (metadata) => observeLoaded(rpc, metadata),
+      );
+      return detail(rpc, t, options?.toolBodies);
+    },
+    async readObserved(nativeId, request) {
+      const rpc = await readRpcFor(nativeId);
+      const t = await readTurns(rpc, nativeId, { observe: request }, (metadata) =>
+        observeLoaded(rpc, metadata),
+      );
+      return { detail: await detail(rpc, t), history: t.observation };
+    },
+    async readHistory(nativeId, request) {
+      const source = await readTurns(await readRpcFor(nativeId), nativeId, request);
+      const observed = await activity.observe(source);
+      const t = projectObservedTurn(source, observed.activeTurnId);
+      return {
+        source: { nativeId: t.id, cwd: t.cwd },
+        messages: history(await legacy.project(t), request.toolBodies),
+        turns: summarizeTurns(t),
+        history: t.history,
+      };
+    },
+    async readToolBody(nativeId, ref) {
+      const rpc = await readRpcFor(nativeId);
+      const source = await readThread(rpc, nativeId, thread, false);
+      if (source.historyMode === 'legacy') {
+        const item = await legacy.readItem(source, ref.turnId, ref.itemId);
+        if (!item) throw new PierError('tool_body_unavailable', '没有找到这条工具记录。', 404);
+        return {
+          source: { nativeId: source.id, cwd: source.cwd },
+          body: readToolBody(item, ref, nativeId),
+        };
+      }
+      if (source.historyMode !== 'paginated')
+        throw new PierError('tool_body_unavailable', '此会话没有可加载的工具详情。', 404);
+      const method = 'thread/items/read';
+      const { data } = decode(
+        z.object({ data: z.array(turnItem).max(1) }),
+        await rpc.request(method, {
+          threadId: nativeId,
+          turnId: ref.turnId,
+          itemIds: [ref.itemId],
+        }),
+        method,
+      );
+      const [entry] = data;
+      if (!entry) throw new PierError('tool_body_unavailable', '没有找到这条工具记录。', 404);
+      if (entry.turnId !== ref.turnId || entry.item.id !== ref.itemId)
+        throw new PierError('codex_identity', 'Codex 返回了其他工具记录。', 502);
+      return {
+        source: { nativeId: source.id, cwd: source.cwd },
+        body: readToolBody(entry.item, ref, nativeId),
+      };
+    },
+    async interrupt(nativeId, turnId) {
+      const assigned = providers?.assigned(nativeId) ?? nativeProviderId;
+      const { rpc } = await openForProvider(assigned);
+      const t = await readTurns(rpc, nativeId, 'control');
+      const route = await replyRoute(rpc, t, activity);
+      if (route.mode !== 'steer' || route.turnId !== turnId)
+        throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
+      const result = await rpc.request('turn/interrupt', { threadId: nativeId, turnId });
+      if (!z.object({}).safeParse(result).success)
+        throw new PierError('delivery_unknown', 'Codex 中断回执无效，请核对原轮次。', 502);
+    },
+    async readImage(nativeId, key) {
+      return readNativeImage(await mediaThread(nativeId), key);
+    },
+    async readHtml(nativeId, key) {
+      return readVisualization(config.home, await mediaThread(nativeId), key);
+    },
+    async replyModels(nativeId) {
+      const assigned = providers?.assigned(nativeId) ?? nativeProviderId;
+      const rpc = await readRpcFor(nativeId);
+      const t = await readTurns(rpc, nativeId, 'control');
+      const route = await replyRoute(rpc, t, activity);
+      if (route.mode !== 'start' && route.mode !== 'resume') {
+        throw new PierError(
+          'reply_settings_unavailable',
+          '模型和思考深度可在开始新一轮时设置。',
+          409,
+        );
+      }
+      if (assigned !== nativeProviderId) {
+        if (providers?.models)
+          return providers.models(assigned, { currentModel: t.model ?? undefined });
+        const profile = providers?.list().find((item) => item.id === assigned);
+        if (profile && profile.mode === 'proxy') {
+          const names = [
+            ...new Set([
+              ...(t.model ? [t.model] : []),
+              ...(profile.defaultModel ? [profile.defaultModel] : []),
+              ...(profile.models ?? []),
+            ]),
+          ];
+          return {
+            controls: { model: true, effort: false },
+            ...(t.model || profile.defaultModel
+              ? { current: { model: t.model ?? profile.defaultModel } }
+              : {}),
+            models: names.map((id, index) => ({
+              id,
+              name: id,
+              isDefault: index === 0,
+              efforts: [],
+              acceptsImages: true,
+            })),
+          };
+        }
+      }
+      return startModels(rpc, t);
+    },
+    async send(nativeId, text, images = [], settings, context) {
+      const assigned = providers?.assigned(nativeId) ?? nativeProviderId;
+      if (settings?.provider && settings.provider !== assigned) {
+        throw new PierError(
+          'fork_required',
+          '切换已有会话的模型通道需要 Fork 为新会话，请确认后执行 Fork。',
+          409,
+        );
+      }
+      const target = await openForProvider(assigned);
+      const rpc = target.rpc;
+      const t = await readTurns(rpc, nativeId, 'control');
+      const route = await replyRoute(rpc, t, activity);
+      if (route.mode === 'read-only') throw new PierError('session_read_only', route.reason, 409);
+      const input = [
+        ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
+        ...images.map((i) => ({ type: 'image', url: 'data:' + i.mediaType + ';base64,' + i.data })),
+      ];
+      const clientMessageId = context?.requestId;
+      const identity = clientMessageId ? { clientMessageId } : {};
+      const params = {
+        threadId: nativeId,
+        input,
+        ...(clientMessageId && { clientUserMessageId: clientMessageId }),
+      };
+      if (route.mode === 'steer') {
+        if (settings)
+          throw new PierError(
+            'reply_settings_unavailable',
+            '本轮正在执行，请在下一轮更换模型或思考深度。',
+            409,
+          );
+        const method = 'turn/steer';
+        const result = decode(
+          z.object({ turnId: z.string() }),
+          await rpc.request(method, { ...params, expectedTurnId: route.turnId }),
+          method,
+        );
+        return { nativeId, turnId: result.turnId, ...identity };
+      }
+      const permission = codexPermissionSettings(settings?.permissionMode);
+      if (!target.isProxy && (settings?.model || settings?.effort)) {
+        const catalog = await startModels(rpc, t);
+        validateReplySettings(catalog, settings, images.length > 0);
+      }
+      const effectiveModel =
+        settings?.model ?? (target.isProxy ? target.profile?.defaultModel : undefined);
+      if (route.mode === 'resume') {
+        // The native server acquires the original thread's writer lock. Only an explicit send can claim it.
+        const access = mcp?.access(nativeId);
+        const { thread: resumed } = decode(
+          z.object({ thread }),
+          await rpc.request('thread/resume', {
+            threadId: nativeId,
+            excludeTurns: true,
+            ...(target.isProxy && { modelProvider: target.providerId }),
+            ...(effectiveModel && { model: effectiveModel }),
+            ...(access && { config: { mcp_servers: mcp!.servers(access) } }),
+          }),
+          'thread/resume',
+        );
+        if (resumed.id !== nativeId || (await originalDirectory(resumed.cwd)) !== route.cwd)
+          throw new PierError('codex_identity', '恢复结果与原会话的身份或目录不一致。', 502);
+        if (
+          resumed.status.type !== 'idle' ||
+          resumed.status.activeFlags?.length ||
+          resumed.canAcceptDirectInput === false
+        )
+          throw new PierError('session_read_only', '恢复后的会话当前无法开始下一轮。', 409);
+        if (observedRpc === rpc) controlSubscriptions.add(nativeId);
+      }
+      const method = 'turn/start';
+      const result = decode(
+        z.object({ turn: z.object({ id: z.string() }) }),
+        await rpc.request(method, {
+          ...params,
+          ...permission,
+          ...(effectiveModel && { model: effectiveModel }),
+          ...(settings?.effort && { effort: settings.effort }),
+        }),
+        method,
+      );
+      return { nativeId, turnId: result.turn.id, ...identity };
+    },
+    async close() {
+      stopObserving?.();
+      listeners.clear();
+      await closePeer();
+      await Promise.all([...proxyPool.entries()].map(([id, entry]) => closeProxyEntry(id, entry)));
+      const rpc = options.rpc ?? (connection ? await connection : undefined);
+      await rpc?.close?.();
+    },
+  };
+}

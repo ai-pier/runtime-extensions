@@ -1,0 +1,1389 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
+import { realpath, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import {
+  PierError,
+  validateReplySettings,
+  type Access,
+  type Activity,
+  type Adapter,
+  type Approval,
+  type CatalogScan,
+  type Decision,
+  type DetailReadOptions,
+  type HistoryObservationRequest,
+  type HistoryRequest,
+  type Message,
+  type NativeChange,
+  type NativeDetail,
+  type NativeHistoryPage,
+  type NativeObservation,
+  type NativeSession,
+  type NativeStreamUpdate,
+  type NativeToolBody,
+  type Receipt,
+  type ReplyImage,
+  type ReplyModels,
+  type ReplySettings,
+  type SessionMcpProvider,
+  type StepStatus,
+  type ToolBodyRef,
+} from '@ai-pier/core';
+import { buildPendingApproval, type PendingAgyApproval } from './approvals.ts';
+import { heldAgyWriters } from './locks.ts';
+import {
+  acpPromptResult,
+  acpSessionInitResult,
+  acpSessionListResult,
+  acpSessionUpdateNotice,
+  agyPermissionModes,
+  currentSelection,
+  decodeAcp,
+  parseModelsFromAcp,
+  parseModelsFromCli,
+  resolveAcpSelection,
+  toAcpMcpServers,
+  type AcpSessionInitResult,
+  type AcpSessionUpdate,
+} from './protocol.ts';
+import {
+  applyToolBodyMode,
+  buildHistoryPage,
+  buildSnapshotFromAcpUpdates,
+  listStoredSessions,
+  lookupStoredSession,
+  normalizeTimestamp,
+  observeSnapshot,
+  paginateSnapshot,
+  readStoredImage,
+  readTranscriptSnapshot,
+  resolveStoredToolBody,
+  type StoredSession,
+  type TranscriptSnapshot,
+} from './store.ts';
+import { connectAgy, type AgyRpc } from './transport.ts';
+import { observeAgyFiles } from './watch.ts';
+
+export type { AgyRpc } from './transport.ts';
+export { createAgyAppAdapter, resolveAppModelSlug, type AgyAppOptions } from './app.ts';
+export {
+  bridgeProtocolVersion,
+  createAgyAppBridgeClient,
+  defaultBridgeSocketPath,
+  defaultSidecarId,
+  type AgyAppBridge,
+  type BridgeHealth,
+} from './app-bridge.ts';
+export {
+  extractConversationId,
+  startAgyAppSidecar,
+  type AgentApiRunner,
+  type StartSidecarOptions,
+} from './app-sidecar.ts';
+export { agyPermissionModes, parseModelsFromAcp, parseModelsFromCli } from './protocol.ts';
+export {
+  buildSnapshotFromAcpUpdates,
+  buildSnapshotFromRows,
+  pierAttachmentHeader,
+  extractUserInput,
+  formatPromptWithImagePaths,
+} from './store.ts';
+
+const execFileAsync = promisify(execFile);
+const diagnostics = channel('ai-pier.agy.observation');
+const idleSessionTimeoutMs = 30_000;
+const maxIdleLoadedSessions = 8;
+
+export interface AgyOptions {
+  profile?: string;
+  executable?: string;
+  env?: NodeJS.ProcessEnv;
+  rpc?: AgyRpc;
+  mcp?: SessionMcpProvider;
+  listModels?: () => Promise<ReplyModels>;
+  checkWriters?: (profile: string, nativeIds: readonly string[]) => Promise<Set<string>>;
+  watchFiles?: boolean;
+}
+
+interface ActiveTurn {
+  turnId: string;
+  requestId?: string;
+  userText: string;
+  userImagesCount: number;
+  baseTurnCount: number;
+  startedAt: string;
+  onStream?: (update: NativeStreamUpdate) => void;
+  openStreams: Set<string>;
+  liveAccumulated: Map<string, string>;
+  liveChanged: Set<string>;
+  liveTimer?: NodeJS.Timeout;
+  liveUpdates: AcpSessionUpdate[];
+  admitted: boolean;
+  admitResolve?: () => void;
+  admitReject?: (error: unknown) => void;
+}
+
+interface ManagedSession {
+  nativeId: string;
+  cwd: string;
+  title: string;
+  updatedAt: string;
+  loaded: boolean;
+  mcpAccess?: string;
+  currentSettings?: ReplySettings;
+  activeTurn?: ActiveTurn;
+  pendingApprovals: Map<string, PendingAgyApproval>;
+  submittedRequests: Map<number, string>;
+  idleTimer?: NodeJS.Timeout;
+}
+
+async function originalDirectory(cwd: string): Promise<string | undefined> {
+  if (!isAbsolute(cwd)) return undefined;
+  try {
+    const canonical = await realpath(cwd);
+    if ((await stat(canonical)).isDirectory()) return canonical;
+  } catch (error) {
+    if (
+      !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(
+        (error as NodeJS.ErrnoException).code ?? '',
+      )
+    ) {
+      throw error;
+    }
+  }
+  return undefined;
+}
+
+function asObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function str(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function validateModeId(modeId?: string) {
+  if (!modeId) return;
+  if (!agyPermissionModes.some((mode) => mode.id === modeId)) {
+    throw new PierError('permission_mode_unavailable', 'Agy CLI 不支持此权限模式。', 409);
+  }
+}
+
+export function createAgyAdapter(options: AgyOptions = {}): Adapter {
+  const env = options.env ?? process.env;
+  const executable = options.executable ?? 'agy';
+  const profile = resolve(
+    options.profile ?? env.PIER_AGY_HOME ?? join(homedir(), '.gemini', 'antigravity-cli'),
+  );
+  const mcp = options.mcp;
+  const checkWriters = options.checkWriters ?? heldAgyWriters;
+
+  const observerId = randomUUID();
+  const listeners = new Set<(hint: NativeChange) => void>();
+  const managed = new Map<string, ManagedSession>();
+  const replayCaptures = new Map<string, AcpSessionUpdate[]>();
+  const replayReads = new Map<string, Promise<TranscriptSnapshot>>();
+
+  let connection: Promise<AgyRpc> | undefined;
+  let observedRpc: AgyRpc | undefined;
+  let stopRpcObserver: (() => void) | undefined;
+  let cachedModels: { at: number; catalog: ReplyModels } | undefined;
+  let closed = false;
+
+  const publish = (hint: NativeChange) => {
+    for (const listener of [...listeners]) {
+      try {
+        listener(hint);
+      } catch {
+        // Ignore observer listener failures.
+      }
+    }
+  };
+
+  function getOrCreateManaged(
+    info: Pick<NativeSession, 'nativeId' | 'cwd' | 'title' | 'updatedAt'>,
+  ) {
+    let entry = managed.get(info.nativeId);
+    if (!entry) {
+      entry = {
+        nativeId: info.nativeId,
+        cwd: info.cwd,
+        title: info.title,
+        updatedAt: info.updatedAt,
+        loaded: false,
+        pendingApprovals: new Map(),
+        submittedRequests: new Map(),
+      };
+      managed.set(info.nativeId, entry);
+    } else {
+      if (info.cwd) entry.cwd = info.cwd;
+      if (info.title) entry.title = info.title;
+      if (info.updatedAt && info.updatedAt > entry.updatedAt) entry.updatedAt = info.updatedAt;
+    }
+    return entry;
+  }
+
+  function clearIdleTimer(entry: ManagedSession) {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = undefined;
+    }
+  }
+
+  function scheduleIdleClose(entry: ManagedSession) {
+    clearIdleTimer(entry);
+    if (!entry.loaded || entry.activeTurn || entry.pendingApprovals.size > 0) return;
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = undefined;
+      if (!entry.loaded || entry.activeTurn || entry.pendingApprovals.size > 0) return;
+      void unloadSession(entry);
+    }, idleSessionTimeoutMs);
+    entry.idleTimer.unref();
+
+    // Cap idle loaded sessions while never evicting active turns.
+    const idleLoaded = [...managed.values()].filter(
+      (item) => item.loaded && !item.activeTurn && item.pendingApprovals.size === 0,
+    );
+    if (idleLoaded.length > maxIdleLoadedSessions) {
+      void unloadSession(idleLoaded[0]);
+    }
+  }
+
+  async function unloadSession(entry: ManagedSession) {
+    clearIdleTimer(entry);
+    if (!entry.loaded) return;
+    entry.loaded = false;
+    try {
+      const rpc = await connection;
+      await rpc?.request('session/close', { sessionId: entry.nativeId }, { timeoutMs: 5_000 });
+    } catch {
+      // Ignore close failures on disconnected transports.
+    }
+  }
+
+  function flushTurnLiveText(nativeId: string, turn: ActiveTurn) {
+    if (turn.liveTimer) {
+      clearTimeout(turn.liveTimer);
+      turn.liveTimer = undefined;
+    }
+    if (!turn.liveChanged.size) return;
+    const ids = [...turn.liveChanged];
+    turn.liveChanged.clear();
+    for (const itemId of ids) {
+      const text = turn.liveAccumulated.get(itemId);
+      if (text) {
+        publish({
+          nativeId,
+          scope: 'messages',
+          liveText: {
+            turnId: turn.turnId,
+            itemId,
+            observerId,
+            fromStart: true,
+            text,
+            phase: 'final_answer',
+          },
+        });
+      }
+    }
+  }
+
+  function closeOpenStreams(turn: ActiveTurn) {
+    if (!turn.onStream || !turn.openStreams.size) return;
+    for (const messageId of [...turn.openStreams]) {
+      turn.openStreams.delete(messageId);
+      try {
+        turn.onStream({ type: 'complete', messageId, sourceMessageId: messageId });
+      } catch {
+        // Ignore stream consumer errors.
+      }
+    }
+  }
+
+  function handleRpcFrame(frame: Record<string, unknown> | null) {
+    if (frame === null) {
+      // Transport disconnected: fail any active turns and clear pending approvals.
+      for (const entry of managed.values()) {
+        clearIdleTimer(entry);
+        entry.loaded = false;
+        if (entry.pendingApprovals.size > 0) {
+          entry.pendingApprovals.clear();
+          publish({ nativeId: entry.nativeId, scope: 'session' });
+        }
+        const turn = entry.activeTurn;
+        if (turn) {
+          entry.activeTurn = undefined;
+          flushTurnLiveText(entry.nativeId, turn);
+          if (!turn.admitted) {
+            turn.admitted = true;
+            turn.admitReject?.(new PierError('agy_disconnected', 'Agy CLI 连接已断开。', 503));
+          }
+          try {
+            turn.onStream?.({ type: 'turnFailed', turnId: turn.turnId });
+          } catch {
+            // Ignore stream callback errors.
+          }
+          publish({
+            nativeId: entry.nativeId,
+            scope: 'messages',
+            changedTurn: turn.turnId,
+            transition: { type: 'turn.failed', turnId: turn.turnId },
+          });
+        }
+      }
+      return;
+    }
+
+    // 1. Server-to-client permission requests
+    if (frame.method === 'session/request_permission' && 'id' in frame) {
+      const sessionId = str(asObject(frame.params).sessionId);
+      const entry = sessionId ? managed.get(sessionId) : undefined;
+      const pending = buildPendingApproval(frame, entry?.cwd);
+      if (!pending || !entry) {
+        try {
+          observedRpc?.respond?.(frame.id as string | number, {
+            outcome: { outcome: 'cancelled' },
+          });
+        } catch {
+          // Ignore response write error if already closed.
+        }
+        return;
+      }
+      if (entry.activeTurn && !entry.activeTurn.admitted) {
+        entry.activeTurn.admitted = true;
+        entry.activeTurn.admitResolve?.();
+      }
+      entry.pendingApprovals.set(pending.card.key, pending);
+      publish({ nativeId: sessionId, scope: 'session' });
+      return;
+    }
+
+    // 2. session/update notifications
+    const parsed = acpSessionUpdateNotice.safeParse(frame);
+    if (!parsed.success) return;
+    const { sessionId, update } = parsed.data.params;
+
+    // If a replay capture is active for this sessionId (from session/load), record it!
+    const capture = replayCaptures.get(sessionId);
+    if (capture) {
+      capture.push(update);
+      return;
+    }
+
+    const entry = managed.get(sessionId);
+    if (!entry) return;
+
+    const kind = update.sessionUpdate;
+    if (kind === 'session_info_update') {
+      const title = str(update.title);
+      if (title) {
+        entry.title = title;
+        entry.updatedAt = new Date().toISOString();
+        publish({ nativeId: sessionId, scope: 'session' });
+      }
+      return;
+    }
+
+    if (kind === 'config_option_update' && Array.isArray(update.configOptions)) {
+      const catalog = parseModelsFromAcp(
+        { configOptions: update.configOptions as AcpSessionInitResult['configOptions'] },
+        entry.currentSettings?.model,
+      );
+      if (catalog.models.length) cachedModels = { at: Date.now(), catalog };
+      if (catalog.current) entry.currentSettings = { ...entry.currentSettings, ...catalog.current };
+      publish({ nativeId: sessionId, scope: 'session' });
+      return;
+    }
+
+    if (kind === 'current_mode_update') {
+      const modeId = str(update.currentModeId);
+      if (modeId) {
+        entry.currentSettings = { ...entry.currentSettings, permissionMode: modeId };
+        publish({ nativeId: sessionId, scope: 'session' });
+      }
+      return;
+    }
+
+    const turn = entry.activeTurn;
+    if (!turn) return;
+
+    if (!turn.admitted) {
+      turn.admitted = true;
+      turn.admitResolve?.();
+    }
+
+    entry.updatedAt = new Date().toISOString();
+    turn.liveUpdates.push(update);
+
+    if (kind === 'agent_message_chunk') {
+      const content = asObject(update.content);
+      const chunk = content.type === 'text' ? str(content.text) : '';
+      const messageId = str(update.messageId) || `${turn.turnId}-msg`;
+      if (!chunk) return;
+      if (turn.onStream) {
+        if (!turn.openStreams.has(messageId)) {
+          closeOpenStreams(turn);
+          turn.openStreams.add(messageId);
+          try {
+            turn.onStream({ type: 'start', messageId });
+          } catch {
+            // Ignore consumer errors.
+          }
+        }
+        try {
+          turn.onStream({ type: 'delta', messageId, text: chunk });
+        } catch {
+          // Ignore consumer errors.
+        }
+      } else if (listeners.size > 0) {
+        const prev = turn.liveAccumulated.get(messageId) ?? '';
+        if (prev.length + chunk.length <= 4_000_000) {
+          turn.liveAccumulated.set(messageId, prev + chunk);
+          turn.liveChanged.add(messageId);
+          turn.liveTimer ??= setTimeout(() => flushTurnLiveText(sessionId, turn), 60).unref();
+        }
+      }
+      return;
+    }
+
+    if (kind === 'tool_call' || kind === 'tool_call_update') {
+      closeOpenStreams(turn);
+      const itemId = str(update.toolCallId) || str(update.name) || 'tool';
+      const status = str(update.status).toLowerCase();
+      const transitionType =
+        status === 'completed' || status === 'failed' || status === 'cancelled'
+          ? 'item.completed'
+          : 'item.started';
+      publish({
+        nativeId: sessionId,
+        scope: 'messages',
+        changedTurn: turn.turnId,
+        transition: {
+          type: transitionType,
+          turnId: turn.turnId,
+          itemId,
+          nativeType: 'toolCall',
+        },
+      });
+      return;
+    }
+
+    if (kind === 'agent_thought_chunk' || kind === 'plan') {
+      publish({
+        nativeId: sessionId,
+        scope: 'messages',
+        changedTurn: turn.turnId,
+      });
+    }
+  }
+
+  async function openRpc(): Promise<AgyRpc> {
+    if (closed) throw new PierError('agy_disconnected', 'Agy CLI 适配器已关闭。', 503);
+    if (!connection) {
+      const next = options.rpc
+        ? Promise.resolve(options.rpc)
+        : connectAgy({ profile, executable, env }, () => {
+            if (connection === next) {
+              connection = undefined;
+              observedRpc = undefined;
+              stopRpcObserver?.();
+              stopRpcObserver = undefined;
+            }
+          });
+      connection = next;
+    }
+    const rpc = await connection;
+    if (observedRpc !== rpc) {
+      stopRpcObserver?.();
+      observedRpc = rpc;
+      stopRpcObserver = rpc.observe?.(handleRpcFrame);
+    }
+    return rpc;
+  }
+
+  function recordAcpModels(result: AcpSessionInitResult, entry?: ManagedSession) {
+    const catalog = parseModelsFromAcp(result, entry?.currentSettings?.model);
+    if (catalog.models.length > 0) {
+      cachedModels = { at: Date.now(), catalog };
+    }
+    if (entry && catalog.current) {
+      entry.currentSettings = { ...entry.currentSettings, ...catalog.current };
+    }
+    return catalog;
+  }
+
+  async function discoverModels(fallbackSlug?: string): Promise<ReplyModels> {
+    if (options.listModels) {
+      const catalog = await options.listModels();
+      if (fallbackSlug && !catalog.current) {
+        const current = currentSelection(catalog.models, fallbackSlug);
+        return { ...catalog, ...(current && { current }) };
+      }
+      return catalog;
+    }
+    if (cachedModels && Date.now() - cachedModels.at < 60_000) {
+      const catalog = cachedModels.catalog;
+      if (fallbackSlug) {
+        const current = currentSelection(catalog.models, fallbackSlug);
+        return { ...catalog, ...(current && { current: { ...catalog.current, ...current } }) };
+      }
+      return catalog;
+    }
+    try {
+      const { stdout } = await execFileAsync(executable, ['models'], {
+        env,
+        timeout: 15_000,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      const catalog = parseModelsFromCli(stdout, fallbackSlug);
+      if (catalog.models.length > 0) {
+        cachedModels = { at: Date.now(), catalog };
+      }
+      return catalog;
+    } catch (error) {
+      diagnostics.publish({
+        stage: 'models',
+        code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+      });
+      throw new PierError(
+        'reply_settings_unavailable',
+        '无法获取 Agy CLI 可用模型列表，请检查登录状态。',
+        503,
+      );
+    }
+  }
+
+  async function listFromRpc(): Promise<StoredSession[]> {
+    const rpc = await openRpc();
+    const sessions: StoredSession[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const raw = await rpc.request('session/list', cursor ? { cursor } : {}, {
+        timeoutMs: 15_000,
+      });
+      const page = decodeAcp(acpSessionListResult, raw, 'session/list');
+      for (const item of page.sessions) {
+        sessions.push({
+          nativeId: item.sessionId,
+          title: (item.title ?? '').trim(),
+          cwd: item.cwd,
+          updatedAt: normalizeTimestamp(item.updatedAt),
+        });
+      }
+      cursor = page.nextCursor ?? undefined;
+      if (cursor) {
+        if (seenCursors.has(cursor)) {
+          throw new PierError('agy_protocol', 'Agy CLI 返回了重复的分页游标。', 502);
+        }
+        seenCursors.add(cursor);
+      }
+    } while (cursor);
+    return sessions;
+  }
+
+  async function resolveStoredOrRpcSession(nativeId: string): Promise<StoredSession> {
+    const live = managed.get(nativeId);
+    const stored = await lookupStoredSession(profile, nativeId);
+    if (stored) {
+      if (live) {
+        return {
+          ...stored,
+          title: live.title || stored.title,
+          cwd: stored.cwd || live.cwd,
+          updatedAt: live.updatedAt > stored.updatedAt ? live.updatedAt : stored.updatedAt,
+        };
+      }
+      return stored;
+    }
+    if (live) {
+      return {
+        nativeId: live.nativeId,
+        title: live.title,
+        cwd: live.cwd,
+        updatedAt: live.updatedAt,
+      };
+    }
+    if (options.rpc) {
+      const list = await listFromRpc();
+      const found = list.find((item) => item.nativeId === nativeId);
+      if (found) return found;
+    } else {
+      // Fallback for un-indexed sessions (e.g. brand-new DB or un-imported legacy ACP sessions).
+      try {
+        const list = await listFromRpc();
+        const found = list.find((item) => item.nativeId === nativeId);
+        if (found) return found;
+      } catch (error) {
+        if (error instanceof PierError && error.code === 'session_not_found') throw error;
+      }
+    }
+    throw new PierError('session_not_found', '原生来源中没有找到这段会话', 404);
+  }
+
+  async function activityFor(
+    session: StoredSession,
+    writers: ReadonlySet<string>,
+  ): Promise<Activity> {
+    const entry = managed.get(session.nativeId);
+    if (entry?.pendingApprovals.size) {
+      const oldest = [...entry.pendingApprovals.values()][0];
+      return { state: 'waiting-approval', since: oldest.createdAt };
+    }
+    if (entry?.activeTurn) {
+      return { state: 'running', since: entry.activeTurn.startedAt };
+    }
+    if (writers.has(session.nativeId)) {
+      const running =
+        session.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING' || session.notFullyIdle === true;
+      return { state: running ? 'running' : 'idle' };
+    }
+    return { state: 'idle' };
+  }
+
+  async function accessFor(session: StoredSession, writers: ReadonlySet<string>): Promise<Access> {
+    const cwd = await originalDirectory(session.cwd);
+    if (!cwd) {
+      return { mode: 'read-only', reason: '原项目目录不可用，当前仅可查看历史。' };
+    }
+    if (writers.has(session.nativeId)) {
+      return {
+        mode: 'read-only',
+        reasonCode: 'session_in_use',
+        reason: '原 Agy CLI 终端仍持有这段会话，请在那里继续或退出后续聊。',
+      };
+    }
+    const entry = managed.get(session.nativeId);
+    if (entry?.pendingApprovals.size) {
+      return { mode: 'read-only', reason: 'Agy CLI 正在等待原生审批。' };
+    }
+    return { mode: 'reply' };
+  }
+
+  async function loadReplaySnapshot(nativeId: string, cwd: string): Promise<TranscriptSnapshot> {
+    const inFlight = replayReads.get(nativeId);
+    if (inFlight) return inFlight;
+
+    const task = (async () => {
+      const rpc = await openRpc();
+      const entry = managed.get(nativeId);
+      const wasLoaded = entry?.loaded === true;
+      const updates: AcpSessionUpdate[] = [];
+      replayCaptures.set(nativeId, updates);
+      try {
+        const raw = await rpc.request(
+          'session/load',
+          { sessionId: nativeId, cwd, mcpServers: [] },
+          { timeoutMs: 25_000 },
+        );
+        const init = decodeAcp(acpSessionInitResult, raw, 'session/load');
+        recordAcpModels(init, entry);
+      } finally {
+        replayCaptures.delete(nativeId);
+      }
+      if (!wasLoaded && !entry?.activeTurn) {
+        try {
+          await rpc.request('session/close', { sessionId: nativeId }, { timeoutMs: 5_000 });
+        } catch {
+          // Ignore close error after read-only replay.
+        }
+      }
+      return buildSnapshotFromAcpUpdates(nativeId, updates);
+    })().finally(() => {
+      replayReads.delete(nativeId);
+    });
+    replayReads.set(nativeId, task);
+    return task;
+  }
+
+  function applySubmittedRequestIds(
+    nativeId: string,
+    snapshot: TranscriptSnapshot,
+  ): TranscriptSnapshot {
+    const entry = managed.get(nativeId);
+    if (!entry?.submittedRequests.size && !entry?.activeTurn) return snapshot;
+
+    let messages = [...snapshot.messages];
+    const ranges = snapshot.ranges.map((r) => ({ ...r }));
+    const toolBodies = new Map(snapshot.toolBodies);
+    const images = new Map(snapshot.images);
+
+    // Annotate user turns submitted during this daemon's lifetime with their exact requestId
+    // so EventStore submission anchoring and submissionObserved reconcile seamlessly.
+    if (entry.submittedRequests.size) {
+      for (const [turnIdx, reqId] of entry.submittedRequests) {
+        const range = ranges[turnIdx];
+        if (!range) continue;
+        const firstMsg = messages[range.start];
+        if (firstMsg && firstMsg.role === 'user') {
+          messages[range.start] = { ...firstMsg, sourceMessageId: reqId };
+        }
+      }
+    }
+
+    const active = entry.activeTurn;
+    if (active) {
+      const flushed = ranges.length > active.baseTurnCount;
+      if (!flushed) {
+        // Disk hasn't flushed this turn's USER_INPUT yet: project the active turn cleanly.
+        const start = messages.length;
+        messages.push({
+          id: `${active.turnId}/user`,
+          turnId: active.turnId,
+          sourceMessageId: active.requestId ?? `${active.turnId}-user`,
+          nativeType: 'userMessage',
+          role: 'user',
+          text: active.userText,
+          at: active.startedAt,
+        });
+        if (active.liveUpdates.length > 0) {
+          const liveProjection = buildSnapshotFromAcpUpdates(nativeId, active.liveUpdates);
+          for (const msg of liveProjection.messages) {
+            // Avoid duplicating streamed assistant text if onStream/liveText is already handling it;
+            // keep tool calls, reasoning, and plans visible immediately.
+            if (msg.nativeType === 'agentMessage') continue;
+            messages.push({ ...msg, turnId: active.turnId, id: `${active.turnId}/${msg.id}` });
+          }
+          for (const [, tb] of liveProjection.toolBodies) {
+            toolBodies.set(`${active.turnId}/${tb.itemId}`, { ...tb, turnId: active.turnId });
+          }
+        }
+        const prevRev = ranges.length ? ranges[ranges.length - 1].revision : '';
+        ranges.push({
+          id: active.turnId,
+          start,
+          end: messages.length,
+          status: 'running',
+          startedAt: active.startedAt,
+          revision: `live:${active.turnId}:${messages.length}:${active.liveUpdates.length}`,
+          previousRevision: prevRev,
+        });
+      } else {
+        const last = ranges[ranges.length - 1];
+        last.status = 'running';
+      }
+    }
+
+    return {
+      ...snapshot,
+      messages,
+      ranges,
+      toolBodies,
+      images,
+    };
+  }
+
+  async function snapshotFor(session: StoredSession): Promise<TranscriptSnapshot> {
+    const entry = managed.get(session.nativeId);
+    const local = await readTranscriptSnapshot(profile, session.nativeId);
+    if (local) return applySubmittedRequestIds(session.nativeId, local);
+
+    // Brand-new session currently running its first turn before transcript_full.jsonl is created:
+    if (entry?.activeTurn) {
+      return applySubmittedRequestIds(session.nativeId, {
+        revision: 'empty',
+        bytes: 0,
+        messages: [],
+        ranges: [],
+        toolBodies: new Map(),
+        images: new Map(),
+      });
+    }
+
+    // Fallback to ACP session/load replay for sessions without transcript_full.jsonl (e.g. failed first turn or mock RPC).
+    const replayed = await loadReplaySnapshot(session.nativeId, session.cwd || profile);
+    return applySubmittedRequestIds(session.nativeId, replayed);
+  }
+
+  async function readDetail(
+    nativeId: string,
+    selection?: DetailReadOptions | { observe: HistoryObservationRequest },
+  ): Promise<NativeObservation> {
+    const session = await resolveStoredOrRpcSession(nativeId);
+    const [snapshot, writers] = await Promise.all([
+      snapshotFor(session),
+      checkWriters(profile, [nativeId]),
+    ]);
+    const [activity, access] = await Promise.all([
+      activityFor(session, writers),
+      accessFor(session, writers),
+    ]);
+    const entry = managed.get(nativeId);
+
+    const isObserve = !!selection && 'observe' in selection;
+    const readOpts = isObserve ? undefined : selection;
+
+    let messages: Message[];
+    let turns: NativeDetail['turns'];
+    let historyCursor: NativeDetail['history'];
+    let observation: NativeObservation['history'];
+
+    if (isObserve) {
+      const observed = observeSnapshot(snapshot, selection.observe);
+      messages = observed.messages;
+      turns = observed.turns;
+      observation = observed.observation;
+    } else if (readOpts?.recentTurns !== undefined) {
+      const page = paginateSnapshot(
+        nativeId,
+        snapshot,
+        readOpts.recentTurns,
+        undefined,
+        readOpts.toolBodies,
+      );
+      messages = page.messages;
+      turns = page.turns;
+      historyCursor = page.history;
+    } else {
+      messages = applyToolBodyMode(snapshot.messages, snapshot.toolBodies, readOpts?.toolBodies);
+      turns = snapshot.ranges.map((r) => ({
+        id: r.id,
+        status: r.status,
+        previousRevision: r.previousRevision,
+        ...(r.startedAt && { startedAt: r.startedAt }),
+        ...(r.completedAt && { completedAt: r.completedAt }),
+      }));
+    }
+
+    const replySelection =
+      entry?.currentSettings ??
+      (snapshot.lastReplyModel
+        ? currentSelection(cachedModels?.catalog.models ?? [], snapshot.lastReplyModel)
+        : undefined);
+
+    const detail: NativeDetail = {
+      session: {
+        nativeId: session.nativeId,
+        title: session.title,
+        cwd: session.cwd,
+        updatedAt: session.updatedAt,
+        activity,
+      },
+      access,
+      messages,
+      turns,
+      ...(historyCursor && { history: historyCursor }),
+      ...(snapshot.lastReplyModel && { lastReplyModel: snapshot.lastReplyModel }),
+      ...(replySelection && { replySelection }),
+      canReview: (entry?.pendingApprovals.size ?? 0) > 0,
+      ...(access.mode === 'reply' && !entry?.activeTurn && { canConfigureReply: true }),
+      ...(access.mode === 'reply' && !entry?.loaded && { resumesOnSend: true }),
+      ...(entry?.activeTurn && { interruptibleTurnId: entry.activeTurn.turnId }),
+    };
+
+    return { detail, ...(observation && { history: observation }) };
+  }
+
+  async function applySessionSettings(
+    rpc: AgyRpc,
+    entry: ManagedSession,
+    catalog: ReplyModels | undefined,
+    settings?: ReplySettings,
+  ) {
+    if (!settings) return;
+    const resolved = catalog ? resolveAcpSelection(catalog, settings) : settings;
+    if (
+      resolved.permissionMode &&
+      resolved.permissionMode !== entry.currentSettings?.permissionMode
+    ) {
+      await rpc.request(
+        'session/set_mode',
+        { sessionId: entry.nativeId, modeId: resolved.permissionMode },
+        { timeoutMs: 10_000 },
+      );
+      entry.currentSettings = { ...entry.currentSettings, permissionMode: resolved.permissionMode };
+    }
+    if (resolved.model && resolved.model !== entry.currentSettings?.model) {
+      const raw = await rpc.request(
+        'session/set_config_option',
+        { sessionId: entry.nativeId, configId: 'model', value: resolved.model },
+        { timeoutMs: 10_000 },
+      );
+      if (raw && typeof raw === 'object' && 'configOptions' in raw) {
+        recordAcpModels(raw as AcpSessionInitResult, entry);
+      } else {
+        entry.currentSettings = { ...entry.currentSettings, model: resolved.model };
+      }
+    }
+    if (resolved.effort && resolved.effort !== entry.currentSettings?.effort) {
+      const raw = await rpc.request(
+        'session/set_config_option',
+        { sessionId: entry.nativeId, configId: 'thought_level', value: resolved.effort },
+        { timeoutMs: 10_000 },
+      );
+      if (raw && typeof raw === 'object' && 'configOptions' in raw) {
+        recordAcpModels(raw as AcpSessionInitResult, entry);
+      } else {
+        entry.currentSettings = { ...entry.currentSettings, effort: resolved.effort };
+      }
+    }
+  }
+
+  async function launchPromptTurn(
+    rpc: AgyRpc,
+    entry: ManagedSession,
+    text: string,
+    images: readonly ReplyImage[],
+    baseTurnCount: number,
+    requestId?: string,
+    onStream?: (update: NativeStreamUpdate) => void,
+  ): Promise<Receipt> {
+    clearIdleTimer(entry);
+    const turnId = `turn-${baseTurnCount}-${randomUUID().slice(0, 8)}`;
+    const startedAt = new Date().toISOString();
+    const turn: ActiveTurn = {
+      turnId,
+      requestId,
+      userText: text,
+      userImagesCount: images.length,
+      baseTurnCount,
+      startedAt,
+      onStream,
+      openStreams: new Set(),
+      liveAccumulated: new Map(),
+      liveChanged: new Set(),
+      liveUpdates: [],
+      admitted: false,
+    };
+    entry.activeTurn = turn;
+    entry.updatedAt = startedAt;
+    if (requestId) {
+      entry.submittedRequests.set(baseTurnCount, requestId);
+    }
+
+    const promptBlocks: Record<string, unknown>[] = [];
+    if (text) promptBlocks.push({ type: 'text', text });
+    for (const image of images) {
+      promptBlocks.push({ type: 'image', mimeType: image.mediaType, data: image.data });
+    }
+
+    publish({
+      nativeId: entry.nativeId,
+      scope: 'messages',
+      changedTurn: turnId,
+      transition: { type: 'turn.started', turnId },
+    });
+
+    const admission = new Promise<void>((resolveAdmit, rejectAdmit) => {
+      turn.admitResolve = resolveAdmit;
+      turn.admitReject = rejectAdmit;
+    });
+
+    let immediateFailure: unknown;
+    const promptPromise = rpc.request('session/prompt', {
+      sessionId: entry.nativeId,
+      prompt: promptBlocks,
+    });
+
+    // Background completion handler — runs until ACP finishes/cancels/errors this turn.
+    promptPromise
+      .then((raw) => {
+        const result = acpPromptResult.safeParse(raw);
+        const stopReason = result.success ? result.data.stopReason : 'end_turn';
+        const cancelled = stopReason === 'cancelled' || stopReason === 'canceled';
+        if (!turn.admitted) {
+          turn.admitted = true;
+          turn.admitResolve?.();
+        }
+        flushTurnLiveText(entry.nativeId, turn);
+        if (cancelled) {
+          try {
+            turn.onStream?.({ type: 'interrupted' });
+          } catch {
+            // Ignore consumer errors.
+          }
+        } else {
+          closeOpenStreams(turn);
+        }
+        if (entry.pendingApprovals.size > 0) {
+          entry.pendingApprovals.clear();
+        }
+        if (entry.activeTurn === turn) entry.activeTurn = undefined;
+        entry.updatedAt = new Date().toISOString();
+        publish({
+          nativeId: entry.nativeId,
+          scope: 'messages',
+          changedTurn: turnId,
+          transition: {
+            type: cancelled ? 'turn.interrupted' : 'turn.completed',
+            turnId,
+          },
+        });
+        publish({ nativeId: entry.nativeId, scope: 'session' });
+        scheduleIdleClose(entry);
+      })
+      .catch((error) => {
+        immediateFailure = error;
+        if (!turn.admitted) {
+          turn.admitted = true;
+          turn.admitReject?.(error);
+        }
+        flushTurnLiveText(entry.nativeId, turn);
+        try {
+          turn.onStream?.({ type: 'turnFailed', turnId });
+        } catch {
+          // Ignore consumer errors.
+        }
+        if (entry.pendingApprovals.size > 0) {
+          entry.pendingApprovals.clear();
+        }
+        if (entry.activeTurn === turn) entry.activeTurn = undefined;
+        publish({
+          nativeId: entry.nativeId,
+          scope: 'messages',
+          changedTurn: turnId,
+          transition: { type: 'turn.failed', turnId },
+        });
+        publish({ nativeId: entry.nativeId, scope: 'session' });
+        scheduleIdleClose(entry);
+      });
+
+    // Wait briefly for first ACP event, immediate completion/rejection, or settle window.
+    const settleTimer = setTimeout(() => {
+      if (!turn.admitted) {
+        turn.admitted = true;
+        turn.admitResolve?.();
+      }
+    }, 180);
+    settleTimer.unref();
+
+    try {
+      await admission;
+    } finally {
+      clearTimeout(settleTimer);
+    }
+    if (immediateFailure) throw immediateFailure;
+
+    return {
+      nativeId: entry.nativeId,
+      turnId,
+      ...(requestId && { clientMessageId: requestId }),
+    };
+  }
+
+  return {
+    agent: 'agy',
+    supportsImageInput: true,
+    supportsPierMcp: !!mcp,
+    pierMcpAccess: (nativeId) => mcp?.access(nativeId),
+    async permissionModes() {
+      return agyPermissionModes;
+    },
+    async createModels(_cwd: string) {
+      return discoverModels();
+    },
+    async replyModels(nativeId: string) {
+      const session = await resolveStoredOrRpcSession(nativeId);
+      const writers = await checkWriters(profile, [nativeId]);
+      const access = await accessFor(session, writers);
+      if (access.mode === 'read-only') {
+        throw new PierError('session_read_only', access.reason, 409);
+      }
+      const entry = managed.get(nativeId);
+      if (entry?.activeTurn) {
+        throw new PierError(
+          'reply_settings_unavailable',
+          '模型和思考深度可在开始新一轮时设置。',
+          409,
+        );
+      }
+      const local = await readTranscriptSnapshot(profile, nativeId).catch(() => undefined);
+      const catalog = await discoverModels(entry?.currentSettings?.model ?? local?.lastReplyModel);
+      if (entry?.currentSettings) {
+        return { ...catalog, current: { ...catalog.current, ...entry.currentSettings } };
+      }
+      return catalog;
+    },
+    async list(reportIssue?: (error: PierError) => void, scan?: CatalogScan) {
+      let stored = await listStoredSessions(profile);
+      if (!stored) {
+        if (options.rpc || scan === 'reconcile') {
+          try {
+            stored = await listFromRpc();
+          } catch (error) {
+            const err =
+              error instanceof PierError
+                ? error
+                : new PierError('agy_unavailable', '无法读取 Agy CLI 会话列表。', 503);
+            if (!reportIssue) throw err;
+            reportIssue(err);
+            stored = [];
+          }
+        } else {
+          stored = [];
+        }
+      }
+
+      const byId = new Map<string, StoredSession>();
+      for (const item of stored) byId.set(item.nativeId, item);
+      for (const entry of managed.values()) {
+        const existing = byId.get(entry.nativeId);
+        if (!existing) {
+          byId.set(entry.nativeId, {
+            nativeId: entry.nativeId,
+            title: entry.title,
+            cwd: entry.cwd,
+            updatedAt: entry.updatedAt,
+          });
+        } else {
+          byId.set(entry.nativeId, {
+            ...existing,
+            title: entry.title || existing.title,
+            cwd: existing.cwd || entry.cwd,
+            updatedAt: entry.updatedAt > existing.updatedAt ? entry.updatedAt : existing.updatedAt,
+          });
+        }
+      }
+
+      const all = [...byId.values()];
+      const writers = await checkWriters(
+        profile,
+        all.map((s) => s.nativeId),
+      );
+      return Promise.all(
+        all.map(
+          async (session): Promise<NativeSession> => ({
+            nativeId: session.nativeId,
+            title: session.title,
+            cwd: session.cwd,
+            updatedAt: session.updatedAt,
+            activity: await activityFor(session, writers),
+          }),
+        ),
+      );
+    },
+    async locate(nativeId: string) {
+      const session = await resolveStoredOrRpcSession(nativeId);
+      return { nativeId: session.nativeId, cwd: session.cwd };
+    },
+    async lookup(nativeId: string) {
+      const session = await resolveStoredOrRpcSession(nativeId);
+      const writers = await checkWriters(profile, [nativeId]);
+      return {
+        nativeId: session.nativeId,
+        title: session.title,
+        cwd: session.cwd,
+        updatedAt: session.updatedAt,
+        activity: await activityFor(session, writers),
+      };
+    },
+    async read(nativeId: string, readOptions?: DetailReadOptions) {
+      return (await readDetail(nativeId, readOptions)).detail;
+    },
+    async readObserved(nativeId: string, request: HistoryObservationRequest) {
+      return readDetail(nativeId, { observe: request });
+    },
+    async readHistory(nativeId: string, request: HistoryRequest): Promise<NativeHistoryPage> {
+      const session = await resolveStoredOrRpcSession(nativeId);
+      const snapshot = await snapshotFor(session);
+      return buildHistoryPage({ nativeId: session.nativeId, cwd: session.cwd }, snapshot, request);
+    },
+    async readToolBody(nativeId: string, ref: ToolBodyRef): Promise<NativeToolBody> {
+      const session = await resolveStoredOrRpcSession(nativeId);
+      const snapshot = await snapshotFor(session);
+      return resolveStoredToolBody({ nativeId: session.nativeId, cwd: session.cwd }, snapshot, ref);
+    },
+    async readImage(nativeId: string, key: string): Promise<Uint8Array> {
+      const session = await resolveStoredOrRpcSession(nativeId);
+      const snapshot = await snapshotFor(session);
+      return readStoredImage(profile, nativeId, snapshot, key);
+    },
+    async create(cwd, text, images = [], settings, creation) {
+      validateModeId(settings?.permissionMode);
+      let catalog: ReplyModels | undefined;
+      if (settings?.model || settings?.effort) {
+        catalog = await discoverModels();
+        validateReplySettings(catalog, settings, images.length > 0);
+      }
+      const mcpAccess = creation?.pierMcp;
+      if (mcpAccess && !mcp) {
+        throw new PierError('pier_mcp_unavailable', '当前 Agy CLI 来源未配置 Pier MCP。', 409);
+      }
+      const mcpServers = toAcpMcpServers(mcpAccess ? mcp!.servers(mcpAccess) : undefined);
+      const rpc = await openRpc();
+      const rawNew = await rpc.request('session/new', { cwd, mcpServers }, { timeoutMs: 25_000 });
+      const created = decodeAcp(acpSessionInitResult, rawNew, 'session/new');
+      const nativeId = created.sessionId;
+      if (!nativeId) {
+        throw new PierError('agy_protocol', 'Agy CLI 未返回新会话标识。', 502);
+      }
+
+      if (mcpAccess) mcp!.remember(nativeId, mcpAccess);
+      const now = new Date().toISOString();
+      const entry = getOrCreateManaged({
+        nativeId,
+        cwd,
+        title: text.trim().slice(0, 80),
+        updatedAt: now,
+      });
+      entry.loaded = true;
+      entry.mcpAccess = mcpAccess;
+      const acpCatalog = recordAcpModels(created, entry);
+
+      await applySessionSettings(
+        rpc,
+        entry,
+        acpCatalog.models.length ? acpCatalog : catalog,
+        settings,
+      );
+
+      const receipt = await launchPromptTurn(
+        rpc,
+        entry,
+        text,
+        images,
+        0,
+        creation?.requestId,
+        creation?.onStream && ((update) => creation.onStream!(nativeId, update)),
+      );
+      publish({ nativeId, scope: 'session' });
+      return receipt;
+    },
+    async send(nativeId, text, images = [], settings, context) {
+      const session = await resolveStoredOrRpcSession(nativeId);
+      validateModeId(settings?.permissionMode);
+      const writers = await checkWriters(profile, [nativeId]);
+      const access = await accessFor(session, writers);
+      if (access.mode === 'read-only') {
+        throw new PierError('session_read_only', access.reason, 409);
+      }
+
+      const entry = getOrCreateManaged(session);
+      if (entry.activeTurn) {
+        throw new PierError(
+          'send_in_progress',
+          '原 Agy CLI 会话当前正在执行，请等待本轮结束或中断后再发送。',
+          409,
+        );
+      }
+
+      let catalog: ReplyModels | undefined;
+      if (settings?.model || settings?.effort) {
+        catalog = await discoverModels(entry.currentSettings?.model);
+        validateReplySettings(catalog, settings, images.length > 0);
+      }
+
+      // Re-verify writer lock immediately before resuming to avoid racing an interactive terminal.
+      const freshWriters = await checkWriters(profile, [nativeId]);
+      const freshAccess = await accessFor(session, freshWriters);
+      if (freshAccess.mode === 'read-only') {
+        throw new PierError('session_read_only', freshAccess.reason, 409);
+      }
+
+      const localBefore = await readTranscriptSnapshot(profile, nativeId).catch(() => undefined);
+      const baseTurnCount = localBefore?.ranges.length ?? 0;
+
+      const rpc = await openRpc();
+      const mcpAccess = mcp?.access(nativeId);
+      if (!entry.loaded || entry.mcpAccess !== mcpAccess) {
+        if (entry.loaded) {
+          await unloadSession(entry);
+        }
+        const mcpServers = toAcpMcpServers(mcpAccess ? mcp!.servers(mcpAccess) : undefined);
+        const rawResume = await rpc.request(
+          'session/resume',
+          { sessionId: nativeId, cwd: session.cwd, mcpServers },
+          { timeoutMs: 25_000 },
+        );
+        const resumed = decodeAcp(acpSessionInitResult, rawResume, 'session/resume');
+        entry.loaded = true;
+        entry.mcpAccess = mcpAccess;
+        const acpCatalog = recordAcpModels(resumed, entry);
+        if (acpCatalog.models.length) catalog = acpCatalog;
+      }
+
+      await applySessionSettings(rpc, entry, catalog, settings);
+
+      return launchPromptTurn(
+        rpc,
+        entry,
+        text,
+        images,
+        baseTurnCount,
+        context?.requestId,
+        context?.onStream,
+      );
+    },
+    async interrupt(nativeId: string, turnId: string) {
+      const entry = managed.get(nativeId);
+      if (!entry?.activeTurn || entry.activeTurn.turnId !== turnId) {
+        throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
+      }
+      const rpc = await openRpc();
+      if (!rpc.notify) {
+        throw new PierError('agy_protocol', '当前 Agy CLI 连接不支持发送中断通知。', 502);
+      }
+      rpc.notify('session/cancel', { sessionId: nativeId });
+    },
+    async inspectApprovals(nativeId: string): Promise<Approval[]> {
+      await resolveStoredOrRpcSession(nativeId);
+      const entry = managed.get(nativeId);
+      if (!entry?.pendingApprovals.size) return [];
+      return [...entry.pendingApprovals.values()].map((item) => item.card);
+    },
+    async decideApproval(nativeId: string, key: string, decision: Decision) {
+      const entry = managed.get(nativeId);
+      const pending = entry?.pendingApprovals.get(key);
+      if (!pending || !pending.optionFor[decision]) {
+        throw new PierError('approval_stale', '该会话的原生审批已结束或执行实例已变更。', 409);
+      }
+      const rpc = await openRpc();
+      if (!rpc.respond) {
+        throw new PierError('agy_protocol', '当前 Agy CLI 连接无法提交审批决定。', 503);
+      }
+      entry!.pendingApprovals.delete(key);
+      rpc.respond(pending.requestId, {
+        outcome: { outcome: 'selected', optionId: pending.optionFor[decision] },
+      });
+      publish({ nativeId, scope: 'session' });
+    },
+    async observe(listener: (hint: NativeChange) => void) {
+      listeners.add(listener);
+      let stopFiles: (() => void) | undefined;
+      if (options.watchFiles !== false) {
+        try {
+          stopFiles = await observeAgyFiles(profile, publish);
+        } catch (error) {
+          diagnostics.publish({
+            stage: 'watch',
+            code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+          });
+        }
+      }
+      return () => {
+        listeners.delete(listener);
+        stopFiles?.();
+      };
+    },
+    async close() {
+      closed = true;
+      listeners.clear();
+      for (const entry of managed.values()) {
+        clearIdleTimer(entry);
+        if (entry.activeTurn?.liveTimer) {
+          clearTimeout(entry.activeTurn.liveTimer);
+          entry.activeTurn.liveTimer = undefined;
+        }
+        if (entry.activeTurn && !entry.activeTurn.admitted) {
+          entry.activeTurn.admitted = true;
+          entry.activeTurn.admitReject?.(
+            new PierError('agy_disconnected', 'Agy CLI 适配器已关闭。', 503),
+          );
+        }
+      }
+      stopRpcObserver?.();
+      stopRpcObserver = undefined;
+      const rpc = options.rpc ?? (connection ? await connection.catch(() => undefined) : undefined);
+      connection = undefined;
+      observedRpc = undefined;
+      if (!options.rpc) await rpc?.close?.();
+      managed.clear();
+    },
+  };
+}

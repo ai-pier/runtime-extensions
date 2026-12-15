@@ -1,0 +1,14 @@
+{
+  "name": "@ai-pier/adapter-agy",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "chokidar": "4.0.3",
+    "lru-cache": "11.5.4",
+    "zod": "^4.1.0"
+  }
+}

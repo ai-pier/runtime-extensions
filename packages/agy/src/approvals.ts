@@ -1,0 +1,123 @@
+import { createHash } from 'node:crypto';
+import type { Approval, Decision } from '@ai-pier/core';
+import { acpPermissionRequest, type AcpPermissionRequest } from './protocol.ts';
+
+export interface PendingAgyApproval {
+  requestId: string | number;
+  sessionId: string;
+  toolCallId?: string;
+  createdAt: string;
+  card: Approval;
+  optionFor: Partial<Record<Decision, string>>;
+}
+
+function asObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function str(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function approvalTitle(name: string, kind: string) {
+  if (kind === 'execute' || name === 'run_command') return 'Agy CLI 请求执行命令';
+  if (
+    kind === 'edit' ||
+    name === 'write_file' ||
+    name === 'edit_file' ||
+    name === 'write_to_file' ||
+    name === 'replace_file_content' ||
+    name === 'multi_replace_file_content'
+  ) {
+    return 'Agy CLI 请求修改文件';
+  }
+  if (kind === 'delete') return 'Agy CLI 请求删除文件';
+  return name ? `Agy CLI 请求执行 ${name}` : 'Agy CLI 请求操作权限';
+}
+
+function approvalDescription(request: AcpPermissionRequest, cwd?: string): string {
+  const { toolCall } = request.params;
+  const input = asObject(toolCall.rawInput ?? toolCall.args);
+  const command = str(input.CommandLine) || str(input.command);
+  const path =
+    str(input.Path) ||
+    str(input.TargetFile) ||
+    str(input.path) ||
+    toolCall.locations?.map((loc) => str(loc.path)).find(Boolean) ||
+    '';
+  const summary = str(input.toolSummary) || str(toolCall.title);
+  const parts = [
+    cwd,
+    command || path || (summary && summary !== toolCall.name ? summary : ''),
+    command && summary && summary !== command ? summary : '',
+  ].filter(Boolean);
+  if (parts.length > 0) return parts.join('\n');
+  if (Object.keys(input).length > 0) {
+    try {
+      return JSON.stringify(input).slice(0, 1000);
+    } catch {
+      return str(toolCall.name) || '权限请求';
+    }
+  }
+  return str(toolCall.name) || '权限请求';
+}
+
+function pickOption(
+  options: AcpPermissionRequest['params']['options'],
+  preferredKinds: readonly string[],
+  fallbackPattern: RegExp,
+) {
+  for (const kind of preferredKinds) {
+    const match = options.find((opt) => opt.kind === kind);
+    if (match) return match.optionId;
+  }
+  return options.find((opt) => fallbackPattern.test(opt.optionId) || fallbackPattern.test(opt.name))
+    ?.optionId;
+}
+
+export function buildPendingApproval(frame: unknown, cwd?: string): PendingAgyApproval | undefined {
+  const parsed = acpPermissionRequest.safeParse(frame);
+  if (!parsed.success) return undefined;
+  const req = parsed.data;
+  const { sessionId, toolCall, options } = req.params;
+  const acceptId = pickOption(options, ['allow_once', 'allow_always'], /allow|accept|approve/i);
+  const declineId = pickOption(options, ['reject_once', 'reject_always'], /deny|reject|decline/i);
+  const optionFor: Partial<Record<Decision, string>> = {};
+  const choices: Decision[] = [];
+  if (acceptId) {
+    optionFor.accept = acceptId;
+    choices.push('accept');
+  }
+  if (declineId) {
+    optionFor.decline = declineId;
+    choices.push('decline');
+  }
+  if (!choices.length) return undefined;
+
+  const title = approvalTitle(str(toolCall.name), str(toolCall.kind));
+  const description = approvalDescription(req, cwd);
+  const key = createHash('sha256')
+    .update(
+      JSON.stringify([
+        req.method,
+        sessionId,
+        req.id,
+        toolCall.toolCallId ?? '',
+        title,
+        description,
+        choices,
+      ]),
+    )
+    .digest('base64url');
+
+  return {
+    requestId: req.id,
+    sessionId,
+    toolCallId: toolCall.toolCallId,
+    createdAt: new Date().toISOString(),
+    card: { key, title, description, choices },
+    optionFor,
+  };
+}

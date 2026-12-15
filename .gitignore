@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+.npmrc
+*.tgz
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

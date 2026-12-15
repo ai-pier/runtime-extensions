@@ -1,0 +1,159 @@
+import { execFile } from 'node:child_process';
+import { constants } from 'node:fs';
+import { open, readdir, stat } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
+import { promisify } from 'node:util';
+import type { Access, Activity, NativeSession } from '@ai-pier/core';
+
+const exec = promisify(execFile);
+export interface Registration {
+  sessionId: string;
+  pid?: number;
+  startedAt?: number;
+}
+export type Inventory =
+  | { sessions: Map<string, Registration[]>; reportsStatus: boolean }
+  | { reason: string };
+
+/** The CLI excludes stale registrations. Never use a leftover PID file to infer ownership. */
+export async function activeClaudeInventory(
+  cli: string,
+  env: NodeJS.ProcessEnv,
+): Promise<Inventory> {
+  try {
+    const { stdout } = await exec(cli, ['agents', '--json'], {
+      env,
+      timeout: 8_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    const rows: unknown = JSON.parse(stdout);
+    if (!Array.isArray(rows) || rows.some((row) => typeof row?.sessionId !== 'string')) {
+      return { reason: '当前 Claude CLI 无法确认原会话的运行状态' };
+    }
+    const sessions = new Map<string, Registration[]>();
+    for (const row of rows) {
+      const registrations = sessions.get(row.sessionId);
+      if (registrations) registrations.push(row);
+      else sessions.set(row.sessionId, [row]);
+    }
+    return { sessions, reportsStatus: true };
+  } catch {
+    return {
+      reason: '无法通过 claude agents --json 确认会话归属，请检查 Claude Code 的安装与版本',
+    };
+  }
+}
+
+function missingFile(error: unknown) {
+  return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+
+const nativeStates: Readonly<Partial<Record<string, Activity['state']>>> = {
+  busy: 'running',
+  idle: 'idle',
+  shell: 'idle',
+  waiting: 'waiting-input',
+};
+
+/** The installed native writer owns these small registrations and may remove one between notification and read. */
+export async function readRegistration(profile: string, pid: number, strict = false) {
+  try {
+    const file = await open(
+      join(profile, 'sessions', pid + '.json'),
+      constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
+    );
+    try {
+      const metadata = await file.stat();
+      if (!metadata.isFile() || metadata.size > 65_536)
+        throw new Error('Invalid process registration');
+      const data = JSON.parse(await file.readFile('utf8'));
+      if (data?.pid !== pid || typeof data.sessionId !== 'string')
+        throw new Error('Invalid process registration');
+      return data as Registration & { status?: string; statusUpdatedAt?: number };
+    } finally {
+      await file.close();
+    }
+  } catch (error) {
+    if (strict && !missingFile(error)) throw error;
+  }
+}
+
+export async function sessionActivity(
+  profile: string,
+  inventory: Inventory,
+  nativeId: string,
+  readOpenTurn?: () => Promise<
+    { startedAt: string; changedAt: string; compacted?: true } | undefined
+  >,
+): Promise<Activity> {
+  if ('reason' in inventory) return { state: 'unknown' };
+  const registrations = inventory.sessions.get(nativeId);
+  if (!registrations) return { state: 'idle' };
+  if (registrations.length !== 1) return { state: 'unknown' };
+  const [{ pid, startedAt }] = registrations;
+  if (
+    typeof pid !== 'number' ||
+    !Number.isSafeInteger(pid) ||
+    pid <= 0 ||
+    !Number.isSafeInteger(startedAt)
+  ) {
+    return { state: 'unknown' };
+  }
+  if (!inventory.reportsStatus) {
+    const turn = await readOpenTurn?.();
+    // A live owner and its unclosed native turn remain active across long
+    // model or tool waits. Only a terminal native event closes the turn.
+    if (turn && Date.parse(turn.startedAt) >= Number(startedAt)) {
+      return { state: 'running', ...(!turn.compacted && { since: turn.startedAt }) };
+    }
+    return { state: 'unknown' };
+  }
+  const registration = await readRegistration(profile, pid);
+  if (
+    registration?.sessionId !== nativeId ||
+    registration.startedAt !== startedAt ||
+    !registration.status
+  ) {
+    return { state: 'unknown' };
+  }
+  const state = Object.hasOwn(nativeStates, registration.status)
+    ? nativeStates[registration.status]
+    : undefined;
+  if (!state) return { state: 'unknown' };
+  const ms = registration.statusUpdatedAt;
+  const since =
+    typeof ms === 'number' && ms > 0 && Number.isFinite(new Date(ms).getTime())
+      ? new Date(ms).toISOString()
+      : undefined;
+  return { state, ...(since && { since }) };
+}
+
+export async function sessionAccess(
+  inventory: Inventory,
+  session: NativeSession,
+  retained?: { pid: number | undefined; ready: boolean },
+): Promise<Access> {
+  if (
+    !isAbsolute(session.cwd) ||
+    !(await stat(session.cwd).catch(() => undefined))?.isDirectory()
+  ) {
+    return { mode: 'read-only', reason: '原项目目录不可用，当前仅可查看历史' };
+  }
+  if ('reason' in inventory) return { mode: 'read-only', reason: inventory.reason };
+  const registrations = inventory.sessions.get(session.nativeId);
+  if (
+    retained?.ready &&
+    retained.pid &&
+    registrations?.length === 1 &&
+    registrations[0].pid === retained.pid
+  )
+    return { mode: 'reply' };
+  if (registrations || retained) {
+    return {
+      mode: 'read-only',
+      reasonCode: 'session_in_use',
+      reason: '会话正在被原生客户端使用。请等待当前执行结束，或退出原会话后续聊。',
+    };
+  }
+  return { mode: 'reply' };
+}

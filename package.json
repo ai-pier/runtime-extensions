@@ -1,0 +1,31 @@
+{
+  "name": "ai-pier-extensions",
+  "private": true,
+  "description": "Pluggable native Agent runtime adapters (Codex CLI, Claude Code, Agy CLI, Agy App) for AI Pier",
+  "license": "MIT",
+  "homepage": "https://github.com/ai-pier/runtime-extensions",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ai-pier/runtime-extensions.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=24.12"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "pack:runtimes": "node scripts/build.mjs --pack"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.334",
+    "chokidar": "4.0.3",
+    "json-rpc-2.0": "1.7.1",
+    "lru-cache": "11.5.4",
+    "ws": "8.18.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.2",
+    "prettier": "3.7.4"
+  }
+}
