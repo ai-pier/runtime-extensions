@@ -8,6 +8,8 @@ import {
   type StdioMcpServer,
 } from '@ai-pier/core';
 
+export const agyFullAccessModeId = 'full-access';
+
 export const agyPermissionModes: PermissionMode[] = [
   {
     id: 'default',
@@ -18,17 +20,23 @@ export const agyPermissionModes: PermissionMode[] = [
   {
     id: 'accept-edits',
     label: '自动接受编辑',
-    description: '自动批准工作区内的文件编辑，命令仍按规则审批。',
+    description: '自动批准工作区内的文件编辑，命令与外部工具仍需审批。',
   },
   {
     id: 'auto',
     label: '自动模式',
-    description: '自动批准编辑和安全命令，不可逆操作前请求批准。',
+    description: '自动批准工作区编辑和沙箱内安全命令；MCP 工具与不可逆操作仍会请求批准。',
   },
   {
     id: 'plan',
     label: '计划模式',
     description: '先规划方案，不直接执行修改操作。',
+  },
+  {
+    id: agyFullAccessModeId,
+    label: '完全访问',
+    description: '自动批准文件编辑、命令与 MCP 工具调用，无需逐项授权（等效 Turbo）。',
+    requiresConfirmation: true,
   },
 ];
 

@@ -33,13 +33,18 @@ import {
   type StepStatus,
   type ToolBodyRef,
 } from '@ai-pier/core';
-import { buildPendingApproval, type PendingAgyApproval } from './approvals.ts';
+import {
+  buildPendingApproval,
+  pickAutoApproveOption,
+  type PendingAgyApproval,
+} from './approvals.ts';
 import { heldAgyWriters } from './locks.ts';
 import {
   acpPromptResult,
   acpSessionInitResult,
   acpSessionListResult,
   acpSessionUpdateNotice,
+  agyFullAccessModeId,
   agyPermissionModes,
   currentSelection,
   decodeAcp,
@@ -65,7 +70,7 @@ import {
   type StoredSession,
   type TranscriptSnapshot,
 } from './store.ts';
-import { connectAgy, type AgyRpc } from './transport.ts';
+import { connectAgy, type AgyRpc, type ConnectAgyOptions } from './transport.ts';
 import { observeAgyFiles } from './watch.ts';
 
 export type { AgyRpc } from './transport.ts';
@@ -103,6 +108,7 @@ export interface AgyOptions {
   executable?: string;
   env?: NodeJS.ProcessEnv;
   rpc?: AgyRpc;
+  connectRpc?: (options: ConnectAgyOptions, onClose?: () => void) => Promise<AgyRpc>;
   mcp?: SessionMcpProvider;
   listModels?: () => Promise<ReplyModels>;
   checkWriters?: (profile: string, nativeIds: readonly string[]) => Promise<Set<string>>;
@@ -133,12 +139,22 @@ interface ManagedSession {
   title: string;
   updatedAt: string;
   loaded: boolean;
+  skipPermissions?: boolean;
+  preferredMode?: string;
+  rpc?: AgyRpc;
   mcpAccess?: string;
   currentSettings?: ReplySettings;
   activeTurn?: ActiveTurn;
   pendingApprovals: Map<string, PendingAgyApproval>;
   submittedRequests: Map<number, string>;
   idleTimer?: NodeJS.Timeout;
+}
+
+interface TransportSlot {
+  skipPermissions: boolean;
+  connection?: Promise<AgyRpc>;
+  observedRpc?: AgyRpc;
+  stopObserver?: () => void;
 }
 
 async function originalDirectory(cwd: string): Promise<string | undefined> {
@@ -190,9 +206,8 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
   const replayCaptures = new Map<string, AcpSessionUpdate[]>();
   const replayReads = new Map<string, Promise<TranscriptSnapshot>>();
 
-  let connection: Promise<AgyRpc> | undefined;
-  let observedRpc: AgyRpc | undefined;
-  let stopRpcObserver: (() => void) | undefined;
+  const standardSlot: TransportSlot = { skipPermissions: false };
+  const bypassSlot: TransportSlot = { skipPermissions: true };
   let cachedModels: { at: number; catalog: ReplyModels } | undefined;
   let closed = false;
 
@@ -257,10 +272,11 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
 
   async function unloadSession(entry: ManagedSession) {
     clearIdleTimer(entry);
+    const rpc = entry.rpc;
+    entry.rpc = undefined;
     if (!entry.loaded) return;
     entry.loaded = false;
     try {
-      const rpc = await connection;
       await rpc?.request('session/close', { sessionId: entry.nativeId }, { timeoutMs: 5_000 });
     } catch {
       // Ignore close failures on disconnected transports.
@@ -306,12 +322,14 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     }
   }
 
-  function handleRpcFrame(frame: Record<string, unknown> | null) {
+  function handleRpcFrame(sourceRpc: AgyRpc, frame: Record<string, unknown> | null) {
     if (frame === null) {
-      // Transport disconnected: fail any active turns and clear pending approvals.
+      // Transport disconnected: fail only sessions owned by this transport.
       for (const entry of managed.values()) {
+        if (entry.rpc !== sourceRpc) continue;
         clearIdleTimer(entry);
         entry.loaded = false;
+        entry.rpc = undefined;
         if (entry.pendingApprovals.size > 0) {
           entry.pendingApprovals.clear();
           publish({ nativeId: entry.nativeId, scope: 'session' });
@@ -344,10 +362,27 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     if (frame.method === 'session/request_permission' && 'id' in frame) {
       const sessionId = str(asObject(frame.params).sessionId);
       const entry = sessionId ? managed.get(sessionId) : undefined;
+      if (entry?.skipPermissions) {
+        const auto = pickAutoApproveOption(frame);
+        if (auto) {
+          if (entry.activeTurn && !entry.activeTurn.admitted) {
+            entry.activeTurn.admitted = true;
+            entry.activeTurn.admitResolve?.();
+          }
+          try {
+            sourceRpc.respond?.(auto.requestId, {
+              outcome: { outcome: 'selected', optionId: auto.optionId },
+            });
+          } catch {
+            // Ignore response write error if already closed.
+          }
+          return;
+        }
+      }
       const pending = buildPendingApproval(frame, entry?.cwd);
       if (!pending || !entry) {
         try {
-          observedRpc?.respond?.(frame.id as string | number, {
+          sourceRpc.respond?.(frame.id as string | number, {
             outcome: { outcome: 'cancelled' },
           });
         } catch {
@@ -396,14 +431,20 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         entry.currentSettings?.model,
       );
       if (catalog.models.length) cachedModels = { at: Date.now(), catalog };
-      if (catalog.current) entry.currentSettings = { ...entry.currentSettings, ...catalog.current };
+      if (catalog.current) {
+        entry.currentSettings = {
+          ...entry.currentSettings,
+          ...catalog.current,
+          ...(entry.skipPermissions && { permissionMode: agyFullAccessModeId }),
+        };
+      }
       publish({ nativeId: sessionId, scope: 'session' });
       return;
     }
 
     if (kind === 'current_mode_update') {
       const modeId = str(update.currentModeId);
-      if (modeId) {
+      if (modeId && !entry.skipPermissions) {
         entry.currentSettings = { ...entry.currentSettings, permissionMode: modeId };
         publish({ nativeId: sessionId, scope: 'session' });
       }
@@ -483,26 +524,28 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     }
   }
 
-  async function openRpc(): Promise<AgyRpc> {
+  async function openRpc(skipPermissions = false): Promise<AgyRpc> {
     if (closed) throw new PierError('agy_disconnected', 'Agy CLI 适配器已关闭。', 503);
-    if (!connection) {
+    const slot = options.rpc ? standardSlot : skipPermissions ? bypassSlot : standardSlot;
+    if (!slot.connection) {
+      const connector = options.connectRpc ?? connectAgy;
       const next = options.rpc
         ? Promise.resolve(options.rpc)
-        : connectAgy({ profile, executable, env }, () => {
-            if (connection === next) {
-              connection = undefined;
-              observedRpc = undefined;
-              stopRpcObserver?.();
-              stopRpcObserver = undefined;
+        : connector({ profile, executable, env, skipPermissions: slot.skipPermissions }, () => {
+            if (slot.connection === next) {
+              slot.connection = undefined;
+              slot.observedRpc = undefined;
+              slot.stopObserver?.();
+              slot.stopObserver = undefined;
             }
           });
-      connection = next;
+      slot.connection = next;
     }
-    const rpc = await connection;
-    if (observedRpc !== rpc) {
-      stopRpcObserver?.();
-      observedRpc = rpc;
-      stopRpcObserver = rpc.observe?.(handleRpcFrame);
+    const rpc = await slot.connection;
+    if (slot.observedRpc !== rpc) {
+      slot.stopObserver?.();
+      slot.observedRpc = rpc;
+      slot.stopObserver = rpc.observe?.((frame) => handleRpcFrame(rpc, frame));
     }
     return rpc;
   }
@@ -513,7 +556,11 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       cachedModels = { at: Date.now(), catalog };
     }
     if (entry && catalog.current) {
-      entry.currentSettings = { ...entry.currentSettings, ...catalog.current };
+      entry.currentSettings = {
+        ...entry.currentSettings,
+        ...catalog.current,
+        ...(entry.skipPermissions && { permissionMode: agyFullAccessModeId }),
+      };
     }
     return catalog;
   }
@@ -671,9 +718,9 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     if (inFlight) return inFlight;
 
     const task = (async () => {
-      const rpc = await openRpc();
       const entry = managed.get(nativeId);
       const wasLoaded = entry?.loaded === true;
+      const rpc = wasLoaded && entry?.rpc ? entry.rpc : await openRpc(false);
       const updates: AcpSessionUpdate[] = [];
       replayCaptures.set(nativeId, updates);
       try {
@@ -888,7 +935,9 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
   ) {
     if (!settings) return;
     const resolved = catalog ? resolveAcpSelection(catalog, settings) : settings;
-    if (
+    if (resolved.permissionMode === agyFullAccessModeId) {
+      entry.currentSettings = { ...entry.currentSettings, permissionMode: agyFullAccessModeId };
+    } else if (
       resolved.permissionMode &&
       resolved.permissionMode !== entry.currentSettings?.permissionMode
     ) {
@@ -1206,7 +1255,8 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         throw new PierError('pier_mcp_unavailable', '当前 Agy CLI 来源未配置 Pier MCP。', 409);
       }
       const mcpServers = toAcpMcpServers(mcpAccess ? mcp!.servers(mcpAccess) : undefined);
-      const rpc = await openRpc();
+      const wantBypass = settings?.permissionMode === agyFullAccessModeId;
+      const rpc = await openRpc(wantBypass);
       const rawNew = await rpc.request('session/new', { cwd, mcpServers }, { timeoutMs: 25_000 });
       const created = decodeAcp(acpSessionInitResult, rawNew, 'session/new');
       const nativeId = created.sessionId;
@@ -1223,6 +1273,9 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         updatedAt: now,
       });
       entry.loaded = true;
+      entry.rpc = rpc;
+      entry.skipPermissions = wantBypass;
+      if (settings?.permissionMode) entry.preferredMode = settings.permissionMode;
       entry.mcpAccess = mcpAccess;
       const acpCatalog = recordAcpModels(created, entry);
 
@@ -1279,9 +1332,17 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       const localBefore = await readTranscriptSnapshot(profile, nativeId).catch(() => undefined);
       const baseTurnCount = localBefore?.ranges.length ?? 0;
 
-      const rpc = await openRpc();
+      const requestedMode = settings?.permissionMode;
+      const effectiveMode = requestedMode ?? entry.preferredMode;
+      const wantBypass = effectiveMode === agyFullAccessModeId;
+      const rpc = await openRpc(wantBypass);
       const mcpAccess = mcp?.access(nativeId);
-      if (!entry.loaded || entry.mcpAccess !== mcpAccess) {
+      if (
+        !entry.loaded ||
+        entry.mcpAccess !== mcpAccess ||
+        entry.rpc !== rpc ||
+        Boolean(entry.skipPermissions) !== wantBypass
+      ) {
         if (entry.loaded) {
           await unloadSession(entry);
         }
@@ -1293,12 +1354,19 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         );
         const resumed = decodeAcp(acpSessionInitResult, rawResume, 'session/resume');
         entry.loaded = true;
+        entry.rpc = rpc;
+        entry.skipPermissions = wantBypass;
         entry.mcpAccess = mcpAccess;
         const acpCatalog = recordAcpModels(resumed, entry);
         if (acpCatalog.models.length) catalog = acpCatalog;
       }
+      if (requestedMode) entry.preferredMode = requestedMode;
 
-      await applySessionSettings(rpc, entry, catalog, settings);
+      const effectiveSettings =
+        effectiveMode && !settings?.permissionMode
+          ? { ...settings, permissionMode: effectiveMode }
+          : settings;
+      await applySessionSettings(rpc, entry, catalog, effectiveSettings);
 
       return launchPromptTurn(
         rpc,
@@ -1315,7 +1383,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       if (!entry?.activeTurn || entry.activeTurn.turnId !== turnId) {
         throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
       }
-      const rpc = await openRpc();
+      const rpc = entry.rpc ?? (await openRpc(Boolean(entry.skipPermissions)));
       if (!rpc.notify) {
         throw new PierError('agy_protocol', '当前 Agy CLI 连接不支持发送中断通知。', 502);
       }
@@ -1330,14 +1398,14 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     async decideApproval(nativeId: string, key: string, decision: Decision) {
       const entry = managed.get(nativeId);
       const pending = entry?.pendingApprovals.get(key);
-      if (!pending || !pending.optionFor[decision]) {
+      if (!entry || !pending || !pending.optionFor[decision]) {
         throw new PierError('approval_stale', '该会话的原生审批已结束或执行实例已变更。', 409);
       }
-      const rpc = await openRpc();
+      const rpc = entry.rpc ?? (await openRpc(Boolean(entry.skipPermissions)));
       if (!rpc.respond) {
         throw new PierError('agy_protocol', '当前 Agy CLI 连接无法提交审批决定。', 503);
       }
-      entry!.pendingApprovals.delete(key);
+      entry.pendingApprovals.delete(key);
       rpc.respond(pending.requestId, {
         outcome: { outcome: 'selected', optionId: pending.optionFor[decision] },
       });
@@ -1377,12 +1445,16 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
           );
         }
       }
-      stopRpcObserver?.();
-      stopRpcObserver = undefined;
-      const rpc = options.rpc ?? (connection ? await connection.catch(() => undefined) : undefined);
-      connection = undefined;
-      observedRpc = undefined;
-      if (!options.rpc) await rpc?.close?.();
+      for (const slot of [standardSlot, bypassSlot]) {
+        slot.stopObserver?.();
+        slot.stopObserver = undefined;
+        const rpc =
+          options.rpc ??
+          (slot.connection ? await slot.connection.catch(() => undefined) : undefined);
+        slot.connection = undefined;
+        slot.observedRpc = undefined;
+        if (!options.rpc) await rpc?.close?.();
+      }
       managed.clear();
     },
   };

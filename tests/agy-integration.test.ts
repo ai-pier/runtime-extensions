@@ -103,6 +103,7 @@ test('Agy CLI full HTTP daemon flow: runtime discovery, create, stream, approval
   const modes = await client.permissionModes('agy');
   assert.ok(modes.some((m) => m.id === 'default' && m.isDefault));
   assert.ok(modes.some((m) => m.id === 'accept-edits'));
+  assert.ok(modes.some((m) => m.id === 'full-access' && m.requiresConfirmation));
   const createModels = await client.createModels('agy', work);
   assert.equal(createModels.models[0].id, 'gemini-4-neon');
 

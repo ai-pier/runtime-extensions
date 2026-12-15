@@ -65,6 +65,17 @@ rl.on('line', (line) => {
     status: 503,
   });
 
+  const bypassRpc = await connectAgy({ profile, executable: fakeCli, skipPermissions: true });
+  t.after(() => bypassRpc.close?.());
+  const bypassInit = (await bypassRpc.request('initialize', { protocolVersion: 1 })) as {
+    args?: string[];
+  };
+  assert.ok(bypassInit.args?.includes('--dangerously-skip-permissions'));
+  const standardInit = (await rpc.request('initialize', { protocolVersion: 1 })) as {
+    args?: string[];
+  };
+  assert.ok(!standardInit.args?.includes('--dangerously-skip-permissions'));
+
   const seen: Array<Record<string, unknown> | null> = [];
   const stop = rpc.observe!((frame) => {
     seen.push(frame);

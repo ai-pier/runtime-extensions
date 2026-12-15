@@ -24,6 +24,7 @@ export interface ConnectAgyOptions {
   executable: string;
   env?: NodeJS.ProcessEnv;
   cwd?: string;
+  skipPermissions?: boolean;
 }
 
 interface PendingCall {
@@ -66,6 +67,7 @@ export async function connectAgy(
   const args = [
     'acp',
     '--disable-telemetry',
+    ...(options.skipPermissions ? ['--dangerously-skip-permissions'] : []),
     '--gemini-dir',
     geminiDir,
     '--app-data-dir',

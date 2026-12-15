@@ -77,6 +77,17 @@ function pickOption(
     ?.optionId;
 }
 
+export function pickAutoApproveOption(
+  frame: unknown,
+): { requestId: string | number; sessionId: string; optionId: string } | undefined {
+  const parsed = acpPermissionRequest.safeParse(frame);
+  if (!parsed.success) return undefined;
+  const { sessionId, options } = parsed.data.params;
+  const optionId = pickOption(options, ['allow_always', 'allow_once'], /allow|accept|approve/i);
+  if (!optionId) return undefined;
+  return { requestId: parsed.data.id, sessionId, optionId };
+}
+
 export function buildPendingApproval(frame: unknown, cwd?: string): PendingAgyApproval | undefined {
   const parsed = acpPermissionRequest.safeParse(frame);
   if (!parsed.success) return undefined;
