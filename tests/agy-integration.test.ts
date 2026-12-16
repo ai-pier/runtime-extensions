@@ -41,24 +41,58 @@ test('Agy CLI full HTTP daemon flow: runtime discovery, create, stream, approval
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const sid = randomUUID();
+  const zeroForkSid = randomUUID();
+  const promptForkSid = randomUUID();
   const observers = new Set<(frame: Record<string, unknown> | null) => void>();
   const emit = (frame: Record<string, unknown> | null) => {
     for (const fn of [...observers]) fn(frame);
   };
-  let resolvePrompt!: (value: unknown) => void;
+  const promptResolvers = new Map<string, (value: unknown) => void>();
+  let forkCount = 0;
   let cancelled = false;
+  const setModes: Array<{ sessionId: string; modeId: string }> = [];
   const decided: Array<{ id: string | number; result: unknown }> = [];
 
   const rpc: AgyRpc = {
-    async request(method) {
+    async request(method, params = {}) {
       if (method === 'session/new') {
         return { sessionId: sid, modes: { currentModeId: 'default', availableModes: [] } };
       }
-      if (method === 'session/set_mode' || method === 'session/set_config_option') return {};
-      if (method === 'session/resume' || method === 'session/close') return { sessionId: sid };
+      if (method === 'session/fork') {
+        forkCount += 1;
+        const nextId = forkCount === 1 ? zeroForkSid : promptForkSid;
+        return { sessionId: nextId, modes: { currentModeId: 'default', availableModes: [] } };
+      }
+      if (method === 'session/set_mode') {
+        setModes.push({
+          sessionId: String(params.sessionId),
+          modeId: String(params.modeId),
+        });
+        return {};
+      }
+      if (method === 'session/set_config_option') return {};
+      if (method === 'session/resume' || method === 'session/close') {
+        return { sessionId: String(params.sessionId ?? sid) };
+      }
+      if (method === 'session/load') {
+        const targetId = String(params.sessionId ?? sid);
+        emit({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: targetId,
+            update: {
+              sessionUpdate: 'user_message_chunk',
+              content: { type: 'text', text: 'Turn one' },
+            },
+          },
+        });
+        return { sessionId: targetId, modes: { currentModeId: 'plan', availableModes: [] } };
+      }
       if (method === 'session/prompt') {
+        const targetId = String(params.sessionId ?? sid);
         return new Promise((r) => {
-          resolvePrompt = r;
+          promptResolvers.set(targetId, r);
         });
       }
       throw new Error('Unexpected ACP method: ' + method);
@@ -66,7 +100,7 @@ test('Agy CLI full HTTP daemon flow: runtime discovery, create, stream, approval
     notify(method, params) {
       if (method === 'session/cancel' && params?.sessionId === sid) {
         cancelled = true;
-        resolvePrompt({ stopReason: 'cancelled' });
+        promptResolvers.get(sid)?.({ stopReason: 'cancelled' });
       }
     },
     respond(id, result) {
@@ -99,7 +133,7 @@ test('Agy CLI full HTTP daemon flow: runtime discovery, create, stream, approval
 
   // 1. Runtime discovery & permission modes & models
   const runtimes = await client.runtimes();
-  assert.deepEqual(runtimes, [{ id: 'agy', label: 'Agy CLI', canCreate: true }]);
+  assert.deepEqual(runtimes, [{ id: 'agy', label: 'Agy CLI', canCreate: true, canFork: true }]);
   const modes = await client.permissionModes('agy');
   assert.ok(modes.some((m) => m.id === 'default' && m.isDefault));
   assert.ok(modes.some((m) => m.id === 'accept-edits'));
@@ -251,4 +285,43 @@ test('Agy CLI full HTTP daemon flow: runtime discovery, create, stream, approval
   assert.ok(toolMsg && toolMsg.presentation?.kind === 'tool' && toolMsg.presentation.bodyRef);
   const body = await client.readToolBody(publicId, toolMsg.presentation.bodyRef);
   assert.equal(body.output, work);
+
+  // 7. Native HTTP fork flow: canFork advertised, zero-turn plan fork, and prompt fork with live stream
+  assert.equal(bounded.canFork, true);
+  assert.equal(bounded.forkRequiresPrompt, undefined);
+
+  const zeroFork = await client.fork(publicId, randomUUID(), {
+    settings: { permissionMode: 'plan' },
+  });
+  assert.equal(zeroFork.nativeId, zeroForkSid);
+  assert.equal(zeroFork.turnId, undefined);
+  assert.ok(zeroFork.sessionId && zeroFork.sessionId !== publicId);
+  assert.ok(setModes.some((m) => m.sessionId === zeroForkSid && m.modeId === 'plan'));
+  const zeroForkDetail = await client.read(zeroFork.sessionId);
+  assert.equal(zeroForkDetail.replySelection?.permissionMode, 'plan');
+  assert.equal(zeroForkDetail.messages[0]?.text, 'Turn one');
+
+  const promptFork = await client.fork(publicId, randomUUID(), {
+    text: 'Read-only fork prompt',
+    settings: { permissionMode: 'plan' },
+  });
+  assert.equal(promptFork.nativeId, promptForkSid);
+  assert.ok(promptFork.turnId);
+  assert.ok(promptFork.sessionId && promptFork.sessionId !== publicId);
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: promptForkSid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'step-9',
+        content: { type: 'text', text: 'Forked stream reply' },
+      },
+    },
+  });
+  const forkLive = await client.readLive(promptFork.sessionId);
+  assert.equal(forkLive.messages[0]?.text, 'Forked stream reply');
+  promptResolvers.get(promptForkSid)?.({ stopReason: 'end_turn' });
+  await delay(20);
 });

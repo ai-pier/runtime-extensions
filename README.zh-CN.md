@@ -35,12 +35,12 @@ _按设备按需安装运行时适配器。每台设备保留原生会话历史�
 
 ## 支持的运行时
 
-| 运行时          | npm 包名                   | 构建产物                        | 原生客户端与核心能力                                                                                                                     |
-| --------------- | -------------------------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| **Codex CLI**   | `@ai-pier/runtime-codex`   | `ai-pier-runtime-codex-*.tgz`   | Codex CLI `app-server` — 分页历史、按需工具详情、流式增量、`turn/steer`、模型与思考深度、权限模式、图片、原生审批、动态 MCP              |
-| **Claude Code** | `@ai-pier/runtime-claude`  | `ai-pier-runtime-claude-*.tgz`  | Anthropic Agent SDK + CLI — 分支历史、实时进程状态、停机原位续聊、模型与权限模式、图片、动态 MCP                                         |
-| **Agy CLI**     | `@ai-pier/runtime-agy`     | `ai-pier-runtime-agy-*.tgz`     | Antigravity CLI（`agy acp`）— 原生会话发现、完整记录、实时流、续聊、新建、图片、动态 MCP                                                 |
-| **Agy App**     | `@ai-pier/runtime-agy-app` | `ai-pier-runtime-agy-app-*.tgz` | Antigravity App 会话发现 + 内置 Sidecar `agentapi` 桥接（`./sidecar`）— 实时续聊与新建、图片落盘 + `read_file` 传图指引、跨会话 MCP 协作 |
+| 运行时          | npm 包名                   | 构建产物                        | 原生客户端与核心能力                                                                                                                                       |
+| --------------- | -------------------------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Codex CLI**   | `@ai-pier/runtime-codex`   | `ai-pier-runtime-codex-*.tgz`   | Codex CLI `app-server` — 分页历史、按需工具详情、流式增量、`turn/steer`、模型与思考深度、权限模式、图片、原生审批、动态 MCP                                |
+| **Claude Code** | `@ai-pier/runtime-claude`  | `ai-pier-runtime-claude-*.tgz`  | Anthropic Agent SDK + CLI — 分支历史、实时进程状态、停机原位续聊、模型与权限模式、图片、动态 MCP                                                           |
+| **Agy CLI**     | `@ai-pier/runtime-agy`     | `ai-pier-runtime-agy-*.tgz`     | Antigravity CLI（`agy acp`）— 原生会话发现、完整记录、实时流、续聊、新建、原生 `session/fork`、权限模式（`plan` / `auto` / `full-access`）、图片、动态 MCP |
+| **Agy App**     | `@ai-pier/runtime-agy-app` | `ai-pier-runtime-agy-app-*.tgz` | Antigravity App 会话发现 + 内置 Sidecar `agentapi` 桥接（`./sidecar`）— 实时续聊与新建、图片落盘 + `read_file` 传图指引、跨会话 MCP 协作                   |
 
 仓库同时提供独立工具包 `@ai-pier/codex-runtime`（[packages/codex-runtime/README.md](./packages/codex-runtime/README.md)），供已有自建启动器的宿主准备 Codex `app-server` 参数与仅子进程可见的凭据环境。
 

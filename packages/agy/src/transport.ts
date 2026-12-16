@@ -7,6 +7,7 @@ import { PierError } from '@ai-pier/core';
 const diagnostics = channel('ai-pier.agy.transport');
 
 export interface AgyRpc {
+  readonly supportsFork?: boolean;
   request(
     method: string,
     params?: Record<string, unknown>,
@@ -47,6 +48,13 @@ function mapRpcError(method: string, error: { code?: number; message?: string })
   }
   if (code === -32002 || /session not found/i.test(message)) {
     return new PierError('session_not_found', '原生来源中没有找到这段会话', 404);
+  }
+  if (code === -32601 && method === 'session/fork') {
+    return new PierError(
+      'fork_unavailable',
+      '当前本机 Agy CLI 版本不支持原生 session/fork，请升级 agy CLI。',
+      409,
+    );
   }
   if (code === -32602) {
     return new PierError('invalid_request', `Agy CLI 拒绝了 ${method} 参数。`, 400);
@@ -178,7 +186,29 @@ export async function connectAgy(
     child.stdin.write(JSON.stringify(payload) + '\n');
   }
 
+  function detectForkSupport(initResult: unknown): boolean | undefined {
+    if (!initResult || typeof initResult !== 'object' || Array.isArray(initResult)) {
+      return undefined;
+    }
+    const agentCaps = (initResult as Record<string, unknown>).agentCapabilities;
+    if (!agentCaps || typeof agentCaps !== 'object' || Array.isArray(agentCaps)) {
+      return undefined;
+    }
+    const caps = agentCaps as Record<string, unknown>;
+    const sessionCaps = caps.sessionCapabilities ?? caps.session_capabilities;
+    if (!sessionCaps || typeof sessionCaps !== 'object' || Array.isArray(sessionCaps)) {
+      return undefined;
+    }
+    const forkCap = (sessionCaps as Record<string, unknown>).fork;
+    return forkCap !== undefined && forkCap !== null && forkCap !== false;
+  }
+
+  let supportsFork: boolean | undefined;
+
   const rpc: AgyRpc = {
+    get supportsFork() {
+      return supportsFork;
+    },
     request(method, params = {}, reqOptions) {
       if (closed) {
         return Promise.reject(new PierError('agy_disconnected', 'Agy CLI ACP 连接已关闭。', 503));
@@ -271,7 +301,7 @@ export async function connectAgy(
   };
 
   try {
-    await rpc.request(
+    const initResult = await rpc.request(
       'initialize',
       {
         protocolVersion: 1,
@@ -280,6 +310,7 @@ export async function connectAgy(
       },
       { timeoutMs: 15_000 },
     );
+    supportsFork = detectForkSupport(initResult);
     diagnostics.publish({ stage: 'connected' });
     return rpc;
   } catch (error) {

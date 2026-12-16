@@ -5,6 +5,7 @@ import { realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { LRUCache } from 'lru-cache';
 import {
   PierError,
   validateQuestionResponse,
@@ -26,6 +27,7 @@ import {
   type NativeSession,
   type NativeStreamUpdate,
   type NativeToolBody,
+  type PierMcpAccess,
   type Receipt,
   type ReplyImage,
   type ReplyModels,
@@ -63,12 +65,14 @@ import {
   buildSnapshotFromAcpUpdates,
   listStoredSessions,
   lookupStoredSession,
+  mergeSnapshots,
   normalizeTimestamp,
   observeSnapshot,
   paginateSnapshot,
   readStoredImage,
   readTranscriptSnapshot,
   resolveStoredToolBody,
+  slicePrefixSnapshot,
   type StoredSession,
   type TranscriptSnapshot,
 } from './store.ts';
@@ -143,10 +147,12 @@ interface ManagedSession {
   title: string;
   updatedAt: string;
   loaded: boolean;
+  forked?: boolean;
+  preForkReplay?: TranscriptSnapshot;
   skipPermissions?: boolean;
   preferredMode?: string;
   rpc?: AgyRpc;
-  mcpAccess?: string;
+  mcpAccess?: PierMcpAccess;
   currentSettings?: ReplySettings;
   activeTurn?: ActiveTurn;
   pendingApprovals: Map<string, PendingAgyApproval>;
@@ -218,6 +224,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
   const managed = new Map<string, ManagedSession>();
   const replayCaptures = new Map<string, AcpSessionUpdate[]>();
   const replayReads = new Map<string, Promise<TranscriptSnapshot>>();
+  const inheritedPrefixes = new LRUCache<string, TranscriptSnapshot>({ max: 32 });
 
   const standardSlot: TransportSlot = { skipPermissions: false };
   const bypassSlot: TransportSlot = { skipPermissions: true };
@@ -792,16 +799,19 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         entry?.skipPermissions || entry?.preferredMode === agyFullAccessModeId,
       );
       const rpc = wasLoaded && entry?.rpc ? entry.rpc : await openRpc(preferBypass);
+      const replayMcp =
+        wasLoaded && entry?.mcpAccess && mcp ? toAcpMcpServers(mcp.servers(entry.mcpAccess)) : [];
       const updates: AcpSessionUpdate[] = [];
       replayCaptures.set(nativeId, updates);
       try {
         const raw = await rpc.request(
           'session/load',
-          { sessionId: nativeId, cwd, mcpServers: [] },
+          { sessionId: nativeId, cwd, mcpServers: replayMcp },
           { timeoutMs: 25_000 },
         );
         const init = decodeAcp(acpSessionInitResult, raw, 'session/load');
-        recordAcpModels(init, entry);
+        // Avoid clobbering an unloaded session's remembered preferredMode with a cold replay's default mode.
+        recordAcpModels(init, wasLoaded ? entry : undefined);
       } finally {
         replayCaptures.delete(nativeId);
       }
@@ -897,14 +907,51 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     };
   }
 
+  async function hydrateInheritedPrefix(
+    session: StoredSession,
+    local: TranscriptSnapshot,
+  ): Promise<TranscriptSnapshot | undefined> {
+    const firstStep = local.firstStepIndex;
+    if (!firstStep || firstStep <= 0) return undefined;
+    const key = `${profile}\0${session.nativeId}\0${firstStep}`;
+    const cached = inheritedPrefixes.get(key);
+    if (cached) return cached;
+    const entry = managed.get(session.nativeId);
+    if (entry?.preForkReplay) {
+      const prefix = slicePrefixSnapshot(entry.preForkReplay, entry.preForkReplay.ranges.length);
+      inheritedPrefixes.set(key, prefix);
+      return prefix;
+    }
+    // Never run session/load while a turn is active on this session (would intercept live updates).
+    if (entry?.activeTurn) return undefined;
+    try {
+      const replayed = await loadReplaySnapshot(session.nativeId, session.cwd || profile);
+      const prefixTurns = Math.max(0, replayed.ranges.length - local.ranges.length);
+      const prefix = slicePrefixSnapshot(replayed, prefixTurns);
+      inheritedPrefixes.set(key, prefix);
+      return prefix;
+    } catch (error) {
+      diagnostics.publish({
+        stage: 'fork-prefix',
+        code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+      });
+      return undefined;
+    }
+  }
+
   async function snapshotFor(session: StoredSession): Promise<TranscriptSnapshot> {
     const entry = managed.get(session.nativeId);
     const local = await readTranscriptSnapshot(profile, session.nativeId);
-    if (local) return applySubmittedRequestIds(session.nativeId, local);
+    if (local) {
+      const withSubmitted = applySubmittedRequestIds(session.nativeId, local);
+      const prefix = await hydrateInheritedPrefix(session, local);
+      return prefix ? mergeSnapshots(prefix, withSubmitted) : withSubmitted;
+    }
 
-    // Brand-new session currently running its first turn before transcript_full.jsonl is created:
+    // Brand-new or freshly forked session currently running its first post-fork turn before
+    // transcript_full.jsonl is created:
     if (entry?.activeTurn) {
-      return applySubmittedRequestIds(session.nativeId, {
+      const liveOnly = applySubmittedRequestIds(session.nativeId, {
         revision: 'empty',
         bytes: 0,
         messages: [],
@@ -912,10 +959,19 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         toolBodies: new Map(),
         images: new Map(),
       });
+      if (entry.preForkReplay) {
+        const prefix = slicePrefixSnapshot(entry.preForkReplay, entry.preForkReplay.ranges.length);
+        return mergeSnapshots(prefix, liveOnly);
+      }
+      return liveOnly;
     }
 
-    // Fallback to ACP session/load replay for sessions without transcript_full.jsonl (e.g. failed first turn or mock RPC).
+    // Fallback to ACP session/load replay for sessions without transcript_full.jsonl
+    // (e.g. zero-turn forked session, failed first turn, or mock RPC).
     const replayed = await loadReplaySnapshot(session.nativeId, session.cwd || profile);
+    if (entry?.forked && !entry.preForkReplay) {
+      entry.preForkReplay = replayed;
+    }
     return applySubmittedRequestIds(session.nativeId, replayed);
   }
 
@@ -976,7 +1032,9 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         : undefined);
     const effectivePermissionMode = entry?.skipPermissions
       ? agyFullAccessModeId
-      : (baseSelection?.permissionMode ?? entry?.preferredMode);
+      : entry?.loaded
+        ? (baseSelection?.permissionMode ?? entry?.preferredMode)
+        : (entry?.preferredMode ?? baseSelection?.permissionMode);
     const replySelection =
       baseSelection || effectivePermissionMode
         ? {
@@ -1200,6 +1258,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     supportsTurnDelivery: true,
     supportsImageInput: true,
     supportsPierMcp: !!mcp,
+    forkRequiresPrompt: false,
     pierMcpAccess: (nativeId) => mcp?.access(nativeId),
     async permissionModes() {
       return agyPermissionModes;
@@ -1224,8 +1283,20 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       }
       const local = await readTranscriptSnapshot(profile, nativeId).catch(() => undefined);
       const catalog = await discoverModels(entry?.currentSettings?.model ?? local?.lastReplyModel);
-      if (entry?.currentSettings) {
-        return { ...catalog, current: { ...catalog.current, ...entry.currentSettings } };
+      const effectivePermissionMode = entry?.skipPermissions
+        ? agyFullAccessModeId
+        : entry?.loaded
+          ? (entry?.currentSettings?.permissionMode ?? entry?.preferredMode)
+          : (entry?.preferredMode ?? entry?.currentSettings?.permissionMode);
+      if (entry?.currentSettings || effectivePermissionMode) {
+        return {
+          ...catalog,
+          current: {
+            ...catalog.current,
+            ...entry?.currentSettings,
+            ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
+          },
+        };
       }
       return catalog;
     },
@@ -1378,6 +1449,94 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       publish({ nativeId, scope: 'session' });
       return receipt;
     },
+    async fork(nativeId, forkOptions) {
+      const sourceSession = await resolveStoredOrRpcSession(nativeId);
+      const cwd = await originalDirectory(sourceSession.cwd);
+      if (!cwd) {
+        throw new PierError('invalid_directory', '原会话的工作目录不可访问，无法 Fork。', 409);
+      }
+      const { text, images = [], settings, pierMcp, requestId, onStream } = forkOptions;
+      validateModeId(settings?.permissionMode);
+      let catalog: ReplyModels | undefined;
+      if (settings?.model || settings?.effort) {
+        catalog = await discoverModels(managed.get(nativeId)?.currentSettings?.model);
+        validateReplySettings(catalog, settings, images.length > 0);
+      }
+      const inheritedMcp = pierMcp ?? mcp?.access(nativeId);
+      if (inheritedMcp && !mcp) {
+        throw new PierError('pier_mcp_unavailable', '当前 Agy CLI 来源未配置 Pier MCP。', 409);
+      }
+      const mcpServers = toAcpMcpServers(inheritedMcp ? mcp!.servers(inheritedMcp) : undefined);
+      const wantBypass = settings?.permissionMode === agyFullAccessModeId;
+      const rpc = await openRpc(wantBypass);
+      if (rpc.supportsFork === false) {
+        throw new PierError(
+          'fork_unavailable',
+          '当前本机 Agy CLI 版本不支持原生 session/fork，请升级 agy CLI。',
+          409,
+        );
+      }
+      const rawFork = await rpc.request(
+        'session/fork',
+        { sessionId: nativeId, cwd, mcpServers },
+        { timeoutMs: 25_000 },
+      );
+      const forked = decodeAcp(acpSessionInitResult, rawFork, 'session/fork');
+      const forkedId = forked.sessionId;
+      if (!forkedId) {
+        throw new PierError('agy_protocol', 'Agy CLI Fork 未返回新会话标识。', 502);
+      }
+      if (forkedId === nativeId) {
+        throw new PierError('agy_protocol', 'Agy CLI Fork 未生成独立的新会话标识。', 502);
+      }
+
+      if (inheritedMcp) mcp!.remember(forkedId, inheritedMcp);
+      const now = new Date().toISOString();
+      const entry = getOrCreateManaged({
+        nativeId: forkedId,
+        cwd,
+        title: sourceSession.title || (text?.trim().slice(0, 80) ?? ''),
+        updatedAt: now,
+      });
+      entry.loaded = true;
+      entry.forked = true;
+      entry.rpc = rpc;
+      entry.skipPermissions = wantBypass;
+      if (settings?.permissionMode) entry.preferredMode = settings.permissionMode;
+      entry.mcpAccess = inheritedMcp;
+      const acpCatalog = recordAcpModels(forked, entry);
+
+      try {
+        await applySessionSettings(
+          rpc,
+          entry,
+          acpCatalog.models.length ? acpCatalog : catalog,
+          settings,
+        );
+      } catch (error) {
+        publish({ nativeId: forkedId, scope: 'session' });
+        scheduleIdleClose(entry);
+        throw error;
+      }
+
+      if (!text?.trim() && !images.length) {
+        publish({ nativeId: forkedId, scope: 'session' });
+        scheduleIdleClose(entry);
+        return { nativeId: forkedId };
+      }
+
+      const receipt = await launchPromptTurn(
+        rpc,
+        entry,
+        text ?? '',
+        images,
+        0,
+        requestId,
+        onStream && ((update) => onStream(forkedId, update)),
+      );
+      publish({ nativeId: forkedId, scope: 'session' });
+      return receipt;
+    },
     async send(nativeId, text, images = [], settings, context) {
       if (context?.delivery?.mode === 'queue') {
         throw new PierError('queue_unavailable', 'Agy CLI 不支持排队发送。', 409);
@@ -1489,6 +1648,14 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         entry.mcpAccess = mcpAccess;
         const acpCatalog = recordAcpModels(resumed, entry);
         if (acpCatalog.models.length) catalog = acpCatalog;
+        if (
+          !acpCatalog.current?.permissionMode &&
+          !entry.skipPermissions &&
+          entry.currentSettings
+        ) {
+          const { permissionMode: _stale, ...rest } = entry.currentSettings;
+          entry.currentSettings = rest;
+        }
       }
       if (effectiveMode) entry.preferredMode = effectiveMode;
 
@@ -1606,6 +1773,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         if (!options.rpc) await rpc?.close?.();
       }
       managed.clear();
+      inheritedPrefixes.clear();
     },
   };
 }

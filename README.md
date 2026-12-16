@@ -35,12 +35,12 @@ In **AI Pier**, runtime adapters are decoupled from the core daemon and UI:
 
 ## Supported Runtimes
 
-| Runtime         | Package                    | Artifact                        | Native Client & Capabilities                                                                                                                                                                   |
-| --------------- | -------------------------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Codex CLI**   | `@ai-pier/runtime-codex`   | `ai-pier-runtime-codex-*.tgz`   | Codex CLI `app-server` — windowed history, lazy tool bodies, streaming deltas, `turn/steer`, models & reasoning effort, permission modes, images, native approvals, dynamic MCP                |
-| **Claude Code** | `@ai-pier/runtime-claude`  | `ai-pier-runtime-claude-*.tgz`  | Anthropic Agent SDK + CLI — branch-accurate history, live process activity, stopped-session resume, models & permission modes, images, dynamic MCP                                             |
-| **Agy CLI**     | `@ai-pier/runtime-agy`     | `ai-pier-runtime-agy-*.tgz`     | Antigravity CLI (`agy acp`) — native session discovery, full transcript, live streaming, continuation, creation, images, dynamic MCP                                                           |
-| **Agy App**     | `@ai-pier/runtime-agy-app` | `ai-pier-runtime-agy-app-*.tgz` | Antigravity App transcript discovery + bundled Sidecar `agentapi` bridge (`./sidecar`) — live reply & creation, local image persistence + `read_file` handoff, cross-session MCP collaboration |
+| Runtime         | Package                    | Artifact                        | Native Client & Capabilities                                                                                                                                                                                    |
+| --------------- | -------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Codex CLI**   | `@ai-pier/runtime-codex`   | `ai-pier-runtime-codex-*.tgz`   | Codex CLI `app-server` — windowed history, lazy tool bodies, streaming deltas, `turn/steer`, models & reasoning effort, permission modes, images, native approvals, dynamic MCP                                 |
+| **Claude Code** | `@ai-pier/runtime-claude`  | `ai-pier-runtime-claude-*.tgz`  | Anthropic Agent SDK + CLI — branch-accurate history, live process activity, stopped-session resume, models & permission modes, images, dynamic MCP                                                              |
+| **Agy CLI**     | `@ai-pier/runtime-agy`     | `ai-pier-runtime-agy-*.tgz`     | Antigravity CLI (`agy acp`) — native session discovery, full transcript, live streaming, continuation, creation, native `session/fork`, permission modes (`plan` / `auto` / `full-access`), images, dynamic MCP |
+| **Agy App**     | `@ai-pier/runtime-agy-app` | `ai-pier-runtime-agy-app-*.tgz` | Antigravity App transcript discovery + bundled Sidecar `agentapi` bridge (`./sidecar`) — live reply & creation, local image persistence + `read_file` handoff, cross-session MCP collaboration                  |
 
 Also includes `@ai-pier/codex-runtime` ([packages/codex-runtime/README.md](./packages/codex-runtime/README.md)) for custom launchers that want to prepare Codex `app-server` provider arguments and child-only credentials independently.
 

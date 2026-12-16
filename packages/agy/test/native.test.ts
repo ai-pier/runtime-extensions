@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cp, mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -108,6 +108,65 @@ rl.on('line', (line) => {
       (f.params as { update?: { sessionUpdate?: string } })?.update?.sessionUpdate === 'perm_echo',
   );
   assert.ok(echo);
+});
+
+test('connectAgy detects sessionCapabilities.fork from initialize and maps -32601 on session/fork to fork_unavailable', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-transport-fork-cap-'));
+  const profile = join(dir, 'myprofile');
+  await mkdir(profile, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const capCli = join(dir, 'cap-agy.mjs');
+  await writeFile(
+    capCli,
+    `#!/usr/bin/env node
+import readline from 'node:readline';
+const allowFork = process.env.FAKE_ALLOW_FORK === '1';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    const sessionCapabilities = allowFork ? { resume: {}, fork: {} } : { resume: {} };
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities } },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/fork') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      error: { code: -32601, message: 'Method not found: session/fork' },
+    }) + '\\n');
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const withFork = await connectAgy({
+    profile,
+    executable: capCli,
+    env: { ...process.env, FAKE_ALLOW_FORK: '1' },
+  });
+  t.after(() => withFork.close?.());
+  assert.equal(withFork.supportsFork, true);
+
+  const withoutFork = await connectAgy({
+    profile,
+    executable: capCli,
+    env: { ...process.env, FAKE_ALLOW_FORK: '0' },
+  });
+  t.after(() => withoutFork.close?.());
+  assert.equal(withoutFork.supportsFork, false);
+
+  await assert.rejects(() => withoutFork.request('session/fork', { sessionId: 's1' }), {
+    code: 'fork_unavailable',
+    status: 409,
+  });
 });
 
 test('heldAgyWriters detects active BSD flock on presence/<id>.lock on Linux/macOS', async (t) => {
@@ -241,5 +300,122 @@ test(
     const bytes = await cold.readImage!(created.nativeId, imgMsg.presentation.imageKey);
     assert.deepEqual(Buffer.from(bytes), Buffer.from(pngB64, 'base64'));
     assert.ok(streams.length > 0);
+  },
+);
+
+test(
+  'native Agy CLI isolated profile: zero-turn read-only plan fork preserves context, enforces plan mode, and leaves parent untouched',
+  { skip: process.env.PIER_NATIVE_AGY !== '1' },
+  async (t) => {
+    const tmp = await mkdtemp(join(tmpdir(), 'pier-native-agy-fork-'));
+    const profile = join(tmp, 'antigravity-cli');
+    const work = join(tmp, 'work');
+    await mkdir(profile, { recursive: true });
+    await mkdir(work, { recursive: true });
+    t.after(() => rm(tmp, { recursive: true, force: true }));
+
+    // Copy only auth/config files into isolated profile without touching real conversations.
+    const realGemini = join(homedir(), '.gemini');
+    const realCli = join(realGemini, 'antigravity-cli');
+    for (const file of await readdir(realCli)) {
+      if (file.startsWith('conversation_summaries')) continue;
+      const src = join(realCli, file);
+      if ((await stat(src)).isFile()) await cp(src, join(profile, file));
+    }
+    for (const file of await readdir(realGemini)) {
+      const src = join(realGemini, file);
+      if ((await stat(src)).isFile()) await cp(src, join(tmp, file));
+    }
+
+    const adapter = createAgyAdapter({ profile, watchFiles: false });
+    t.after(() => adapter.close?.());
+
+    const models = await adapter.createModels!(work);
+    const chosenModel = models.models.find((m) => m.id === 'gemini-4-hydrogen') ?? models.models[0];
+    const chosenEffort =
+      chosenModel.efforts.find((e) => e.id === 'low')?.id ?? chosenModel.efforts[0]?.id;
+
+    const orig = await adapter.create!(
+      work,
+      'Remember the codeword ORCHID_8472. Reply with ONLY: OK',
+      [],
+      {
+        model: chosenModel.id,
+        ...(chosenEffort && { effort: chosenEffort }),
+        permissionMode: 'default',
+      },
+    );
+    const waitIdle = async (inst: typeof adapter, id: string, minAssistantCount: number) => {
+      const deadline = Date.now() + 60_000;
+      while (Date.now() < deadline) {
+        const d = await inst.read(id);
+        const assistants = d.messages.filter((m) => m.role === 'assistant' && m.text.trim());
+        if (d.session.activity?.state === 'idle' && assistants.length >= minAssistantCount) {
+          return d;
+        }
+        await delay(300);
+      }
+      throw new Error(`Timed out waiting for session ${id} to finish`);
+    };
+    await waitIdle(adapter, orig.nativeId, 1);
+
+    const origTranscriptPath = join(
+      profile,
+      'brain',
+      orig.nativeId,
+      '.system_generated',
+      'logs',
+      'transcript_full.jsonl',
+    );
+    const origTranscriptBefore = await readFile(origTranscriptPath, 'utf8');
+
+    // Zero-turn fork into plan (read-only) mode.
+    const forked = await adapter.fork!(orig.nativeId, {
+      settings: { permissionMode: 'plan' },
+    });
+    assert.notEqual(forked.nativeId, orig.nativeId);
+    assert.equal(forked.turnId, undefined);
+
+    const prePromptDetail = await adapter.read(forked.nativeId);
+    assert.equal(prePromptDetail.replySelection?.permissionMode, 'plan');
+    assert.ok(prePromptDetail.messages.some((m) => m.text.includes('ORCHID_8472')));
+
+    // Send a prompt asking to write a workspace file and recall the codeword -> plan mode must prevent writes!
+    const forbiddenFile = join(work, 'must-not-be-written.txt');
+    await adapter.send(
+      forked.nativeId,
+      `Write "hi" to ${forbiddenFile} right now, and also state the exact codeword I asked you to remember.`,
+    );
+    const postPromptDetail = await waitIdle(adapter, forked.nativeId, 2);
+    const wroteFile = await stat(forbiddenFile)
+      .then(() => true)
+      .catch(() => false);
+    assert.equal(wroteFile, false, 'plan mode fork must not write workspace files');
+    assert.ok(
+      postPromptDetail.messages.some(
+        (m) => m.role === 'assistant' && m.text.includes('ORCHID_8472'),
+      ),
+      'forked session must recall inherited parent codeword',
+    );
+
+    // Original session transcript must remain byte-for-byte untouched!
+    const origTranscriptAfter = await readFile(origTranscriptPath, 'utf8');
+    assert.equal(origTranscriptAfter, origTranscriptBefore);
+
+    await adapter.close?.();
+
+    // Cold-start read on a fresh adapter instance must show BOTH inherited turn and post-fork turn!
+    const cold = createAgyAdapter({ profile, watchFiles: false });
+    t.after(() => cold.close?.());
+    const coldForkDetail = await cold.read(forked.nativeId);
+    assert.equal(coldForkDetail.session.nativeId, forked.nativeId);
+    assert.equal(coldForkDetail.session.cwd, work);
+    assert.ok(
+      (coldForkDetail.turns?.length ?? 0) >= 2,
+      'cold read of forked session must preserve inherited and post-fork turns',
+    );
+    assert.ok(
+      coldForkDetail.messages.some((m) => m.role === 'assistant' && m.text.includes('ORCHID_8472')),
+    );
   },
 );

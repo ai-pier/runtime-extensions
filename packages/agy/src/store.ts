@@ -64,6 +64,7 @@ export interface TranscriptSnapshot {
   toolBodies: Map<string, StoredToolBody>;
   images: Map<string, StoredImage>;
   lastReplyModel?: string;
+  firstStepIndex?: number;
 }
 
 const maxImageBytes = 24 * 1024 * 1024;
@@ -551,9 +552,13 @@ export function buildSnapshotFromRows(
   >();
   let currentTurnId = 'turn-0';
   let lastReplyModel: string | undefined;
+  let firstStepIndex: number | undefined;
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
+    if (firstStepIndex === undefined && typeof row.step_index === 'number') {
+      firstStepIndex = row.step_index;
+    }
     const stepIndex = typeof row.step_index === 'number' ? row.step_index : i;
     const at = row.created_at ? normalizeTimestamp(row.created_at) : undefined;
     const type = str(row.type);
@@ -717,6 +722,7 @@ export function buildSnapshotFromRows(
     toolBodies,
     images,
     lastReplyModel,
+    ...(firstStepIndex !== undefined && { firstStepIndex }),
   };
 }
 
@@ -1200,6 +1206,110 @@ export async function readStoredImage(
       return !!rel && !rel.startsWith('..' + sep) && rel !== '..' && !isAbsolute(rel);
     }),
   );
+}
+
+export function slicePrefixSnapshot(
+  snapshot: TranscriptSnapshot,
+  turnCount: number,
+): TranscriptSnapshot {
+  const count = Math.max(0, Math.min(turnCount, snapshot.ranges.length));
+  if (count === 0) {
+    return {
+      revision: 'empty-prefix',
+      bytes: 0,
+      messages: [],
+      ranges: [],
+      toolBodies: new Map(),
+      images: new Map(),
+    };
+  }
+  const messages: Message[] = [];
+  const toolBodies = new Map<string, StoredToolBody>();
+  const images = new Map<string, StoredImage>();
+  const turnMeta = new Map<
+    string,
+    { status: TurnSummary['status']; startedAt?: string; completedAt?: string }
+  >();
+
+  for (let idx = 0; idx < count; idx++) {
+    const range = snapshot.ranges[idx];
+    const newTurnId = `inherited-${idx}`;
+    turnMeta.set(newTurnId, {
+      status: range.status,
+      ...(range.startedAt && { startedAt: range.startedAt }),
+      ...(range.completedAt && { completedAt: range.completedAt }),
+    });
+    for (const msg of snapshot.messages.slice(range.start, range.end)) {
+      let presentation = msg.presentation;
+      if (presentation?.kind === 'tool' && presentation.callId) {
+        const stored = snapshot.toolBodies.get(`${range.id}/${presentation.callId}`);
+        if (stored) {
+          toolBodies.set(`${newTurnId}/${stored.itemId}`, { ...stored, turnId: newTurnId });
+        }
+        if (presentation.bodyRef) {
+          presentation = {
+            ...presentation,
+            bodyRef: { ...presentation.bodyRef, turnId: newTurnId },
+          };
+        }
+      } else if (presentation?.kind === 'attachment' && presentation.imageKey) {
+        const image = snapshot.images.get(presentation.imageKey);
+        if (image) images.set(image.key, image);
+      }
+      messages.push({
+        ...msg,
+        id: `inherited/${idx}/${msg.id}`,
+        turnId: newTurnId,
+        ...(presentation && { presentation }),
+      });
+    }
+  }
+
+  const serialized = JSON.stringify(messages);
+  return {
+    revision: createHash('sha256').update(serialized).digest('base64url'),
+    bytes: Buffer.byteLength(serialized),
+    messages,
+    ranges: buildTurnRanges(messages, turnMeta),
+    toolBodies,
+    images,
+    ...(snapshot.lastReplyModel && { lastReplyModel: snapshot.lastReplyModel }),
+    firstStepIndex: 0,
+  };
+}
+
+export function mergeSnapshots(
+  prefix: TranscriptSnapshot,
+  tail: TranscriptSnapshot,
+): TranscriptSnapshot {
+  if (prefix.ranges.length === 0) return tail;
+  if (tail.ranges.length === 0) return prefix;
+
+  const messages = [...prefix.messages, ...tail.messages];
+  const toolBodies = new Map<string, StoredToolBody>([...prefix.toolBodies, ...tail.toolBodies]);
+  const images = new Map<string, StoredImage>([...prefix.images, ...tail.images]);
+  const turnMeta = new Map<
+    string,
+    { status: TurnSummary['status']; startedAt?: string; completedAt?: string }
+  >();
+  for (const range of [...prefix.ranges, ...tail.ranges]) {
+    turnMeta.set(range.id, {
+      status: range.status,
+      ...(range.startedAt && { startedAt: range.startedAt }),
+      ...(range.completedAt && { completedAt: range.completedAt }),
+    });
+  }
+
+  return {
+    revision: `${prefix.revision}+${tail.revision}`,
+    bytes: prefix.bytes + tail.bytes,
+    messages,
+    ranges: buildTurnRanges(messages, turnMeta),
+    toolBodies,
+    images,
+    lastReplyModel: tail.lastReplyModel ?? prefix.lastReplyModel,
+    firstStepIndex: 0,
+  };
 }
 
 export function buildHistoryPage(

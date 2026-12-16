@@ -8,9 +8,11 @@ import {
   applyToolBodyMode,
   buildHistoryPage,
   buildSnapshotFromAcpUpdates,
+  buildSnapshotFromRows,
   extractUserInput,
   listStoredSessions,
   lookupStoredSession,
+  mergeSnapshots,
   normalizeTimestamp,
   observeSnapshot,
   paginateSnapshot,
@@ -18,6 +20,7 @@ import {
   readStoredImage,
   readTranscriptSnapshot,
   resolveStoredToolBody,
+  slicePrefixSnapshot,
 } from '../src/store.ts';
 import { parseModelsFromAcp, parseModelsFromCli, resolveAcpSelection } from '../src/protocol.ts';
 
@@ -446,4 +449,109 @@ test('ACP replay updates and model parsers normalize protocol structures', () =>
     model: 'gemini-4-neon',
     effort: 'low',
   });
+});
+
+test('slicePrefixSnapshot and mergeSnapshots preserve inherited turns, tool bodies, images, and pagination across forked transcripts', async () => {
+  const pngB64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const replayed = buildSnapshotFromAcpUpdates('fork-1', [
+    {
+      sessionUpdate: 'user_message_chunk',
+      content: { type: 'text', text: 'Original turn' },
+    },
+    {
+      sessionUpdate: 'user_message_chunk',
+      content: { type: 'image', mimeType: 'image/png', data: pngB64 },
+    },
+    {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-orig',
+      name: 'run_command',
+      kind: 'execute',
+      title: 'echo orig',
+      status: 'completed',
+      rawInput: { CommandLine: 'echo orig' },
+      rawOutput: 'orig\n',
+    },
+    {
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'step-1',
+      content: { type: 'text', text: 'Original reply' },
+    },
+    {
+      sessionUpdate: 'user_message_chunk',
+      content: { type: 'text', text: 'Post-fork turn' },
+    },
+    {
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'step-3',
+      content: { type: 'text', text: 'Post-fork reply' },
+    },
+  ]);
+
+  const localTail = buildSnapshotFromRows(
+    'fork-1',
+    [
+      {
+        step_index: 2,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-16T01:00:00Z',
+        content: '<USER_REQUEST>\nPost-fork turn\n</USER_REQUEST>',
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-16T01:00:02Z',
+        model: 'gemini-4-hydrogen-low',
+        content: 'Post-fork reply',
+      },
+    ],
+    'tail-rev',
+    256,
+  );
+  assert.equal(localTail.firstStepIndex, 2);
+
+  const prefix = slicePrefixSnapshot(replayed, replayed.ranges.length - localTail.ranges.length);
+  assert.equal(prefix.ranges.length, 1);
+  assert.equal(prefix.ranges[0].id, 'inherited-0');
+
+  const merged = mergeSnapshots(prefix, localTail);
+  assert.equal(merged.firstStepIndex, 0);
+  assert.equal(merged.lastReplyModel, 'gemini-4-hydrogen-low');
+  assert.equal(merged.ranges.length, 2);
+  assert.equal(merged.ranges[0].id, 'inherited-0');
+  assert.equal(merged.ranges[1].id, 'turn-2');
+  assert.ok(merged.messages.some((m) => m.role === 'user' && m.text === 'Original turn'));
+  assert.ok(merged.messages.some((m) => m.role === 'assistant' && m.text === 'Original reply'));
+  assert.ok(merged.messages.some((m) => m.role === 'assistant' && m.text === 'Post-fork reply'));
+
+  // Inherited tool body and base64 image survive slicing and merging.
+  const compact = applyToolBodyMode(merged.messages, merged.toolBodies, 'on-demand');
+  const inheritedTool = compact.find((m) => m.presentation?.kind === 'tool');
+  assert.ok(inheritedTool?.presentation?.kind === 'tool' && inheritedTool.presentation.bodyRef);
+  const body = resolveStoredToolBody(
+    { nativeId: 'fork-1', cwd: '/tmp' },
+    merged,
+    inheritedTool.presentation.bodyRef,
+  );
+  assert.equal(body.body.output, 'orig\n');
+
+  const imgMsg = merged.messages.find(
+    (m) => m.presentation?.kind === 'attachment' && m.presentation.imageKey,
+  );
+  assert.ok(imgMsg?.presentation?.kind === 'attachment' && imgMsg.presentation.imageKey);
+  const imgBytes = await readStoredImage('/tmp', 'fork-1', merged, imgMsg.presentation.imageKey);
+  assert.deepEqual(Buffer.from(imgBytes), Buffer.from(pngB64, 'base64'));
+
+  // Pagination chains cleanly from post-fork turn back to inherited turn.
+  const latest = paginateSnapshot('fork-1', merged, 1);
+  assert.equal(latest.turns?.[0].id, 'turn-2');
+  assert.ok(latest.history?.before);
+  const older = paginateSnapshot('fork-1', merged, 1, latest.history.before);
+  assert.equal(older.turns?.[0].id, 'inherited-0');
+  assert.equal(older.history?.before, undefined);
 });
