@@ -49,6 +49,7 @@ import {
   acpSessionUpdateNotice,
   agyFullAccessModeId,
   agyPermissionModes,
+  buildAcpPromptParams,
   currentSelection,
   decodeAcp,
   parseModelsFromAcp,
@@ -203,15 +204,6 @@ function validateModeId(modeId?: string) {
   if (!agyPermissionModes.some((mode) => mode.id === modeId)) {
     throw new PierError('permission_mode_unavailable', 'Agy CLI 不支持此权限模式。', 409);
   }
-}
-
-function promptParams(sessionId: string, text: string, images: readonly ReplyImage[]) {
-  const prompt: Record<string, unknown>[] = [];
-  if (text) prompt.push({ type: 'text', text });
-  for (const image of images) {
-    prompt.push({ type: 'image', mimeType: image.mediaType, data: image.data });
-  }
-  return { sessionId, prompt };
 }
 
 export function createAgyAdapter(options: AgyOptions = {}): Adapter {
@@ -1274,7 +1266,10 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     });
 
     let immediateFailure: unknown;
-    const promptPromise = rpc.request('session/prompt', promptParams(entry.nativeId, text, images));
+    const promptPromise = rpc.request(
+      'session/prompt',
+      buildAcpPromptParams(entry.nativeId, text, images),
+    );
 
     // Background completion handler — runs until ACP finishes/cancels/errors this turn.
     promptPromise
@@ -1673,9 +1668,13 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         // streams, questions and the first user message's history identity.
         let result: unknown;
         try {
-          result = await turn.rpc.request('session/prompt', promptParams(nativeId, text, images), {
-            timeoutMs: 3_000,
-          });
+          result = await turn.rpc.request(
+            'session/prompt',
+            buildAcpPromptParams(nativeId, text, images),
+            {
+              timeoutMs: 3_000,
+            },
+          );
         } catch (error) {
           if (
             error instanceof PierError &&

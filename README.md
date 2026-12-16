@@ -41,6 +41,7 @@ In **AI Pier**, runtime adapters are decoupled from the core daemon and UI:
 | **Claude Code** | `@ai-pier/runtime-claude`  | `ai-pier-runtime-claude-*.tgz`  | Anthropic Agent SDK + CLI — branch-accurate history, live process activity, stopped-session resume, models & permission modes, images, dynamic MCP                                                              |
 | **Agy CLI**     | `@ai-pier/runtime-agy`     | `ai-pier-runtime-agy-*.tgz`     | Antigravity CLI (`agy acp`) — native session discovery, full transcript, live streaming, continuation, creation, native `session/fork`, permission modes (`plan` / `auto` / `full-access`), images, dynamic MCP |
 | **Agy App**     | `@ai-pier/runtime-agy-app` | `ai-pier-runtime-agy-app-*.tgz` | Antigravity App transcript discovery + bundled Sidecar `agentapi` bridge (`./sidecar`) — live reply & creation, local image persistence + `read_file` handoff, cross-session MCP collaboration                  |
+| **ACP Agent**   | `@ai-pier/runtime-acp`     | `ai-pier-runtime-acp-*.tgz`     | Gemini CLI, OpenCode and custom stdio ACP agents — streaming replies, tools, file changes, approvals, cancellation and native session recovery                                                                  |
 
 Also includes `@ai-pier/codex-runtime` ([packages/codex-runtime/README.md](./packages/codex-runtime/README.md)) for custom launchers that want to prepare Codex `app-server` provider arguments and child-only credentials independently.
 
@@ -50,7 +51,7 @@ Also includes `@ai-pier/codex-runtime` ([packages/codex-runtime/README.md](./pac
 
 ### Quick Install (Recommended — Zero Clone)
 
-If you already installed `@ai-pier/cli` (`pier`), you don't need to clone or build this repository — install and register any official runtime in one command:
+With `@ai-pier/cli` (`pier`) installed, you can register runtimes that use default settings in one command.
 
 ```sh
 pier runtime add codex claude agy-app
@@ -69,7 +70,7 @@ npm run pack:runtimes
 
 #### Option A: Offline One-Command Installer
 
-Copy the desired `dist/packages/ai-pier-runtime-*.tgz` files alongside the main repository's `install.sh` and `ai-pier-cli-*.tgz` tarball, then run `bash install.sh`. The installer registers all bundled extensions into `runtimes.json` automatically.
+Copy the desired `dist/packages/ai-pier-runtime-*.tgz` files alongside the main repository's `install.sh` and `ai-pier-cli-*.tgz` tarball, then run `bash install.sh`. `npm run pack:runtimes` packs the zero-option runtimes (`codex`, `claude`, `agy`, `agy-app`) by default so the offline installer never registers an unconfigured ACP entry. To pack `@ai-pier/runtime-acp` separately, run `PIER_RUNTIME_TARGETS=acp npm run pack:runtimes` and configure it with explicit `options` in `runtimes.json` as described below.
 
 #### Option B: Local Build / Custom `runtimes.json`
 
@@ -96,6 +97,9 @@ Restart Pier and run `pier doctor` to verify loaded runtimes and session counts.
 | `claude`  | `profile`, `executable`                              | `PIER_CLAUDE_HOME` → `CLAUDE_CONFIG_DIR` → `~/.claude` |
 | `agy`     | `profile`, `executable`                              | `PIER_AGY_HOME` → `~/.gemini/antigravity-cli`          |
 | `agy-app` | `profile`, `bridgeSocket`, `sidecarId`, `executable` | `PIER_AGY_APP_HOME` → `~/.gemini/antigravity`          |
+| `acp`     | `preset` or `id` + `command`                         | [Per-agent defaults](./packages/acp/README.md)         |
+
+**ACP requires a Pier host that supports `identify(options)`.** Set `options` for each agent, for example `{"preset":"gemini"}` or `{"preset":"opencode"}`. For multiple accounts on the same preset, give each a distinct `id` and `profile`. See [ACP configuration and session recovery](./packages/acp/README.md).
 
 > **Unlocking Agy App Reply & Creation**: Register the bundled `./sidecar` entrypoint as an Antigravity Sidecar (`~/.gemini/config/sidecars/ai-pier/sidecar.json` and enable it in `~/.gemini/config/config.json`) to connect live continuation, session creation, local image handoff, and cross-session MCP via `agentapi`.
 
@@ -124,15 +128,15 @@ Run `node scripts/verify.mjs --help` for full options. See also the main reposit
 
 ## Releasing to npm
 
-This repository publishes all 4 runtime adapter packages to npmjs through [`.github/workflows/release.yml`](./.github/workflows/release.yml) using **GitHub Actions OIDC Trusted Publishing** (`id-token: write` with `npm publish --provenance` Sigstore attestations) — not tied to any personal npm account.
+This repository publishes all 5 runtime adapter packages to npmjs through [`.github/workflows/release.yml`](./.github/workflows/release.yml) using **GitHub Actions OIDC Trusted Publishing** (`id-token: write` with `npm publish --provenance` Sigstore attestations) — not tied to any personal npm account.
 
 - **Self-service for collaborators**: **Any collaborator with repository `write` permission** can release directly after merging into `main` by pushing a Git tag or running `workflow_dispatch` — **no `npm login`, no personal npm token, and no 2FA required**.
 - **Automatic dist-tag routing**: Stable semver versions (e.g. `0.1.2` / `codex-v0.1.2`) publish to `latest`; prerelease versions containing `-` (e.g. `0.1.2-rc.1` / `0.1.2-beta.1`) publish to `next`.
-- **Full verification & idempotent retries**: Before packing and publishing, CI checks `npm >= 11.5.1`, clones the latest `main` of `ai-pier/pier` into `../pier`, runs `npm ci`, builds all 4 runtimes, and executes `node scripts/verify.mjs` across the `codex`, `claude`, and `agy` test suites. Each package checks `npm view` before publishing and idempotently skips versions already present on npmjs.
+- **Full verification & idempotent retries**: Before packing and publishing, CI checks `npm >= 11.5.1`, clones the latest `main` of `ai-pier/pier` into `../pier`, runs `npm ci`, builds all 5 runtimes, and executes `node scripts/verify.mjs` across the `codex`, `claude`, `agy`, and `acp` test suites. Each package checks `npm view` before publishing and idempotently skips versions already present on npmjs.
 
 ### Method 1: Push a Git Tag (Recommended)
 
-The 4 runtime adapter packages maintain independent semver versions. Push a per-package tag when only specific adapters changed, or push `v<semver>` to release all 4 at the same version:
+The 5 runtime adapter packages maintain independent semver versions. Push a per-package tag when only specific adapters changed, or push `v<semver>` to release all 5 at the same version:
 
 | Git Tag Pattern     | Published Package(s)                         |
 | ------------------- | -------------------------------------------- |
@@ -140,7 +144,8 @@ The 4 runtime adapter packages maintain independent semver versions. Push a per-
 | `claude-v<semver>`  | `@ai-pier/runtime-claude`                    |
 | `agy-v<semver>`     | `@ai-pier/runtime-agy`                       |
 | `agy-app-v<semver>` | `@ai-pier/runtime-agy-app`                   |
-| `v<semver>`         | All 4 runtime adapter packages at `<semver>` |
+| `acp-v<semver>`     | `@ai-pier/runtime-acp`                       |
+| `v<semver>`         | All 5 runtime adapter packages at `<semver>` |
 
 ```sh
 git checkout main
@@ -157,14 +162,14 @@ Open **Actions → Release Runtime Packages to npm → Run workflow** in GitHub,
 # Dry run first (recommended when testing packaging or adapter changes)
 gh workflow run release.yml -R ai-pier/runtime-extensions -f target=codex -f version=<semver> -f dry_run=true
 
-# Real release (target: all | codex | claude | agy | agy-app)
-gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app> -f version=<semver> -f dry_run=false
+# Real release (target: all | codex | claude | agy | agy-app | acp)
+gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app|acp> -f version=<semver> -f dry_run=false
 ```
 
 ### Critical Release Caveats
 
 1. **Cross-repository ordering (release `ai-pier/pier` first)**: Whenever a change updates `@ai-pier/core` contracts or shared protocol types, **merge and release `ai-pier/pier` first**, then trigger the `ai-pier/runtime-extensions` release. Extension CI automatically clones `ai-pier/pier` `main` into `../pier` (`PIER_CORE_DIR=../pier`) for TypeScript compilation and `scripts/verify.mjs` verification.
-2. **GitHub multi-tag push limit (> 3 tags) & concurrency queue**: Pushing **more than 3 tags in a single `git push`** suppresses GitHub Actions workflow triggers. In addition, `release.yml` defines a serial `concurrency` group (`npm-release-runtime-extensions`, `cancel-in-progress: false`), which allows at most **1 running job + 1 pending queued job** — queuing a 3rd run causes GitHub to automatically cancel the intermediate pending run. When releasing multiple independently versioned runtime packages, push or trigger **one at a time or at most 2 per batch**, and wait for the previous batch to complete before triggering the next (or use `v<semver>` / `target=all` if all 4 share one version).
+2. **GitHub multi-tag push limit (> 3 tags) & concurrency queue**: Pushing **more than 3 tags in a single `git push`** suppresses GitHub Actions workflow triggers. In addition, `release.yml` defines a serial `concurrency` group (`npm-release-runtime-extensions`, `cancel-in-progress: false`), which allows at most **1 running job + 1 pending queued job** — queuing a 3rd run causes GitHub to automatically cancel the intermediate pending run. When releasing multiple independently versioned runtime packages, push or trigger **one at a time or at most 2 per batch**, and wait for the previous batch to complete before triggering the next (or use `v<semver>` / `target=all` if all 5 share one version).
 3. **Bootstrapping a brand-new package name (one-time setup)**: Only when introducing a **brand-new package name that has never existed on npmjs before** does an npm organization admin need to publish the initial package once (manually or via a temporary `NPM_TOKEN` repository secret, removed afterward) and add a GitHub Actions Trusted Publisher in npmjs (**Settings → Publishing access / Trusted Publisher**): Organization `ai-pier`, Repository `runtime-extensions`, Workflow filename `release.yml`, Environment left **blank**, with both `Allow npm publish` and `Allow npm dist-tag` checked. Also verify the generated `package.json` (in `scripts/build-runtime.mjs`) contains matching `repository`, `homepage`, and `bugs` fields — otherwise `npm publish --provenance` fails with **HTTP 422**. Once bound, all future releases work permanently via passwordless OIDC for every collaborator with `write` access.
 
 See the main repository's [Development, Testing & Automated Releases](https://github.com/ai-pier/pier/blob/main/docs/development.en.md#automated-oidc-releases-and-collaborator-publishing) guide for the full dual-repository publishing reference.

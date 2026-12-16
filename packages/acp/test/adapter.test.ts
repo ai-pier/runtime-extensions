@@ -1,0 +1,668 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { chmod, copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import type {
+  Adapter,
+  NativeChange,
+  NativeStreamUpdate,
+  PierMcpAccess,
+  Receipt,
+} from '@ai-pier/core';
+import { PierService } from '@ai-pier/core/service';
+import extension, { identify } from '../src/extension.ts';
+import { AcpLocatorStore } from '../src/locator.ts';
+
+const script = fileURLToPath(new URL('./agent.mjs', import.meta.url));
+const raw = 'opencode:proj/sess.1';
+const mapped = 'acp_' + createHash('sha256').update(raw).digest('hex').slice(0, 32);
+const image = { mediaType: 'image/png', data: 'YWJj' } as const;
+
+interface Frame {
+  id?: number | string;
+  method?: string;
+  params: Record<string, unknown>;
+  result?: unknown;
+}
+
+async function fixture(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-acp-'));
+  const adapters = new Set<Adapter>();
+  const grants = new Map<string, PierMcpAccess>();
+  t.after(async () => {
+    for (const adapter of adapters) await adapter.close!();
+    await rm(dir, { recursive: true, force: true });
+  });
+  for (const name of ['gemini', 'opencode']) {
+    await copyFile(script, join(dir, name));
+    await chmod(join(dir, name), 0o700);
+  }
+
+  async function mount(name: string, options: Record<string, unknown>) {
+    const profile = join(dir, name);
+    const data = join(profile, 'data');
+    const { id, label } = extension.identify(options);
+    const binding = await extension.create({
+      env: { PATH: dir + delimiter + dirname(process.execPath) },
+      stateDir: join(dir, 'state'),
+      options: { profile, ...options },
+      sessionMcp: (source) => ({
+        servers: (access) => ({
+          pier: { command: 'pier', args: ['mcp'], env: { ACCESS: access } },
+        }),
+        remember: (key, access) => grants.set(source + '/' + key, access),
+        access: (key) => grants.get(source + '/' + key),
+      }),
+    });
+    const { adapter } = binding;
+    adapters.add(adapter);
+    assert.equal(adapter.agent, id);
+    const changes: NativeChange[] = [];
+    await adapter.observe!((change) => changes.push(change));
+    return {
+      ...binding,
+      label,
+      profile,
+      data,
+      changes,
+      launch: JSON.parse(readFileSync(join(data, 'launch.json'), 'utf8')),
+      frames(method?: string): Frame[] {
+        return readFileSync(join(data, 'trace.jsonl'), 'utf8')
+          .trim()
+          .split('\n')
+          .map((line): Frame => JSON.parse(line))
+          .filter((frame) => frame.method === method);
+      },
+      async finished(receipt: Receipt, type = 'turn.completed') {
+        assert.ok(receipt.turnId);
+        await t.waitFor(
+          () =>
+            assert.ok(
+              changes.some(
+                ({ transition }) =>
+                  transition?.type === type && transition.turnId === receipt.turnId,
+              ),
+            ),
+          { interval: 10 },
+        );
+      },
+      async close() {
+        await adapter.close!();
+        adapters.delete(adapter);
+      },
+    };
+  }
+  return { dir, mount };
+}
+
+test('both presets coexist in PierService and reopen public IDs without listing first', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const caps = JSON.stringify({
+    loadSession: true,
+    sessionCapabilities: { list: {} },
+    mcpCapabilities: {},
+  });
+  const gemini = { preset: 'gemini', env: { MOCK_CAPS: caps } };
+  const opencode = { preset: 'opencode', env: { MOCK_CAPS: caps, MOCK_ID: raw } };
+  const g = await mount('g', gemini);
+  const o = await mount('o', opencode);
+  const service = new PierService([g, o], () => true);
+  assert.deepEqual(service.runtimeSources(), [
+    { id: 'acp-gemini', label: 'Gemini CLI', canCreate: true },
+    { id: 'acp-opencode', label: 'OpenCode', canCreate: true },
+  ]);
+  assert.deepEqual(g.launch.args, ['--acp']);
+  assert.equal(g.launch.gemini, g.profile);
+  assert.deepEqual(o.launch.args, ['acp']);
+  assert.equal(o.launch.opencode, join(o.profile, 'config'));
+  const ids: string[] = [];
+  for (const runtime of [g, o]) {
+    const agent = runtime.adapter.agent;
+    const created = await (
+      await service.prepareCreate(agent, dir, randomUUID(), agent, undefined, undefined, 'read')
+    ).deliver();
+    await runtime.finished(created);
+    assert.equal(created.nativeId, runtime === o ? mapped : 'session-1');
+    ids.push(created.sessionId);
+    const sent = await (await service.prepareSend(created.sessionId, 'more')).deliver();
+    await runtime.finished(sent);
+    assert.equal(sent.nativeId, created.nativeId);
+  }
+  const list = await service.list();
+  assert.deepEqual(list.issues, []);
+  assert.deepEqual(list.sessions.map((s) => s.id).sort(), [...ids].sort());
+  for (const runtime of [g, o]) {
+    assert.deepEqual(
+      runtime.frames('session/list').map(({ params }) => params.cursor),
+      [undefined, 'page-2'],
+    );
+    await runtime.close();
+  }
+
+  const reopened = [await mount('g', gemini), await mount('o', opencode)];
+  const restarted = new PierService(reopened, () => true);
+  for (const [index, runtime] of reopened.entries()) {
+    const id = ids[index];
+    const detail = await restarted.read(id);
+    assert.deepEqual(
+      detail.messages.map((m) => m.text),
+      [runtime.adapter.agent, 'reply: ' + runtime.adapter.agent, 'more', 'reply: more'],
+    );
+    const sessionId = index === 1 ? raw : 'session-1';
+    const recent = await restarted.read(id, { recentTurns: 1 });
+    assert.ok(recent.history?.before);
+    const older = await restarted.readHistory(id, { before: recent.history.before, turns: 1 });
+    assert.equal(older.sessionId, id);
+    assert.equal(older.messages[0].text, runtime.adapter.agent);
+    assert.deepEqual(
+      runtime.frames('session/load').map(({ params }) => params),
+      [
+        {
+          sessionId,
+          cwd: dir,
+          mcpServers: [
+            {
+              name: 'pier',
+              command: 'pier',
+              args: ['mcp'],
+              env: [{ name: 'ACCESS', value: 'read' }],
+            },
+          ],
+        },
+      ],
+    );
+    assert.equal(runtime.frames('session/list').length, 0);
+    const sent = await (await restarted.prepareSend(id, 'after restart')).deliver();
+    await runtime.finished(sent);
+    assert.equal(sent.nativeId, detail.session.nativeId);
+    assert.equal(runtime.frames('session/prompt')[0].params.sessionId, sessionId);
+    assert.equal(runtime.frames('session/new').length, 0);
+    assert.equal(runtime.frames('session/load').length, 1);
+  }
+});
+
+test('profiles isolate native history and MCP grants even for identical agent and session IDs', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const options = { preset: 'gemini', env: { MOCK_CAPS: '{"mcpCapabilities":{}}' } };
+  const a = await mount('one', options);
+  const b = await mount('two', options);
+  assert.notEqual(a.source, b.source);
+  for (const runtime of [a, b]) {
+    const { profile, launch, adapter } = runtime;
+    assert.deepEqual(launch, {
+      args: ['--acp'],
+      gemini: profile,
+      config: join(profile, 'config'),
+      state: join(profile, 'state'),
+      cache: join(profile, 'cache'),
+    });
+    const receipt = await adapter.create!(
+      dir,
+      profile,
+      [],
+      {},
+      { pierMcp: runtime === a ? 'read' : 'read-write' },
+    );
+    await runtime.finished(receipt);
+  }
+  const service = new PierService([a, b], () => true);
+  const { sessions } = await service.list();
+  assert.equal(sessions.length, 2);
+  for (const session of sessions) {
+    const detail = await service.read(session.id);
+    assert.equal(detail.messages[0].text, session.pierMcp === 'read' ? a.profile : b.profile);
+  }
+  assert.deepEqual(sessions.map((s) => s.pierMcp).sort(), ['read', 'read-write']);
+});
+
+test('custom command passes literal arguments and projects stream, tools, config and attachments', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const custom = { id: 'custom', command: process.execPath };
+  for (const bad of [
+    { id: 'custom' },
+    { command: 'custom' },
+    { ...custom, command: ' ' },
+    { ...custom, id: 'bad.id' },
+    { ...custom, args: [1] },
+    { ...custom, env: { KEY: 1 } },
+    { ...custom, extra: true },
+    { ...custom, label: 'x'.repeat(81) },
+  ])
+    assert.throws(() => identify(bad));
+  const literal = 'space "$HOME" *';
+  const runtime = await mount('custom', {
+    ...custom,
+    args: [script, literal],
+    env: {
+      MOCK_ID: raw,
+      MOCK_CAPS: '{"promptCapabilities":{"image":true}}',
+      XDG_CACHE_HOME: dir,
+      MOCK_SETTINGS: JSON.stringify({
+        modes: {
+          currentModeId: 'ask',
+          availableModes: [
+            { id: 'ask', name: 'Ask' },
+            { id: 'plan', name: 'Plan' },
+          ],
+        },
+        models: {
+          currentModelId: 'small',
+          availableModels: [
+            { modelId: 'small', name: 'Small' },
+            { modelId: 'large', name: 'Large' },
+          ],
+        },
+      }),
+    },
+  });
+  const { adapter, launch, frames } = runtime;
+  assert.equal(runtime.label, 'custom');
+  assert.deepEqual(launch.args, [literal]);
+  assert.equal(launch.profile, runtime.profile);
+  assert.equal(launch.cache, dir);
+  const stream: NativeStreamUpdate[] = [];
+  const receipt = await adapter.create!(
+    dir,
+    'tools',
+    [image],
+    { model: 'large', permissionMode: 'plan' },
+    {
+      onStream(id, update) {
+        assert.equal(id, mapped);
+        stream.push(update);
+      },
+    },
+  );
+  await runtime.finished(receipt);
+  assert.equal(frames('session/set_mode')[0].params.modeId, 'plan');
+  assert.equal(frames('session/set_model')[0].params.modelId, 'large');
+  assert.deepEqual(frames('session/prompt')[0].params.prompt, [
+    { type: 'text', text: 'tools' },
+    { type: 'image', data: image.data, mimeType: image.mediaType },
+  ]);
+  assert.deepEqual(
+    (await adapter.permissionModes!()).map((mode) => mode.id),
+    ['ask'],
+  );
+  assert.ok(runtime.changes.every((change) => change.nativeId === mapped));
+  const deltas = stream.filter((update) => update.type === 'delta' || update.type === 'start');
+  assert.equal(new Set(deltas.map((d) => d.messageId)).size, 1);
+  assert.equal(deltas.map((d) => d.text).join(''), 'reply: tools');
+  const { messages } = await adapter.read(mapped, { toolBodies: 'on-demand' });
+  assert.deepEqual(
+    messages.filter((m) => m.role === 'assistant').map((m) => m.text),
+    ['thinking', 'reply: tools'],
+  );
+  const attachment = messages.find((m) => m.presentation?.kind === 'attachment')?.presentation;
+  assert.ok(attachment?.kind === 'attachment' && attachment.imageKey);
+  assert.equal(
+    Buffer.from(await adapter.readImage!(mapped, attachment.imageKey)).toString(),
+    'abc',
+  );
+  const [read, edit] = messages.filter((m) => m.role === 'tool').map((m) => m.presentation);
+  assert.ok(read?.kind === 'tool' && read.bodyRef);
+  assert.equal(read.readPath, '/a');
+  assert.equal((await adapter.readToolBody!(mapped, read.bodyRef)).body.output, 'old');
+  assert.ok(edit?.kind === 'tool' && edit.bodyRef);
+  const { body, source } = await adapter.readToolBody!(mapped, edit.bodyRef);
+  assert.equal(source.nativeId, mapped);
+  assert.deepEqual(body.changes, [
+    { kind: 'update', path: '/a', before: 'old', after: 'new' },
+    { kind: 'create', path: '/b', after: 'created' },
+  ]);
+});
+
+test('approval outcomes and cancellation settle every request while preserving late updates', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const runtime = await mount('permissions', {
+    preset: 'opencode',
+    env: { MOCK_ID: raw, MOCK_CAPS: '{"loadSession":true}' },
+  });
+  const { adapter, frames, changes } = runtime;
+  async function approvals() {
+    return t.waitFor(
+      async () => {
+        const cards = await adapter.inspectApprovals!(mapped);
+        assert.equal(cards.length, 2);
+        return cards;
+      },
+      { interval: 10 },
+    );
+  }
+  const receipt = await adapter.create!(dir, 'approve');
+  const [first, second] = await approvals();
+  assert.deepEqual(first.choices, ['decline']);
+  assert.deepEqual(second.choices, ['accept', 'decline']);
+  assert.ok(changes.some((change) => change.scope === 'session' && change.nativeId === mapped));
+  assert.equal((await adapter.read(mapped)).session.activity?.state, 'waiting-approval');
+  await adapter.decideApproval!(mapped, first.key, 'decline');
+  await adapter.decideApproval!(mapped, second.key, 'accept');
+  await runtime.finished(receipt);
+  assert.deepEqual(
+    frames().map((f) => f.result),
+    [
+      { outcome: { outcome: 'selected', optionId: 'deny' } },
+      { outcome: { outcome: 'selected', optionId: 'second-0' } },
+    ],
+  );
+  const active = await adapter.send(mapped, 'interrupt');
+  await approvals();
+  await adapter.interrupt!(mapped, active.turnId!);
+  assert.deepEqual(await adapter.inspectApprovals!(mapped), []);
+  await runtime.finished(active, 'turn.interrupted');
+  assert.deepEqual(
+    frames('session/cancel').map((f) => [f.id, f.params.sessionId]),
+    [[undefined, raw]],
+  );
+  const cancelled = frames().slice(2);
+  assert.deepEqual(cancelled.map((f) => f.id).sort(), ['also-before', 'before', 'late']);
+  for (const response of cancelled)
+    assert.deepEqual(response.result, { outcome: { outcome: 'cancelled' } });
+  const detail = await adapter.read(mapped);
+  assert.ok(detail.messages.some((m) => m.text === 'last packet'));
+  assert.ok(
+    detail.messages.some(
+      (m) => m.presentation?.kind === 'tool' && m.presentation.output === 'done',
+    ),
+  );
+  assert.equal(frames('session/load').length, 0);
+});
+
+test('missing capabilities reject unsupported input and verify unlisted sessions on restart', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const options = { preset: 'gemini', env: { MOCK_CAPS: '{"loadSession":true}' } };
+  const first = await mount('limited', options);
+  const { adapter } = first;
+  assert.equal(adapter.supportsImageInput, false);
+  assert.equal(adapter.supportsPierMcp, false);
+  assert.deepEqual(await adapter.permissionModes!(), []);
+  const unavailable = { code: 'image_input_unavailable', status: 409 };
+  await assert.rejects(() => adapter.create!(dir, 'image', [image]), unavailable);
+  assert.equal(first.frames('session/new').length, 0);
+  const receipt = await adapter.create!(dir, 'hello');
+  await first.finished(receipt);
+  const id = receipt.nativeId;
+  await assert.rejects(() => adapter.send(id, 'image', [image]), unavailable);
+  const noModels = { code: 'reply_settings_unavailable', status: 409 };
+  await assert.rejects(() => adapter.replyModels!(id), noModels);
+  await assert.rejects(() => adapter.createModels!(dir), noModels);
+  assert.deepEqual(first.frames('session/new')[0].params.mcpServers, []);
+  assert.equal(first.frames('session/prompt').length, 1);
+  await first.close();
+
+  const restarted = await mount('limited', options);
+  assert.deepEqual(
+    (await restarted.adapter.list()).map((s) => s.nativeId),
+    [id],
+  );
+  assert.equal(restarted.frames('session/list').length, 0);
+  assert.equal(restarted.frames('session/load').length, 1);
+  assert.deepEqual(restarted.frames('session/load')[0].params.mcpServers, []);
+  assert.equal((await restarted.adapter.read(id)).messages.at(-1)?.text, 'reply: hello');
+  await restarted.close();
+
+  const unsupported = await mount('limited', { preset: 'gemini' });
+  assert.deepEqual(await unsupported.adapter.list(), []);
+  await assert.rejects(() => unsupported.adapter.read(id), { status: 409 });
+  await assert.rejects(() => unsupported.adapter.send(id, 'again'), { status: 409 });
+  assert.equal(unsupported.frames('session/load').length, 0);
+  assert.equal(unsupported.frames('session/new').length, 0);
+  await unsupported.close();
+
+  const resumeOnly = await mount('limited', {
+    preset: 'gemini',
+    env: { MOCK_CAPS: '{"sessionCapabilities":{"resume":{}}}' },
+  });
+  assert.deepEqual(
+    (await resumeOnly.adapter.list()).map((s) => s.nativeId),
+    [id],
+  );
+  const resumeService = new PierService([resumeOnly], () => true);
+  const resumePublicId = resumeService.sourceAgents[0].prefix + '.' + id;
+  const resumedReceipt = await (
+    await resumeService.prepareSend(resumePublicId, 'resume')
+  ).deliver();
+  await resumeOnly.finished(resumedReceipt);
+  assert.notEqual(resumedReceipt.turnId, receipt.turnId);
+  await assert.rejects(
+    () => resumeService.readObserved(resumePublicId, { changedTurns: [], rewritten: false }),
+    {
+      code: 'session_resume_unavailable',
+      status: 409,
+    },
+  );
+  assert.deepEqual(
+    resumeOnly.frames('session/resume').map((f) => f.params),
+    [{ sessionId: id, cwd: dir, mcpServers: [] }],
+  );
+  assert.equal(resumeOnly.frames('session/new').length, 0);
+  await resumeOnly.close();
+
+  for (const [loadErr, expectedStatus] of [
+    [{ code: -32602, message: 'Working directory not found' }, 400],
+    [{ code: -32002, message: 'Session working directory not found' }, 409],
+    [{ code: -32002, message: 'Resource not found', data: { path: dir } }, 409],
+  ] as const) {
+    const transient = await mount('limited', {
+      preset: 'gemini',
+      env: { MOCK_CAPS: '{"loadSession":true}', MOCK_LOAD_ERROR: JSON.stringify(loadErr) },
+    });
+    await assert.rejects(() => transient.adapter.read(id), { status: expectedStatus });
+    await transient.close();
+  }
+  const recovered = await mount('limited', options);
+  assert.equal((await recovered.adapter.read(id)).messages.at(-1)?.text, 'reply: resume');
+  await recovered.close();
+
+  const badCursor = await mount('limited', {
+    preset: 'gemini',
+    env: { MOCK_CAPS: '{"sessionCapabilities":{"list":{}}}', MOCK_REPEAT_CURSOR: '1' },
+  });
+  await assert.rejects(() => badCursor.adapter.list(), { code: 'acp_protocol', status: 502 });
+  const reported = await new PierService([badCursor], () => true).list();
+  assert.equal(reported.issues.length, 1);
+  assert.equal(reported.issues[0].code, 'acp_protocol');
+  await badCursor.close();
+
+  await rm(join(first.data, 'native.json'));
+  const deleted = await mount('limited', options);
+  await assert.rejects(() => deleted.adapter.read(id), { status: 404 });
+  await assert.rejects(() => deleted.adapter.send(id, 'again'), { status: 404 });
+  assert.equal(deleted.frames('session/new').length, 0);
+});
+
+test('session capabilities control creation and model config options take precedence', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const modes = [{ id: 'plan', name: 'Plan' }];
+  const disabled = await mount('disabled', {
+    preset: 'opencode',
+    env: {
+      MOCK_CAPS: JSON.stringify({
+        sessionCapabilities: { new: false },
+        modes,
+        mcpCapabilities: { stdio: false },
+      }),
+    },
+  });
+  assert.equal(new PierService([disabled], () => true).runtimeSources()[0].canCreate, false);
+  assert.equal(disabled.adapter.supportsPierMcp, false);
+  assert.deepEqual(
+    (await disabled.adapter.permissionModes!()).map((m) => m.id),
+    ['plan'],
+  );
+  const runtime = await mount('models', {
+    preset: 'gemini',
+    env: {
+      MOCK_SETTINGS: JSON.stringify({
+        configOptions: [
+          {
+            id: 'policy',
+            category: 'mode',
+            currentValue: 'ask',
+            options: [
+              { value: 'ask', name: 'Ask' },
+              { value: 'plan', name: 'Plan' },
+            ],
+          },
+          {
+            id: 'engine',
+            category: 'model',
+            type: 'select',
+            currentValue: 'a',
+            options: [
+              {
+                group: 'provider',
+                name: 'Provider',
+                options: [
+                  { value: 'a', name: 'A' },
+                  { value: 'b', name: 'B' },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    },
+  });
+  const created = await runtime.adapter.create!(dir, 'hello');
+  await runtime.finished(created);
+  const catalog = await runtime.adapter.replyModels!(created.nativeId);
+  assert.deepEqual(
+    catalog.models.map((m) => m.id),
+    ['a', 'b'],
+  );
+  const sent = await runtime.adapter.send(created.nativeId, 'next', [], {
+    model: 'b',
+    permissionMode: 'plan',
+  });
+  await runtime.finished(sent);
+  assert.deepEqual(
+    runtime.frames('session/set_config_option').map((f) => f.params),
+    [
+      { sessionId: created.nativeId, configId: 'policy', value: 'plan' },
+      { sessionId: created.nativeId, configId: 'engine', value: 'b' },
+    ],
+  );
+  assert.equal(runtime.frames('session/set_model').length, 0);
+
+  // Native current_mode_update must sync configOptions mode so explicit plan re-selection applies.
+  const switched = await runtime.adapter.send(created.nativeId, 'switch-mode');
+  await runtime.finished(switched);
+  const reselected = await runtime.adapter.send(created.nativeId, 'back-to-plan', [], {
+    permissionMode: 'plan',
+  });
+  await runtime.finished(reselected);
+  assert.deepEqual(runtime.frames('session/set_config_option').at(-1)?.params, {
+    sessionId: created.nativeId,
+    configId: 'policy',
+    value: 'plan',
+  });
+});
+
+test('a raw ID matching an existing public hash cannot take over the other session', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'acp-identity-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new AcpLocatorStore(dir);
+  t.after(() => store.close());
+  const original = store.register('a', raw, '/one');
+  const collision = store.register('a', original.publicNativeId, '/two');
+  assert.notEqual(collision.publicNativeId, original.publicNativeId);
+  assert.equal(store.findByPublicId('a', mapped)?.rawSessionId, raw);
+  assert.equal(store.register('b', mapped, '/three').publicNativeId, mapped);
+  store.remove('a', mapped);
+  assert.equal(store.register('a', mapped, '/four').publicNativeId, collision.publicNativeId);
+  assert.equal(store.findByRawId('a', mapped)?.cwd, '/four');
+});
+
+test('null agentInfo, multi-session mode union, silent interrupt, and streaming deduplication', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const runtime = await mount('guards', {
+    preset: 'gemini',
+    env: {
+      MOCK_NULL_AGENT_INFO: '1',
+      MOCK_CAPS: '{"loadSession":true}',
+      MOCK_SETTINGS: JSON.stringify({
+        modes: {
+          currentModeId: 'ask',
+          availableModes: [
+            { id: 'ask', name: 'Ask' },
+            { id: 'plan', name: 'Plan' },
+          ],
+        },
+      }),
+      MOCK_SECOND_SETTINGS: JSON.stringify({
+        modes: {
+          currentModeId: 'ask',
+          availableModes: [{ id: 'ask', name: 'Ask' }],
+        },
+      }),
+    },
+  });
+  const service = new PierService([runtime], () => true);
+
+  // 1. Session A supports plan; opening Session B (ask-only) must not break Session A's plan send.
+  const a = await (await service.prepareCreate('acp-gemini', dir, randomUUID(), 'first')).deliver();
+  await runtime.finished(a);
+  const aPlan = await (
+    await service.prepareSend(a.sessionId, 'enter plan', [], { permissionMode: 'plan' })
+  ).deliver();
+  await runtime.finished(aPlan);
+  const b = await (
+    await service.prepareCreate('acp-gemini', dir, randomUUID(), 'second')
+  ).deliver();
+  await runtime.finished(b);
+  assert.deepEqual((await service.permissionModes('acp-gemini')).map((m) => m.id).sort(), [
+    'ask',
+    'plan',
+  ]);
+  const aFollow = await (
+    await service.prepareSend(a.sessionId, 'plan still works', [], { permissionMode: 'plan' })
+  ).deliver();
+  await runtime.finished(aFollow);
+  await assert.rejects(
+    () =>
+      service
+        .prepareSend(b.sessionId, 'plan rejected on B', [], { permissionMode: 'plan' })
+        .then((p) => p.deliver()),
+    { code: 'permission_mode_unavailable', status: 409 },
+  );
+
+  // 2. Silent turn (no output yet) returns receipt immediately and can be interrupted before first token.
+  const silent = await (await service.prepareSend(a.sessionId, 'silent')).deliver();
+  assert.ok(silent.turnId);
+  await (await service.prepareInterrupt(a.sessionId, silent.turnId)).deliver();
+  await runtime.finished(silent, 'turn.interrupted');
+
+  // 3. Open streaming text is excluded from formal snapshot while running, then closed on interrupt for deduplication.
+  const streamEvents: NativeStreamUpdate[] = [];
+  const held = await (
+    await service.prepareSend(a.sessionId, 'stream-hold', [], undefined, randomUUID())
+  ).deliver((update) => streamEvents.push(update));
+  await t.waitFor(
+    () => assert.ok(streamEvents.some((u) => u.type === 'delta' && u.text === 'answer')),
+    { interval: 10 },
+  );
+  const during = await service.read(a.sessionId);
+  assert.equal(
+    during.messages.some((m) => m.turnId === held.turnId && m.nativeType === 'agentMessage'),
+    false,
+  );
+  await (await service.prepareInterrupt(a.sessionId, held.turnId!)).deliver();
+  await runtime.finished(held, 'turn.interrupted');
+  const completeIndex = streamEvents.findIndex((u) => u.type === 'complete');
+  const interruptIndex = streamEvents.findIndex((u) => u.type === 'interrupted');
+  assert.ok(completeIndex >= 0 && interruptIndex > completeIndex);
+  const completed = streamEvents[completeIndex];
+  assert.equal(completed.type, 'complete');
+  const after = await service.read(a.sessionId);
+  const turnMessages = after.messages.filter(
+    (m) => m.turnId === held.turnId && m.nativeType === 'agentMessage',
+  );
+  assert.equal(turnMessages.length, 1);
+  assert.equal(turnMessages[0].text, 'partial answer');
+  assert.equal(turnMessages[0].sourceMessageId, completed.sourceMessageId);
+});

@@ -7,17 +7,22 @@ const core = resolve(root, process.env.PIER_CORE_DIR ?? '../pier');
 const pack = process.argv.includes('--pack');
 const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
-const allTargets = ['claude', 'codex', 'agy', 'agy-app'];
+const allTargets = ['claude', 'codex', 'agy', 'agy-app', 'acp'];
+const defaultPackTargets = ['claude', 'codex', 'agy', 'agy-app'];
 const defaultVersions = {
   claude: '0.1.0',
   codex: '0.1.0',
   agy: '0.2.0',
   'agy-app': '0.3.1',
+  acp: '0.1.0',
 };
 
 const rawTargets = process.env.PIER_RUNTIME_TARGETS?.trim();
-const targets =
-  !rawTargets || rawTargets === 'all'
+const targets = !rawTargets
+  ? pack
+    ? defaultPackTargets
+    : allTargets
+  : rawTargets === 'all'
     ? allTargets
     : [
         ...new Set(
@@ -43,7 +48,9 @@ for (const id of targets) {
       ? ['@anthropic-ai/claude-agent-sdk', 'chokidar', 'lru-cache']
       : id === 'codex'
         ? ['json-rpc-2.0', 'ws', 'zod']
-        : ['chokidar', 'lru-cache', 'zod'];
+        : id === 'acp'
+          ? ['zod']
+          : ['chokidar', 'lru-cache', 'zod'];
   const entries = {
     index:
       id === 'agy-app'
