@@ -660,9 +660,16 @@ test('buildSnapshotFromRows aligns sourceMessageId across user text and uploaded
   );
 
   const exchanges = selectExchanges(snapshot.messages);
-  assert.equal(exchanges.length, 2);
+  // Turn 0 has 2 final_answer replies so v0.11 timeline splits it into 2 exchanges
+  // (prompt stays unified on exchanges[0] with all 3 user items; exchanges[1] carries the second final answer);
+  // Turn 7 forms exchanges[2] with both uploaded images unified in its prompt.
+  assert.equal(exchanges.length, 3);
   assert.equal(exchanges[0].prompt.length, 3);
-  assert.equal(exchanges[1].prompt.length, 2);
+  assert.equal(exchanges[0].answer[0]?.text, 'First finding complete.');
+  assert.equal(exchanges[1].prompt.length, 0);
+  assert.equal(exchanges[1].answer[0]?.text, 'Final summary complete.');
+  assert.equal(exchanges[2].prompt.length, 2);
+  assert.equal(exchanges[2].answer[0]?.text, 'Got both images.');
 
   // Assistant phases in turn 0 distinguish pre-tool commentary from multi-segment final answers.
   const turn0Assistants = snapshot.messages.filter(

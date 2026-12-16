@@ -404,8 +404,12 @@ test('derives commentary vs final_answer phase from Claude tool calls, stop_reas
     ['u-1', 'u-1', 'u-1'],
   );
   const exchanges = selectExchanges(messages);
-  assert.equal(exchanges.length, 1);
+  // User text + 2 images stay unified on exchanges[0].prompt; 2 final_answer replies split into 2 exchanges.
+  assert.equal(exchanges.length, 2);
   assert.equal(exchanges[0].prompt.length, 3);
+  assert.equal(exchanges[0].answer[0]?.id, 'a-final-1:0');
+  assert.equal(exchanges[1].prompt.length, 0);
+  assert.equal(exchanges[1].answer[0]?.id, 'a-final-2:0');
 
   // Phase assertions across commentary, multi-final_answer, reasoning, tool, meta, system, user.
   assert.equal(byId('u-1:0')?.phase, undefined);

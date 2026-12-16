@@ -1079,8 +1079,13 @@ test('Codex aligns user text+image sourceMessageId, preserves explicit multi-fin
     explicitUsers.map((m) => m.sourceMessageId),
     ['req-user-1', 'req-user-1', 'req-user-1'],
   );
-  assert.equal(selectExchanges(explicitMessages).length, 1);
-  assert.equal(selectExchanges(explicitMessages)[0].prompt.length, 3);
+  const explicitExchanges = selectExchanges(explicitMessages);
+  // User text + 2 images stay unified on explicitExchanges[0].prompt; 2 final_answer replies split into 2 exchanges.
+  assert.equal(explicitExchanges.length, 2);
+  assert.equal(explicitExchanges[0].prompt.length, 3);
+  assert.equal(explicitExchanges[0].answer[0]?.text, 'Part 1 ready.');
+  assert.equal(explicitExchanges[1].prompt.length, 0);
+  assert.equal(explicitExchanges[1].answer[0]?.text, 'Part 2 ready.');
   assert.deepEqual(
     explicitMessages
       .filter((m) => m.role === 'assistant' && !m.presentation)
@@ -1222,6 +1227,9 @@ test('Codex aligns user text+image sourceMessageId, preserves explicit multi-fin
     ['turn-steered-and-running', 'Checking A', 'commentary'],
     ['turn-steered-and-running', 'Working on B...', undefined],
   ]);
-  // Steered turn splits cleanly into 2 exchanges (total 4 exchanges across the 3 turns).
-  assert.equal(selectExchanges(detail.messages).length, 4);
+  // turn-unphased (1) + turn-rollout-phase with 2 final_answer replies (2) + steered turn (2) = 5 exchanges.
+  const legacyExchanges = selectExchanges(detail.messages);
+  assert.equal(legacyExchanges.length, 5);
+  assert.equal(legacyExchanges[1].answer[0]?.text, 'Step 1 done.');
+  assert.equal(legacyExchanges[2].answer[0]?.text, 'Step 2 done.');
 });
