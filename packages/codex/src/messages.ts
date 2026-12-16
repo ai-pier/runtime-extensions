@@ -12,6 +12,7 @@ import {
 import { visualizationParts } from './visualization.ts';
 import { imagesOf } from './images.ts';
 import { isRolloutTool } from './legacy.ts';
+import { isUpdatePlanTool, planExplanation, planSteps } from './plan.ts';
 import { asyncQuestions, questionReplies } from './questions.ts';
 import type { FullThread } from './protocol.ts';
 
@@ -74,16 +75,6 @@ function files(value: unknown): FileChange[] {
             movePath: str(k.move_path) || undefined,
           },
         ]
-      : [];
-  });
-}
-function planSteps(value: unknown) {
-  const plan = object(value).plan;
-  if (!Array.isArray(plan)) return undefined;
-  return plan.flatMap((raw) => {
-    const v = object(raw);
-    return typeof v.step === 'string' && typeof v.status === 'string'
-      ? [{ text: v.step, status: v.status }]
       : [];
   });
 }
@@ -269,14 +260,12 @@ function display(p: Item, turn: Turn, threadId: string): Message[] {
       return [msg('assistant', str(p.text), { kind: 'plan' })];
     case 'dynamicToolCall': {
       const name = [str(p.namespace), str(p.tool)].filter(Boolean).join('.');
-      if (
-        str(p.tool).split('.').at(-1) === 'update_plan' &&
-        status(p.status, p.success) === 'completed'
-      ) {
+      const callStatus = status(p.status, p.success);
+      if (isUpdatePlanTool(p.tool) && callStatus !== 'failed' && callStatus !== 'interrupted') {
         const steps = planSteps(p.arguments);
         if (steps?.length)
           return [
-            msg('assistant', str(object(p.arguments).explanation) || '计划更新', {
+            msg('assistant', planExplanation(p.arguments), {
               kind: 'plan',
               steps,
             }),
@@ -444,7 +433,13 @@ function assignFallbackPhases(
     let hasUnphasedWords = false;
     for (let i = segStart; i < segEnd; i++) {
       const { item, messages } = entries[i];
-      if (messages.some((m) => m.presentation?.kind === 'tool')) {
+      if (
+        messages.some(
+          (m) =>
+            m.presentation?.kind === 'tool' ||
+            (m.presentation?.kind === 'plan' && !!m.presentation.steps?.length),
+        )
+      ) {
         lastToolIdx = i;
       }
       if (item.type === 'agentMessage' && messages.some(hasAssistantWords)) {
@@ -506,7 +501,8 @@ export function history(t: FullThread, toolBodies?: 'on-demand'): Message[] {
       }
       const messages =
         toolBodies === 'on-demand' &&
-        (t.historyMode === 'paginated' || (t.historyMode === 'legacy' && isRolloutTool(item)))
+        ((t.historyMode === 'paginated' && !isRolloutTool(item)) ||
+          (t.historyMode === 'legacy' && isRolloutTool(item)))
           ? items.map((message) => deferTool(message, item, turn))
           : items;
       return { item, messages };

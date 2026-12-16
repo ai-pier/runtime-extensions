@@ -1233,3 +1233,714 @@ test('Codex aligns user text+image sourceMessageId, preserves explicit multi-fin
   assert.equal(legacyExchanges[1].answer[0]?.text, 'Step 1 done.');
   assert.equal(legacyExchanges[2].answer[0]?.text, 'Step 2 done.');
 });
+
+test('Codex update_plan normalizes statuses, allows non-failed states, keeps empty text without explanation, and preserves plan docs', () => {
+  const messages = history({
+    ...base,
+    turns: [
+      {
+        id: 't-plan',
+        status: 'inProgress',
+        items: [
+          {
+            type: 'dynamicToolCall',
+            id: 'p-running',
+            status: 'inProgress',
+            tool: 'update_plan',
+            arguments: {
+              plan: [
+                { step: 'Inspect', status: 'done' },
+                { step: 'Patch', status: 'inProgress' },
+                { step: 'Test', status: 'todo' },
+                { step: 'Skip', status: 'skipped' },
+                { step: 'Abort', status: 'canceled' },
+                { step: 'Err', status: 'failed' },
+              ],
+            },
+          },
+          {
+            type: 'dynamicToolCall',
+            id: 'p-explained',
+            tool: 'ns.update_plan',
+            contentItems: 'Updated successfully',
+            arguments: {
+              explanation: '  Moving to verification  ',
+              plan: [{ step: 'Verify', status: 'in_progress' }],
+            },
+          },
+          {
+            type: 'dynamicToolCall',
+            id: 'p-failed',
+            status: 'failed',
+            tool: 'update_plan',
+            arguments: { plan: [{ step: 'Broken', status: 'pending' }] },
+            contentItems: 'Invalid plan',
+          },
+          {
+            type: 'plan',
+            id: 'p-doc',
+            text: '# Architecture Plan\n\nDetailed markdown document.',
+          },
+        ],
+      },
+    ],
+  });
+
+  const running = messages.find((m) => m.id === 't-plan/p-running');
+  assert.ok(running);
+  assert.equal(running.role, 'assistant');
+  assert.equal(running.text, '');
+  assert.deepEqual(running.presentation, {
+    kind: 'plan',
+    steps: [
+      { text: 'Inspect', status: 'completed' },
+      { text: 'Patch', status: 'in_progress' },
+      { text: 'Test', status: 'pending' },
+      { text: 'Skip', status: 'skipped' },
+      { text: 'Abort', status: 'cancelled' },
+      { text: 'Err', status: 'failed' },
+    ],
+  });
+
+  const explained = messages.find((m) => m.id === 't-plan/p-explained');
+  assert.ok(explained);
+  assert.equal(explained.role, 'assistant');
+  assert.equal(explained.text, 'Moving to verification');
+  assert.deepEqual(explained.presentation, {
+    kind: 'plan',
+    steps: [{ text: 'Verify', status: 'in_progress' }],
+  });
+
+  const failed = messages.find((m) => m.id === 't-plan/p-failed');
+  assert.ok(failed);
+  assert.equal(failed.role, 'tool');
+  assert.equal(failed.presentation?.kind, 'tool');
+  if (failed.presentation?.kind === 'tool') {
+    assert.equal(failed.presentation.status, 'failed');
+  }
+
+  const doc = messages.find((m) => m.id === 't-plan/p-doc');
+  assert.ok(doc);
+  assert.equal(doc.role, 'assistant');
+  assert.equal(doc.text, '# Architecture Plan\n\nDetailed markdown document.');
+  assert.deepEqual(doc.presentation, { kind: 'plan' });
+});
+
+test('Codex paginated and legacy modes project deduplicated rollout plans across cold restart without leaking non-plan tools', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-paginated-plan-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const dir = join(home, 'sessions');
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, 'rollout-2026-12-16-one.jsonl');
+  const row = (ts: string, type: string, payload: unknown) =>
+    JSON.stringify({ timestamp: ts, type, payload });
+
+  const t0 = '2026-12-16T04:00:00.000Z';
+  const t1 = '2026-12-16T04:00:01.000Z';
+  const t2 = '2026-12-16T04:00:02.000Z';
+  const t3 = '2026-12-16T04:00:03.000Z';
+  const t4 = '2026-12-16T04:00:04.000Z';
+  const t5 = '2026-12-16T04:00:05.000Z';
+  const t6 = '2026-12-16T04:00:06.000Z';
+  const t7 = '2026-12-16T04:00:07.000Z';
+
+  await writeFile(
+    path,
+    [
+      row(t0, 'session_meta', { id: 'one' }),
+      row(t0, 'event_msg', { type: 'task_started', turn_id: 'turn-1' }),
+      row(t0, 'event_msg', { type: 'user_message', message: 'Build feature' }),
+      // Unrelated shell call in rollout must NOT be injected in paginated mode.
+      row(t1, 'response_item', {
+        type: 'function_call',
+        call_id: 'call-exec',
+        name: 'exec_command',
+        arguments: '{"cmd":"ls"}',
+      }),
+      row(t1, 'response_item', {
+        type: 'function_call_output',
+        call_id: 'call-exec',
+        output: 'ok',
+      }),
+      // Duplicate function_call + plan_update for same update_plan call -> must produce ONE plan!
+      row(t2, 'response_item', {
+        type: 'function_call',
+        call_id: 'call-plan-1',
+        name: 'update_plan',
+        arguments: JSON.stringify({
+          explanation: 'Initial plan',
+          plan: [
+            { step: 'Read code', status: 'in_progress' },
+            { step: 'Write tests', status: 'pending' },
+          ],
+        }),
+      }),
+      row(t2, 'event_msg', {
+        type: 'plan_update',
+        explanation: 'Initial plan',
+        plan: [
+          { step: 'Read code', status: 'in_progress' },
+          { step: 'Write tests', status: 'pending' },
+        ],
+      }),
+      row(t2, 'response_item', {
+        type: 'function_call_output',
+        call_id: 'call-plan-1',
+        output: 'Plan updated',
+      }),
+      // Already-present call_id in turn.items must not be duplicated.
+      row(t3, 'response_item', {
+        type: 'function_call',
+        call_id: 'call-plan-existing',
+        name: 'update_plan',
+        arguments: JSON.stringify({
+          plan: [{ step: 'Existing step', status: 'completed' }],
+        }),
+      }),
+      row(t3, 'response_item', {
+        type: 'function_call_output',
+        call_id: 'call-plan-existing',
+        output: 'Plan updated',
+      }),
+      // Failed update_plan stays a failed tool (not deferred on-demand in paginated mode).
+      row(t4, 'response_item', {
+        type: 'function_call',
+        call_id: 'call-plan-failed',
+        name: 'update_plan',
+        arguments: JSON.stringify({
+          explanation: 'x'.repeat(1200),
+          plan: [{ step: 'Will fail', status: 'pending' }],
+        }),
+      }),
+      row(t4, 'response_item', {
+        type: 'function_call_output',
+        call_id: 'call-plan-failed',
+        is_error: true,
+        output: 'Error: schema validation failed',
+      }),
+      // Standalone event_msg plan_update without function_call.
+      row(t5, 'event_msg', {
+        type: 'plan_update',
+        plan: [
+          { step: 'Read code', status: 'completed' },
+          { step: 'Write tests', status: 'inProgress' },
+        ],
+      }),
+      row(t6, 'event_msg', { type: 'agent_message', message: 'Progressing.' }),
+      // In-progress update_plan (no function_call_output yet) still projects as plan.
+      row(t7, 'response_item', {
+        type: 'function_call',
+        call_id: 'call-plan-inflight',
+        name: 'update_plan',
+        arguments: JSON.stringify({
+          plan: [
+            { step: 'Read code', status: 'completed' },
+            { step: 'Write tests', status: 'completed' },
+          ],
+        }),
+      }),
+      row(t7, 'event_msg', { type: 'task_complete', turn_id: 'turn-1' }),
+    ].join('\n') + '\n',
+  );
+
+  const thread: FullThread = {
+    ...base,
+    path,
+    historyMode: 'paginated',
+    turns: [
+      {
+        id: 'turn-1',
+        status: 'completed',
+        items: [
+          {
+            id: 'u1',
+            type: 'userMessage',
+            startedAtMs: Date.parse(t0),
+            content: [{ type: 'text', text: 'Build feature' }],
+          },
+          {
+            id: 'c1',
+            type: 'commandExecution',
+            status: 'completed',
+            command: 'ls',
+            startedAtMs: Date.parse(t1),
+          },
+          {
+            id: 'call-plan-existing',
+            type: 'dynamicToolCall',
+            status: 'completed',
+            tool: 'update_plan',
+            startedAtMs: Date.parse(t3),
+            arguments: { plan: [{ step: 'Existing step', status: 'completed' }] },
+          },
+          {
+            id: 'c2',
+            type: 'commandExecution',
+            status: 'completed',
+            command: 'npm test',
+            startedAtMs: Date.parse(t5) + 500,
+          },
+          {
+            id: 'a1',
+            type: 'agentMessage',
+            phase: 'final_answer',
+            text: 'Progressing.',
+            startedAtMs: Date.parse(t6),
+          },
+        ],
+      },
+    ],
+  };
+
+  // Cold-start adapter reads directly by nativeId without list() or observe().
+  const adapter = createCodexAdapter({
+    home,
+    rpc: {
+      request: async (method, params) => {
+        if (method === 'thread/items/list') {
+          const turn = thread.turns.find((v) => v.id === params.turnId);
+          return {
+            data: (turn?.items ?? []).map((it) => ({
+              turnId: turn!.id,
+              item: it,
+              startedAtMs: typeof it.startedAtMs === 'number' ? it.startedAtMs : undefined,
+            })),
+            nextCursor: null,
+          };
+        }
+        return paginatedFixture(method, params, thread) ?? { thread };
+      },
+    },
+  });
+
+  const detail = await adapter.read('one', { toolBodies: 'on-demand' });
+  assert.deepEqual(
+    detail.messages.map((m) => m.id),
+    [
+      'turn-1/u1',
+      'turn-1/c1',
+      'turn-1/call-plan-1',
+      'turn-1/call-plan-existing',
+      'turn-1/call-plan-failed',
+      'turn-1/plan-update-0',
+      'turn-1/c2',
+      'turn-1/a1',
+      'turn-1/call-plan-inflight',
+    ],
+  );
+  // Unrelated rollout exec_command must not leak into paginated mode.
+  assert.equal(
+    detail.messages.some((m) => m.id.includes('call-exec')),
+    false,
+  );
+  const plan1 = detail.messages.find((m) => m.id === 'turn-1/call-plan-1');
+  assert.equal(plan1?.text, 'Initial plan');
+  assert.equal(plan1?.at, t2);
+  assert.deepEqual(plan1?.presentation, {
+    kind: 'plan',
+    steps: [
+      { text: 'Read code', status: 'in_progress' },
+      { text: 'Write tests', status: 'pending' },
+    ],
+  });
+  const planEvent = detail.messages.find((m) => m.id === 'turn-1/plan-update-0');
+  assert.equal(planEvent?.text, '');
+  assert.deepEqual(planEvent?.presentation, {
+    kind: 'plan',
+    steps: [
+      { text: 'Read code', status: 'completed' },
+      { text: 'Write tests', status: 'in_progress' },
+    ],
+  });
+  const failedPlan = detail.messages.find((m) => m.id === 'turn-1/call-plan-failed');
+  assert.equal(failedPlan?.presentation?.kind, 'tool');
+  if (failedPlan?.presentation?.kind === 'tool') {
+    assert.equal(failedPlan.presentation.status, 'failed');
+    assert.equal(failedPlan.presentation.bodyRef, undefined);
+  }
+  const inflight = detail.messages.find((m) => m.id === 'turn-1/call-plan-inflight');
+  assert.equal(inflight?.text, '');
+  assert.deepEqual(inflight?.presentation, {
+    kind: 'plan',
+    steps: [
+      { text: 'Read code', status: 'completed' },
+      { text: 'Write tests', status: 'completed' },
+    ],
+  });
+
+  // Legacy mode also deduplicates function_call + plan_update, keeps standalone plan_update and in-progress update_plan.
+  const legacyThread: FullThread = {
+    ...thread,
+    historyMode: 'legacy',
+    turns: [
+      {
+        id: 'turn-1',
+        status: 'completed',
+        items: [
+          { id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'Build feature' }] },
+          { id: 'a1', type: 'agentMessage', text: 'Progressing.' },
+        ],
+      },
+    ],
+  };
+  const legacyAdapter = createCodexAdapter({
+    home,
+    rpc: {
+      request: async (method, params) =>
+        paginatedFixture(method, params, legacyThread) ?? { thread: legacyThread },
+    },
+  });
+  const legacyDetail = await legacyAdapter.read('one');
+  const legacyPlanIds = legacyDetail.messages
+    .filter((m) => m.presentation?.kind === 'plan')
+    .map((m) => m.id);
+  assert.deepEqual(legacyPlanIds, [
+    'turn-1/call-plan-1',
+    'turn-1/call-plan-existing',
+    'turn-1/plan-update-0',
+    'turn-1/call-plan-inflight',
+  ]);
+});
+
+test('Codex turn/plan/updated caches live plan for active turn, deduplicates once rollout syncs, and cleans up on turn end/close', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-live-plan-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const dir = join(home, 'sessions');
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, 'rollout-2026-12-16-one.jsonl');
+  const row = (ts: string, type: string, payload: unknown) =>
+    JSON.stringify({ timestamp: ts, type, payload });
+  const nowIso = () => new Date().toISOString();
+
+  await writeFile(
+    path,
+    [
+      row(nowIso(), 'session_meta', { id: 'one' }),
+      row(nowIso(), 'event_msg', { type: 'task_started', turn_id: 'turn-live' }),
+      row(nowIso(), 'event_msg', { type: 'user_message', message: 'Run plan' }),
+    ].join('\n') + '\n',
+  );
+
+  const thread: FullThread = {
+    ...base,
+    path,
+    historyMode: 'paginated',
+    status: { type: 'active' },
+    turns: [
+      {
+        id: 'turn-live',
+        status: 'inProgress',
+        items: [{ id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'Run plan' }] }],
+      },
+    ],
+  };
+
+  let emit!: (frame: unknown) => void;
+  const adapter = createCodexAdapter({
+    home,
+    rpc: {
+      observe(fn) {
+        emit = fn;
+        return () => {};
+      },
+      async request(method, params) {
+        if (method === 'thread/loaded/list') return { data: ['one'] };
+        return paginatedFixture(method, params, thread) ?? { thread };
+      },
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  const hints: NativeChange[] = [];
+  const stop = await adapter.observe!((hint) => hints.push(hint));
+  t.after(stop);
+
+  // 1. Live turn/plan/updated arrives before rollout flushes it.
+  emit({
+    method: 'turn/plan/updated',
+    params: {
+      threadId: 'one',
+      turnId: 'turn-live',
+      explanation: 'Step 1 active',
+      plan: [
+        { step: 'Audit code', status: 'inProgress' },
+        { step: 'Apply patch', status: 'pending' },
+      ],
+    },
+  });
+  assert.ok(
+    hints.some(
+      (h) => h.nativeId === 'one' && h.scope === 'messages' && h.changedTurn === 'turn-live',
+    ),
+  );
+
+  const liveRead1 = await adapter.read('one');
+  const livePlans1 = liveRead1.messages.filter((m) => m.presentation?.kind === 'plan');
+  assert.equal(livePlans1.length, 1);
+  assert.equal(livePlans1[0].id, 'turn-live/live-plan');
+  assert.equal(livePlans1[0].text, 'Step 1 active');
+  assert.deepEqual(livePlans1[0].presentation, {
+    kind: 'plan',
+    steps: [
+      { text: 'Audit code', status: 'in_progress' },
+      { text: 'Apply patch', status: 'pending' },
+    ],
+  });
+
+  // 2. Second live update updates deterministic live-plan in place.
+  emit({
+    method: 'turn/plan/updated',
+    params: {
+      threadId: 'one',
+      turnId: 'turn-live',
+      explanation: null,
+      plan: [
+        { step: 'Audit code', status: 'completed' },
+        { step: 'Apply patch', status: 'inProgress' },
+      ],
+    },
+  });
+  const liveRead2 = await adapter.read('one');
+  const livePlans2 = liveRead2.messages.filter((m) => m.presentation?.kind === 'plan');
+  assert.equal(livePlans2.length, 1);
+  assert.equal(livePlans2[0].id, 'turn-live/live-plan');
+  assert.equal(livePlans2[0].text, '');
+  assert.deepEqual(livePlans2[0].presentation, {
+    kind: 'plan',
+    steps: [
+      { text: 'Audit code', status: 'completed' },
+      { text: 'Apply patch', status: 'in_progress' },
+    ],
+  });
+
+  // 3. Once rollout flushes the exact update, read returns ONLY the rollout card (no duplicate!).
+  await writeFile(
+    path,
+    [
+      row(nowIso(), 'session_meta', { id: 'one' }),
+      row(nowIso(), 'event_msg', { type: 'task_started', turn_id: 'turn-live' }),
+      row(nowIso(), 'event_msg', { type: 'user_message', message: 'Run plan' }),
+      row(nowIso(), 'response_item', {
+        type: 'function_call',
+        call_id: 'call-plan-synced',
+        name: 'update_plan',
+        arguments: JSON.stringify({
+          plan: [
+            { step: 'Audit code', status: 'completed' },
+            { step: 'Apply patch', status: 'in_progress' },
+          ],
+        }),
+      }),
+      row(nowIso(), 'event_msg', {
+        type: 'plan_update',
+        plan: [
+          { step: 'Audit code', status: 'completed' },
+          { step: 'Apply patch', status: 'in_progress' },
+        ],
+      }),
+      row(nowIso(), 'response_item', {
+        type: 'function_call_output',
+        call_id: 'call-plan-synced',
+        output: 'Plan updated',
+      }),
+    ].join('\n') + '\n',
+  );
+  const syncedRead = await adapter.read('one');
+  const syncedPlans = syncedRead.messages.filter((m) => m.presentation?.kind === 'plan');
+  assert.equal(syncedPlans.length, 1);
+  assert.equal(syncedPlans[0].id, 'turn-live/call-plan-synced');
+
+  // 4. Turn ends + thread/closed clears live cache cleanly.
+  emit({
+    method: 'turn/completed',
+    params: { threadId: 'one', turn: { id: 'turn-live', status: 'completed' } },
+  });
+  thread.turns[0].status = 'completed';
+  thread.status = { type: 'idle' };
+  const afterEnd = await adapter.read('one');
+  assert.equal(afterEnd.messages.filter((m) => m.presentation?.kind === 'plan').length, 1);
+
+  // If another live update arrives and thread/closed fires, live cache is evicted immediately.
+  emit({
+    method: 'turn/plan/updated',
+    params: {
+      threadId: 'one',
+      turnId: 'turn-live',
+      plan: [{ step: 'Transient', status: 'pending' }],
+    },
+  });
+  emit({ method: 'thread/closed', params: { threadId: 'one' } });
+  const afterClose = await adapter.read('one');
+  assert.deepEqual(
+    afterClose.messages.filter((m) => m.presentation?.kind === 'plan').map((m) => m.id),
+    ['turn-live/call-plan-synced'],
+  );
+});
+
+test('Codex live-plan without local rollout never occludes final_answer, paginated missing timestamps anchor by rollout order, and cancelled/legacy phase boundaries hold', async (t) => {
+  // 1. Thread with NO local rollout receives turn/plan/updated -> final_answer -> turn/completed.
+  const noRolloutThread: FullThread = {
+    ...base,
+    id: 'no-rollout',
+    path: undefined,
+    historyMode: 'paginated',
+    status: { type: 'active' },
+    turns: [
+      {
+        id: 't1',
+        status: 'inProgress',
+        items: [
+          { id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'Summarize status' }] },
+          { id: 'a1', type: 'agentMessage', phase: 'final_answer', text: 'Real final answer.' },
+        ],
+      },
+    ],
+  };
+  let emit!: (frame: unknown) => void;
+  const liveAdapter = createCodexAdapter({
+    rpc: {
+      observe(fn) {
+        emit = fn;
+        return () => {};
+      },
+      async request(method, params) {
+        if (method === 'thread/loaded/list') return { data: ['no-rollout'] };
+        return paginatedFixture(method, params, noRolloutThread) ?? { thread: noRolloutThread };
+      },
+    },
+  });
+  t.after(() => liveAdapter.close?.());
+  const stop = await liveAdapter.observe!(() => {});
+  t.after(stop);
+
+  emit({
+    method: 'turn/plan/updated',
+    params: {
+      threadId: 'no-rollout',
+      turnId: 't1',
+      plan: [{ step: 'Prepare summary', status: 'completed' }],
+    },
+  });
+  // Even mid-turn when final_answer is already present, live-plan must precede final_answer so exchanges keep the reply.
+  const midDetail = await liveAdapter.read('no-rollout');
+  const midExchanges = selectExchanges(midDetail.messages);
+  assert.equal(midExchanges.length, 1);
+  assert.equal(midExchanges[0].answer[0]?.text, 'Real final answer.');
+
+  // Once the turn completes without a rollout file, transient live-plan is cleared and never splits exchanges.
+  emit({
+    method: 'turn/completed',
+    params: { threadId: 'no-rollout', turn: { id: 't1', status: 'completed' } },
+  });
+  noRolloutThread.turns[0].status = 'completed';
+  noRolloutThread.status = { type: 'idle' };
+  const doneDetail = await liveAdapter.read('no-rollout');
+  const doneExchanges = selectExchanges(doneDetail.messages);
+  assert.equal(doneExchanges.length, 1);
+  assert.equal(doneExchanges[0].answer[0]?.text, 'Real final answer.');
+  assert.equal(
+    doneDetail.messages.some((m) => m.id === 't1/live-plan'),
+    false,
+  );
+
+  // 2. Paginated items lacking startedAtMs still preserve rollout order relative to matched native plans.
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-anchor-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const dir = join(home, 'sessions');
+  await mkdir(dir, { recursive: true });
+  const rolloutPath = join(dir, 'rollout-2026-12-16-anchor.jsonl');
+  const row = (ts: string, type: string, payload: unknown) =>
+    JSON.stringify({ timestamp: ts, type, payload });
+  await writeFile(
+    rolloutPath,
+    [
+      row('2026-12-16T05:00:00Z', 'session_meta', { id: 'anchor' }),
+      row('2026-12-16T05:00:00Z', 'event_msg', { type: 'task_started', turn_id: 't-anchor' }),
+      row('2026-12-16T05:00:00Z', 'event_msg', { type: 'user_message', message: 'Check order' }),
+      row('2026-12-16T05:00:01Z', 'response_item', {
+        type: 'function_call',
+        call_id: 'call-old',
+        name: 'update_plan',
+        arguments: JSON.stringify({ plan: [{ step: 'A', status: 'pending' }] }),
+      }),
+      row('2026-12-16T05:00:02Z', 'response_item', {
+        type: 'function_call',
+        call_id: 'call-new',
+        name: 'update_plan',
+        arguments: JSON.stringify({ plan: [{ step: 'A', status: 'completed' }] }),
+      }),
+      row('2026-12-16T05:00:03Z', 'event_msg', { type: 'task_complete', turn_id: 't-anchor' }),
+    ].join('\n') + '\n',
+  );
+  const anchorThread: FullThread = {
+    ...base,
+    id: 'anchor',
+    path: rolloutPath,
+    historyMode: 'paginated',
+    turns: [
+      {
+        id: 't-anchor',
+        status: 'completed',
+        items: [
+          { id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'Check order' }] },
+          // Native item already contains ONLY the newer call-new, without startedAtMs.
+          {
+            id: 'call-new',
+            type: 'dynamicToolCall',
+            status: 'completed',
+            tool: 'update_plan',
+            arguments: { plan: [{ step: 'A', status: 'completed' }] },
+          },
+        ],
+      },
+    ],
+  };
+  const anchorAdapter = createCodexAdapter({
+    home,
+    rpc: {
+      request: async (method, params) =>
+        paginatedFixture(method, params, anchorThread) ?? { thread: anchorThread },
+    },
+  });
+  const anchored = await anchorAdapter.read('anchor');
+  assert.deepEqual(
+    anchored.messages.filter((m) => m.presentation?.kind === 'plan').map((m) => m.id),
+    ['t-anchor/call-old', 't-anchor/call-new'],
+  );
+
+  // 3. Interrupted update_plan stays a tool, and unphased legacy text before update_plan stays commentary.
+  const legacyPhaseMsgs = history({
+    ...base,
+    historyMode: 'legacy',
+    turns: [
+      {
+        id: 't-phase',
+        status: 'completed',
+        items: [
+          { id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'Do work' }] },
+          { id: 'a-pre', type: 'agentMessage', text: 'Updating plan...' },
+          {
+            id: 'p-live',
+            type: 'dynamicToolCall',
+            tool: 'update_plan',
+            arguments: { plan: [{ step: 'Step 1', status: 'in_progress' }] },
+          },
+          {
+            id: 'p-cancelled',
+            type: 'dynamicToolCall',
+            status: 'interrupted',
+            tool: 'update_plan',
+            arguments: { plan: [{ step: 'Never ran', status: 'pending' }] },
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(legacyPhaseMsgs.find((m) => m.id === 't-phase/a-pre')?.phase, 'commentary');
+  assert.equal(legacyPhaseMsgs.find((m) => m.id === 't-phase/p-live')?.presentation?.kind, 'plan');
+  const cancelledPlan = legacyPhaseMsgs.find((m) => m.id === 't-phase/p-cancelled');
+  assert.equal(cancelledPlan?.presentation?.kind, 'tool');
+  if (cancelledPlan?.presentation?.kind === 'tool') {
+    assert.equal(cancelledPlan.presentation.status, 'interrupted');
+  }
+});

@@ -424,3 +424,442 @@ test('derives commentary vs final_answer phase from Claude tool calls, stop_reas
   assert.equal(byId('sys-1:0')?.phase, undefined);
   assert.equal(byId('a-final-2:0')?.phase, 'final_answer');
 });
+
+test('Claude TodoWrite projects optimistic plan, respects newTodos, reverts on failure, and ignores empty or MCP calls', () => {
+  const rows = [
+    row('u1', 'user', 'Track todos'),
+    row('a1', 'assistant', [
+      {
+        type: 'tool_use',
+        id: 'todo-ok',
+        name: 'TodoWrite',
+        input: {
+          todos: [
+            { content: 'Draft spec', status: 'done', activeForm: 'Drafting spec' },
+            { content: '', activeForm: 'Coding patch', status: 'inProgress' },
+            { content: 'Run tests', status: 'todo' },
+          ],
+        },
+      },
+      {
+        type: 'tool_use',
+        id: 'todo-fail',
+        name: 'TodoWrite',
+        input: { todos: [{ content: 'Should revert', status: 'pending' }] },
+      },
+      {
+        type: 'tool_use',
+        id: 'todo-denied',
+        name: 'TodoWrite',
+        input: { todos: [{ content: 'Denied todo', status: 'pending' }] },
+      },
+      {
+        type: 'tool_use',
+        id: 'todo-empty',
+        name: 'TodoWrite',
+        input: { todos: [] },
+      },
+      {
+        type: 'mcp_tool_use',
+        id: 'todo-mcp',
+        name: 'TodoWrite',
+        server_name: 'foreign',
+        input: { todos: [{ content: 'External tool', status: 'pending' }] },
+      },
+      {
+        type: 'tool_use',
+        id: 'todo-inflight',
+        name: 'TodoWrite',
+        input: {
+          todos: [
+            { content: 'Live step', status: 'in_progress' },
+            { content: 'Skipped step', status: 'skipped' },
+            { content: 'Canceled step', status: 'canceled' },
+          ],
+        },
+      },
+    ]),
+    {
+      ...row('r1', 'user', [
+        { type: 'tool_result', tool_use_id: 'todo-ok', content: 'Todos modified' },
+      ]),
+      toolUseResult: {
+        newTodos: [
+          { content: 'Draft spec', status: 'completed', activeForm: 'Drafting spec' },
+          { content: 'Code patch (server adjusted)', status: 'in_progress', activeForm: 'Coding' },
+          { content: 'Run tests', status: 'pending', activeForm: 'Running tests' },
+        ],
+      },
+    },
+    row('r2', 'user', [
+      {
+        type: 'tool_result',
+        tool_use_id: 'todo-fail',
+        is_error: true,
+        content: 'Invalid todo payload',
+      },
+    ]),
+    {
+      ...row('r3', 'user', [
+        { type: 'tool_result', tool_use_id: 'todo-denied', content: 'Rejected by user' },
+      ]),
+      tool_result_meta: [{ id: 'todo-denied', non_execution_kind: 'denied' }],
+    },
+    row('r4', 'user', [{ type: 'tool_result', tool_use_id: 'todo-empty', content: 'Cleared' }]),
+  ];
+
+  const messages = convertMessages(rows, id);
+  const byId = (msgId: string) => messages.find((m) => m.id === msgId);
+
+  const ok = byId('a1:0');
+  assert.ok(ok);
+  assert.equal(ok.role, 'assistant');
+  assert.equal(ok.nativeType, 'plan');
+  assert.equal(ok.text, '');
+  assert.deepEqual(ok.presentation, {
+    kind: 'plan',
+    steps: [
+      { text: 'Draft spec', status: 'completed' },
+      { text: 'Code patch (server adjusted)', status: 'in_progress' },
+      { text: 'Run tests', status: 'pending' },
+    ],
+  });
+
+  const failed = byId('a1:1');
+  assert.ok(failed);
+  assert.equal(failed.role, 'tool');
+  assert.equal(failed.nativeType, 'tool_use');
+  assert.equal(failed.presentation?.kind, 'tool');
+  if (failed.presentation?.kind === 'tool') {
+    assert.equal(failed.presentation.status, 'failed');
+    assert.equal(failed.presentation.output, 'Invalid todo payload');
+  }
+
+  const denied = byId('a1:2');
+  assert.ok(denied);
+  assert.equal(denied.role, 'tool');
+  assert.equal(denied.presentation?.kind, 'tool');
+  if (denied.presentation?.kind === 'tool') {
+    assert.equal(denied.presentation.status, 'failed');
+  }
+
+  // Empty todos and foreign MCP TodoWrite remain normal tools.
+  assert.equal(byId('a1:3')?.presentation?.kind, 'tool');
+  assert.equal(byId('a1:4')?.presentation?.kind, 'tool');
+
+  // In-flight TodoWrite without tool_result yet is optimistically rendered as plan.
+  const inflight = byId('a1:5');
+  assert.ok(inflight);
+  assert.equal(inflight.role, 'assistant');
+  assert.equal(inflight.nativeType, 'plan');
+  assert.equal(inflight.text, '');
+  assert.deepEqual(inflight.presentation, {
+    kind: 'plan',
+    steps: [
+      { text: 'Live step', status: 'in_progress' },
+      { text: 'Skipped step', status: 'skipped' },
+      { text: 'Canceled step', status: 'cancelled' },
+    ],
+  });
+});
+
+test('Claude TaskCreate, TaskUpdate, TaskList accumulate ordered snapshots, roll back failures, skip empty deleted plans, and reset on history_gap', () => {
+  const rows = [
+    row('u1', 'user', 'Build incrementally'),
+    // 1. TaskCreate returning structured object { task: { id, subject } }
+    row('a1', 'assistant', [
+      {
+        type: 'tool_use',
+        id: 'tc-1',
+        name: 'TaskCreate',
+        input: { subject: 'Read docs', description: 'Inspect specification' },
+      },
+    ]),
+    row('r1', 'user', [
+      {
+        type: 'tool_result',
+        tool_use_id: 'tc-1',
+        content: JSON.stringify({ task: { id: 'task-10', subject: 'Read docs' } }),
+      },
+    ]),
+    // 2. TaskCreate falling back to description and binding ID from plain text "Task #11 created..."
+    row('a2', 'assistant', [
+      {
+        type: 'tool_use',
+        id: 'tc-2',
+        name: 'TaskCreate',
+        input: { description: 'Write implementation' },
+      },
+    ]),
+    row('r2', 'user', [
+      {
+        type: 'tool_result',
+        tool_use_id: 'tc-2',
+        content: 'Task #11 created successfully: Write implementation',
+      },
+    ]),
+    // 3. Failed TaskCreate must revoke addition and revert to failed tool.
+    row('a3', 'assistant', [
+      {
+        type: 'tool_use',
+        id: 'tc-bad',
+        name: 'TaskCreate',
+        input: { subject: 'Should vanish' },
+      },
+    ]),
+    row('r3', 'user', [
+      { type: 'tool_result', tool_use_id: 'tc-bad', is_error: true, content: 'Quota exceeded' },
+    ]),
+    // 4. TaskUpdate status + subject
+    row('a4', 'assistant', [
+      {
+        type: 'tool_use',
+        id: 'tu-1',
+        name: 'TaskUpdate',
+        input: { taskId: 'task-10', status: 'in_progress', subject: 'Read core docs' },
+      },
+    ]),
+    row('r4', 'user', [
+      { type: 'tool_result', tool_use_id: 'tu-1', content: 'Updated task #task-10' },
+    ]),
+    // 5. Failed TaskUpdate (via structured success: false) must roll back state and revert to failed tool!
+    row('a5', 'assistant', [
+      {
+        type: 'tool_use',
+        id: 'tu-fail',
+        name: 'TaskUpdate',
+        input: { taskId: 'task-10', status: 'completed' },
+      },
+    ]),
+    row('r5', 'user', [
+      {
+        type: 'tool_result',
+        tool_use_id: 'tu-fail',
+        content: JSON.stringify({ success: false, taskId: 'task-10', error: 'Locked' }),
+      },
+    ]),
+    // 6. TaskUpdate deleting task 11 -> task-10 stays in_progress (rolled back from step 5!).
+    row('a6', 'assistant', [
+      {
+        type: 'tool_use',
+        id: 'tu-del-1',
+        name: 'TaskUpdate',
+        input: { taskId: '11', status: 'deleted' },
+      },
+    ]),
+    row('r6', 'user', [{ type: 'tool_result', tool_use_id: 'tu-del-1', content: 'Deleted' }]),
+    // 7. Deleting the last remaining task must NOT output an empty plan, and if it fails, restores task-10!
+    row('a7', 'assistant', [
+      {
+        type: 'tool_use',
+        id: 'tu-del-last-fail',
+        name: 'TaskUpdate',
+        input: { taskId: 'task-10', status: 'deleted' },
+      },
+    ]),
+    row('r7', 'user', [
+      { type: 'tool_result', tool_use_id: 'tu-del-last-fail', is_error: true, content: 'Denied' },
+    ]),
+    // 8. Now actually delete task-10 -> empty snapshot stays lightweight completed tool (no empty plan).
+    row('a8', 'assistant', [
+      {
+        type: 'tool_use',
+        id: 'tu-del-last-ok',
+        name: 'TaskUpdate',
+        input: { taskId: 'task-10', status: 'deleted' },
+      },
+    ]),
+    row('r8', 'user', [{ type: 'tool_result', tool_use_id: 'tu-del-last-ok', content: 'Deleted' }]),
+    // 9. TaskList backfills missing tasks without altering TaskList's own tool presentation.
+    row('a9', 'assistant', [{ type: 'tool_use', id: 'tl-1', name: 'TaskList', input: {} }]),
+    row('r9', 'user', [
+      {
+        type: 'tool_result',
+        tool_use_id: 'tl-1',
+        content: JSON.stringify({
+          tasks: [
+            { id: '20', subject: 'Backfilled A', status: 'completed' },
+            { id: '21', subject: 'Backfilled B', status: 'pending' },
+          ],
+        }),
+      },
+    ]),
+    row('a10', 'assistant', [
+      {
+        type: 'tool_use',
+        id: 'tu-after-list',
+        name: 'TaskUpdate',
+        input: { taskId: '21', status: 'in_progress' },
+      },
+    ]),
+    row('r10', 'user', [{ type: 'tool_result', tool_use_id: 'tu-after-list', content: 'Updated' }]),
+    // 10. history_gap clears the task table cleanly.
+    { ...row('gap', 'system', ''), history_gap: true },
+    row('a11', 'assistant', [
+      {
+        type: 'tool_use',
+        id: 'tc-after-gap',
+        name: 'TaskCreate',
+        input: { subject: 'Fresh post-gap task' },
+      },
+    ]),
+  ];
+
+  const messages = convertMessages(rows, id);
+  const byId = (msgId: string) => messages.find((m) => m.id === msgId);
+
+  assert.deepEqual(byId('a1:0')?.presentation, {
+    kind: 'plan',
+    steps: [{ text: 'Read docs', status: 'pending' }],
+  });
+  assert.deepEqual(byId('a2:0')?.presentation, {
+    kind: 'plan',
+    steps: [
+      { text: 'Read docs', status: 'pending' },
+      { text: 'Write implementation', status: 'pending' },
+    ],
+  });
+  const a3 = byId('a3:0');
+  assert.equal(a3?.role, 'tool');
+  assert.equal(a3?.presentation?.kind, 'tool');
+  if (a3?.presentation?.kind === 'tool') {
+    assert.equal(a3.presentation.status, 'failed');
+  }
+  assert.deepEqual(byId('a4:0')?.presentation, {
+    kind: 'plan',
+    steps: [
+      { text: 'Read core docs', status: 'in_progress' },
+      { text: 'Write implementation', status: 'pending' },
+    ],
+  });
+  const a5 = byId('a5:0');
+  assert.equal(a5?.role, 'tool');
+  assert.equal(a5?.presentation?.kind, 'tool');
+  if (a5?.presentation?.kind === 'tool') {
+    assert.equal(a5.presentation.status, 'failed');
+  }
+  // Because step 5 failed and rolled back, task-10 is STILL in_progress when step 6 deletes task 11!
+  assert.deepEqual(byId('a6:0')?.presentation, {
+    kind: 'plan',
+    steps: [{ text: 'Read core docs', status: 'in_progress' }],
+  });
+  // Step 7 failed to delete last task -> failed tool, and task-10 was restored so step 8 could delete it.
+  const a7 = byId('a7:0');
+  assert.equal(a7?.presentation?.kind, 'tool');
+  if (a7?.presentation?.kind === 'tool') {
+    assert.equal(a7.presentation.status, 'failed');
+  }
+  // Step 8 deleted the last task -> empty snapshot stays a completed tool (no empty plan).
+  const a8 = byId('a8:0');
+  assert.equal(a8?.presentation?.kind, 'tool');
+  if (a8?.presentation?.kind === 'tool') {
+    assert.equal(a8.presentation.status, 'completed');
+  }
+  // Step 9 TaskList stays tool, but backfills tasks 20 & 21 for step 10 TaskUpdate!
+  assert.equal(byId('a9:0')?.presentation?.kind, 'tool');
+  assert.deepEqual(byId('a10:0')?.presentation, {
+    kind: 'plan',
+    steps: [
+      { text: 'Backfilled A', status: 'completed' },
+      { text: 'Backfilled B', status: 'in_progress' },
+    ],
+  });
+  // After history_gap, previous tasks are cleared; in-flight TaskCreate starts fresh.
+  assert.deepEqual(byId('a11:0')?.presentation, {
+    kind: 'plan',
+    steps: [{ text: 'Fresh post-gap task', status: 'pending' }],
+  });
+});
+
+test('Claude parallel TaskUpdate rollback recomputes subsequent snapshots accurately and TaskList refreshes known task state', () => {
+  const rows = [
+    row('u1', 'user', 'Run parallel updates'),
+    row('c1', 'assistant', [
+      { type: 'tool_use', id: 'tc-a', name: 'TaskCreate', input: { subject: 'Task A' } },
+      { type: 'tool_use', id: 'tc-b', name: 'TaskCreate', input: { subject: 'Task B' } },
+    ]),
+    row('cr1', 'user', [
+      { type: 'tool_result', tool_use_id: 'tc-a', content: 'Task #1 created' },
+      { type: 'tool_result', tool_use_id: 'tc-b', content: 'Task #2 created' },
+    ]),
+    // Parallel batch: A -> completed (will FAIL) + B -> in_progress (will SUCCEED, even settling out-of-order first!).
+    row('u-par', 'assistant', [
+      {
+        type: 'tool_use',
+        id: 'tu-a-fail',
+        name: 'TaskUpdate',
+        input: { taskId: '1', status: 'completed', subject: 'Task A renamed' },
+      },
+      {
+        type: 'tool_use',
+        id: 'tu-b-ok',
+        name: 'TaskUpdate',
+        input: { taskId: '2', status: 'in_progress' },
+      },
+    ]),
+    row('ur-b', 'user', [{ type: 'tool_result', tool_use_id: 'tu-b-ok', content: 'Updated #2' }]),
+    row('ur-a', 'user', [
+      { type: 'tool_result', tool_use_id: 'tu-a-fail', is_error: true, content: 'Update failed' },
+    ]),
+    // TaskList explicitly reports refreshed subject/status for existing Task #1 and adds Task #3.
+    row('tl', 'assistant', [{ type: 'tool_use', id: 'tl-sync', name: 'TaskList', input: {} }]),
+    row('tlr', 'user', [
+      {
+        type: 'tool_result',
+        tool_use_id: 'tl-sync',
+        content: JSON.stringify({
+          tasks: [
+            { id: '1', subject: 'Task A synced', status: 'completed' },
+            { id: '3', subject: 'Task C', status: 'pending' },
+          ],
+        }),
+      },
+    ]),
+    row('u-after-tl', 'assistant', [
+      {
+        type: 'tool_use',
+        id: 'tu-c',
+        name: 'TaskUpdate',
+        input: { taskId: '3', status: 'in_progress' },
+      },
+    ]),
+    row('ur-c', 'user', [{ type: 'tool_result', tool_use_id: 'tu-c', content: 'Updated #3' }]),
+  ];
+
+  const messages = convertMessages(rows, id);
+  const byId = (msgId: string) => messages.find((m) => m.id === msgId);
+
+  // Failed TaskUpdate A reverted to failed tool, and sibling TaskUpdate B's snapshot dropped A's failed rename & status!
+  const failedA = byId('u-par:0');
+  assert.equal(failedA?.role, 'tool');
+  assert.equal(failedA?.presentation?.kind, 'tool');
+  if (failedA?.presentation?.kind === 'tool') {
+    assert.equal(failedA.presentation.status, 'failed');
+  }
+  assert.deepEqual(byId('u-par:1')?.presentation, {
+    kind: 'plan',
+    steps: [
+      { text: 'Task A', status: 'pending' },
+      { text: 'Task B', status: 'in_progress' },
+    ],
+  });
+
+  // Historical snapshots before the parallel batch remain intact.
+  assert.deepEqual(byId('c1:1')?.presentation, {
+    kind: 'plan',
+    steps: [
+      { text: 'Task A', status: 'pending' },
+      { text: 'Task B', status: 'pending' },
+    ],
+  });
+
+  // After TaskList synced Task #1 and added Task #3, TaskUpdate #3 shows Task #1's updated subject/status.
+  assert.deepEqual(byId('u-after-tl:0')?.presentation, {
+    kind: 'plan',
+    steps: [
+      { text: 'Task A synced', status: 'completed' },
+      { text: 'Task B', status: 'in_progress' },
+      { text: 'Task C', status: 'in_progress' },
+    ],
+  });
+});

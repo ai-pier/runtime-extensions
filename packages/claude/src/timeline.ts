@@ -17,6 +17,8 @@ interface HistoryRow extends SessionMessage {
   history_gap?: boolean;
   isCompactSummary?: boolean;
   is_meta?: boolean;
+  toolUseResult?: unknown;
+  tool_use_result?: unknown;
   tool_result_meta?: {
     id: string;
     non_execution_kind?: string;
@@ -25,6 +27,221 @@ interface HistoryRow extends SessionMessage {
     input_changed?: boolean;
     rewritten_by_plugin?: boolean;
   }[];
+}
+
+type PlanStepStatus = 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed' | 'cancelled';
+
+interface PlanStep {
+  text: string;
+  status: PlanStepStatus;
+}
+
+interface TrackedTask {
+  id: string;
+  text: string;
+  status: PlanStepStatus;
+}
+
+type ToolPresentation = Extract<Presentation, { kind: 'tool' }>;
+
+type PendingTaskOp =
+  | {
+      kind: 'task_create';
+      epoch: number;
+      outcome: 'pending' | 'completed' | 'failed';
+      message: Message;
+      tool: ToolPresentation;
+      provisionalId: string;
+      inputText: string;
+      resolvedId?: string;
+      resolvedText?: string;
+      resolvedStatus?: PlanStepStatus;
+    }
+  | {
+      kind: 'task_update';
+      epoch: number;
+      outcome: 'pending' | 'completed' | 'failed';
+      message: Message;
+      tool: ToolPresentation;
+      taskId: string;
+      isDelete: boolean;
+      nextSubject?: string;
+      nextStatus?: PlanStepStatus;
+    };
+
+type PendingPlan =
+  | {
+      kind: 'todo';
+      message: Message;
+      tool: ToolPresentation;
+    }
+  | PendingTaskOp;
+
+function applyTaskOp(state: TrackedTask[], op: PendingTaskOp): boolean {
+  if (op.kind === 'task_create') {
+    state.push({
+      id: op.resolvedId ?? op.provisionalId,
+      text: op.resolvedText ?? op.inputText,
+      status: op.resolvedStatus ?? 'pending',
+    });
+    return true;
+  }
+  const idx = op.taskId ? state.findIndex((task) => task.id === op.taskId) : -1;
+  if (idx >= 0) {
+    if (op.isDelete) {
+      state.splice(idx, 1);
+      return true;
+    }
+    if (op.nextSubject) state[idx].text = op.nextSubject;
+    if (op.nextStatus) state[idx].status = op.nextStatus;
+    return true;
+  }
+  if (!op.isDelete && op.taskId && op.nextSubject) {
+    state.push({
+      id: op.taskId,
+      text: op.nextSubject,
+      status: op.nextStatus ?? 'pending',
+    });
+    return true;
+  }
+  return false;
+}
+
+function normalizePlanStatus(raw: unknown): PlanStepStatus {
+  const token =
+    typeof raw === 'string'
+      ? raw
+          .trim()
+          .replace(/([a-z])([A-Z])/g, '$1_$2')
+          .toLowerCase()
+          .replace(/[\s-]+/g, '_')
+      : '';
+  switch (token) {
+    case 'in_progress':
+    case 'inprogress':
+    case 'running':
+    case 'active':
+    case 'working':
+      return 'in_progress';
+    case 'completed':
+    case 'complete':
+    case 'done':
+    case 'finished':
+    case 'success':
+      return 'completed';
+    case 'skipped':
+    case 'skip':
+      return 'skipped';
+    case 'failed':
+    case 'fail':
+    case 'error':
+      return 'failed';
+    case 'cancelled':
+    case 'canceled':
+    case 'interrupted':
+    case 'aborted':
+      return 'cancelled';
+    case 'pending':
+    case 'todo':
+    case 'not_started':
+    case 'queued':
+    default:
+      return 'pending';
+  }
+}
+
+function parseTodos(raw: unknown): PlanStep[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry) => {
+    const item = object(entry);
+    const text = (
+      string(item.content) ||
+      string(item.activeForm) ||
+      string(item.subject) ||
+      string(item.text) ||
+      ''
+    ).trim();
+    if (!text) return [];
+    return [{ text, status: normalizePlanStatus(item.status) }];
+  });
+}
+
+function extractResultText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        const p = object(part);
+        return p.type === 'text' ? (string(p.text) ?? '') : '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  const obj = object(content);
+  return string(obj.text) ?? string(obj.message) ?? '';
+}
+
+function extractResultObjects(content: unknown, rowResult?: unknown): Block[] {
+  const candidates: Block[] = [];
+  const pushIfObject = (value: unknown) => {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      candidates.push(value as Block);
+    } else if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try {
+          const parsed: unknown = JSON.parse(trimmed);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            candidates.push(parsed as Block);
+          }
+        } catch {
+          // Ignore non-JSON tool result text.
+        }
+      }
+    }
+  };
+  pushIfObject(content);
+  if (Array.isArray(content)) {
+    for (const part of content) {
+      const p = object(part);
+      if (p.type === 'text' && typeof p.text === 'string') pushIfObject(p.text);
+      else pushIfObject(part);
+    }
+  }
+  pushIfObject(rowResult);
+  return candidates;
+}
+
+function extractCreatedTask(
+  content: unknown,
+  rowResult?: unknown,
+): { id?: string; subject?: string; status?: string } {
+  for (const obj of extractResultObjects(content, rowResult)) {
+    const task = object(obj.task);
+    const rawId = task.id ?? obj.taskId ?? obj.id;
+    const id =
+      typeof rawId === 'string' && rawId.trim()
+        ? rawId.trim()
+        : typeof rawId === 'number' && Number.isFinite(rawId)
+          ? String(rawId)
+          : undefined;
+    const subject = (string(task.subject) ?? string(obj.subject))?.trim() || undefined;
+    const status = (string(task.status) ?? string(obj.status))?.trim() || undefined;
+    if (id || subject) return { id, subject, status };
+  }
+  const text = extractResultText(content);
+  const match =
+    /\bTask\s+#?([A-Za-z0-9_-]+)\s+created\b/i.exec(text) ??
+    /\bCreated\s+task\s+#?([A-Za-z0-9_-]+)\b/i.exec(text);
+  return match ? { id: match[1] } : {};
+}
+
+function revertToTool(message: Message, tool: ToolPresentation) {
+  message.role = 'tool';
+  message.nativeType = 'tool_use';
+  message.text = tool.name;
+  message.presentation = tool;
 }
 
 const isCall = (type: string) =>
@@ -233,8 +450,58 @@ export function convertMessages(
 ): Message[] {
   const messages: Message[] = [];
   const pending = new Map<string, ToolMessage>();
+  const pendingPlans = new Map<string, PendingPlan>();
   const phases = assistantPhases(rows, failures);
   let turnId: string | undefined;
+  let baseTasks: TrackedTask[] = [];
+  const pendingTaskOps: PendingTaskOp[] = [];
+  let nextTaskSeq = 1;
+  let taskEpoch = 0;
+
+  const bumpTaskSeq = (taskId: string) => {
+    if (/^\d+$/.test(taskId)) {
+      const parsed = Number.parseInt(taskId, 10);
+      if (Number.isSafeInteger(parsed) && parsed >= nextTaskSeq) nextTaskSeq = parsed + 1;
+    }
+  };
+  const allocateTaskId = () => {
+    const used = new Set(baseTasks.map((task) => task.id));
+    for (const op of pendingTaskOps) {
+      if (op.outcome === 'failed') continue;
+      if (op.kind === 'task_create') used.add(op.resolvedId ?? op.provisionalId);
+      else if (op.taskId) used.add(op.taskId);
+    }
+    while (used.has(String(nextTaskSeq))) nextTaskSeq++;
+    return String(nextTaskSeq++);
+  };
+  const recomputePendingTasks = () => {
+    const state = baseTasks.map((task) => ({ ...task }));
+    for (const op of pendingTaskOps) {
+      if (op.outcome === 'failed') {
+        revertToTool(op.message, op.tool);
+        continue;
+      }
+      const mutated = applyTaskOp(state, op);
+      if (mutated && state.length > 0) {
+        op.message.role = 'assistant';
+        op.message.nativeType = 'plan';
+        op.message.text = '';
+        op.message.presentation = {
+          kind: 'plan',
+          steps: state.map(({ text, status }) => ({ text, status })),
+        };
+      } else {
+        revertToTool(op.message, op.tool);
+      }
+    }
+    while (pendingTaskOps.length > 0 && pendingTaskOps[0].outcome !== 'pending') {
+      const settled = pendingTaskOps.shift()!;
+      if (settled.outcome === 'completed') {
+        applyTaskOp(baseTasks, settled);
+      }
+    }
+  };
+
   for (const [rowIndex, row] of rows.entries()) {
     if (row.session_id !== id)
       throw new PierError('source_identity_mismatch', 'Claude 历史不属于这段会话', 502);
@@ -254,6 +521,10 @@ export function convertMessages(
     }
     if (row.history_gap) {
       turnId = undefined;
+      baseTasks = [];
+      pendingTaskOps.length = 0;
+      nextTaskSeq = 1;
+      taskEpoch++;
       messages.push({
         id: row.uuid + ':history-gap',
         role: 'system',
@@ -284,6 +555,8 @@ export function convertMessages(
     }
     if (isPrompt(row, blocks)) turnId = row.uuid;
     const rowPhase = phases[rowIndex];
+    const singleResultRow = blocks.filter((b) => isResult(string(b.type) ?? '')).length === 1;
+    const rowToolResult = singleResultRow ? (row.toolUseResult ?? row.tool_use_result) : undefined;
     for (const [index, block] of blocks.entries()) {
       const type = string(block.type) ?? 'unknown';
       const base = {
@@ -295,20 +568,186 @@ export function convertMessages(
       };
       if (isCall(type)) {
         const tool = toolCall(block, type);
+        const nativeName = type === 'tool_use' ? string(block.name) : undefined;
+        if (nativeName === 'TodoWrite') {
+          const steps = parseTodos(object(block.input).todos);
+          if (steps.length > 0) {
+            const message: Message = {
+              ...base,
+              role: 'assistant',
+              nativeType: 'plan',
+              text: '',
+              presentation: { kind: 'plan', steps },
+            };
+            messages.push(message);
+            if (tool.callId) pendingPlans.set(tool.callId, { kind: 'todo', message, tool });
+            continue;
+          }
+        } else if (nativeName === 'TaskCreate') {
+          const input = object(block.input);
+          const text = (string(input.subject) || string(input.description) || '').trim();
+          if (text) {
+            const message: Message = { ...base, role: 'tool', text: tool.name, presentation: tool };
+            messages.push(message);
+            const op: PendingTaskOp = {
+              kind: 'task_create',
+              epoch: taskEpoch,
+              outcome: tool.callId ? 'pending' : 'completed',
+              message,
+              tool,
+              provisionalId: allocateTaskId(),
+              inputText: text,
+            };
+            pendingTaskOps.push(op);
+            if (tool.callId) pendingPlans.set(tool.callId, op);
+            recomputePendingTasks();
+            continue;
+          }
+        } else if (nativeName === 'TaskUpdate') {
+          const input = object(block.input);
+          const rawTaskId = input.taskId;
+          const taskId =
+            typeof rawTaskId === 'string'
+              ? rawTaskId.trim()
+              : typeof rawTaskId === 'number' && Number.isFinite(rawTaskId)
+                ? String(rawTaskId)
+                : '';
+          const rawStatus = string(input.status)?.trim();
+          const isDelete = rawStatus?.toLowerCase() === 'deleted';
+          const nextSubject = string(input.subject)?.trim() || undefined;
+          const nextStatus = rawStatus && !isDelete ? normalizePlanStatus(rawStatus) : undefined;
+          if (taskId) {
+            const message: Message = { ...base, role: 'tool', text: tool.name, presentation: tool };
+            messages.push(message);
+            const op: PendingTaskOp = {
+              kind: 'task_update',
+              epoch: taskEpoch,
+              outcome: tool.callId ? 'pending' : 'completed',
+              message,
+              tool,
+              taskId,
+              isDelete,
+              nextSubject,
+              nextStatus,
+            };
+            if (!isDelete && nextSubject) bumpTaskSeq(taskId);
+            pendingTaskOps.push(op);
+            if (tool.callId) pendingPlans.set(tool.callId, op);
+            recomputePendingTasks();
+            continue;
+          }
+        }
         const message: ToolMessage = { ...base, role: 'tool', text: tool.name, presentation: tool };
         messages.push(message);
         if (tool.callId) pending.set(tool.callId, message);
       } else if (isResult(type)) {
         const callId = string(block.tool_use_id);
-        const call = callId ? pending.get(callId) : undefined;
-        const tool = call?.presentation ?? { kind: 'tool', name: type, callId, status: 'unknown' };
-        applyResult(
-          tool,
-          block,
-          object(row.tool_result_meta?.find((result) => result.id === callId)),
-        );
-        if (callId) pending.delete(callId);
-        if (!call) messages.push({ ...base, role: 'tool', text: tool.name, presentation: tool });
+        const meta = object(row.tool_result_meta?.find((result) => result.id === callId));
+        const pendingPlan = callId ? pendingPlans.get(callId) : undefined;
+        if (pendingPlan) {
+          applyResult(pendingPlan.tool, block, meta);
+          pendingPlans.delete(callId!);
+          const resultObjs = extractResultObjects(block.content, rowToolResult);
+          if (
+            pendingPlan.kind === 'task_update' &&
+            pendingPlan.tool.status === 'completed' &&
+            resultObjs.some((obj) => obj.success === false)
+          ) {
+            pendingPlan.tool.status = 'failed';
+          }
+          if (pendingPlan.kind === 'todo') {
+            if (pendingPlan.tool.status !== 'completed') {
+              revertToTool(pendingPlan.message, pendingPlan.tool);
+            } else {
+              for (const obj of resultObjs) {
+                if (Array.isArray(obj.newTodos)) {
+                  const updated = parseTodos(obj.newTodos);
+                  if (updated.length > 0) {
+                    pendingPlan.message.presentation = { kind: 'plan', steps: updated };
+                  } else {
+                    revertToTool(pendingPlan.message, pendingPlan.tool);
+                  }
+                  break;
+                }
+              }
+            }
+          } else {
+            if (pendingPlan.tool.status !== 'completed') {
+              pendingPlan.outcome = 'failed';
+              if (pendingPlan.epoch !== taskEpoch) {
+                revertToTool(pendingPlan.message, pendingPlan.tool);
+              }
+            } else {
+              pendingPlan.outcome = 'completed';
+              if (pendingPlan.kind === 'task_create') {
+                const created = extractCreatedTask(block.content, rowToolResult);
+                if (created.id) {
+                  pendingPlan.resolvedId = created.id;
+                  if (pendingPlan.epoch === taskEpoch) bumpTaskSeq(created.id);
+                }
+                if (created.subject) pendingPlan.resolvedText = created.subject;
+                if (created.status)
+                  pendingPlan.resolvedStatus = normalizePlanStatus(created.status);
+              }
+            }
+            if (pendingPlan.epoch === taskEpoch) {
+              recomputePendingTasks();
+            }
+          }
+        } else {
+          const call = callId ? pending.get(callId) : undefined;
+          const tool = call?.presentation ?? {
+            kind: 'tool',
+            name: type,
+            callId,
+            status: 'unknown',
+          };
+          applyResult(tool, block, meta);
+          if (callId) pending.delete(callId);
+          if (!call) messages.push({ ...base, role: 'tool', text: tool.name, presentation: tool });
+          if (
+            call?.nativeType === 'tool_use' &&
+            call.presentation.name === 'TaskList' &&
+            tool.status === 'completed'
+          ) {
+            let synced = false;
+            for (const obj of extractResultObjects(block.content, rowToolResult)) {
+              if (!Array.isArray(obj.tasks)) continue;
+              for (const rawTask of obj.tasks) {
+                const entry = object(rawTask);
+                const rawId = entry.id;
+                const taskId =
+                  typeof rawId === 'string' && rawId.trim()
+                    ? rawId.trim()
+                    : typeof rawId === 'number' && Number.isFinite(rawId)
+                      ? String(rawId)
+                      : '';
+                const text = (
+                  string(entry.subject) ||
+                  string(entry.description) ||
+                  string(entry.text) ||
+                  ''
+                ).trim();
+                const rawStatus = string(entry.status)?.trim();
+                if (!taskId || !text || rawStatus?.toLowerCase() === 'deleted') continue;
+                const status = normalizePlanStatus(rawStatus);
+                const existing = baseTasks.find((task) => task.id === taskId);
+                if (existing) {
+                  existing.text = text;
+                  existing.status = status;
+                } else {
+                  baseTasks.push({ id: taskId, text, status });
+                  bumpTaskSeq(taskId);
+                }
+                synced = true;
+              }
+              break;
+            }
+            if (synced && pendingTaskOps.length > 0) {
+              recomputePendingTasks();
+            }
+          }
+        }
         for (const image of claudeImages(block, id, row.uuid, index)) {
           messages.push({
             ...base,

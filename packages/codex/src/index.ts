@@ -24,7 +24,13 @@ import type {
   TurnSummary,
 } from '@ai-pier/core';
 import { createCodexLaunchPreset } from '@ai-pier/codex-runtime/launch';
-import { changes, observeFirstInput } from './notifications.ts';
+import {
+  changes,
+  observeFirstInput,
+  type ChangesCallbacks,
+  type LivePlanUpdate,
+} from './notifications.ts';
+import { isUpdatePlanTool, planExplanation, planFingerprint, planSteps } from './plan.ts';
 import { readVisualization } from './visualization.ts';
 import { readNativeImage } from './images.ts';
 import { LegacyHistory } from './legacy.ts';
@@ -533,6 +539,97 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   // Codex acknowledges steers before they enter history. Share that receipt across readers
   // of this adapter until the original turn finishes, without retaining any answer text.
   const queuedAnswers = new Map<string, Set<string>>();
+  const livePlans = new Map<string, LivePlanUpdate & { ended: boolean }>();
+  const livePlanKey = (threadId: string, turnId: string) => `${threadId}\0${turnId}`;
+  const planCallbacks: ChangesCallbacks = {
+    onPlanUpdated(update) {
+      const key = livePlanKey(update.threadId, update.turnId);
+      livePlans.delete(key);
+      if (livePlans.size >= 128) livePlans.delete(livePlans.keys().next().value!);
+      livePlans.set(key, { ...update, ended: false });
+    },
+    onTurnStarted(threadId, turnId) {
+      for (const [key, entry] of livePlans) {
+        if (entry.threadId === threadId && entry.ended && entry.turnId !== turnId) {
+          livePlans.delete(key);
+        }
+      }
+    },
+    onTurnEnded(threadId, turnId) {
+      const entry = livePlans.get(livePlanKey(threadId, turnId));
+      if (entry) entry.ended = true;
+    },
+    onThreadReset(threadId) {
+      for (const [key, entry] of livePlans) {
+        if (entry.threadId === threadId) livePlans.delete(key);
+      }
+    },
+  };
+  function mergeLivePlans(t: FullThread): FullThread {
+    if (!livePlans.size || !t.turns.length) return t;
+    let changed = false;
+    const turns = t.turns.map((turn) => {
+      const key = livePlanKey(t.id, turn.id);
+      const live = livePlans.get(key);
+      if (!live) return turn;
+      if (live.ended || turn.status !== 'inProgress') {
+        livePlans.delete(key);
+        return turn;
+      }
+      const liveFp = planFingerprint(live.steps, live.explanation);
+      const existingPlans: Array<{ fp: string; atMs?: number }> = [];
+      for (const entry of turn.items) {
+        if (
+          entry.type !== 'dynamicToolCall' ||
+          !isUpdatePlanTool(entry.tool) ||
+          entry.success === false ||
+          entry.status === 'failed' ||
+          entry.status === 'error' ||
+          entry.status === 'declined' ||
+          entry.status === 'interrupted' ||
+          entry.status === 'cancelled' ||
+          entry.status === 'canceled'
+        )
+          continue;
+        const steps = planSteps(entry.arguments);
+        if (!steps?.length) continue;
+        existingPlans.push({
+          fp: planFingerprint(steps, planExplanation(entry.arguments)),
+          atMs: typeof entry.startedAtMs === 'number' ? entry.startedAtMs : undefined,
+        });
+      }
+      const lastExisting = existingPlans.at(-1);
+      const rolloutSynced =
+        lastExisting?.fp === liveFp ||
+        (lastExisting?.atMs !== undefined && lastExisting.atMs > live.updatedAtMs);
+      if (rolloutSynced) return turn;
+      changed = true;
+      const liveItem: FullThread['turns'][number]['items'][number] = {
+        id: 'live-plan',
+        type: 'dynamicToolCall',
+        tool: 'update_plan',
+        status: 'inProgress',
+        arguments: {
+          ...(live.explanation && { explanation: live.explanation }),
+          plan: live.steps.map((s) => ({ step: s.text, status: s.status })),
+        },
+        startedAtMs: live.updatedAtMs,
+      };
+      // Keep the live plan before any trailing closing answer so exchanges and mention digests never lose the reply.
+      let insertAt = turn.items.length;
+      while (
+        insertAt > 0 &&
+        turn.items[insertAt - 1].type === 'agentMessage' &&
+        turn.items[insertAt - 1].phase === 'final_answer'
+      ) {
+        insertAt--;
+      }
+      const items = [...turn.items];
+      items.splice(insertAt, 0, liveItem);
+      return { ...turn, items };
+    });
+    return changed ? { ...t, turns } : t;
+  }
   const publish = (hint: NativeChange) => {
     const event = hint.transition;
     if (event?.type.startsWith('turn.') && event.type !== 'turn.started')
@@ -583,7 +680,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       observedRpc = rpc;
       controlSubscriptions.clear();
       void closePeer();
-      stopObserving = changes(rpc, publish);
+      stopObserving = changes(rpc, publish, planCallbacks);
     }
     return rpc;
   };
@@ -621,7 +718,8 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       // Reuse pooled proxy server; release duplicate translator handle if created.
       await resolved.release?.();
       const rpc = await existing.rpc;
-      if (listeners.size && !existing.stopObserving) existing.stopObserving = changes(rpc, publish);
+      if (listeners.size && !existing.stopObserving)
+        existing.stopObserving = changes(rpc, publish, planCallbacks);
       return { rpc, providerId: resolved.profile.id, isProxy: true, profile: resolved.profile };
     }
     if (existing) await closeProxyEntry(resolved.profile.id, existing);
@@ -689,7 +787,8 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     try {
       const rpc = await nextRpc;
       observeInputs(rpc);
-      if (listeners.size && !entry.stopObserving) entry.stopObserving = changes(rpc, publish);
+      if (listeners.size && !entry.stopObserving)
+        entry.stopObserving = changes(rpc, publish, planCallbacks);
       return { rpc, providerId: resolved.profile.id, isProxy: true, profile: resolved.profile };
     } catch (error) {
       if (proxyPool.get(resolved.profile.id) === entry) proxyPool.delete(resolved.profile.id);
@@ -735,7 +834,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           peer = undefined;
           joined.clear();
         }).then((link) => {
-          if (peer === opening) stopPeer = changes(link, publish);
+          if (peer === opening) stopPeer = changes(link, publish, planCallbacks);
           return link;
         });
         peer = opening;
@@ -887,8 +986,8 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     const observed = await activity.observe(source);
     const t = projectObservedTurn(source, observed.activeTurnId);
     const read = t.observation && new Set(t.observation.readTurns);
-    const projected = await legacy.project(
-      read ? { ...t, turns: t.turns.filter(({ id }) => read.has(id)) } : t,
+    const projected = mergeLivePlans(
+      await legacy.project(read ? { ...t, turns: t.turns.filter(({ id }) => read.has(id)) } : t),
     );
     const messages = history(projected, toolBodies);
     const route = await replyRoute(rpc, t, activity, observed.writerHeld);
@@ -1107,7 +1206,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           void entry.rpc
             .then((rpc) => {
               if (listeners.size && !entry.stopObserving)
-                entry.stopObserving = changes(rpc, publish);
+                entry.stopObserving = changes(rpc, publish, planCallbacks);
             })
             .catch(() => {});
         }
@@ -1188,7 +1287,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const t = projectObservedTurn(source, observed.activeTurnId);
       return {
         source: { nativeId: t.id, cwd: t.cwd },
-        messages: history(await legacy.project(t), request.toolBodies),
+        messages: history(mergeLivePlans(await legacy.project(t)), request.toolBodies),
         turns: summarizeTurns(t),
         history: t.history,
       };
@@ -1417,6 +1516,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     async close() {
       stopObserving?.();
       listeners.clear();
+      livePlans.clear();
       await closePeer();
       await Promise.all([...proxyPool.entries()].map(([id, entry]) => closeProxyEntry(id, entry)));
       const rpc = options.rpc ?? (connection ? await connection : undefined);

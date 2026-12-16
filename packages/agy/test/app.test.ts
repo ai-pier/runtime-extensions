@@ -955,3 +955,103 @@ test('agy-app recognizes running sessions via live daemon PID without presence f
   const afterFlip = await adapter.list();
   assert.equal(afterFlip.find((s) => s.nativeId === idleId)?.activity?.state, 'running');
 });
+
+test('Agy App cold-start read normalizes update_steps from transcript_full.jsonl to plan and preserves failed calls as tool', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-plan-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  await mkdir(profile, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const sid = randomUUID();
+  seedAppDb(profile, [
+    {
+      id: sid,
+      cwd: work,
+      title: 'App Steps Chat',
+      updatedAt: '2026-12-16 06:00:00+00:00',
+      appDataDir: 'antigravity',
+    },
+  ]);
+
+  const logsDir = join(profile, 'brain', sid, '.system_generated', 'logs');
+  await mkdir(logsDir, { recursive: true });
+  await writeFile(
+    join(logsDir, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-16T06:00:00Z',
+        content: '<USER_REQUEST>\nTrack app steps\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-16T06:00:01Z',
+        tool_calls: [
+          {
+            name: 'update_steps',
+            args: {
+              steps: [
+                { title: 'Inspect app', status: 'done' },
+                { title: 'Verify UI', status: 'in_progress' },
+                { title: 'Skip cleanup', status: 'skipped' },
+              ],
+            },
+          },
+          {
+            name: 'update_steps',
+            args: { steps: [{ title: 'Rejected', status: 'pending' }] },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-16T06:00:02Z',
+        content: 'OK',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'ERROR',
+        created_at: '2026-12-16T06:00:03Z',
+        content: 'Encountered error: denied',
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => adapter.close?.());
+
+  const detail = await adapter.read(sid, { toolBodies: 'on-demand' });
+  const plan = detail.messages.find((m) => m.presentation?.kind === 'plan');
+  assert.ok(plan);
+  assert.equal(plan.role, 'assistant');
+  assert.equal(plan.nativeType, 'plan');
+  assert.equal(plan.text, '');
+  assert.deepEqual(plan.presentation, {
+    kind: 'plan',
+    steps: [
+      { text: 'Inspect app', status: 'completed' },
+      { text: 'Verify UI', status: 'in_progress' },
+      { text: 'Skip cleanup', status: 'skipped' },
+    ],
+  });
+  const failed = detail.messages.find((m) => m.presentation?.kind === 'tool');
+  assert.ok(failed && failed.presentation?.kind === 'tool');
+  assert.equal(failed.presentation.status, 'failed');
+});

@@ -4,7 +4,23 @@ import { codexTurnEnd } from '@ai-pier/codex-runtime/protocol';
 import { PierError } from '@ai-pier/core';
 import type { NativeChange, NativeLiveText, NativeTransition } from '@ai-pier/core';
 import { z } from 'zod';
+import { planExplanation, planSteps, type PlanStep } from './plan.ts';
 import type { CodexRpc } from './transport.ts';
+
+export interface LivePlanUpdate {
+  threadId: string;
+  turnId: string;
+  explanation?: string;
+  steps: PlanStep[];
+  updatedAtMs: number;
+}
+
+export interface ChangesCallbacks {
+  onPlanUpdated?(update: LivePlanUpdate): void;
+  onTurnStarted?(threadId: string, turnId: string): void;
+  onTurnEnded?(threadId: string, turnId: string): void;
+  onThreadReset?(threadId: string): void;
+}
 
 const notice = z.object({
   method: z.string(),
@@ -13,6 +29,8 @@ const notice = z.object({
     turnId: z.string().optional(),
     itemId: z.string().optional(),
     delta: z.string().optional(),
+    explanation: z.string().nullish(),
+    plan: z.array(z.unknown()).optional(),
     turn: z.object({ id: z.string(), status: z.string() }).optional(),
     item: z
       .object({
@@ -83,7 +101,11 @@ const itemKey = (threadId: string, turnId: string, itemId: string) =>
   JSON.stringify([threadId, turnId, itemId]);
 
 /** Codex emits text on the notification stream before it writes the completed history item. */
-export function changes(rpc: CodexRpc, publish: (hint: NativeChange) => void) {
+export function changes(
+  rpc: CodexRpc,
+  publish: (hint: NativeChange) => void,
+  callbacks?: ChangesCallbacks,
+) {
   const observerId = randomUUID();
   const items = new Map<string, { nativeId: string; sample: NativeLiveText }>();
   const changed = new Set<string>();
@@ -148,6 +170,22 @@ export function changes(rpc: CodexRpc, publish: (hint: NativeChange) => void) {
         items.delete(key);
       }
     }
+    if (method === 'turn/plan/updated' && params.turnId) {
+      const steps = planSteps(params.plan);
+      if (steps?.length) {
+        const explanation = planExplanation({ explanation: params.explanation });
+        callbacks?.onPlanUpdated?.({
+          threadId: id,
+          turnId: params.turnId,
+          ...(explanation && { explanation }),
+          steps,
+          updatedAtMs: Date.now(),
+        });
+      }
+    }
+    if (method === 'turn/started' && params.turn?.id) {
+      callbacks?.onTurnStarted?.(id, params.turn.id);
+    }
     const terminal = codexTurnEnd(method, params);
     if (terminal || method === 'thread/closed') {
       flush();
@@ -155,6 +193,10 @@ export function changes(rpc: CodexRpc, publish: (hint: NativeChange) => void) {
         if (entry.nativeId === id && (!terminal || entry.sample.turnId === terminal.turnId))
           items.delete(key);
       }
+      if (terminal) callbacks?.onTurnEnded?.(id, terminal.turnId);
+    }
+    if (method === 'thread/closed' || method === 'thread/reverted') {
+      callbacks?.onThreadReset?.(id);
     }
     if (method.startsWith('item/') || method.startsWith('turn/') || method === 'thread/reverted') {
       const event = transition(method, params);
