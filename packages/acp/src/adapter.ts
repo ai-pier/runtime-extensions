@@ -20,6 +20,7 @@ import {
   acpSessionInitResult,
   acpSessionListResult,
   acpSessionUpdateNotice,
+  assignTurnInputSourceMessageId,
   buildAcpPromptParams,
   buildHistoryPage,
   buildPendingApproval,
@@ -65,7 +66,7 @@ interface Turn {
   approvals: Map<string, PendingAcpApproval>;
   updates: AcpSessionUpdate[];
   onStream?: (update: NativeStreamUpdate) => void;
-  stream?: { id: string; text: string };
+  stream?: { id: string; text: string; phase?: 'commentary' | 'final_answer' };
 }
 
 interface ManagedSession {
@@ -113,9 +114,17 @@ function snapshotFor(
       )
     : turn.updates;
   const live = buildSnapshotFromAcpUpdates(info.nativeId, updates, snapshot.ranges.length, turn.id);
-  const user = live.messages[0];
-  if (turn.requestId) user.sourceMessageId = turn.requestId;
-  user.at = turn.startedAt;
+  const firstRange = live.ranges[0];
+  if (firstRange) {
+    for (let idx = firstRange.start; idx < firstRange.end; idx++) {
+      const msg = live.messages[idx];
+      if (msg.role !== 'user') break;
+      msg.at = turn.startedAt;
+    }
+    if (turn.requestId) {
+      assignTurnInputSourceMessageId(live.messages, firstRange, turn.requestId);
+    }
+  }
   live.ranges = buildTurnRanges(
     live.messages,
     new Map([
@@ -302,7 +311,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       if (result.sessionId && result.sessionId !== sessionId)
         throw new PierError('source_identity_mismatch', '原生会话身份不一致。', 502);
       recordConfig(result, entry);
-      if (method === 'session/load' || replay.length) {
+      if (method === 'session/load') {
         entry.snapshot = buildSnapshotFromAcpUpdates(nativeId, replay);
         entry.historyComplete = true;
         entry.info.title ||=
@@ -442,7 +451,14 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       recordConfig(result, entry);
     } else if (kind === 'current_mode_update' && typeof update.currentModeId === 'string') {
       setCurrentMode(entry, update.currentModeId);
-    } else {
+    } else if (
+      kind === 'user_message_chunk' ||
+      kind === 'agent_message_chunk' ||
+      kind === 'agent_thought_chunk' ||
+      kind === 'tool_call' ||
+      kind === 'tool_call_update' ||
+      kind === 'plan'
+    ) {
       if (entry.replay) {
         entry.replay.push(update);
         return;
@@ -458,12 +474,18 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
           typeof update.messageId === 'string' && update.messageId
             ? update.messageId
             : (turn.stream?.id ?? `${turnId}-msg-${turn.updates.length}`);
+        const explicitPhase =
+          update.phase === 'commentary' || update.phase === 'final_answer'
+            ? update.phase
+            : undefined;
         turn.updates.push({ ...update, messageId });
         if (!chunk) return;
         if (turn.stream?.id !== messageId) {
           closeStream(turn);
-          turn.stream = { id: messageId, text: '' };
+          turn.stream = { id: messageId, text: '', ...(explicitPhase && { phase: explicitPhase }) };
           emitStream(turn.onStream, { type: 'start', messageId });
+        } else if (explicitPhase) {
+          turn.stream.phase = explicitPhase;
         }
         turn.stream.text += chunk;
         if (turn.onStream) emitStream(turn.onStream, { type: 'delta', messageId, text: chunk });
@@ -477,7 +499,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
               observerId,
               fromStart: true,
               text: turn.stream.text,
-              phase: 'final_answer',
+              ...(turn.stream.phase && { phase: turn.stream.phase }),
             },
           });
         return;
@@ -496,6 +518,10 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         };
       }
       publish(change);
+      return;
+    } else {
+      // Ignore non-content metadata updates (e.g. available_commands_update, usage_update)
+      // so they neither pollute history replay nor split live assistant text streams.
       return;
     }
     if (!entry.replay) publish({ nativeId, scope: 'session' });
@@ -759,7 +785,11 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       return capabilities?.supportsNewSession === false ? undefined : create;
     },
     pierMcpAccess: (nativeId) => mcp?.access(nativeId),
-    async permissionModes() {
+    async permissionModes(nativeId?: string) {
+      if (nativeId) {
+        const entry = await load(nativeId, true);
+        return parsePermissionModesFromAcp(entry.config);
+      }
       await openRpc();
       return mergedPermissionModes();
     },

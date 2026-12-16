@@ -14,6 +14,7 @@ import type {
   Receipt,
 } from '@ai-pier/core';
 import { PierService } from '@ai-pier/core/service';
+import { selectExchanges } from '@ai-pier/core/timeline';
 import extension, { identify } from '../src/extension.ts';
 import { AcpLocatorStore } from '../src/locator.ts';
 
@@ -665,4 +666,127 @@ test('null agentInfo, multi-session mode union, silent interrupt, and streaming 
   assert.equal(turnMessages.length, 1);
   assert.equal(turnMessages[0].text, 'partial answer');
   assert.equal(turnMessages[0].sourceMessageId, completed.sourceMessageId);
+});
+
+test('review regressions: resume metadata preserves incomplete history, requestId aligns text+image exchange, cold restart send honors session permission modes, and metadata updates do not split streams', async (t) => {
+  const { dir, mount } = await fixture(t);
+
+  // 1. session/resume emitting available_commands_update must NOT mark historyComplete=true
+  //    (so read/readObserved still rejects instead of overwriting prior turns with a partial snapshot).
+  const resumeOpts = {
+    preset: 'gemini',
+    env: {
+      MOCK_CAPS: JSON.stringify({ sessionCapabilities: { resume: {} } }),
+      MOCK_RESUME_META: '1',
+    },
+  };
+  const resumeFirst = await mount('resume-meta', resumeOpts);
+  const resumeSvc1 = new PierService([resumeFirst], () => true);
+  const createdResume = await (
+    await resumeSvc1.prepareCreate('acp-gemini', dir, randomUUID(), 'turn one')
+  ).deliver();
+  await resumeFirst.finished(createdResume);
+  await resumeFirst.close();
+
+  const resumeSecond = await mount('resume-meta', resumeOpts);
+  const resumeSvc2 = new PierService([resumeSecond], () => true);
+  const afterResumeSend = await (
+    await resumeSvc2.prepareSend(createdResume.sessionId, 'turn two')
+  ).deliver();
+  await resumeSecond.finished(afterResumeSend);
+  await assert.rejects(() => resumeSvc2.read(createdResume.sessionId), {
+    code: 'session_resume_unavailable',
+    status: 409,
+  });
+  await assert.rejects(
+    () =>
+      resumeSecond.adapter.readObserved!(createdResume.nativeId, {
+        changedTurns: [],
+        rewritten: false,
+      }),
+    { code: 'session_resume_unavailable', status: 409 },
+  );
+  await resumeSecond.close();
+
+  // 2. Text + image with requestId keeps ONE user exchange (matching sourceMessageId on text + image)
+  //    AND metadata updates interleaved between chunks do not split the assistant message.
+  const imgCaps = JSON.stringify({
+    loadSession: true,
+    promptCapabilities: { image: true },
+  });
+  const modeSettings = JSON.stringify({
+    modes: {
+      currentModeId: 'ask',
+      availableModes: [
+        { id: 'ask', name: 'Ask' },
+        { id: 'plan', name: 'Plan' },
+      ],
+    },
+  });
+  const modeOpts = {
+    preset: 'gemini',
+    env: {
+      MOCK_CAPS: imgCaps,
+      MOCK_SETTINGS: modeSettings,
+      MOCK_SECOND_SETTINGS: JSON.stringify({
+        modes: { currentModeId: 'ask', availableModes: [{ id: 'ask', name: 'Ask' }] },
+      }),
+    },
+  };
+  const first = await mount('modes-and-images', modeOpts);
+  const service1 = new PierService([first], () => true);
+  const reqId = randomUUID();
+  const createdWithImg = await (
+    await service1.prepareCreate('acp-gemini', dir, reqId, 'inspect image', [image])
+  ).deliver();
+  await first.finished(createdWithImg);
+  const detailImg = await service1.read(createdWithImg.sessionId);
+  const userMsgs = detailImg.messages.filter((m) => m.role === 'user');
+  assert.equal(userMsgs.length, 2);
+  assert.equal(userMsgs[0]!.sourceMessageId, reqId);
+  assert.equal(userMsgs[1]!.sourceMessageId, reqId);
+  assert.equal(userMsgs[0]!.at, userMsgs[1]!.at);
+  assert.equal(selectExchanges(detailImg.messages).length, 1);
+
+  const metaTurn = await (
+    await service1.prepareSend(createdWithImg.sessionId, 'meta-interleaved')
+  ).deliver();
+  await first.finished(metaTurn);
+  const detailMeta = await service1.read(createdWithImg.sessionId);
+  const metaReplies = detailMeta.messages.filter(
+    (m) => m.turnId === metaTurn.turnId && m.nativeType === 'agentMessage',
+  );
+  assert.equal(metaReplies.length, 1);
+  assert.equal(metaReplies[0]!.text, 'hello');
+
+  // Create second session B with ask-only permissions, then restart cold.
+  const sessionB = await (
+    await service1.prepareCreate('acp-gemini', dir, randomUUID(), 'session b')
+  ).deliver();
+  await first.finished(sessionB);
+  await first.close();
+
+  // 3. Cold restart direct prepareSend with session-level permissionMode ('plan') WITHOUT prior read/list MUST succeed on A
+  //    and still reject with 409 on B even after A is loaded!
+  const reopened = await mount('modes-and-images', modeOpts);
+  const service2 = new PierService([reopened], () => true);
+  const directPlanSend = await (
+    await service2.prepareSend(createdWithImg.sessionId, 'plan after restart', [], {
+      permissionMode: 'plan',
+    })
+  ).deliver();
+  await reopened.finished(directPlanSend);
+  assert.deepEqual(
+    (await service2.sessionPermissionModes(createdWithImg.sessionId)).map((m) => m.id).sort(),
+    ['ask', 'plan'],
+  );
+  await assert.rejects(
+    () =>
+      service2
+        .prepareSend(sessionB.sessionId, 'plan rejected on B after restart', [], {
+          permissionMode: 'plan',
+        })
+        .then((p) => p.deliver()),
+    { code: 'permission_mode_unavailable', status: 409 },
+  );
 });

@@ -14,6 +14,7 @@ const settings = JSON.parse(env.MOCK_SETTINGS ?? '{}');
 const secondSettings = env.MOCK_SECOND_SETTINGS ? JSON.parse(env.MOCK_SECOND_SETTINGS) : undefined;
 const nullAgentInfo = env.MOCK_NULL_AGENT_INFO === '1';
 const repeatCursor = env.MOCK_REPEAT_CURSOR === '1';
+const resumeMeta = env.MOCK_RESUME_META === '1';
 const loadError = env.MOCK_LOAD_ERROR ? JSON.parse(env.MOCK_LOAD_ERROR) : undefined;
 const store = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { sessions: {} };
 const sessionsById = store.sessions ?? { [sessionId]: store };
@@ -120,6 +121,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     const targetId = params.sessionId;
     if (method === 'session/load')
       sessionsById[targetId].updates.forEach((u) => replay(u, targetId));
+    else if (resumeMeta)
+      replay(
+        { sessionUpdate: 'available_commands_update', availableCommands: [{ name: '/help' }] },
+        targetId,
+      );
     reply(targetId === sessionId ? settings : (secondSettings ?? settings));
   } else if (method === 'session/prompt') {
     prompt = id;
@@ -137,6 +143,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     } else if (text === 'stream-hold') {
       chunk('partial ', 'agent_message_chunk', activeSessionId);
       chunk('answer', 'agent_message_chunk', activeSessionId);
+    } else if (text === 'meta-interleaved') {
+      chunk('hel', 'agent_message_chunk', activeSessionId);
+      replay(
+        { sessionUpdate: 'available_commands_update', availableCommands: [] },
+        activeSessionId,
+      );
+      chunk('lo', 'agent_message_chunk', activeSessionId);
+      finish();
     } else if (text === 'switch-mode') {
       emit({ sessionUpdate: 'current_mode_update', currentModeId: 'ask' }, activeSessionId);
       chunk('switched', 'agent_message_chunk', activeSessionId);
