@@ -344,7 +344,7 @@ test(
       await edit.getByText('src/report.ts', { exact: true }).click();
       await edit.getByTestId('diff').getByText('+new title', { exact: true }).waitFor();
       assert.equal(toolReads, 1, 'reopening the same exact body uses the scoped cache');
-      await transcript.getByRole('button', { name: /查看更早/ }).click();
+      await transcript.getByRole('button', { name: /查看更早|向上滚动加载更早/ }).click();
       await transcript.getByText('历史条目 0', { exact: true }).waitFor();
       const live = transcript.locator('[data-turn="current"]').getByTestId('work-group');
       await live.getByRole('button', { name: /正在工作.*已执行 1 步/ }).click();
