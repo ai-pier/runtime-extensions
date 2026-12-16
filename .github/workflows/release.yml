@@ -1,0 +1,211 @@
+name: Release Runtime Packages to npm
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - 'codex-v*'
+      - 'claude-v*'
+      - 'agy-v*'
+      - 'agy-app-v*'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Runtime package(s) to publish'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - codex
+          - claude
+          - agy
+          - agy-app
+      version:
+        description: 'Semver version to publish (e.g. 0.1.1, without leading v)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Verify, build, pack, and run npm publish --dry-run without publishing'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: npm-release-runtime-extensions
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout ai-pier/runtime-extensions
+        uses: actions/checkout@v4
+
+      - name: Checkout ai-pier/pier core contracts to ../pier
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf ../pier
+          git clone --depth 1 https://github.com/ai-pier/pier.git ../pier
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Resolve release target and validate version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TARGET="${{ inputs.target }}"
+            RAW="${{ inputs.version }}"
+            DRY_RUN="${{ inputs.dry_run }}"
+          else
+            DRY_RUN="false"
+            case "$GITHUB_REF_NAME" in
+              codex-v*)
+                TARGET="codex"
+                RAW="${GITHUB_REF_NAME#codex-v}"
+                ;;
+              claude-v*)
+                TARGET="claude"
+                RAW="${GITHUB_REF_NAME#claude-v}"
+                ;;
+              agy-app-v*)
+                TARGET="agy-app"
+                RAW="${GITHUB_REF_NAME#agy-app-v}"
+                ;;
+              agy-v*)
+                TARGET="agy"
+                RAW="${GITHUB_REF_NAME#agy-v}"
+                ;;
+              v*)
+                TARGET="all"
+                RAW="${GITHUB_REF_NAME#v}"
+                ;;
+              *)
+                echo "Unsupported release tag format: $GITHUB_REF_NAME" >&2
+                exit 1
+                ;;
+            esac
+          fi
+
+          if ! [[ "$RAW" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid semver version: $RAW" >&2
+            exit 1
+          fi
+
+          DIST_TAG="latest"
+          if [[ "$RAW" == *-* ]]; then
+            DIST_TAG="next"
+          fi
+
+          if [ "$TARGET" = "all" ]; then
+            TARGETS="claude,codex,agy,agy-app"
+          else
+            TARGETS="$TARGET"
+          fi
+
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+          echo "targets=$TARGETS" >> "$GITHUB_OUTPUT"
+          echo "version=$RAW" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=$DIST_TAG" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure npm supports OIDC Trusted Publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --version
+          node -e '
+            const [maj, min, pat] = require("node:child_process")
+              .execFileSync("npm", ["--version"], { encoding: "utf8" })
+              .trim()
+              .split(".")
+              .map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            if (!ok) process.exit(1);
+          ' || npm install -g npm@latest
+          npm --version
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build all runtimes for verification
+        env:
+          PIER_CORE_DIR: ../pier
+        run: npm run build
+
+      - name: Run unit tests and typecheck against ai-pier/pier
+        env:
+          PIER_CORE_DIR: ../pier
+        run: |
+          node scripts/verify.mjs \
+            packages/codex/test/adapter.test.ts \
+            packages/codex/test/history.test.ts \
+            packages/claude/test/adapter.test.ts \
+            packages/claude/test/timeline.test.ts \
+            packages/claude/test/watch.test.ts \
+            packages/claude/test/diagnostics.test.ts \
+            packages/agy/test/adapter.test.ts \
+            packages/agy/test/app.test.ts \
+            packages/agy/test/store.test.ts
+
+      - name: Pack target runtime tarball(s)
+        env:
+          PIER_CORE_DIR: ../pier
+          PIER_RUNTIME_TARGETS: ${{ steps.meta.outputs.targets }}
+          PIER_PACKAGE_VERSION: ${{ steps.meta.outputs.version }}
+        run: npm run pack:runtimes
+
+      - name: Publish runtime package(s) to npmjs
+        shell: bash
+        env:
+          TARGETS: ${{ steps.meta.outputs.targets }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          DIST_TAG: ${{ steps.meta.outputs.dist_tag }}
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          REGISTRY="https://registry.npmjs.org/"
+          IFS=',' read -r -a PACKAGES <<< "$TARGETS"
+
+          # Use explicit NPM_TOKEN only when provided (e.g. bootstrapping a brand-new package);
+          # otherwise let npm >= 11.5.1 authenticate natively via GitHub OIDC Trusted Publishing.
+          USERCONFIG_ARGS=()
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            TMP_NPMRC="$(mktemp)"
+            chmod 600 "$TMP_NPMRC"
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$TMP_NPMRC"
+            trap 'rm -f "$TMP_NPMRC"' EXIT
+            USERCONFIG_ARGS=(--userconfig "$TMP_NPMRC")
+          fi
+
+          for id in "${PACKAGES[@]}"; do
+            TARBALL="dist/packages/ai-pier-runtime-${id}-${VERSION}.tgz"
+            if [ ! -f "$TARBALL" ]; then
+              echo "Missing expected tarball: $TARBALL" >&2
+              exit 1
+            fi
+            if npm view "@ai-pier/runtime-${id}@${VERSION}" version --registry "$REGISTRY" >/dev/null 2>&1; then
+              echo "Skipping @ai-pier/runtime-${id}@${VERSION} (already published)"
+              continue
+            fi
+            ARGS=(publish "$TARBALL" --registry "$REGISTRY" --access public --tag "$DIST_TAG" --provenance)
+            if [ "$DRY_RUN" = "true" ]; then
+              ARGS+=(--dry-run)
+            fi
+            echo "Publishing @ai-pier/runtime-${id}@${VERSION} (tag=${DIST_TAG}, dry_run=${DRY_RUN})"
+            npm "${USERCONFIG_ARGS[@]}" "${ARGS[@]}"
+          done

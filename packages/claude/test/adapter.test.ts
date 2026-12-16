@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, mkdtemp, readFile, writeFile, rm, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createClaudeAdapter } from '../src/index.ts';
+import { createClaudeAdapter, createClaudeCompatibleAdapter } from '../src/index.ts';
 
 test('fresh adapter reads the native SDK branch and guards the exact session before posting', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-claude-fixture-'));
@@ -218,4 +218,106 @@ test('duplicate UUID copies are reported without mixing their SDK metadata, hist
   );
   assert.deepEqual(await fresh().send(unique, 'continue original'), { nativeId: unique });
   assert.equal(await readFile(calls, 'utf8'), unique + '\n');
+});
+
+test('Claude adapter remembers and reports replySelection.permissionMode on create, send, fork and non-manual default', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-claude-perm-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const profile = join(dir, 'profile');
+  const projects = join(profile, 'projects', dir.replace(/[^a-zA-Z0-9]/g, '-'));
+  await mkdir(projects, { recursive: true });
+
+  const existingId = randomUUID();
+  const ts = '2026-01-01T00:00:00Z';
+  await writeFile(
+    join(projects, existingId + '.jsonl'),
+    JSON.stringify({
+      type: 'user',
+      uuid: randomUUID(),
+      parentUuid: null,
+      cwd: dir,
+      sessionId: existingId,
+      timestamp: ts,
+      isSidechain: false,
+      message: { role: 'user', content: 'seed' },
+    }) + '\n',
+  );
+
+  const executable = join(dir, 'claude-perm-fixture.mjs');
+  await writeFile(
+    executable,
+    [
+      '#!/usr/bin/env node',
+      "import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';",
+      "import { join } from 'node:path';",
+      "import { randomUUID } from 'node:crypto';",
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "agents") { console.log("[]"); process.exit(0); }',
+      'if (args[0] === "--help") {',
+      '  console.log("--permission-mode <mode> (choices: \\"dontAsk\\", \\"acceptEdits\\", \\"plan\\", \\"bypassPermissions\\")");',
+      '  process.exit(0);',
+      '}',
+      'const projectsDir = ' + JSON.stringify(projects) + ';',
+      'const cwd = ' + JSON.stringify(dir) + ';',
+      'const sessionIdx = args.indexOf("--session-id");',
+      'const resumeIdx = args.indexOf("--resume");',
+      'const isFork = args.includes("--fork-session");',
+      'const targetId = isFork ? randomUUID() : sessionIdx >= 0 ? args[sessionIdx + 1] : args[resumeIdx + 1];',
+      'const stdinRaw = readFileSync(0, "utf8").trim();',
+      'let prompt = stdinRaw;',
+      'if (stdinRaw.startsWith("{")) {',
+      '  try {',
+      '    const frame = JSON.parse(stdinRaw.split("\\n")[0]);',
+      '    const content = frame?.message?.content;',
+      '    if (typeof content === "string") prompt = content;',
+      '    else if (Array.isArray(content)) prompt = content.map((c) => c.text || "").join("");',
+      '  } catch {}',
+      '}',
+      'const row = JSON.stringify({ type: "user", uuid: randomUUID(), parentUuid: null, cwd, sessionId: targetId, timestamp: new Date().toISOString(), isSidechain: false, message: { role: "user", content: prompt } }) + "\\n";',
+      'if (sessionIdx >= 0 || isFork) writeFileSync(join(projectsDir, targetId + ".jsonl"), row);',
+      'else appendFileSync(join(projectsDir, targetId + ".jsonl"), row);',
+      'console.log(JSON.stringify({ type: "system", subtype: "init", session_id: targetId }));',
+      'console.log(JSON.stringify({ type: "result", subtype: "success", session_id: targetId }));',
+    ].join('\n'),
+    { mode: 0o700 },
+  );
+
+  // 1. Standard adapter (default manual): initially undefined, then remembers create/send/fork permissionMode
+  const adapter = createClaudeAdapter({ profile, executable });
+  assert.equal((await adapter.read(existingId)).replySelection, undefined);
+
+  await adapter.send(existingId, 'turn with full access', [], {
+    permissionMode: 'bypassPermissions',
+  });
+  assert.deepEqual((await adapter.read(existingId)).replySelection, {
+    permissionMode: 'bypassPermissions',
+  });
+
+  const created = await adapter.create!(dir, 'created with acceptEdits', [], {
+    permissionMode: 'acceptEdits',
+  });
+  assert.deepEqual((await adapter.read(created.nativeId)).replySelection, {
+    permissionMode: 'acceptEdits',
+  });
+
+  const forked = await adapter.fork!(existingId, {
+    text: 'forked in plan mode',
+    settings: { permissionMode: 'plan' },
+  });
+  assert.deepEqual((await adapter.read(forked.nativeId)).replySelection, {
+    permissionMode: 'plan',
+  });
+
+  // 2. Compatible adapter with non-manual default permissionMode reports it on read()
+  const nonManual = createClaudeCompatibleAdapter({
+    agent: 'claude',
+    profile,
+    executable,
+    env: process.env,
+    permissionMode: 'acceptEdits',
+    inventory: async () => ({ sessions: new Map(), reportsStatus: true }),
+  });
+  assert.deepEqual((await nonManual.read(existingId)).replySelection, {
+    permissionMode: 'acceptEdits',
+  });
 });
