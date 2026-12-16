@@ -23,6 +23,9 @@ export function inferCodexPermissionMode(payload: unknown): string | undefined {
         : undefined;
   const approvalsReviewer =
     typeof record.approvals_reviewer === 'string' ? record.approvals_reviewer : undefined;
+  if (sandboxType === 'read-only' || sandboxType === 'readOnly') {
+    return 'read-only';
+  }
   if (
     approvalPolicy === 'never' ||
     sandboxType === 'danger-full-access' ||

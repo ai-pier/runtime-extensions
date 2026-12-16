@@ -217,22 +217,48 @@ test('an observation join that races the end of a turn releases only its observa
 test('Codex creation and follow-up send the selected approval reviewer and sandbox', async () => {
   const choices = [
     {
+      id: 'read-only',
+      approvalPolicy: 'never',
+      approvalsReviewer: 'user',
+      threadSandbox: 'read-only',
+      sandbox: 'readOnly',
+      sandboxPolicy: { type: 'readOnly' },
+    },
+    {
       id: 'ask-user',
       approvalPolicy: 'on-request',
       approvalsReviewer: 'user',
+      threadSandbox: 'workspace-write',
       sandbox: 'workspaceWrite',
+      sandboxPolicy: {
+        type: 'workspaceWrite',
+        writableRoots: [],
+        networkAccess: false,
+        excludeTmpdirEnvVar: false,
+        excludeSlashTmp: false,
+      },
     },
     {
       id: 'auto-review',
       approvalPolicy: 'on-request',
       approvalsReviewer: 'auto_review',
+      threadSandbox: 'workspace-write',
       sandbox: 'workspaceWrite',
+      sandboxPolicy: {
+        type: 'workspaceWrite',
+        writableRoots: [],
+        networkAccess: false,
+        excludeTmpdirEnvVar: false,
+        excludeSlashTmp: false,
+      },
     },
     {
       id: 'full-access',
       approvalPolicy: 'never',
       approvalsReviewer: 'user',
+      threadSandbox: 'danger-full-access',
       sandbox: 'dangerFullAccess',
+      sandboxPolicy: { type: 'dangerFullAccess' },
     },
   ];
   for (const choice of choices) {
@@ -249,24 +275,175 @@ test('Codex creation and follow-up send the selected approval reviewer and sandb
       }
       throw new Error(method);
     });
-    assert.ok((await adapter.permissionModes!()).some((mode) => mode.id === choice.id));
+    const modes = await adapter.permissionModes!();
+    const matchedMode = modes.find((mode) => mode.id === choice.id);
+    assert.ok(matchedMode);
+    assert.equal(
+      modes.some((mode) => mode.isDefault),
+      false,
+    );
+    if (choice.id === 'read-only') {
+      assert.equal(Boolean(matchedMode.requiresConfirmation), false);
+    }
+    if (choice.id === 'full-access') {
+      assert.equal(matchedMode.requiresConfirmation, true);
+    }
     await adapter.create!(process.cwd(), 'first', [], { permissionMode: choice.id });
     await adapter.send('one', 'second', [], { permissionMode: choice.id });
-    for (const { params } of calls.filter((call) => call.method === 'turn/start')) {
+    const startCall = calls.find((call) => call.method === 'thread/start');
+    assert.ok(startCall);
+    assert.equal(startCall.params.approvalPolicy, choice.approvalPolicy);
+    assert.equal(startCall.params.approvalsReviewer, choice.approvalsReviewer);
+    assert.equal(startCall.params.sandbox, choice.threadSandbox);
+    const turnCalls = calls.filter((call) => call.method === 'turn/start');
+    assert.equal(turnCalls.length, 2);
+    for (const { params } of turnCalls) {
       assert.equal(params.approvalPolicy, choice.approvalPolicy);
       assert.equal(params.approvalsReviewer, choice.approvalsReviewer);
       assert.equal((params.sandboxPolicy as { type: string }).type, choice.sandbox);
-      if (choice.sandbox === 'workspaceWrite') {
-        assert.deepEqual(params.sandboxPolicy, {
-          type: 'workspaceWrite',
-          writableRoots: [],
-          networkAccess: false,
-          excludeTmpdirEnvVar: false,
-          excludeSlashTmp: false,
-        });
-      }
+      assert.deepEqual(params.sandboxPolicy, choice.sandboxPolicy);
     }
   }
+  const { adapter } = fixture(() => {
+    throw new Error('should not issue rpc for unsupported permissionMode');
+  });
+  await assert.rejects(
+    adapter.create!(process.cwd(), 'invalid', [], { permissionMode: 'unsupported-mode' }),
+    { code: 'permission_mode_unavailable', status: 409 },
+  );
+});
+
+test('Codex read-only fork passes read-only sandbox on thread/fork, resume, and follow-up turns', async () => {
+  const cwd = process.cwd();
+  const sourceThread = { ...base, id: 'source-thread', cwd };
+  const forkedZeroTurn = {
+    ...base,
+    id: 'fork-zero',
+    cwd,
+    status: { type: 'notLoaded' },
+    path: '/tmp/fake-rollout.jsonl',
+  };
+  const forkedResumed = { ...forkedZeroTurn, status: { type: 'idle' } };
+  const forkedPrompted = { ...base, id: 'fork-prompted', cwd };
+  let forkCount = 0;
+  let zeroLoaded = false;
+  const { adapter, calls } = fixture((method, params) => {
+    if (method === 'thread/read') {
+      if (params.threadId === 'source-thread') return { thread: sourceThread };
+      if (params.threadId === 'fork-zero') {
+        return { thread: zeroLoaded ? forkedResumed : forkedZeroTurn };
+      }
+      if (params.threadId === 'fork-prompted') return { thread: forkedPrompted };
+    }
+    if (method === 'thread/fork') {
+      forkCount++;
+      return { thread: forkCount === 1 ? forkedResumed : forkedPrompted };
+    }
+    if (method === 'thread/resume') {
+      zeroLoaded = true;
+      return { thread: forkedResumed };
+    }
+    if (method === 'thread/loaded/list') {
+      return {
+        data: zeroLoaded
+          ? ['source-thread', 'fork-zero', 'fork-prompted']
+          : ['source-thread', 'fork-prompted'],
+      };
+    }
+    if (method === 'turn/start') return { turn: { id: 'turn-ro' } };
+    throw new Error(method);
+  });
+
+  // 1. Zero-turn read-only fork configures sandbox immediately on thread/fork
+  const zeroReceipt = await adapter.fork!('source-thread', {
+    settings: { permissionMode: 'read-only' },
+  });
+  assert.deepEqual(zeroReceipt, { nativeId: 'fork-zero' });
+  const zeroForkCall = calls.find((call) => call.method === 'thread/fork');
+  assert.equal(zeroForkCall?.params.approvalPolicy, 'never');
+  assert.equal(zeroForkCall?.params.approvalsReviewer, 'user');
+  assert.equal(zeroForkCall?.params.sandbox, 'read-only');
+  assert.equal(
+    calls.some((call) => call.method === 'turn/start'),
+    false,
+  );
+  assert.equal((await adapter.read('fork-zero')).replySelection?.permissionMode, 'read-only');
+
+  // 2. Subsequent send without repeating permissionMode retains read-only across resume + turn/start
+  await adapter.send('fork-zero', 'summarize files');
+  const resumeCall = calls.find((call) => call.method === 'thread/resume');
+  assert.equal(resumeCall?.params.approvalPolicy, 'never');
+  assert.equal(resumeCall?.params.approvalsReviewer, 'user');
+  assert.equal(resumeCall?.params.sandbox, 'read-only');
+  const firstTurnCall = calls.find((call) => call.method === 'turn/start');
+  assert.equal(firstTurnCall?.params.approvalPolicy, 'never');
+  assert.equal(firstTurnCall?.params.approvalsReviewer, 'user');
+  assert.deepEqual(firstTurnCall?.params.sandboxPolicy, { type: 'readOnly' });
+
+  // 3. Prompted read-only fork applies read-only to both thread/fork and turn/start
+  calls.length = 0;
+  const promptedReceipt = await adapter.fork!('source-thread', {
+    text: 'analyze only',
+    settings: { permissionMode: 'read-only' },
+  });
+  assert.deepEqual(promptedReceipt, { nativeId: 'fork-prompted', turnId: 'turn-ro' });
+  const promptedForkCall = calls.find((call) => call.method === 'thread/fork');
+  assert.equal(promptedForkCall?.params.approvalPolicy, 'never');
+  assert.equal(promptedForkCall?.params.approvalsReviewer, 'user');
+  assert.equal(promptedForkCall?.params.sandbox, 'read-only');
+  const promptedTurnCall = calls.find((call) => call.method === 'turn/start');
+  assert.equal(promptedTurnCall?.params.approvalPolicy, 'never');
+  assert.equal(promptedTurnCall?.params.approvalsReviewer, 'user');
+  assert.deepEqual(promptedTurnCall?.params.sandboxPolicy, { type: 'readOnly' });
+  assert.equal((await adapter.read('fork-prompted')).replySelection?.permissionMode, 'read-only');
+
+  // 4. Active read-only turn allows same-mode steer and rejects permission escalation mid-turn
+  const runningThread = {
+    ...base,
+    id: 'active-ro',
+    cwd,
+    status: { type: 'active' },
+    turns: [
+      {
+        id: 'turn-running',
+        status: 'inProgress',
+        itemsView: 'full',
+        items: [{ id: 'u', type: 'userMessage', content: [{ type: 'text', text: 'start ro' }] }],
+      },
+    ],
+  };
+  let startedActive = false;
+  const { adapter: steerAdapter, calls: steerCalls } = fixture((method, _params, publish) => {
+    if (method === 'thread/start')
+      return { thread: { ...runningThread, status: { type: 'idle' } } };
+    if (method === 'thread/read') {
+      return {
+        thread: startedActive ? runningThread : { ...runningThread, status: { type: 'idle' } },
+      };
+    }
+    if (method === 'thread/loaded/list') return { data: ['active-ro'] };
+    if (method === 'turn/start') {
+      startedActive = true;
+      publish({
+        method: 'item/completed',
+        params: {
+          threadId: 'active-ro',
+          turnId: 'turn-running',
+          item: { id: 'u', type: 'userMessage' },
+        },
+      });
+      return { turn: { id: 'turn-running' } };
+    }
+    if (method === 'turn/steer') return { turnId: 'turn-running' };
+    throw new Error(method);
+  });
+  await steerAdapter.create!(cwd, 'start ro', [], { permissionMode: 'read-only' });
+  await steerAdapter.send('active-ro', 'add context', [], { permissionMode: 'read-only' });
+  assert.equal(steerCalls.at(-1)?.method, 'turn/steer');
+  await assert.rejects(
+    steerAdapter.send('active-ro', 'escalate mid-turn', [], { permissionMode: 'full-access' }),
+    { code: 'reply_settings_unavailable', status: 409 },
+  );
 });
 
 test('a pending request, unloaded owner, or mismatched native identity cannot receive a write', async () => {
@@ -585,6 +762,10 @@ test('Codex reports replySelection.permissionMode from memory and rollout turn_c
     permissionMode: 'full-access',
   });
 
+  await adapter.send('created-thread', 'switch to read-only', [], { permissionMode: 'read-only' });
+  const afterReadOnly = await adapter.read('created-thread');
+  assert.equal(afterReadOnly.replySelection?.permissionMode, 'read-only');
+
   await adapter.send('created-thread', 'switch to auto', [], { permissionMode: 'auto-review' });
   const afterSend = await adapter.read('created-thread');
   assert.equal(afterSend.replySelection?.permissionMode, 'auto-review');
@@ -601,6 +782,40 @@ test('Codex reports replySelection.permissionMode from memory and rollout turn_c
 
   // 2. Cold read infers permissionMode from latest rollout turn_context
   for (const scenario of [
+    {
+      id: 'rollout-read-only',
+      turns: [
+        { approval_policy: 'never', sandbox_policy: { type: 'danger-full-access' } },
+        {
+          approval_policy: 'never',
+          sandbox_policy: { type: 'read-only' },
+          approvals_reviewer: 'user',
+        },
+      ],
+      expected: 'read-only',
+    },
+    {
+      id: 'rollout-read-only-camel',
+      turns: [
+        {
+          approval_policy: 'never',
+          sandbox_policy: { type: 'readOnly' },
+          approvals_reviewer: 'user',
+        },
+      ],
+      expected: 'read-only',
+    },
+    {
+      id: 'rollout-read-only-on-request',
+      turns: [
+        {
+          approval_policy: 'on-request',
+          sandbox_policy: { type: 'read-only' },
+          approvals_reviewer: 'user',
+        },
+      ],
+      expected: 'read-only',
+    },
     {
       id: 'rollout-full',
       turns: [

@@ -12,6 +12,7 @@ import type {
   HistoryObservationRequest,
   HistoryRequest,
   NativeChange,
+  PermissionMode,
   ProviderProfile,
   QuestionResponse,
   ReplyModels,
@@ -47,7 +48,13 @@ export interface CodexOptions {
   providers?: SessionProviderResolver;
 }
 
-const codexPermissionModes = [
+const codexPermissionModes: PermissionMode[] = [
+  {
+    id: 'read-only',
+    label: '只读模式',
+    description:
+      '在只读沙箱内运行，禁止写入文件与审批提权（Read-only sandbox, no writes or escalation）。',
+  },
   {
     id: 'ask-user',
     label: '请求批准',
@@ -67,6 +74,12 @@ const codexPermissionModes = [
 ];
 function codexPermissionSettings(mode?: string) {
   if (!mode) return {};
+  if (mode === 'read-only')
+    return {
+      approvalPolicy: 'never',
+      approvalsReviewer: 'user',
+      sandboxPolicy: { type: 'readOnly' },
+    };
   if (mode === 'full-access')
     return {
       approvalPolicy: 'never',
@@ -84,6 +97,28 @@ function codexPermissionSettings(mode?: string) {
         excludeTmpdirEnvVar: false,
         excludeSlashTmp: false,
       },
+    };
+  throw new PierError('permission_mode_unavailable', 'Codex 不支持此权限模式。', 409);
+}
+function codexThreadPermissionSettings(mode?: string) {
+  if (!mode) return {};
+  if (mode === 'read-only')
+    return {
+      approvalPolicy: 'never',
+      approvalsReviewer: 'user',
+      sandbox: 'read-only',
+    };
+  if (mode === 'full-access')
+    return {
+      approvalPolicy: 'never',
+      approvalsReviewer: 'user',
+      sandbox: 'danger-full-access',
+    };
+  if (mode === 'ask-user' || mode === 'auto-review')
+    return {
+      approvalPolicy: 'on-request',
+      approvalsReviewer: mode === 'ask-user' ? 'user' : 'auto_review',
+      sandbox: 'workspace-write',
     };
   throw new PierError('permission_mode_unavailable', 'Codex 不支持此权限模式。', 409);
 }
@@ -914,6 +949,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         throw new PierError('pier_mcp_unavailable', '当前 Codex 来源未配置 Pier MCP。', 409);
       const servers = access && mcp?.servers(access);
       const permission = codexPermissionSettings(settings?.permissionMode);
+      const threadPermission = codexThreadPermissionSettings(settings?.permissionMode);
       const target = await openForProvider(settings?.provider);
       if (!target.isProxy && (settings?.model || settings?.effort))
         validateReplySettings(await startModels(target.rpc), settings, images.length > 0);
@@ -925,6 +961,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         await rpc.request('thread/start', {
           cwd,
           historyMode: 'legacy',
+          ...threadPermission,
           ...(target.isProxy && { modelProvider: target.providerId }),
           ...(effectiveModel && { model: effectiveModel }),
           ...(servers && { config: { mcp_servers: servers } }),
@@ -1004,10 +1041,11 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       if (!cwd)
         throw new PierError('invalid_directory', '原会话的工作目录不可访问，无法 Fork。', 409);
       const { text, images = [], settings, pierMcp, requestId } = forkOptions;
+      const permission = codexPermissionSettings(settings?.permissionMode);
+      const threadPermission = codexThreadPermissionSettings(settings?.permissionMode);
       const targetProviderId =
         settings?.provider ?? providers?.assigned(nativeId) ?? nativeProviderId;
       const target = await openForProvider(targetProviderId);
-      const permission = codexPermissionSettings(settings?.permissionMode);
       if (!target.isProxy && (settings?.model || settings?.effort))
         validateReplySettings(await startModels(target.rpc), settings, images.length > 0);
       const effectiveModel =
@@ -1022,6 +1060,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           threadId: nativeId,
           cwd,
           excludeTurns: true,
+          ...threadPermission,
           ...(target.isProxy && { modelProvider: target.providerId }),
           ...(effectiveModel && { model: effectiveModel }),
           ...(servers && { config: { mcp_servers: servers } }),
@@ -1326,7 +1365,10 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         );
         return { nativeId, turnId: result.turnId, ...identity };
       }
-      const permission = codexPermissionSettings(settings?.permissionMode);
+      const effectivePermissionMode =
+        settings?.permissionMode ?? rememberedPermissions.get(nativeId);
+      const permission = codexPermissionSettings(effectivePermissionMode);
+      const threadPermission = codexThreadPermissionSettings(effectivePermissionMode);
       if (!target.isProxy && (settings?.model || settings?.effort)) {
         const catalog = await startModels(rpc, t);
         validateReplySettings(catalog, settings, images.length > 0);
@@ -1341,6 +1383,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           await rpc.request('thread/resume', {
             threadId: nativeId,
             excludeTurns: true,
+            ...threadPermission,
             ...(target.isProxy && { modelProvider: target.providerId }),
             ...(effectiveModel && { model: effectiveModel }),
             ...(access && { config: { mcp_servers: mcp!.servers(access) } }),

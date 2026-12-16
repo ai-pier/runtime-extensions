@@ -332,6 +332,42 @@ test(
     assert.equal(autoConfig.approvalPolicy, 'on-request');
     assert.equal(autoConfig.approvalsReviewer, 'auto_review');
     assert.equal(autoConfig.sandbox.type, 'workspaceWrite');
+    const readOnlyTurn = await adapter.send(nativeId, 'native read-only fixture', [], {
+      permissionMode: 'read-only',
+    });
+    await until(
+      async () => completed.has(readOnlyTurn.turnId!),
+      Boolean,
+      'read-only turn completed',
+    );
+    const readOnlyConfig = (await native.request('thread/resume', {
+      threadId: nativeId,
+      excludeTurns: true,
+    })) as { approvalPolicy: string; approvalsReviewer: string; sandbox: { type: string } };
+    assert.equal(readOnlyConfig.approvalPolicy, 'never');
+    assert.equal(readOnlyConfig.approvalsReviewer, 'user');
+    assert.equal(readOnlyConfig.sandbox.type, 'readOnly');
+    const readOnlyCold = createCodexAdapter(options);
+    try {
+      const readOnlyDetail = await readOnlyCold.read(nativeId, { recentTurns: 1 });
+      assert.equal(readOnlyDetail.replySelection?.permissionMode, 'read-only');
+    } finally {
+      await readOnlyCold.close?.();
+    }
+    const readOnlyFork = await adapter.fork!(nativeId, {
+      settings: { permissionMode: 'read-only' },
+    });
+    const forkedConfig = (await native.request('thread/resume', {
+      threadId: readOnlyFork.nativeId,
+      excludeTurns: true,
+    })) as { approvalPolicy: string; approvalsReviewer: string; sandbox: { type: string } };
+    assert.equal(forkedConfig.approvalPolicy, 'never');
+    assert.equal(forkedConfig.approvalsReviewer, 'user');
+    assert.equal(forkedConfig.sandbox.type, 'readOnly');
+    assert.equal(
+      (await adapter.read(readOnlyFork.nativeId)).replySelection?.permissionMode,
+      'read-only',
+    );
     if (testQuestions) {
       const turn = await adapter.send(nativeId, 'native-question-fixture');
       const resume = await until(
