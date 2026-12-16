@@ -121,9 +121,14 @@ interface Call {
   chatOffset: number;
   item: Item;
 }
+type MessagePhase = 'commentary' | 'final_answer';
+function validPhase(value: unknown): MessagePhase | undefined {
+  return value === 'commentary' || value === 'final_answer' ? value : undefined;
+}
 interface AssistantRecord {
   text: string;
   id?: string;
+  phase?: MessagePhase;
 }
 interface TurnFacts {
   calls: Map<string, Call>;
@@ -258,9 +263,20 @@ export class LegacyHistory {
             chat++;
           }
           const recorded =
-            sameOrder && item.type === 'agentMessage' ? assistant[answer++].id : undefined;
-          const sourceMessageId = questionIds.get(item.id) ?? recorded;
-          items.push(sourceMessageId ? { ...item, sourceMessageId } : item);
+            sameOrder && item.type === 'agentMessage' ? assistant[answer++] : undefined;
+          const sourceMessageId = questionIds.get(item.id) ?? recorded?.id;
+          const explicitPhase = validPhase(item.phase);
+          const phase = explicitPhase ?? recorded?.phase;
+          const needsPhase = phase !== undefined && !explicitPhase;
+          items.push(
+            sourceMessageId || needsPhase
+              ? {
+                  ...item,
+                  ...(sourceMessageId && { sourceMessageId }),
+                  ...(needsPhase && { phase }),
+                }
+              : item,
+          );
         }
         items.push(...missing.slice(index).map((c) => c.item));
         return { ...turn, items };
@@ -311,7 +327,7 @@ async function readLegacyHistory(file: string, nativeId: string, end: number) {
       if (record.type === 'event_msg') {
         if (p?.type === 'user_message' || p?.type === 'agent_message') chat++;
         if (p?.type === 'agent_message' && typeof p.message === 'string') {
-          emittedAssistant = { text: p.message };
+          emittedAssistant = { text: p.message, phase: validPhase(p.phase) };
           facts.assistant.push(emittedAssistant);
         }
         if (p?.type === 'task_complete' || p?.type === 'turn_aborted') {
@@ -326,8 +342,6 @@ async function readLegacyHistory(file: string, nativeId: string, end: number) {
         previousAssistant &&
         p?.type === 'message' &&
         p.role === 'assistant' &&
-        typeof p.id === 'string' &&
-        p.id &&
         Array.isArray(p.content)
       ) {
         // Legacy emits the visible agent_message followed by its persisted model response.
@@ -337,7 +351,11 @@ async function readLegacyHistory(file: string, nativeId: string, end: number) {
             part?.type === 'output_text' && typeof part.text === 'string' ? part.text : '',
           )
           .join('');
-        if (text && text === previousAssistant.text) previousAssistant.id = p.id;
+        if (text && text === previousAssistant.text) {
+          if (typeof p.id === 'string' && p.id) previousAssistant.id = p.id;
+          const phase = validPhase(p.phase);
+          if (phase && !previousAssistant.phase) previousAssistant.phase = phase;
+        }
       }
       if (typeof p?.call_id !== 'string') continue;
       const { calls } = facts;

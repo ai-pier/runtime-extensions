@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
+import { selectExchanges } from '@ai-pier/core/timeline';
 import { createCodexAdapter, type CodexRpc } from '../src/index.ts';
 import { history } from '../src/messages.ts';
 import type { FullThread } from '../src/protocol.ts';
@@ -1041,4 +1042,186 @@ test('inProgress and completed legacy turns keep 100% consistent image/HTML keys
   );
   assert.deepEqual(Buffer.from(await adapter.readImage!('one', liveToolImgRecent)), tinyJpegBytes);
   assert.equal(await adapter.readHtml!('one', liveHtmlRecent), htmlBody);
+});
+
+test('Codex aligns user text+image sourceMessageId, preserves explicit multi-final_answer phases, and derives fallback phases for legacy unphased turns', async (t) => {
+  // 1. User text + 2 images share clientId / sourceMessageId and form ONE exchange.
+  const explicitThread: FullThread = {
+    ...base,
+    turns: [
+      {
+        id: 't-explicit',
+        status: 'completed',
+        items: [
+          {
+            id: 'u-raw',
+            clientId: 'req-user-1',
+            type: 'userMessage',
+            content: [
+              { type: 'text', text: 'Check both images' },
+              { type: 'image', url: `data:image/png;base64,${tinyPngBase64}` },
+              { type: 'image', url: `data:image/png;base64,${tinyPngBase64}` },
+            ],
+          },
+          { id: 'm1', type: 'agentMessage', phase: 'commentary', text: 'Checking first...' },
+          { id: 'c1', type: 'commandExecution', status: 'completed', command: 'ls' },
+          { id: 'm2', type: 'agentMessage', phase: 'final_answer', text: 'Part 1 ready.' },
+          { id: 'm3', type: 'agentMessage', phase: 'commentary', text: 'Checking second...' },
+          { id: 'c2', type: 'commandExecution', status: 'completed', command: 'pwd' },
+          { id: 'm4', type: 'agentMessage', phase: 'final_answer', text: 'Part 2 ready.' },
+        ],
+      },
+    ],
+  };
+  const explicitMessages = history(explicitThread);
+  const explicitUsers = explicitMessages.filter((m) => m.role === 'user');
+  assert.deepEqual(
+    explicitUsers.map((m) => m.sourceMessageId),
+    ['req-user-1', 'req-user-1', 'req-user-1'],
+  );
+  assert.equal(selectExchanges(explicitMessages).length, 1);
+  assert.equal(selectExchanges(explicitMessages)[0].prompt.length, 3);
+  assert.deepEqual(
+    explicitMessages
+      .filter((m) => m.role === 'assistant' && !m.presentation)
+      .map((m) => [m.text, m.phase]),
+    [
+      ['Checking first...', 'commentary'],
+      ['Part 1 ready.', 'final_answer'],
+      ['Checking second...', 'commentary'],
+      ['Part 2 ready.', 'final_answer'],
+    ],
+  );
+
+  // 2. Legacy unphased history: derives commentary before tools and final_answer on completed closing reply;
+  // handles steered turns, tool-ending turns, inProgress turns, and recovers explicit rollout phase when present.
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-phase-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const dir = join(home, 'sessions');
+  await mkdir(dir, { recursive: true });
+  const rolloutPath = join(dir, 'rollout-2026-12-16-one.jsonl');
+  const row = (type: string, payload: unknown) =>
+    JSON.stringify({ timestamp: new Date().toISOString(), type, payload });
+  await writeFile(
+    rolloutPath,
+    [
+      row('session_meta', { id: 'one' }),
+      // Turn 1: old legacy rollout with NO phase fields at all.
+      row('event_msg', { type: 'task_started', turn_id: 'turn-unphased' }),
+      row('event_msg', { type: 'user_message', message: 'Fix build' }),
+      row('event_msg', { type: 'agent_message', message: 'Reading logs...' }),
+      row('response_item', {
+        type: 'function_call',
+        call_id: 'call-1',
+        name: 'exec_command',
+        arguments: '{"cmd":"cat log"}',
+      }),
+      row('response_item', { type: 'function_call_output', call_id: 'call-1', output: 'err' }),
+      row('event_msg', { type: 'agent_message', message: 'Patching file...' }),
+      row('response_item', {
+        type: 'function_call',
+        call_id: 'call-2',
+        name: 'exec_command',
+        arguments: '{"cmd":"npm test"}',
+      }),
+      row('response_item', { type: 'function_call_output', call_id: 'call-2', output: 'pass' }),
+      row('event_msg', { type: 'agent_message', message: 'Build fixed.' }),
+      row('event_msg', { type: 'task_complete', turn_id: 'turn-unphased' }),
+      // Turn 2: legacy rollout WITH explicit phase on rollout records (omitted on RPC items).
+      row('event_msg', { type: 'task_started', turn_id: 'turn-rollout-phase' }),
+      row('event_msg', { type: 'user_message', message: 'Two-step report' }),
+      row('event_msg', {
+        type: 'agent_message',
+        message: 'Step 1 done.',
+        phase: 'final_answer',
+      }),
+      row('response_item', {
+        type: 'message',
+        role: 'assistant',
+        id: 'resp-1',
+        phase: 'final_answer',
+        content: [{ type: 'output_text', text: 'Step 1 done.' }],
+      }),
+      row('event_msg', { type: 'agent_message', message: 'Running check...' }),
+      row('response_item', {
+        type: 'message',
+        role: 'assistant',
+        id: 'resp-2',
+        phase: 'commentary',
+        content: [{ type: 'output_text', text: 'Running check...' }],
+      }),
+      row('event_msg', { type: 'agent_message', message: 'Step 2 done.' }),
+      row('response_item', {
+        type: 'message',
+        role: 'assistant',
+        id: 'resp-3',
+        phase: 'final_answer',
+        content: [{ type: 'output_text', text: 'Step 2 done.' }],
+      }),
+      row('event_msg', { type: 'task_complete', turn_id: 'turn-rollout-phase' }),
+    ].join('\n') + '\n',
+  );
+
+  const legacyThread: FullThread = {
+    ...base,
+    path: rolloutPath,
+    historyMode: 'legacy',
+    turns: [
+      {
+        id: 'turn-unphased',
+        status: 'completed',
+        items: [
+          { id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'Fix build' }] },
+          { id: 'a1', type: 'agentMessage', text: 'Reading logs...' },
+          { id: 'a2', type: 'agentMessage', text: 'Patching file...' },
+          { id: 'a3', type: 'agentMessage', text: 'Build fixed.' },
+        ],
+      },
+      {
+        id: 'turn-rollout-phase',
+        status: 'completed',
+        items: [
+          { id: 'u2', type: 'userMessage', content: [{ type: 'text', text: 'Two-step report' }] },
+          { id: 'b1', type: 'agentMessage', text: 'Step 1 done.' },
+          { id: 'b2', type: 'agentMessage', text: 'Running check...' },
+          { id: 'b3', type: 'agentMessage', text: 'Step 2 done.' },
+        ],
+      },
+      {
+        id: 'turn-steered-and-running',
+        status: 'inProgress',
+        items: [
+          { id: 'u3', type: 'userMessage', content: [{ type: 'text', text: 'Task A' }] },
+          { id: 's1', type: 'agentMessage', text: 'Checking A' },
+          { id: 'sc1', type: 'commandExecution', status: 'completed', command: 'echo a' },
+          { id: 'u4', type: 'userMessage', content: [{ type: 'text', text: 'Actually Task B' }] },
+          { id: 's2', type: 'agentMessage', text: 'Working on B...' },
+        ],
+      },
+    ],
+  };
+
+  const adapter = createCodexAdapter({
+    home,
+    rpc: {
+      request: async (method, params) =>
+        paginatedFixture(method, params, legacyThread) ?? { thread: legacyThread },
+    },
+  });
+  const detail = await adapter.read('one');
+  const assistantPhases = detail.messages
+    .filter((m) => m.role === 'assistant' && !m.presentation)
+    .map((m) => [m.turnId, m.text, m.phase]);
+  assert.deepEqual(assistantPhases, [
+    ['turn-unphased', 'Reading logs...', 'commentary'],
+    ['turn-unphased', 'Patching file...', 'commentary'],
+    ['turn-unphased', 'Build fixed.', 'final_answer'],
+    ['turn-rollout-phase', 'Step 1 done.', 'final_answer'],
+    ['turn-rollout-phase', 'Running check...', 'commentary'],
+    ['turn-rollout-phase', 'Step 2 done.', 'final_answer'],
+    ['turn-steered-and-running', 'Checking A', 'commentary'],
+    ['turn-steered-and-running', 'Working on B...', undefined],
+  ]);
+  // Steered turn splits cleanly into 2 exchanges (total 4 exchanges across the 3 turns).
+  assert.equal(selectExchanges(detail.messages).length, 4);
 });

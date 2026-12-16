@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import type { NativeChange, SessionMcpProvider } from '@ai-pier/core';
 import { PierService } from '@ai-pier/core/service';
+import { selectExchanges } from '@ai-pier/core/timeline';
 import { createAgyAppBridgeClient, defaultBridgeSocketPath } from '../src/app-bridge.ts';
 import appExtension from '../src/app-extension.ts';
 import { extractConversationId, startAgyAppSidecar } from '../src/app-sidecar.ts';
@@ -739,8 +740,17 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
   assert.ok(savedReplyPath.startsWith(join(profile, 'brain', existingId, '.user_uploaded')));
   assert.equal((await stat(savedReplyPath)).mode & 0o777, 0o600);
 
-  // Readable immediately in pending overlay before disk flush.
+  // Readable immediately in pending overlay before disk flush, with text + image sharing sendReqId in one exchange.
   const pendingDetail = await service.read(publicId);
+  assert.deepEqual(
+    pendingDetail.messages.map((m) => [m.nativeType, m.sourceMessageId]),
+    [
+      ['userMessage', sendReqId],
+      ['userImage', sendReqId],
+    ],
+  );
+  assert.equal(selectExchanges(pendingDetail.messages).length, 1);
+  assert.equal(selectExchanges(pendingDetail.messages)[0].prompt.length, 2);
   const pendingImg = pendingDetail.messages.find(
     (m) => m.presentation?.kind === 'attachment' && m.presentation.imageKey,
   );
@@ -754,7 +764,7 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
     pngBytes,
   );
 
-  // Flush transcript_full.jsonl with the exact prompt agentapi received -> clean text + attachment card.
+  // Flush transcript_full.jsonl with the exact prompt agentapi received -> clean text + attachment card sharing sendReqId.
   await writeFile(
     join(logsDir, 'transcript_full.jsonl'),
     JSON.stringify({
@@ -770,18 +780,24 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
   assert.equal(flushedDetail.messages[0].text, 'Please inspect this screenshot');
   assert.equal(flushedDetail.messages[0].sourceMessageId, sendReqId);
   const flushedImg = flushedDetail.messages[1];
+  assert.equal(flushedImg?.sourceMessageId, sendReqId);
+  assert.equal(selectExchanges(flushedDetail.messages).length, 1);
+  assert.equal(selectExchanges(flushedDetail.messages)[0].prompt.length, 2);
   assert.ok(flushedImg?.presentation?.kind === 'attachment' && flushedImg.presentation.imageKey);
   assert.deepEqual(
     Buffer.from(await service.readImage(publicId, flushedImg.presentation.imageKey)),
     pngBytes,
   );
 
-  // 2. Image-only reply (empty text) sends non-empty prompt and renders without empty text bubble.
+  // 2. Image-only reply (empty text, 2 images) sends non-empty prompt and renders all images under one exchange & reqId.
   const imgOnlyReqId = randomUUID();
   const prepImgOnly = await service.prepareSend(
     publicId,
     '',
-    [{ mediaType: 'image/png', data: pngBase64 }],
+    [
+      { mediaType: 'image/png', data: pngBase64 },
+      { mediaType: 'image/png', data: pngBase64 },
+    ],
     undefined,
     imgOnlyReqId,
   );
@@ -790,11 +806,18 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
   assert.ok(imgOnlyPrompt.startsWith(pierAttachmentHeader));
   assert.equal(extractUserInput(imgOnlyPrompt).text, '');
   const pendingImgOnly = await service.read(publicId);
-  const lastPending = pendingImgOnly.messages.at(-1);
-  assert.equal(lastPending?.nativeType, 'userImage');
-  assert.equal(lastPending?.sourceMessageId, imgOnlyReqId);
+  const lastTwoPending = pendingImgOnly.messages.slice(-2);
+  assert.deepEqual(
+    lastTwoPending.map((m) => [m.nativeType, m.sourceMessageId]),
+    [
+      ['userImage', imgOnlyReqId],
+      ['userImage', imgOnlyReqId],
+    ],
+  );
+  assert.equal(selectExchanges(pendingImgOnly.messages).length, 2);
+  assert.equal(selectExchanges(pendingImgOnly.messages)[1].prompt.length, 2);
 
-  // 3. Create with image saves into sidecar_data/.../data/uploads and serves image immediately.
+  // 3. Create with image saves into sidecar_data/.../data/uploads and serves image immediately in one exchange.
   const createReqId = randomUUID();
   const prepCreate = await service.prepareCreate(
     'agy-app',
@@ -811,6 +834,14 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
   assert.ok(parsedCreate.uploadedImages[0].includes('/sidecar_data/ai-pier/data/uploads/'));
 
   const createdDetail = await service.read(createdReceipt.sessionId);
+  assert.deepEqual(
+    createdDetail.messages.map((m) => [m.nativeType, m.sourceMessageId]),
+    [
+      ['userMessage', createReqId],
+      ['userImage', createReqId],
+    ],
+  );
+  assert.equal(selectExchanges(createdDetail.messages).length, 1);
   const createdImg = createdDetail.messages.find(
     (m) => m.presentation?.kind === 'attachment' && m.presentation.imageKey,
   );

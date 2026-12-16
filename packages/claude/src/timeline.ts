@@ -158,6 +158,74 @@ function describe(
   }
 }
 
+function rowHasCall(blocks: readonly Block[]): boolean {
+  return blocks.some((block) => isCall(string(block.type) ?? ''));
+}
+
+/**
+ * Derive assistant message phase from Claude's native block structure and stop_reason.
+ * Claude Code can persist a single provider response as either one combined row or
+ * consecutive per-block rows (e.g. thinking -> text -> tool_use) sharing message.id.
+ */
+function assistantPhases(
+  rows: readonly HistoryRow[],
+  failures: ReadonlyMap<string, string>,
+): Array<Message['phase']> {
+  const phases: Array<Message['phase']> = new Array(rows.length);
+  let i = 0;
+  while (i < rows.length) {
+    const row = rows[i];
+    if (
+      row.type !== 'assistant' ||
+      row.is_meta ||
+      row.history_gap ||
+      row.isCompactSummary ||
+      failures.has(row.uuid)
+    ) {
+      i++;
+      continue;
+    }
+    const groupStart = i;
+    const firstMsg = object(row.message);
+    const groupMessageId = string(firstMsg.id);
+    let prevStop = string(firstMsg.stop_reason);
+    i++;
+    while (i < rows.length) {
+      const next = rows[i];
+      if (
+        next.type !== 'assistant' ||
+        next.is_meta ||
+        next.history_gap ||
+        next.isCompactSummary ||
+        failures.has(next.uuid)
+      ) {
+        break;
+      }
+      const nextMsg = object(next.message);
+      const nextMessageId = string(nextMsg.id);
+      if (groupMessageId && nextMessageId) {
+        if (nextMessageId !== groupMessageId) break;
+      } else {
+        if (groupMessageId || nextMessageId) break;
+        if (prevStop === 'tool_use' || (prevStop && terminalStops.has(prevStop))) break;
+      }
+      prevStop = string(nextMsg.stop_reason) ?? prevStop;
+      i++;
+    }
+    let lastToolRow = -1;
+    for (let j = groupStart; j < i; j++) {
+      const msg = object(rows[j].message);
+      if (string(msg.stop_reason) === 'tool_use' || rowHasCall(blocksFrom(msg))) {
+        lastToolRow = j;
+      }
+    }
+    for (let j = groupStart; j < i; j++) {
+      phases[j] = j <= lastToolRow ? 'commentary' : 'final_answer';
+    }
+  }
+  return phases;
+}
+
 export function convertMessages(
   rows: HistoryRow[],
   id: string,
@@ -165,8 +233,9 @@ export function convertMessages(
 ): Message[] {
   const messages: Message[] = [];
   const pending = new Map<string, ToolMessage>();
+  const phases = assistantPhases(rows, failures);
   let turnId: string | undefined;
-  for (const row of rows) {
+  for (const [rowIndex, row] of rows.entries()) {
     if (row.session_id !== id)
       throw new PierError('source_identity_mismatch', 'Claude 历史不属于这段会话', 502);
     const failure = failures.get(row.uuid);
@@ -214,6 +283,7 @@ export function convertMessages(
       continue;
     }
     if (isPrompt(row, blocks)) turnId = row.uuid;
+    const rowPhase = phases[rowIndex];
     for (const [index, block] of blocks.entries()) {
       const type = string(block.type) ?? 'unknown';
       const base = {
@@ -266,7 +336,14 @@ export function convertMessages(
               name: image.name,
             });
         }
-        if (item) messages.push({ ...base, role: row.is_meta ? 'system' : row.type, ...item });
+        if (item) {
+          messages.push({
+            ...base,
+            role: row.is_meta ? 'system' : row.type,
+            ...(rowPhase && type === 'text' && { phase: rowPhase }),
+            ...item,
+          });
+        }
       }
     }
   }

@@ -304,3 +304,119 @@ test('Claude file and notebook reads expose their native target, and namespaced 
     ],
   );
 });
+
+test('derives commentary vs final_answer phase from Claude tool calls, stop_reason, and split message groups without tagging non-assistant/meta rows', () => {
+  const image = (data: string) => ({
+    type: 'image',
+    source: { type: 'base64', media_type: 'image/png', data: Buffer.from(data).toString('base64') },
+  });
+  const rows = [
+    // User text + 2 images must share sourceMessageId and stay in ONE exchange.
+    row('u-1', 'user', [
+      { type: 'text', text: 'Inspect both shots' },
+      image('img-a'),
+      image('img-b'),
+    ]),
+    // Split per-block provider response sharing message.id (thinking -> text -> tool_use).
+    {
+      ...row('a-think', 'assistant', [{ type: 'thinking', thinking: 'Planning' }]),
+      message: {
+        id: 'msg_1',
+        content: [{ type: 'thinking', thinking: 'Planning' }],
+        stop_reason: null,
+      },
+    },
+    {
+      ...row('a-split-text', 'assistant', [{ type: 'text', text: 'Checking files first.' }]),
+      message: {
+        id: 'msg_1',
+        content: [{ type: 'text', text: 'Checking files first.' }],
+        stop_reason: null,
+      },
+    },
+    {
+      ...row('a-split-tool', 'assistant', [
+        { type: 'tool_use', id: 'c1', name: 'Read', input: { file_path: 'a.ts' } },
+      ]),
+      message: {
+        id: 'msg_1',
+        content: [{ type: 'tool_use', id: 'c1', name: 'Read', input: { file_path: 'a.ts' } }],
+        stop_reason: 'tool_use',
+      },
+    },
+    row('r-1', 'user', [{ type: 'tool_result', tool_use_id: 'c1', content: 'ok' }]),
+    // Combined row with text + mcp_tool_use -> commentary.
+    {
+      ...row('a-combined', 'assistant', [
+        { type: 'text', text: 'Querying MCP...' },
+        { type: 'mcp_tool_use', id: 'c2', name: 'lookup', server_name: 'docs', input: {} },
+      ]),
+      message: {
+        id: 'msg_2',
+        content: [
+          { type: 'text', text: 'Querying MCP...' },
+          { type: 'mcp_tool_use', id: 'c2', name: 'lookup', server_name: 'docs', input: {} },
+        ],
+        stop_reason: 'tool_use',
+      },
+    },
+    row('r-2', 'user', [{ type: 'mcp_tool_result', tool_use_id: 'c2', content: 'found' }]),
+    // Pure text row with explicit stop_reason='tool_use' -> commentary.
+    {
+      ...row('a-stop-tool', 'assistant', [{ type: 'text', text: 'Preparing next call...' }]),
+      message: {
+        id: 'msg_3',
+        content: [{ type: 'text', text: 'Preparing next call...' }],
+        stop_reason: 'tool_use',
+      },
+    },
+    // First final answer in turn (end_turn).
+    {
+      ...row('a-final-1', 'assistant', [{ type: 'text', text: 'Phase 1 complete.' }]),
+      message: {
+        id: 'msg_4',
+        content: [{ type: 'text', text: 'Phase 1 complete.' }],
+        stop_reason: 'end_turn',
+      },
+    },
+    // Meta and system rows must never receive phase.
+    { ...row('meta-1', 'assistant', [{ type: 'text', text: 'Meta note' }]), is_meta: true },
+    row('sys-1', 'system', [{ type: 'text', text: 'System notice' }]),
+    // Second final answer in same turn (max_tokens / stop_sequence).
+    {
+      ...row('a-final-2', 'assistant', [{ type: 'text', text: 'Phase 2 complete.' }]),
+      message: {
+        id: 'msg_5',
+        content: [{ type: 'text', text: 'Phase 2 complete.' }],
+        stop_reason: 'max_tokens',
+      },
+    },
+  ];
+
+  const messages = convertMessages(rows, id);
+  const byId = (msgId: string) => messages.find((m) => m.id === msgId);
+
+  // User text + 2 images share sourceMessageId 'u-1' and stay in 1 exchange.
+  const userMsgs = messages.filter((m) => m.role === 'user');
+  assert.equal(userMsgs.length, 3);
+  assert.deepEqual(
+    userMsgs.map((m) => m.sourceMessageId),
+    ['u-1', 'u-1', 'u-1'],
+  );
+  const exchanges = selectExchanges(messages);
+  assert.equal(exchanges.length, 1);
+  assert.equal(exchanges[0].prompt.length, 3);
+
+  // Phase assertions across commentary, multi-final_answer, reasoning, tool, meta, system, user.
+  assert.equal(byId('u-1:0')?.phase, undefined);
+  assert.equal(byId('a-think:0')?.phase, undefined);
+  assert.equal(byId('a-split-text:0')?.phase, 'commentary');
+  assert.equal(byId('a-split-tool:0')?.phase, undefined);
+  assert.equal(byId('a-combined:0')?.phase, 'commentary');
+  assert.equal(byId('a-stop-tool:0')?.phase, 'commentary');
+  assert.equal(byId('a-final-1:0')?.phase, 'final_answer');
+  assert.equal(byId('meta-1:0')?.role, 'system');
+  assert.equal(byId('meta-1:0')?.phase, undefined);
+  assert.equal(byId('sys-1:0')?.phase, undefined);
+  assert.equal(byId('a-final-2:0')?.phase, 'final_answer');
+});

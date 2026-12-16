@@ -414,9 +414,74 @@ export function readToolBody(item: Item, ref: ToolBodyRef, threadId: string): To
   return body;
 }
 
+function hasAssistantWords(message: Message): boolean {
+  return (
+    message.role === 'assistant' &&
+    (message.presentation?.kind === 'visualization' ||
+      (!message.presentation && !!message.text.trim()))
+  );
+}
+
+/**
+ * Legacy Codex rollouts predating explicit message phases omit `phase` on `agentMessage`.
+ * Never override an explicit phase; for unphased items within an exchange segment, mark
+ * messages followed by tools or later assistant replies as `commentary` and the closing
+ * assistant reply of a completed turn as `final_answer`.
+ */
+function assignFallbackPhases(
+  entries: readonly { item: Item; messages: Message[] }[],
+  turnStatus: string,
+): void {
+  let segStart = 0;
+  while (segStart < entries.length) {
+    let segEnd = segStart + 1;
+    while (segEnd < entries.length && entries[segEnd].item.type !== 'userMessage') {
+      segEnd++;
+    }
+    let lastToolIdx = -1;
+    let lastWordsIdx = -1;
+    let hasExplicitFinal = false;
+    let hasUnphasedWords = false;
+    for (let i = segStart; i < segEnd; i++) {
+      const { item, messages } = entries[i];
+      if (messages.some((m) => m.presentation?.kind === 'tool')) {
+        lastToolIdx = i;
+      }
+      if (item.type === 'agentMessage' && messages.some(hasAssistantWords)) {
+        lastWordsIdx = i;
+        if (item.phase === 'final_answer') {
+          hasExplicitFinal = true;
+        } else if (item.phase !== 'commentary') {
+          hasUnphasedWords = true;
+        }
+      }
+    }
+    if (hasUnphasedWords) {
+      for (let i = segStart; i < segEnd; i++) {
+        const { item, messages } = entries[i];
+        if (item.type !== 'agentMessage') continue;
+        if (item.phase === 'commentary' || item.phase === 'final_answer') continue;
+        if (!messages.some(hasAssistantWords)) continue;
+        let derived: Message['phase'];
+        if ((lastToolIdx >= 0 && i < lastToolIdx) || i < lastWordsIdx) {
+          derived = 'commentary';
+        } else if (turnStatus === 'completed' && !hasExplicitFinal) {
+          derived = 'final_answer';
+        }
+        if (derived) {
+          for (const msg of messages) {
+            if (hasAssistantWords(msg)) msg.phase = derived;
+          }
+        }
+      }
+    }
+    segStart = segEnd;
+  }
+}
+
 export function history(t: FullThread, toolBodies?: 'on-demand'): Message[] {
   return t.turns.flatMap((turn) => {
-    const messages = turn.items.flatMap((item) => {
+    const entries = turn.items.map((item) => {
       const items = display(item, turn, t.id);
       if (
         ['mcpToolCall', 'dynamicToolCall', 'functionCallOutput'].includes(item.type) &&
@@ -439,11 +504,15 @@ export function history(t: FullThread, toolBodies?: 'on-demand'): Message[] {
           });
         }
       }
-      return toolBodies === 'on-demand' &&
+      const messages =
+        toolBodies === 'on-demand' &&
         (t.historyMode === 'paginated' || (t.historyMode === 'legacy' && isRolloutTool(item)))
-        ? items.map((message) => deferTool(message, item, turn))
-        : items;
+          ? items.map((message) => deferTool(message, item, turn))
+          : items;
+      return { item, messages };
     });
+    assignFallbackPhases(entries, turn.status);
+    const messages = entries.flatMap((entry) => entry.messages);
     if (turn.status === 'failed' || turn.status === 'interrupted') {
       const title = turn.status === 'failed' ? '本轮执行失败' : '本轮已中断';
       messages.push({

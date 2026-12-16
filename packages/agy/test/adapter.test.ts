@@ -14,6 +14,7 @@ import {
   type SessionMcpProvider,
 } from '@ai-pier/core';
 import { PierService } from '@ai-pier/core/service';
+import { selectExchanges } from '@ai-pier/core/timeline';
 import extension from '../src/extension.ts';
 import { createAgyAdapter, type AgyRpc } from '../src/index.ts';
 
@@ -1541,4 +1542,173 @@ test('fork() isolates standard vs bypass transports and rejects invalid states a
       status: 409,
     },
   );
+});
+
+test('agy CLI aligns active/flushed text+image sourceMessageId and never hardcodes liveText phase to final_answer before tool calls', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-timeline-align-'));
+  const work = join(dir, 'work');
+  const profile = join(dir, 'profile');
+  await mkdir(work, { recursive: true });
+  await mkdir(profile, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const sid = randomUUID();
+  const pngB64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  let resolvePrompt!: (value: unknown) => void;
+
+  const { rpc, emit } = mockRpc((method) => {
+    if (method === 'session/new') {
+      return { sessionId: sid, modes: { currentModeId: 'default', availableModes: [] } };
+    }
+    if (method === 'session/prompt') {
+      return new Promise((r) => {
+        resolvePrompt = r;
+      });
+    }
+    if (method === 'session/close') return {};
+    throw new Error('Unexpected RPC method: ' + method);
+  });
+
+  const adapter = createAgyAdapter({
+    profile,
+    rpc,
+    watchFiles: false,
+    listModels: async () => sampleModels,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => adapter.close?.());
+
+  const observed: NativeChange[] = [];
+  const stop = await adapter.observe!((hint) => observed.push(hint));
+  t.after(stop);
+
+  const reqId = randomUUID();
+  await adapter.create!(
+    work,
+    'Analyze these two images',
+    [
+      { mediaType: 'image/png', data: pngB64 },
+      { mediaType: 'image/png', data: pngB64 },
+    ],
+    undefined,
+    { requestId: reqId },
+  );
+
+  // 1. While active before disk flush, text + both images share reqId and render as one exchange.
+  const activeDetail = await adapter.read(sid);
+  const activeUsers = activeDetail.messages.filter((m) => m.role === 'user');
+  assert.deepEqual(
+    activeUsers.map((m) => [m.nativeType, m.sourceMessageId]),
+    [
+      ['userMessage', reqId],
+      ['userImage', reqId],
+      ['userImage', reqId],
+    ],
+  );
+  assert.equal(selectExchanges(activeDetail.messages).length, 1);
+  assert.equal(selectExchanges(activeDetail.messages)[0].prompt.length, 3);
+  const firstImgKey =
+    activeUsers[1].presentation?.kind === 'attachment' ? activeUsers[1].presentation.imageKey : '';
+  assert.ok(firstImgKey);
+  assert.deepEqual(
+    Buffer.from(await adapter.readImage!(sid, firstImgKey)),
+    Buffer.from(pngB64, 'base64'),
+  );
+
+  // 2. Live ACP stream without onStream: commentary before tool_call flushes as commentary (not final_answer),
+  // and post-tool text without messageId uses a separate itemId without hardcoding final_answer.
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Let me inspect both images.' },
+      },
+    },
+  });
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-img',
+        name: 'read_file',
+        kind: 'read',
+        status: 'in_progress',
+        rawInput: { Path: '/tmp/a.png' },
+      },
+    },
+  });
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Both images are identical.' },
+      },
+    },
+  });
+  await delay(90);
+
+  const liveTexts = observed.flatMap((c) => (c.liveText ? [c.liveText] : []));
+  assert.equal(liveTexts.length, 2);
+  assert.equal(liveTexts[0].text, 'Let me inspect both images.');
+  assert.equal(liveTexts[0].phase, 'commentary');
+  assert.equal(liveTexts[1].text, 'Both images are identical.');
+  assert.equal(liveTexts[1].phase, undefined);
+  assert.notEqual(liveTexts[0].itemId, liveTexts[1].itemId);
+
+  // 3. After disk flush, submittedRequests updates text + all uploaded images to reqId so they stay one exchange.
+  const logsDir = join(profile, 'brain', sid, '.system_generated', 'logs');
+  const uploadDir = join(profile, 'brain', sid, '.user_uploaded');
+  await mkdir(logsDir, { recursive: true });
+  await mkdir(uploadDir, { recursive: true });
+  const imgA = join(uploadDir, 'a.png');
+  const imgB = join(uploadDir, 'b.png');
+  await writeFile(imgA, Buffer.from(pngB64, 'base64'));
+  await writeFile(imgB, Buffer.from(pngB64, 'base64'));
+  await writeFile(
+    join(logsDir, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-16T01:00:00Z',
+        content: `<USER_REQUEST>\nAnalyze these two images\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe user has uploaded 2 image(s):\n- ${imgA}\n- ${imgB}\n</ADDITIONAL_METADATA>`,
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-16T01:00:02Z',
+        content: 'Both images are identical.',
+      }),
+    ].join('\n') + '\n',
+  );
+  resolvePrompt({ stopReason: 'end_turn' });
+  await delay(20);
+
+  const flushedDetail = await adapter.read(sid);
+  const flushedUsers = flushedDetail.messages.filter((m) => m.role === 'user');
+  assert.deepEqual(
+    flushedUsers.map((m) => [m.nativeType, m.sourceMessageId]),
+    [
+      ['userMessage', reqId],
+      ['userImage', reqId],
+      ['userImage', reqId],
+    ],
+  );
+  assert.equal(selectExchanges(flushedDetail.messages).length, 1);
+  assert.equal(selectExchanges(flushedDetail.messages)[0].prompt.length, 3);
+  assert.equal(flushedDetail.messages.at(-1)?.phase, 'final_answer');
 });

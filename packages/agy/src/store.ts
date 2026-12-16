@@ -568,11 +568,12 @@ export function buildSnapshotFromRows(
       currentTurnId = `turn-${stepIndex}`;
       turnMeta.set(currentTurnId, { status: 'completed', ...(at && { startedAt: at }) });
       const { text, uploadedImages } = extractUserInput(str(row.content));
+      const sourceMessageId = `step-${stepIndex}`;
       if (text || uploadedImages.length === 0) {
         messages.push({
           id: `${currentTurnId}/step-${stepIndex}`,
           turnId: currentTurnId,
-          sourceMessageId: `step-${stepIndex}`,
+          sourceMessageId,
           nativeType: 'userMessage',
           role: 'user',
           text,
@@ -589,6 +590,7 @@ export function buildSnapshotFromRows(
         messages.push({
           id: `${currentTurnId}/step-${stepIndex}/image-${imgIndex}`,
           turnId: currentTurnId,
+          sourceMessageId,
           nativeType: 'userImage',
           role: 'user',
           text: name,
@@ -802,6 +804,7 @@ export function buildSnapshotFromAcpUpdates(
         messages.push({
           id: `${currentTurnId}/image-${i}`,
           turnId: currentTurnId,
+          sourceMessageId: currentUserMsg.sourceMessageId,
           nativeType: 'userImage',
           role: 'user',
           text: '图片',
@@ -846,19 +849,24 @@ export function buildSnapshotFromAcpUpdates(
       const content = asObject(update.content);
       const text = content.type === 'text' ? str(content.text) : '';
       const messageId = str(update.messageId) || `msg-${i}`;
+      const explicitPhase =
+        update.phase === 'commentary' || update.phase === 'final_answer' ? update.phase : undefined;
       if (!currentAssistantMsg || currentAssistantMsg.sourceMessageId !== messageId) {
         currentAssistantMsg = {
           id: `${currentTurnId}/${messageId}`,
           turnId: currentTurnId,
           sourceMessageId: messageId,
           nativeType: 'agentMessage',
-          phase: 'final_answer',
+          ...(explicitPhase && { phase: explicitPhase }),
           role: 'assistant',
           text,
         };
         messages.push(currentAssistantMsg);
       } else {
         currentAssistantMsg.text += text;
+        if (explicitPhase && !currentAssistantMsg.phase) {
+          currentAssistantMsg.phase = explicitPhase;
+        }
       }
       continue;
     }
@@ -976,6 +984,26 @@ export function buildSnapshotFromAcpUpdates(
         });
       }
     }
+  }
+
+  // In ACP replay, agent_message_chunk does not declare phase. Align with PLANNER_RESPONSE:
+  // assistant text preceding any tool call in the same turn is commentary; closing text with
+  // no subsequent tool call in that turn is final_answer.
+  const lastToolIndexByTurn = new Map<string, number>();
+  for (let idx = 0; idx < messages.length; idx++) {
+    const msg = messages[idx];
+    if (msg.turnId && msg.presentation?.kind === 'tool') {
+      lastToolIndexByTurn.set(msg.turnId, idx);
+    }
+  }
+  for (let idx = 0; idx < messages.length; idx++) {
+    const msg = messages[idx];
+    if (msg.role !== 'assistant' || msg.nativeType !== 'agentMessage' || msg.presentation) {
+      continue;
+    }
+    if (msg.phase === 'commentary') continue;
+    const lastToolIndex = msg.turnId ? lastToolIndexByTurn.get(msg.turnId) : undefined;
+    msg.phase = lastToolIndex !== undefined && idx < lastToolIndex ? 'commentary' : 'final_answer';
   }
 
   const serialized = JSON.stringify(messages);
@@ -1265,6 +1293,26 @@ export function slicePrefixSnapshot(
     }
   }
 
+  // In ACP replay, agent_message_chunk does not declare phase. Align with PLANNER_RESPONSE:
+  // assistant text preceding any tool call in the same turn is commentary; closing text with
+  // no subsequent tool call in that turn is final_answer.
+  const lastToolIndexByTurn = new Map<string, number>();
+  for (let idx = 0; idx < messages.length; idx++) {
+    const msg = messages[idx];
+    if (msg.turnId && msg.presentation?.kind === 'tool') {
+      lastToolIndexByTurn.set(msg.turnId, idx);
+    }
+  }
+  for (let idx = 0; idx < messages.length; idx++) {
+    const msg = messages[idx];
+    if (msg.role !== 'assistant' || msg.nativeType !== 'agentMessage' || msg.presentation) {
+      continue;
+    }
+    if (msg.phase === 'commentary') continue;
+    const lastToolIndex = msg.turnId ? lastToolIndexByTurn.get(msg.turnId) : undefined;
+    msg.phase = lastToolIndex !== undefined && idx < lastToolIndex ? 'commentary' : 'final_answer';
+  }
+
   const serialized = JSON.stringify(messages);
   return {
     revision: createHash('sha256').update(serialized).digest('base64url'),
@@ -1310,6 +1358,29 @@ export function mergeSnapshots(
     lastReplyModel: tail.lastReplyModel ?? prefix.lastReplyModel,
     firstStepIndex: 0,
   };
+}
+
+export function assignTurnInputSourceMessageId(
+  messages: Message[],
+  range: Pick<TurnRange, 'start' | 'end'>,
+  sourceMessageId: string,
+): void {
+  const firstMsg = messages[range.start];
+  if (!firstMsg || firstMsg.role !== 'user') return;
+  const originalSourceId = firstMsg.sourceMessageId;
+  messages[range.start] = { ...firstMsg, sourceMessageId };
+  for (let idx = range.start + 1; idx < range.end; idx++) {
+    const msg = messages[idx];
+    if (msg.role !== 'user') break;
+    if (
+      originalSourceId
+        ? msg.sourceMessageId !== originalSourceId
+        : msg.presentation?.kind !== 'attachment'
+    ) {
+      break;
+    }
+    messages[idx] = { ...msg, sourceMessageId };
+  }
 }
 
 export function buildHistoryPage(

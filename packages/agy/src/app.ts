@@ -39,6 +39,7 @@ import { heldAgyAppWriters } from './locks.ts';
 import { currentSelection, parseModelsFromCli, resolveAcpSelection } from './protocol.ts';
 import {
   applyToolBodyMode,
+  assignTurnInputSourceMessageId,
   buildHistoryPage,
   formatPromptWithImagePaths,
   listStoredSessions,
@@ -396,11 +397,12 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
         overlay.pendingTurn = undefined;
       } else {
         const start = messages.length;
+        const sourceMessageId = pending.requestId ?? `${pending.turnId}-user`;
         if (pending.text.trim() || !pending.uploadedImages.length) {
           messages.push({
             id: `${pending.turnId}/user`,
             turnId: pending.turnId,
-            sourceMessageId: pending.requestId ?? `${pending.turnId}-user`,
+            sourceMessageId,
             nativeType: 'userMessage',
             role: 'user',
             text: pending.text,
@@ -420,6 +422,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
           messages.push({
             id: `${pending.turnId}/image-${imgIndex}`,
             turnId: pending.turnId,
+            sourceMessageId,
             nativeType: 'userImage',
             role: 'user',
             text: img.name,
@@ -450,10 +453,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
       for (const [turnIdx, reqId] of overlay.submittedRequests) {
         const range = ranges[turnIdx];
         if (!range) continue;
-        const firstMsg = messages[range.start];
-        if (firstMsg && firstMsg.role === 'user') {
-          messages[range.start] = { ...firstMsg, sourceMessageId: reqId };
-        }
+        assignTurnInputSourceMessageId(messages, range, reqId);
       }
     }
 

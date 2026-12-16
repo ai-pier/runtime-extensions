@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -61,6 +61,7 @@ import {
 import { agyQuestionResult, parseAgyQuestion, type AgyQuestion } from './questions.ts';
 import {
   applyToolBodyMode,
+  assignTurnInputSourceMessageId,
   buildHistoryPage,
   buildSnapshotFromAcpUpdates,
   listStoredSessions,
@@ -127,13 +128,16 @@ interface ActiveTurn {
   questions: Map<string | number, AgyQuestion>;
   requestId?: string;
   userText: string;
-  userImagesCount: number;
+  userImages: readonly ReplyImage[];
   baseTurnCount: number;
   startedAt: string;
   onStream?: (update: NativeStreamUpdate) => void;
   openStreams: Set<string>;
   liveAccumulated: Map<string, string>;
+  livePhases: Map<string, Message['phase']>;
   liveChanged: Set<string>;
+  liveSegmentIndex: number;
+  seenToolCallIds: Set<string>;
   liveTimer?: NodeJS.Timeout;
   liveUpdates: AcpSessionUpdate[];
   admitted: boolean;
@@ -314,6 +318,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     for (const itemId of ids) {
       const text = turn.liveAccumulated.get(itemId);
       if (text) {
+        const phase = turn.livePhases.get(itemId);
         publish({
           nativeId,
           scope: 'messages',
@@ -323,7 +328,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
             observerId,
             fromStart: true,
             text,
-            phase: 'final_answer',
+            ...(phase && { phase }),
           },
         });
       }
@@ -531,8 +536,15 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     if (kind === 'agent_message_chunk') {
       const content = asObject(update.content);
       const chunk = content.type === 'text' ? str(content.text) : '';
-      const messageId = str(update.messageId) || `${turn.turnId}-msg`;
+      const messageId =
+        str(update.messageId) ||
+        (turn.liveSegmentIndex === 0
+          ? `${turn.turnId}-msg`
+          : `${turn.turnId}-msg-${turn.liveSegmentIndex}`);
       if (!chunk) return;
+      if (update.phase === 'commentary' || update.phase === 'final_answer') {
+        turn.livePhases.set(messageId, update.phase);
+      }
       if (turn.onStream) {
         if (!turn.openStreams.has(messageId)) {
           closeOpenStreams(turn);
@@ -560,8 +572,21 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     }
 
     if (kind === 'tool_call' || kind === 'tool_call_update') {
-      closeOpenStreams(turn);
       const itemId = str(update.toolCallId) || str(update.name) || 'tool';
+      const isNewToolCall = kind === 'tool_call' || !turn.seenToolCallIds.has(itemId);
+      turn.seenToolCallIds.add(itemId);
+      if (isNewToolCall) {
+        if (turn.liveChanged.size > 0) {
+          for (const id of turn.liveChanged) {
+            turn.livePhases.set(id, 'commentary');
+          }
+          flushTurnLiveText(sessionId, turn);
+        }
+        if (turn.openStreams.size > 0 || turn.liveAccumulated.size > 0) {
+          turn.liveSegmentIndex++;
+        }
+      }
+      closeOpenStreams(turn);
       const status = str(update.status).toLowerCase();
       const transitionType =
         status === 'completed' || status === 'failed' || status === 'cancelled'
@@ -848,10 +873,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       for (const [turnIdx, reqId] of entry.submittedRequests) {
         const range = ranges[turnIdx];
         if (!range) continue;
-        const firstMsg = messages[range.start];
-        if (firstMsg && firstMsg.role === 'user') {
-          messages[range.start] = { ...firstMsg, sourceMessageId: reqId };
-        }
+        assignTurnInputSourceMessageId(messages, range, reqId);
       }
     }
 
@@ -861,14 +883,45 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       if (!flushed) {
         // Disk hasn't flushed this turn's USER_INPUT yet: project the active turn cleanly.
         const start = messages.length;
-        messages.push({
-          id: `${active.turnId}/user`,
-          turnId: active.turnId,
-          sourceMessageId: active.requestId ?? `${active.turnId}-user`,
-          nativeType: 'userMessage',
-          role: 'user',
-          text: active.userText,
-          at: active.startedAt,
+        const sourceMessageId = active.requestId ?? `${active.turnId}-user`;
+        if (active.userText.trim() || !active.userImages.length) {
+          messages.push({
+            id: `${active.turnId}/user`,
+            turnId: active.turnId,
+            sourceMessageId,
+            nativeType: 'userMessage',
+            role: 'user',
+            text: active.userText,
+            at: active.startedAt,
+          });
+        }
+        active.userImages.forEach((img, imgIndex) => {
+          const name = '图片';
+          const key = createHash('sha256')
+            .update(JSON.stringify([nativeId, active.turnId, 'input-live', imgIndex]))
+            .digest('hex');
+          images.set(key, {
+            key,
+            name,
+            mediaType: img.mediaType,
+            base64: img.data,
+          });
+          messages.push({
+            id: `${active.turnId}/image-${imgIndex}`,
+            turnId: active.turnId,
+            sourceMessageId,
+            nativeType: 'userImage',
+            role: 'user',
+            text: name,
+            at: active.startedAt,
+            presentation: {
+              kind: 'attachment',
+              mediaType: img.mediaType,
+              name,
+              imageKey: key,
+              imageSource: 'input',
+            },
+          });
         });
         if (active.liveUpdates.length > 0) {
           const liveProjection = buildSnapshotFromAcpUpdates(nativeId, active.liveUpdates);
@@ -880,6 +933,9 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
           }
           for (const [, tb] of liveProjection.toolBodies) {
             toolBodies.set(`${active.turnId}/${tb.itemId}`, { ...tb, turnId: active.turnId });
+          }
+          for (const [k, img] of liveProjection.images) {
+            images.set(k, img);
           }
         }
         const prevRev = ranges.length ? ranges[ranges.length - 1].revision : '';
@@ -1136,13 +1192,16 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       questions: new Map(),
       requestId,
       userText: text,
-      userImagesCount: images.length,
+      userImages: [...images],
       baseTurnCount,
       startedAt,
       onStream,
       openStreams: new Set(),
       liveAccumulated: new Map(),
+      livePhases: new Map(),
       liveChanged: new Set(),
+      liveSegmentIndex: 0,
+      seenToolCallIds: new Set(),
       liveUpdates: [],
       admitted: false,
     };
