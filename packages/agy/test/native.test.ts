@@ -21,11 +21,13 @@ test('connectAgy stdio JSON-RPC transport handles requests, server permission ca
 import readline from 'node:readline';
 const rl = readline.createInterface({ input: process.stdin });
 let receivedArgs = process.argv.slice(2);
+let capabilities;
 rl.on('line', (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {
-    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, args: receivedArgs } }) + '\\n');
+    capabilities ??= msg.params.clientCapabilities;
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, args: receivedArgs, capabilities } }) + '\\n');
     return;
   }
   if (msg.method === 'session/list') {
@@ -73,7 +75,9 @@ rl.on('line', (line) => {
   assert.ok(bypassInit.args?.includes('--dangerously-skip-permissions'));
   const standardInit = (await rpc.request('initialize', { protocolVersion: 1 })) as {
     args?: string[];
+    capabilities?: { elicitation?: unknown };
   };
+  assert.deepEqual(standardInit.capabilities?.elicitation, { form: {} });
   assert.ok(!standardInit.args?.includes('--dangerously-skip-permissions'));
 
   const seen: Array<Record<string, unknown> | null> = [];

@@ -13,6 +13,7 @@ import type {
   HistoryRequest,
   NativeChange,
   ProviderProfile,
+  QuestionResponse,
   ReplyModels,
   ReplySettings,
   ResolvedProvider,
@@ -33,6 +34,7 @@ import type { CodexRpc } from './transport.ts';
 import { decode, fullThread, item, nativeModel, summary, thread, turn } from './protocol.ts';
 import type { FullThread } from './protocol.ts';
 import { liveApproval, waitingForApproval } from './approvals.ts';
+import { answerAsync, asyncCards, liveQuestions, observeInputs } from './questions.ts';
 
 export type { CodexRpc } from './transport.ts';
 export interface CodexOptions {
@@ -318,6 +320,31 @@ async function owned(rpc: CodexRpc, nativeId: string) {
   return loaded.includes(nativeId);
 }
 
+const queuedSubmission = z.object({
+  id: z.string().min(1),
+  clientUserMessageId: z.string().min(1),
+  input: z.array(z.object({ type: z.string(), text: z.string().optional() })),
+});
+
+async function readQueue(rpc: CodexRpc, threadId: string) {
+  if (!rpc.experimentalApi) return;
+  try {
+    const entries = await pageAll(rpc, 'thread/queue/list', { threadId }, queuedSubmission);
+    return entries.map(({ id, input, clientUserMessageId }) => ({
+      id,
+      text:
+        input
+          .filter((part) => part.type === 'text')
+          .map((part) => part.text)
+          .join('\n') || '附件',
+      clientMessageId: clientUserMessageId,
+    }));
+  } catch (error) {
+    if (error instanceof PierError && error.code === 'queue_unavailable') return;
+    throw error;
+  }
+}
+
 async function originalDirectory(cwd: string) {
   if (!isAbsolute(cwd)) return;
   try {
@@ -333,17 +360,21 @@ async function originalDirectory(cwd: string) {
   }
 }
 
+function acceptsDirectInput(t: FullThread) {
+  return (
+    !t.ephemeral &&
+    t.canAcceptDirectInput !== false &&
+    (!t.parentThreadId || t.canAcceptDirectInput === true)
+  );
+}
+
 async function replyRoute(
   rpc: CodexRpc,
   t: FullThread,
   activity: ActivityReader,
   writerHeld?: boolean,
 ): Promise<ReplyRoute> {
-  if (
-    t.ephemeral ||
-    t.canAcceptDirectInput === false ||
-    (t.parentThreadId && t.canAcceptDirectInput !== true)
-  ) {
+  if (!acceptsDirectInput(t)) {
     return { mode: 'read-only', reason: '该会话的输入由原生父会话管理。' };
   }
   if (t.status.type === 'systemError')
@@ -438,7 +469,13 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   >();
   const controlSubscriptions = new Set<string>();
   const joined = new Map<string, symbol>();
+  // Codex acknowledges steers before they enter history. Share that receipt across readers
+  // of this adapter until the original turn finishes, without retaining any answer text.
+  const queuedAnswers = new Map<string, Set<string>>();
   const publish = (hint: NativeChange) => {
+    const event = hint.transition;
+    if (event?.type.startsWith('turn.') && event.type !== 'turn.started')
+      queuedAnswers.delete(event.turnId);
     for (const listener of listeners) listener(hint);
   };
   function closePeer() {
@@ -479,6 +516,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       connection = next;
     }
     const rpc = await connection;
+    observeInputs(rpc);
     if (listeners.size && observedRpc !== rpc) {
       stopObserving?.();
       observedRpc = rpc;
@@ -589,6 +627,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     proxyPool.set(resolved.profile.id, entry);
     try {
       const rpc = await nextRpc;
+      observeInputs(rpc);
       if (listeners.size && !entry.stopObserving) entry.stopObserving = changes(rpc, publish);
       return { rpc, providerId: resolved.profile.id, isProxy: true, profile: resolved.profile };
     } catch (error) {
@@ -714,17 +753,82 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       if (!options.rpc) await rpc.close?.();
     }
   };
+  async function activeOwner(rpc: CodexRpc, t: FullThread) {
+    const assigned = providers?.assigned(t.id);
+    return (
+      t.status.type === 'active' &&
+      (!assigned || assigned === nativeProviderId || (await proxyPool.get(assigned)?.rpc) === rpc)
+    );
+  }
+
+  async function deliveryTurn(rpc: CodexRpc, t: FullThread, route: ReplyRoute) {
+    if (!(await activeOwner(rpc, t))) return;
+    if (route.mode === 'steer') return route.turnId;
+    // A pending user-input RPC can coexist with independent messages. Do not loosen
+    // the ordinary reply route or authorize a pending approval through this path.
+    const flags = t.status.activeFlags;
+    if (
+      acceptsDirectInput(t) &&
+      flags?.length === 1 &&
+      flags[0] === 'waitingOnUserInput' &&
+      (await owned(rpc, t.id))
+    ) {
+      return t.turns.findLast((turn) => turn.status === 'inProgress')?.id;
+    }
+  }
+
+  async function questionsFor(
+    rpc: CodexRpc,
+    t: FullThread,
+    route: ReplyRoute,
+    submission?: { response: QuestionResponse; requestId: string },
+  ) {
+    if (await activeOwner(rpc, t)) {
+      if (route.mode === 'steer') {
+        const sent = queuedAnswers.get(route.turnId);
+        const cards = asyncCards(t, route.turnId).filter((card) => !sent?.has(card.key));
+        if (!submission) return cards;
+        const { response, requestId } = submission;
+        const pending = cards.find((card) => card.key === response.key);
+        await answerAsync(rpc, t.id, route.turnId, pending, response, requestId);
+        queuedAnswers.set(route.turnId, (sent ?? new Set()).add(response.key));
+        publish({ nativeId: t.id, scope: 'session' });
+        return [];
+      }
+      if (
+        acceptsDirectInput(t) &&
+        t.status.activeFlags?.includes('waitingOnUserInput') &&
+        t.turns.some((turn) => turn.status === 'inProgress') &&
+        rpc.observe &&
+        rpc.respond
+      ) {
+        // Observe only this already-loaded owner. A separate replay avoids feeding back into
+        // the regular notification stream, and stdio owners must reuse their original channel.
+        const link = (await rpc.openObserver?.(() => {})) ?? rpc;
+        try {
+          if (await owned(link, t.id)) return await liveQuestions(link, t, submission?.response);
+        } finally {
+          if (link !== rpc) await link.close?.();
+        }
+      }
+    }
+    if (submission) throw new PierError('question_stale', '该问题已失效或会话已变更。', 409);
+    return [];
+  }
   async function detail(rpc: CodexRpc, source: ThreadHistory, toolBodies?: 'on-demand') {
     const observed = await activity.observe(source);
     const t = projectObservedTurn(source, observed.activeTurnId);
     const read = t.observation && new Set(t.observation.readTurns);
-    const messages = history(
-      await legacy.project(read ? { ...t, turns: t.turns.filter(({ id }) => read.has(id)) } : t),
-      toolBodies,
+    const projected = await legacy.project(
+      read ? { ...t, turns: t.turns.filter(({ id }) => read.has(id)) } : t,
     );
+    const messages = history(projected, toolBodies);
     const route = await replyRoute(rpc, t, activity, observed.writerHeld);
     const access: Access = route.mode === 'read-only' ? route : { mode: 'reply' };
     const canReview = waitingForApproval(t) && (await owned(rpc, t.id));
+    const pendingQuestions = await questionsFor(rpc, projected, route);
+    const steerableTurnId = await deliveryTurn(rpc, t, route);
+    const queuedMessages = steerableTurnId ? await readQueue(rpc, t.id) : undefined;
     const permissionMode = rememberedPermissions.get(t.id) ?? (await legacy.readPermissionMode(t));
     const replySelection: ReplySettings | undefined =
       t.model || permissionMode
@@ -743,6 +847,9 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       turns: summarizeTurns(t),
       ...(t.history && { history: t.history }),
       canReview,
+      ...(steerableTurnId && { steerableTurnId }),
+      ...(queuedMessages && { queueableTurnId: steerableTurnId, queuedMessages }),
+      ...(pendingQuestions.length && { pendingQuestions }),
       ...(replySelection && { replySelection }),
       ...((route.mode === 'start' || route.mode === 'resume') && { canConfigureReply: true }),
       ...(route.mode === 'resume' && { resumesOnSend: true }),
@@ -751,6 +858,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   }
   return {
     agent: 'codex',
+    supportsTurnDelivery: true,
     supportsImageInput: true,
     supportedWireApis: ['openai-responses'],
     forkRequiresPrompt: false,
@@ -962,6 +1070,11 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       )[0];
     },
     inspectApprovals: (id) => review(id),
+    async answerQuestion(nativeId, response, requestId) {
+      const rpc = await readRpcFor(nativeId);
+      const t = await legacy.project(await readTurns(rpc, nativeId, { turns: 1 }));
+      await questionsFor(rpc, t, await replyRoute(rpc, t, activity), { response, requestId });
+    },
     async decideApproval(id, key, decision) {
       await review(id, { key, choice: decision });
     },
@@ -1100,6 +1213,9 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     },
     async send(nativeId, text, images = [], settings, context) {
       const assigned = providers?.assigned(nativeId) ?? nativeProviderId;
+      const delivery = context?.delivery;
+      if (delivery && settings)
+        throw new PierError('reply_settings_unavailable', '引导和排队沿用当前会话设置。', 409);
       if (settings?.provider && settings.provider !== assigned) {
         throw new PierError(
           'fork_required',
@@ -1107,10 +1223,23 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           409,
         );
       }
-      const target = await openForProvider(assigned);
+      const target = delivery
+        ? {
+            rpc: await readRpcFor(nativeId),
+            providerId: assigned,
+            isProxy: assigned !== nativeProviderId,
+            profile: undefined,
+          }
+        : await openForProvider(assigned);
       const rpc = target.rpc;
       const t = await readTurns(rpc, nativeId, 'control');
-      const route = await replyRoute(rpc, t, activity);
+      let route = await replyRoute(rpc, t, activity);
+      if (delivery) {
+        const turnId = await deliveryTurn(rpc, t, route);
+        if (!turnId || turnId !== delivery.turnId)
+          throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
+        route = { mode: 'steer', turnId };
+      }
       if (route.mode === 'read-only') throw new PierError('session_read_only', route.reason, 409);
       const input = [
         ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
@@ -1123,6 +1252,23 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         input,
         ...(clientMessageId && { clientUserMessageId: clientMessageId }),
       };
+      if (delivery?.mode === 'queue') {
+        if (!rpc.experimentalApi)
+          throw new PierError('queue_unavailable', '当前 Codex 实例不支持原生排队。', 409);
+        if (!clientMessageId) throw new PierError('invalid_request', '排队消息缺少请求标识。', 400);
+        const method = 'thread/queue/add';
+        const { queuedSubmission: queued } = decode(
+          z.object({
+            queuedSubmission: queuedSubmission.extend({
+              clientUserMessageId: z.literal(clientMessageId),
+            }),
+          }),
+          await rpc.request(method, params),
+          method,
+        );
+        publish({ nativeId, scope: 'session' });
+        return { nativeId, queuedId: queued.id, clientMessageId };
+      }
       if (route.mode === 'steer') {
         const currentPermission =
           rememberedPermissions.get(nativeId) ?? (await legacy.readPermissionMode(t));
@@ -1141,7 +1287,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           );
         const method = 'turn/steer';
         const result = decode(
-          z.object({ turnId: z.string() }),
+          z.object({ turnId: z.literal(route.turnId) }),
           await rpc.request(method, { ...params, expectedTurnId: route.turnId }),
           method,
         );

@@ -12,6 +12,7 @@ import {
 import { visualizationParts } from './visualization.ts';
 import { imagesOf } from './images.ts';
 import { isRolloutTool } from './legacy.ts';
+import { asyncQuestions, questionReplies } from './questions.ts';
 import type { FullThread } from './protocol.ts';
 
 type Item = FullThread['turns'][number]['items'][number];
@@ -188,7 +189,13 @@ function display(p: Item, turn: Turn, threadId: string): Message[] {
       const text = content
         .map((v) => {
           if (v?.type === 'skill' || v?.type === 'mention') return '@' + str(v.name);
-          return ['text', 'input_text', 'inputText'].includes(v?.type) ? str(v.text) : '';
+          if (!['text', 'input_text', 'inputText'].includes(v?.type)) return '';
+          const value = str(v.text);
+          return (
+            questionReplies(value)
+              ?.map((reply) => reply.answer)
+              .join('\n') ?? value
+          );
         })
         .filter(Boolean)
         .join('\n');
@@ -215,8 +222,15 @@ function display(p: Item, turn: Turn, threadId: string): Message[] {
     }
     case 'agentMessage': {
       const messages: Message[] = [];
-      if (typeof p.text === 'string' && p.text) {
-        for (const [i, part] of visualizationParts(p.text, threadId, turn.id, p.id).entries()) {
+      const prompts = asyncQuestions(p);
+      // Codex repeats the structured questions as a Markdown projection in the same item.
+      const projection = prompts
+        ?.map((q) => [q.title, ...(q.options ?? []).map((o) => '- ' + o)].join('\n'))
+        .join('\n\n');
+      const text =
+        prompts && p.text === projection ? prompts.map((q) => q.title).join('\n\n') : p.text;
+      if (typeof text === 'string' && text) {
+        for (const [i, part] of visualizationParts(text, threadId, turn.id, p.id).entries()) {
           let out: Message;
           if ('text' in part) out = msg('assistant', part.text);
           else if ('ref' in part)
@@ -231,18 +245,13 @@ function display(p: Item, turn: Turn, threadId: string): Message[] {
           messages.push({ ...out, id: i === 0 ? base.id : base.id + '/part/' + i });
         }
       }
-      if (p.delivery === 'async' && Array.isArray(p.questions)) {
-        for (const [index, question] of p.questions.entries()) {
-          const q = object(question);
-          if (!str(q.title)) continue;
-          const options = Array.isArray(q.options)
-            ? q.options.filter((v) => typeof v === 'string')
-            : undefined;
+      if (prompts) {
+        for (const [index, q] of prompts.entries()) {
           messages.push({
-            ...msg('assistant', str(q.title), {
+            ...msg('assistant', q.title, {
               kind: 'notice',
-              title: str(q.title),
-              detail: options,
+              title: q.title,
+              detail: q.options ?? undefined,
             }),
             id: base.id + '/question/' + index,
           });
