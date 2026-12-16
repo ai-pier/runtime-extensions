@@ -589,7 +589,11 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       closeOpenStreams(turn);
       const status = str(update.status).toLowerCase();
       const transitionType =
-        status === 'completed' || status === 'failed' || status === 'cancelled'
+        status === 'completed' ||
+        status === 'failed' ||
+        status === 'error' ||
+        status === 'cancelled' ||
+        status === 'canceled'
           ? 'item.completed'
           : 'item.started';
       publish({
@@ -951,6 +955,52 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       } else {
         const last = ranges[ranges.length - 1];
         last.status = 'running';
+        if (active.liveUpdates.length > 0) {
+          const liveProjection = buildSnapshotFromAcpUpdates(nativeId, active.liveUpdates);
+          const livePlans = liveProjection.messages.filter(
+            (msg) => msg.presentation?.kind === 'plan' && msg.presentation.steps?.length,
+          );
+          if (livePlans.length > 0) {
+            const stepKey = (msg: Message) =>
+              msg.presentation?.kind === 'plan' ? JSON.stringify(msg.presentation.steps ?? []) : '';
+            const diskPlans = messages
+              .slice(last.start, last.end)
+              .filter((msg) => msg.presentation?.kind === 'plan' && msg.presentation.steps?.length);
+            let lastMatchedLiveIdx = -1;
+            if (diskPlans.length > 0) {
+              const latestDiskKey = stepKey(diskPlans[diskPlans.length - 1]);
+              for (let i = livePlans.length - 1; i >= 0; i--) {
+                if (stepKey(livePlans[i]) === latestDiskKey) {
+                  lastMatchedLiveIdx = i;
+                  break;
+                }
+              }
+              if (lastMatchedLiveIdx < 0) {
+                const diskKeys = new Set(diskPlans.map(stepKey));
+                for (let i = livePlans.length - 1; i >= 0; i--) {
+                  if (diskKeys.has(stepKey(livePlans[i]))) {
+                    lastMatchedLiveIdx = i;
+                    break;
+                  }
+                }
+              }
+            }
+            const extraLivePlans = livePlans.slice(lastMatchedLiveIdx + 1);
+            if (extraLivePlans.length > 0) {
+              for (const planMsg of extraLivePlans) {
+                messages.push({
+                  ...planMsg,
+                  turnId: last.id,
+                  id: `${last.id}/live-${planMsg.id}`,
+                });
+              }
+              last.end = messages.length;
+              last.revision = `${last.revision}:live-plan:${createHash('sha256')
+                .update(JSON.stringify(extraLivePlans.map((m) => m.presentation)))
+                .digest('base64url')}`;
+            }
+          }
+        }
       }
     }
 

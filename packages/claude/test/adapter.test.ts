@@ -321,3 +321,162 @@ test('Claude adapter remembers and reports replySelection.permissionMode on crea
     permissionMode: 'acceptEdits',
   });
 });
+
+test('Claude cold-start JSONL read preserves toolUseResult for TodoWrite newTodos and TaskCreate/TaskUpdate', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-claude-plan-jsonl-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const profile = join(dir, 'profile');
+  const projects = join(profile, 'projects', dir.replace(/[^a-zA-Z0-9]/g, '-'));
+  await mkdir(projects, { recursive: true });
+
+  const sessionId = randomUUID();
+  const u1 = randomUUID();
+  const a1 = randomUUID();
+  const r1 = randomUUID();
+  const a2 = randomUUID();
+  const r2 = randomUUID();
+  const a3 = randomUUID();
+  const r3 = randomUUID();
+  const ts = (s: number) => `2026-12-16T05:00:0${s}Z`;
+
+  const lines = [
+    {
+      type: 'user',
+      uuid: u1,
+      parentUuid: null,
+      cwd: dir,
+      sessionId,
+      timestamp: ts(0),
+      isSidechain: false,
+      message: { role: 'user', content: 'Plan and track' },
+    },
+    {
+      type: 'assistant',
+      uuid: a1,
+      parentUuid: u1,
+      cwd: dir,
+      sessionId,
+      timestamp: ts(1),
+      isSidechain: false,
+      message: {
+        id: 'msg_1',
+        role: 'assistant',
+        stop_reason: 'tool_use',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'call_todo',
+            name: 'TodoWrite',
+            input: { todos: [{ content: 'Draft', status: 'in_progress', activeForm: 'Drafting' }] },
+          },
+        ],
+      },
+    },
+    {
+      type: 'user',
+      uuid: r1,
+      parentUuid: a1,
+      cwd: dir,
+      sessionId,
+      timestamp: ts(2),
+      isSidechain: false,
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'call_todo', content: 'Todos updated' }],
+      },
+      toolUseResult: {
+        oldTodos: [],
+        newTodos: [{ content: 'Draft (persisted)', status: 'completed', activeForm: 'Drafting' }],
+      },
+    },
+    {
+      type: 'assistant',
+      uuid: a2,
+      parentUuid: r1,
+      cwd: dir,
+      sessionId,
+      timestamp: ts(3),
+      isSidechain: false,
+      message: {
+        id: 'msg_2',
+        role: 'assistant',
+        stop_reason: 'tool_use',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'call_create',
+            name: 'TaskCreate',
+            input: { subject: 'Verify build', description: 'Run verify' },
+          },
+        ],
+      },
+    },
+    {
+      type: 'user',
+      uuid: r2,
+      parentUuid: a2,
+      cwd: dir,
+      sessionId,
+      timestamp: ts(4),
+      isSidechain: false,
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'call_create', content: 'Created' }],
+      },
+      toolUseResult: { task: { id: 'custom-7', subject: 'Verify build' } },
+    },
+    {
+      type: 'assistant',
+      uuid: a3,
+      parentUuid: r2,
+      cwd: dir,
+      sessionId,
+      timestamp: ts(5),
+      isSidechain: false,
+      message: {
+        id: 'msg_3',
+        role: 'assistant',
+        stop_reason: 'tool_use',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'call_update',
+            name: 'TaskUpdate',
+            input: { taskId: 'custom-7', status: 'completed' },
+          },
+        ],
+      },
+    },
+    {
+      type: 'user',
+      uuid: r3,
+      parentUuid: a3,
+      cwd: dir,
+      sessionId,
+      timestamp: ts(6),
+      isSidechain: false,
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'call_update', content: 'Updated' }],
+      },
+      toolUseResult: { success: true, taskId: 'custom-7', updatedFields: ['status'] },
+    },
+  ];
+  await writeFile(
+    join(projects, sessionId + '.jsonl'),
+    lines.map((row) => JSON.stringify(row)).join('\n') + '\n',
+  );
+
+  const adapter = createClaudeAdapter({ profile });
+  const detail = await adapter.read(sessionId);
+  const plans = detail.messages.filter((m) => m.presentation?.kind === 'plan');
+  assert.equal(plans.length, 3);
+  assert.deepEqual(
+    plans.map((p) => [p.text, p.presentation]),
+    [
+      ['', { kind: 'plan', steps: [{ text: 'Draft (persisted)', status: 'completed' }] }],
+      ['', { kind: 'plan', steps: [{ text: 'Verify build', status: 'pending' }] }],
+      ['', { kind: 'plan', steps: [{ text: 'Verify build', status: 'completed' }] }],
+    ],
+  );
+});

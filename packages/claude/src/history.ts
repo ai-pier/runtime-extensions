@@ -28,6 +28,7 @@ import { convertMessages, latestOpenTurn, unfinishedTurns } from './timeline.ts'
 import { object, string } from './tool-step.ts';
 
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+const planToolNames = new Set(['TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList']);
 const diagnostics = channel('ai-pier.claude.history');
 const missing = () => new PierError('session_not_found', '原生来源中没有找到这段会话', 404);
 const conflict = () =>
@@ -360,6 +361,34 @@ async function readConversationRows(id: string, path: string) {
     segments[segments.length - 1].entries.push(projected);
     if (typeof entry.uuid === 'string') known.add(entry.uuid);
   }
+  const planCallIds = new Set<string>();
+  const rawPlanToolResults = new Map<string, unknown>();
+  for (const entry of entries) {
+    const raw = object(entry);
+    const content = object(raw.message).content;
+    if (!Array.isArray(content)) continue;
+    if (entry.type === 'assistant') {
+      for (const part of content) {
+        const block = object(part);
+        const name = string(block.name);
+        const callId = string(block.id);
+        if (block.type === 'tool_use' && name && callId && planToolNames.has(name)) {
+          planCallIds.add(callId);
+        }
+      }
+    } else if (
+      entry.type === 'user' &&
+      typeof entry.uuid === 'string' &&
+      raw.toolUseResult !== undefined
+    ) {
+      const resultBlocks = content
+        .map(object)
+        .filter((block) => block.type === 'tool_result' && typeof block.tool_use_id === 'string');
+      if (resultBlocks.length === 1 && planCallIds.has(String(resultBlocks[0].tool_use_id))) {
+        rawPlanToolResults.set(entry.uuid, raw.toolUseResult);
+      }
+    }
+  }
   const result: SessionMessage[] = [];
   for (const segment of segments) {
     const rows = await getSessionMessages(id, {
@@ -379,6 +408,12 @@ async function readConversationRows(id: string, path: string) {
       const boundary = rows.find((row) => row.uuid === segment.boundary);
       if (!boundary) throw new PierError('source_unavailable', '无法确认原生会话的压缩边界。', 502);
       Object.assign(boundary, { history_gap: true });
+    }
+    if (rawPlanToolResults.size > 0) {
+      for (const row of rows) {
+        const toolUseResult = rawPlanToolResults.get(row.uuid);
+        if (toolUseResult !== undefined) Object.assign(row, { toolUseResult });
+      }
     }
     result.push(...rows);
   }

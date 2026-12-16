@@ -87,6 +87,82 @@ function str(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
+export type PlanStepStatus =
+  | 'pending'
+  | 'in_progress'
+  | 'completed'
+  | 'skipped'
+  | 'failed'
+  | 'cancelled';
+
+export interface PlanStep {
+  text: string;
+  status: PlanStepStatus;
+}
+
+export function normalizePlanStatus(raw: unknown): PlanStepStatus {
+  const token =
+    typeof raw === 'string'
+      ? raw
+          .trim()
+          .replace(/([a-z])([A-Z])/g, '$1_$2')
+          .toLowerCase()
+          .replace(/[\s-]+/g, '_')
+      : '';
+  switch (token) {
+    case 'in_progress':
+    case 'inprogress':
+    case 'running':
+    case 'active':
+    case 'working':
+      return 'in_progress';
+    case 'completed':
+    case 'complete':
+    case 'done':
+    case 'finished':
+    case 'success':
+      return 'completed';
+    case 'skipped':
+    case 'skip':
+      return 'skipped';
+    case 'failed':
+    case 'fail':
+    case 'error':
+      return 'failed';
+    case 'cancelled':
+    case 'canceled':
+    case 'interrupted':
+    case 'aborted':
+      return 'cancelled';
+    case 'pending':
+    case 'todo':
+    case 'not_started':
+    case 'queued':
+    default:
+      return 'pending';
+  }
+}
+
+export function isUpdateStepsName(value: string | undefined): boolean {
+  if (!value) return false;
+  const trimmed = value.trim();
+  return (
+    trimmed === 'update_steps' ||
+    trimmed.endsWith('.update_steps') ||
+    trimmed.endsWith(':update_steps')
+  );
+}
+
+export function parsePlanSteps(rawSteps: unknown): PlanStep[] {
+  if (!Array.isArray(rawSteps)) return [];
+  return rawSteps.flatMap((entry) => {
+    const item = asObject(entry);
+    const text = (str(item.title) || str(item.text) || str(item.content) || str(item.step)).trim();
+    if (!text) return [];
+    return [{ text, status: normalizePlanStatus(item.status) }];
+  });
+}
+
 function asObject(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -653,6 +729,25 @@ export function buildSnapshotFromRows(
             ? stepStatusFromTranscript(resultRow.status, exitCode, cleaned)
             : stepStatusFromTranscript(row.status);
           const itemId = `step-${stepIndex}-tool-${k}`;
+          const resultAt = resultRow?.created_at ? normalizeTimestamp(resultRow.created_at) : at;
+          if (meta && resultAt) meta.completedAt = resultAt;
+          if (meta && status === 'running') meta.status = 'running';
+          if (isUpdateStepsName(name) && status !== 'failed' && status !== 'interrupted') {
+            const steps = parsePlanSteps(args.steps);
+            if (steps.length > 0) {
+              messages.push({
+                id: `${currentTurnId}/${itemId}`,
+                turnId: currentTurnId,
+                nativeType: 'plan',
+                role: 'assistant',
+                text: '',
+                ...(at && { at }),
+                ...(resultAt && { completedAt: resultAt }),
+                presentation: { kind: 'plan', steps },
+              });
+              continue;
+            }
+          }
           const { presentation, body } = buildToolPresentation(
             name,
             itemId,
@@ -668,9 +763,6 @@ export function buildSnapshotFromRows(
             revision: rev,
             body,
           });
-          const resultAt = resultRow?.created_at ? normalizeTimestamp(resultRow.created_at) : at;
-          if (meta && resultAt) meta.completedAt = resultAt;
-          if (meta && status === 'running') meta.status = 'running';
           messages.push({
             id: `${currentTurnId}/${itemId}`,
             turnId: currentTurnId,
@@ -748,11 +840,13 @@ export function buildSnapshotFromAcpUpdates(
     string,
     {
       msgIndex: number;
+      turnId: string;
       itemId: string;
       args: Record<string, unknown>;
       name: string;
       title: string;
       kind: string;
+      status: StepStatus;
       output?: unknown;
       changes?: FileChange[];
     }
@@ -875,6 +969,7 @@ export function buildSnapshotFromAcpUpdates(
       flushTextBuffers();
       const toolCallId = str(update.toolCallId) || `call-${i}`;
       const existing = toolIndexById.get(toolCallId);
+      const turnId = existing?.turnId ?? currentTurnId;
       const name = str(update.name) || existing?.name || 'tool';
       const title = str(update.title) || existing?.title || name;
       const toolKind = str(update.kind) || existing?.kind || '';
@@ -906,57 +1001,86 @@ export function buildSnapshotFromAcpUpdates(
         : existing?.changes;
 
       const rawStatus = str(update.status).toLowerCase();
+      const errorOutput =
+        typeof outputText === 'string' && /^Encountered error\b/i.test(outputText.trim());
       const status: StepStatus =
-        rawStatus === 'completed'
-          ? 'completed'
-          : rawStatus === 'failed' || rawStatus === 'error'
-            ? 'failed'
+        rawStatus === 'failed' || rawStatus === 'error' || errorOutput
+          ? 'failed'
+          : rawStatus === 'completed'
+            ? 'completed'
             : rawStatus === 'in_progress' || rawStatus === 'pending'
               ? 'running'
               : rawStatus === 'cancelled' || rawStatus === 'canceled'
                 ? 'interrupted'
-                : 'unknown';
+                : rawStatus === '' && existing
+                  ? existing.status
+                  : 'unknown';
       const exitCode = typeof outputText === 'string' ? parseExitCode(outputText) : undefined;
       const itemId = existing?.itemId ?? toolCallId;
-      const { presentation, body } = buildToolPresentation(
-        name,
-        itemId,
-        args,
-        outputText,
-        status,
-        exitCode,
-        title,
-        toolKind,
-        diffChanges,
-      );
-      const rev = bodyRevision(JSON.stringify(body));
-      toolBodies.set(`${currentTurnId}/${itemId}`, {
-        turnId: currentTurnId,
-        itemId,
-        revision: rev,
-        body,
-      });
-      const msg: Message = {
-        id: `${currentTurnId}/${itemId}`,
-        turnId: currentTurnId,
-        nativeType: 'toolCall',
-        role: 'tool',
-        text: title || name,
-        presentation,
-      };
+      const planSteps =
+        (isUpdateStepsName(name) || isUpdateStepsName(title)) &&
+        status !== 'failed' &&
+        status !== 'interrupted'
+          ? parsePlanSteps(args.steps)
+          : [];
+      let msg: Message;
+      if (planSteps.length > 0) {
+        toolBodies.delete(`${turnId}/${itemId}`);
+        msg = {
+          id: `${turnId}/${itemId}`,
+          turnId,
+          nativeType: 'plan',
+          role: 'assistant',
+          text: '',
+          presentation: { kind: 'plan', steps: planSteps },
+        };
+      } else {
+        const { presentation, body } = buildToolPresentation(
+          name,
+          itemId,
+          args,
+          outputText,
+          status,
+          exitCode,
+          title,
+          toolKind,
+          diffChanges,
+        );
+        const rev = bodyRevision(JSON.stringify(body));
+        toolBodies.set(`${turnId}/${itemId}`, {
+          turnId,
+          itemId,
+          revision: rev,
+          body,
+        });
+        msg = {
+          id: `${turnId}/${itemId}`,
+          turnId,
+          nativeType: 'toolCall',
+          role: 'tool',
+          text: title || name,
+          presentation,
+        };
+      }
       if (existing) {
         messages[existing.msgIndex] = msg;
+        existing.name = name;
+        existing.title = title;
+        existing.kind = toolKind;
+        existing.status = status;
         existing.args = args;
         existing.output = rawOut;
         existing.changes = diffChanges;
       } else {
         toolIndexById.set(toolCallId, {
           msgIndex: messages.length,
+          turnId,
           itemId,
           args,
           name,
           title,
           kind: toolKind,
+          status,
           output: rawOut,
           changes: diffChanges,
         });
@@ -967,19 +1091,14 @@ export function buildSnapshotFromAcpUpdates(
 
     if (kind === 'plan' && Array.isArray(update.entries)) {
       flushTextBuffers();
-      const steps = update.entries.flatMap((entry) => {
-        const e = asObject(entry);
-        const text = str(e.content) || str(e.text);
-        const status = str(e.status) || 'pending';
-        return text ? [{ text, status }] : [];
-      });
+      const steps = parsePlanSteps(update.entries);
       if (steps.length) {
         messages.push({
           id: `${currentTurnId}/plan-${i}`,
           turnId: currentTurnId,
           nativeType: 'plan',
           role: 'assistant',
-          text: steps.map((s) => s.text).join('\n'),
+          text: '',
           presentation: { kind: 'plan', steps },
         });
       }
@@ -992,7 +1111,7 @@ export function buildSnapshotFromAcpUpdates(
   const lastToolIndexByTurn = new Map<string, number>();
   for (let idx = 0; idx < messages.length; idx++) {
     const msg = messages[idx];
-    if (msg.turnId && msg.presentation?.kind === 'tool') {
+    if (msg.turnId && (msg.presentation?.kind === 'tool' || msg.presentation?.kind === 'plan')) {
       lastToolIndexByTurn.set(msg.turnId, idx);
     }
   }
@@ -1299,7 +1418,7 @@ export function slicePrefixSnapshot(
   const lastToolIndexByTurn = new Map<string, number>();
   for (let idx = 0; idx < messages.length; idx++) {
     const msg = messages[idx];
-    if (msg.turnId && msg.presentation?.kind === 'tool') {
+    if (msg.turnId && (msg.presentation?.kind === 'tool' || msg.presentation?.kind === 'plan')) {
       lastToolIndexByTurn.set(msg.turnId, idx);
     }
   }
