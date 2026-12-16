@@ -1,4 +1,7 @@
 import { strict as assert } from 'node:assert';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { createCodexAdapter } from '../src/index.ts';
 import type { CodexRpc } from '../src/index.ts';
@@ -531,4 +534,136 @@ test('paginated Codex histories read bounded native item pages, while sending on
     sortDirection: 'desc',
     itemsView: 'notLoaded',
   });
+});
+
+test('Codex reports replySelection.permissionMode from memory and rollout turn_context', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-perm-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const sessionsDir = join(home, 'sessions', '2026', '01', '01');
+  await mkdir(sessionsDir, { recursive: true });
+
+  // 1. In-memory recording on create, send, and fork alongside model/effort
+  const createdThread = {
+    ...base,
+    id: 'created-thread',
+    cwd: process.cwd(),
+    model: 'gpt-5.4',
+    reasoningEffort: 'high',
+  };
+  const forkedThread = {
+    ...base,
+    id: 'forked-thread',
+    cwd: process.cwd(),
+    model: 'gpt-5.4',
+  };
+  const { adapter } = fixture((method, params, publish) => {
+    if (method === 'thread/start') return { thread: createdThread };
+    if (method === 'thread/fork') return { thread: forkedThread };
+    if (method === 'thread/loaded/list') return { data: ['created-thread', 'forked-thread'] };
+    if (method === 'thread/read') {
+      return { thread: params.threadId === 'forked-thread' ? forkedThread : createdThread };
+    }
+    if (method === 'turn/start') {
+      publish({
+        method: 'item/completed',
+        params: {
+          threadId: params.threadId,
+          turnId: 't',
+          item: { id: 'u', type: 'userMessage' },
+        },
+      });
+      return { turn: { id: 't' } };
+    }
+    throw new Error(method);
+  });
+
+  await adapter.create!(process.cwd(), 'hi', [], { permissionMode: 'full-access' });
+  const afterCreate = await adapter.read('created-thread');
+  assert.deepEqual(afterCreate.replySelection, {
+    model: 'gpt-5.4',
+    effort: 'high',
+    permissionMode: 'full-access',
+  });
+
+  await adapter.send('created-thread', 'switch to auto', [], { permissionMode: 'auto-review' });
+  const afterSend = await adapter.read('created-thread');
+  assert.equal(afterSend.replySelection?.permissionMode, 'auto-review');
+
+  await adapter.fork!('created-thread', {
+    text: 'fork with ask-user',
+    settings: { permissionMode: 'ask-user' },
+  });
+  const afterFork = await adapter.read('forked-thread');
+  assert.deepEqual(afterFork.replySelection, {
+    model: 'gpt-5.4',
+    permissionMode: 'ask-user',
+  });
+
+  // 2. Cold read infers permissionMode from latest rollout turn_context
+  for (const scenario of [
+    {
+      id: 'rollout-full',
+      turns: [
+        { approval_policy: 'on-request', sandbox_policy: { type: 'workspace-write' } },
+        { approval_policy: 'never', sandbox_policy: { type: 'danger-full-access' } },
+      ],
+      expected: 'full-access',
+    },
+    {
+      id: 'rollout-auto',
+      turns: [
+        {
+          approval_policy: 'on-request',
+          sandbox_policy: { type: 'workspace-write' },
+          approvals_reviewer: 'auto_review',
+        },
+      ],
+      expected: 'auto-review',
+    },
+    {
+      id: 'rollout-ask',
+      turns: [
+        {
+          approval_policy: 'on-request',
+          sandbox_policy: { type: 'workspace-write' },
+          approvals_reviewer: 'user',
+        },
+      ],
+      expected: 'ask-user',
+    },
+  ]) {
+    const rolloutPath = join(sessionsDir, `rollout-2026-01-01-${scenario.id}.jsonl`);
+    const lines = [
+      JSON.stringify({ type: 'session_meta', payload: { id: scenario.id } }),
+      ...scenario.turns.map((payload, idx) =>
+        JSON.stringify({ type: 'turn_context', payload: { turn_id: `turn-${idx}`, ...payload } }),
+      ),
+    ];
+    await writeFile(rolloutPath, lines.join('\n') + '\n');
+    const threadSnapshot = {
+      ...base,
+      id: scenario.id,
+      path: rolloutPath,
+      model: 'gpt-5.4',
+      reasoningEffort: 'medium',
+      historyMode: 'paginated' as const,
+    };
+    const coldRpc: CodexRpc = {
+      async request(method, params) {
+        if (method === 'thread/turns/list' || method === 'thread/items/list') {
+          return paginatedFixture(method, params, threadSnapshot);
+        }
+        if (method === 'thread/read') return { thread: threadSnapshot };
+        if (method === 'thread/loaded/list') return { data: [scenario.id] };
+        throw new Error(method);
+      },
+    };
+    const coldAdapter = createCodexAdapter({ home, rpc: coldRpc });
+    const detail = await coldAdapter.read(scenario.id);
+    assert.deepEqual(detail.replySelection, {
+      model: 'gpt-5.4',
+      effort: 'medium',
+      permissionMode: scenario.expected,
+    });
+  }
 });

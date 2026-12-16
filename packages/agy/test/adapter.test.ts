@@ -927,3 +927,116 @@ test('full-access mode isolates bypass transport, auto-approves fallback permiss
   resolveStandardPrompt({ stopReason: 'end_turn' });
   await delay(20);
 });
+
+test('full-access agy session retains full-access and auto-approves after interrupted turn, disconnect, and follow-up send without permissionMode', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-interrupted-perm-'));
+  const profile = join(dir, 'profile');
+  const work = join(dir, 'work');
+  await mkdir(profile, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const sid = 'bypass-interrupted-sid';
+  let promptCount = 0;
+  let resolvePrompt!: (value: unknown) => void;
+  const connectFlags: boolean[] = [];
+
+  const createBypassMock = () => {
+    const mock = mockRpc((method) => {
+      if (method === 'session/new') {
+        return { sessionId: sid, modes: { currentModeId: 'default', availableModes: [] } };
+      }
+      if (method === 'session/resume') {
+        // Simulate server emitting current_mode_update='default' DURING session/resume!
+        mock.emit({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' },
+          },
+        });
+        return { sessionId: sid, modes: { currentModeId: 'default', availableModes: [] } };
+      }
+      if (method === 'session/close') return {};
+      if (method === 'session/prompt') {
+        promptCount += 1;
+        return new Promise((r) => {
+          resolvePrompt = r;
+        });
+      }
+      throw new Error('Unexpected bypass RPC method: ' + method);
+    });
+    return mock;
+  };
+
+  let activeBypass = createBypassMock();
+  let disconnectBypass: (() => void) | undefined;
+  const adapter = createAgyAdapter({
+    profile,
+    watchFiles: false,
+    listModels: async () => sampleModels,
+    checkWriters: async () => new Set(),
+    connectRpc: async (opts, onClose) => {
+      connectFlags.push(Boolean(opts.skipPermissions));
+      assert.equal(opts.skipPermissions, true, 'must stay on bypass transport');
+      activeBypass = createBypassMock();
+      disconnectBypass = () => {
+        activeBypass.emit(null);
+        onClose?.();
+      };
+      return activeBypass.rpc;
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  // Turn 1 created in full-access, then ends as interrupted (stopReason: cancelled) + transport drops
+  await adapter.create!(work, 'First turn', [], { permissionMode: 'full-access' });
+  assert.equal(promptCount, 1);
+  resolvePrompt({ stopReason: 'cancelled' });
+  await delay(20);
+  disconnectBypass?.();
+  await delay(20);
+
+  // Turn 2: follow-up send WITHOUT repeating permissionMode
+  await adapter.send(sid, 'Continue turn 2');
+  assert.equal(promptCount, 2);
+  assert.deepEqual(connectFlags, [true, true]);
+
+  // Mid-resume current_mode_update='default' must NOT downgrade replySelection from full-access
+  const detail = await adapter.read(sid);
+  assert.equal(detail.replySelection?.permissionMode, 'full-access');
+
+  // Subsequent write_file & run_command permission requests MUST auto-approve without waiting-approval
+  activeBypass.emit({
+    jsonrpc: '2.0',
+    id: 'write-1',
+    method: 'session/request_permission',
+    params: {
+      sessionId: sid,
+      toolCall: { toolCallId: 'tc-w', name: 'write_file', kind: 'edit' },
+      options: [
+        { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
+      ],
+    },
+  });
+  activeBypass.emit({
+    jsonrpc: '2.0',
+    id: 'cmd-1',
+    method: 'session/request_permission',
+    params: {
+      sessionId: sid,
+      toolCall: { toolCallId: 'tc-c', name: 'run_command', kind: 'execute' },
+      options: [
+        { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
+      ],
+    },
+  });
+  assert.equal((await adapter.inspectApprovals!(sid)).length, 0);
+  assert.equal(activeBypass.responses.length, 2);
+
+  resolvePrompt({ stopReason: 'end_turn' });
+  await delay(20);
+});

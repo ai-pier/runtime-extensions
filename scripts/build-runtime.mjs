@@ -16,6 +16,9 @@ export async function buildRuntime({
   pack,
   namespace = '@ai-pier',
   publishConfig,
+  repository,
+  homepage,
+  bugs,
 }) {
   const contracts = join(core, 'packages/core');
   const contract = JSON.parse(await readFile(join(contracts, 'package.json'), 'utf8'));
@@ -50,14 +53,27 @@ export async function buildRuntime({
     platform: 'node',
     target: 'node24',
   });
+  const packageVersion = process.env.PIER_PACKAGE_VERSION?.trim() || version || contract.version;
+  const packageRepository = repository ?? {
+    type: 'git',
+    url: 'https://github.com/ai-pier/runtime-extensions.git',
+    directory: 'packages/' + (id === 'agy-app' ? 'agy' : id),
+  };
+  const packageHomepage = homepage ?? 'https://github.com/ai-pier/runtime-extensions#readme';
+  const packageBugs = bugs ?? {
+    url: 'https://github.com/ai-pier/runtime-extensions/issues',
+  };
   await writeFile(
     join(outdir, 'package.json'),
     JSON.stringify(
       {
         name: namespace + '/runtime-' + id,
-        version: process.env.PIER_PACKAGE_VERSION ?? version ?? contract.version,
+        version: packageVersion,
         license: 'MIT',
         type: 'module',
+        repository: packageRepository,
+        homepage: packageHomepage,
+        bugs: packageBugs,
         exports: pkgExports,
         dependencies,
         engines: { node: '>=24.12' },

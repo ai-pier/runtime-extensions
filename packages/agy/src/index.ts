@@ -788,7 +788,10 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     const task = (async () => {
       const entry = managed.get(nativeId);
       const wasLoaded = entry?.loaded === true;
-      const rpc = wasLoaded && entry?.rpc ? entry.rpc : await openRpc(false);
+      const preferBypass = Boolean(
+        entry?.skipPermissions || entry?.preferredMode === agyFullAccessModeId,
+      );
+      const rpc = wasLoaded && entry?.rpc ? entry.rpc : await openRpc(preferBypass);
       const updates: AcpSessionUpdate[] = [];
       replayCaptures.set(nativeId, updates);
       try {
@@ -966,11 +969,21 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       }));
     }
 
-    const replySelection =
+    const baseSelection =
       entry?.currentSettings ??
       (snapshot.lastReplyModel
         ? currentSelection(cachedModels?.catalog.models ?? [], snapshot.lastReplyModel)
         : undefined);
+    const effectivePermissionMode = entry?.skipPermissions
+      ? agyFullAccessModeId
+      : (baseSelection?.permissionMode ?? entry?.preferredMode);
+    const replySelection =
+      baseSelection || effectivePermissionMode
+        ? {
+            ...baseSelection,
+            ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
+          }
+        : undefined;
 
     const steer = access.mode === 'reply' && steerTarget(entry);
     const detail: NativeDetail = {
@@ -1440,7 +1453,8 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       const baseTurnCount = localBefore?.ranges.length ?? 0;
 
       const requestedMode = settings?.permissionMode;
-      const effectiveMode = requestedMode ?? entry.preferredMode;
+      const effectiveMode =
+        requestedMode ?? entry.preferredMode ?? entry.currentSettings?.permissionMode;
       const wantBypass = effectiveMode === agyFullAccessModeId;
       const rpc = await openRpc(wantBypass);
       const mcpAccess = mcp?.access(nativeId);
@@ -1453,21 +1467,30 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         if (entry.loaded) {
           await unloadSession(entry);
         }
+        const prevSkip = entry.skipPermissions;
+        // Set skipPermissions BEFORE session/resume so mid-resume current_mode_update /
+        // permission notifications cannot downgrade a full-access session back to 'default'.
+        entry.skipPermissions = wantBypass;
         const mcpServers = toAcpMcpServers(mcpAccess ? mcp!.servers(mcpAccess) : undefined);
-        const rawResume = await rpc.request(
-          'session/resume',
-          { sessionId: nativeId, cwd: session.cwd, mcpServers },
-          { timeoutMs: 25_000 },
-        );
-        const resumed = decodeAcp(acpSessionInitResult, rawResume, 'session/resume');
+        let resumed: AcpSessionInitResult;
+        try {
+          const rawResume = await rpc.request(
+            'session/resume',
+            { sessionId: nativeId, cwd: session.cwd, mcpServers },
+            { timeoutMs: 25_000 },
+          );
+          resumed = decodeAcp(acpSessionInitResult, rawResume, 'session/resume');
+        } catch (error) {
+          entry.skipPermissions = prevSkip;
+          throw error;
+        }
         entry.loaded = true;
         entry.rpc = rpc;
-        entry.skipPermissions = wantBypass;
         entry.mcpAccess = mcpAccess;
         const acpCatalog = recordAcpModels(resumed, entry);
         if (acpCatalog.models.length) catalog = acpCatalog;
       }
-      if (requestedMode) entry.preferredMode = requestedMode;
+      if (effectiveMode) entry.preferredMode = effectiveMode;
 
       const effectiveSettings =
         effectiveMode && !settings?.permissionMode

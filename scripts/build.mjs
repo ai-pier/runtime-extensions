@@ -7,7 +7,37 @@ const core = resolve(root, process.env.PIER_CORE_DIR ?? '../pier');
 const pack = process.argv.includes('--pack');
 const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
-for (const id of ['claude', 'codex', 'agy', 'agy-app']) {
+const allTargets = ['claude', 'codex', 'agy', 'agy-app'];
+const defaultVersions = {
+  claude: '0.1.0',
+  codex: '0.1.0',
+  agy: '0.2.0',
+  'agy-app': '0.3.1',
+};
+
+const rawTargets = process.env.PIER_RUNTIME_TARGETS?.trim();
+const targets =
+  !rawTargets || rawTargets === 'all'
+    ? allTargets
+    : [
+        ...new Set(
+          rawTargets
+            .split(',')
+            .map((entry) => entry.trim())
+            .filter(Boolean),
+        ),
+      ];
+
+if (!targets.length) {
+  throw new Error('PIER_RUNTIME_TARGETS must specify at least one runtime target.');
+}
+for (const id of targets) {
+  if (!allTargets.includes(id)) {
+    throw new Error(`Unknown runtime target "${id}". Expected one of: ${allTargets.join(', ')}`);
+  }
+}
+
+for (const id of targets) {
   const packages =
     id === 'claude'
       ? ['@anthropic-ai/claude-agent-sdk', 'chokidar', 'lru-cache']
@@ -28,9 +58,8 @@ for (const id of ['claude', 'codex', 'agy', 'agy-app']) {
     common: root,
     id,
     entries,
-    ...(id === 'agy' && { version: '0.2.0' }),
+    version: defaultVersions[id],
     ...(id === 'agy-app' && {
-      version: '0.3.1',
       exports: { '.': './index.js', './sidecar': './sidecar.js' },
     }),
     pack,

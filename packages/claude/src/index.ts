@@ -171,6 +171,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   const history = createProfileReader(profile);
   const modelsFor = createReplyModelReader(executable, env);
   const permissionModes = createPermissionReader(executable, env, permissionMode);
+  const rememberedPermissions = new Map<string, string>();
+  const defaultPermissionMode =
+    permissionMode && permissionMode !== 'manual' ? permissionMode : undefined;
   const retained = new Map<
     string,
     {
@@ -273,6 +276,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         )
         .map(({ id }) => id),
     );
+    const currentPermissionMode = rememberedPermissions.get(nativeId) ?? defaultPermissionMode;
     return {
       history: transcript.observation,
       detail: {
@@ -285,6 +289,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         })),
         ...(transcript.history && { history: transcript.history }),
         ...(lastReplyModel && { lastReplyModel }),
+        ...(currentPermissionMode && {
+          replySelection: { permissionMode: currentPermissionMode },
+        }),
         ...(access.mode === 'reply' && { canConfigureReply: true }),
       },
     };
@@ -322,7 +329,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         if (access) mcp!.remember(nativeId, access);
         if (launchProvider.isProxy) providers!.remember(nativeId, launchProvider.providerId);
         releaseTransferred = true;
-        return await resumeClaude(
+        const receipt = await resumeClaude(
           {
             agent,
             executable,
@@ -358,6 +365,10 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
           undefined,
           launchProvider.release,
         );
+        if (effectiveSettings?.permissionMode) {
+          rememberedPermissions.set(receipt.nativeId, effectiveSettings.permissionMode);
+        }
+        return receipt;
       } catch (error) {
         if (!releaseTransferred) await launchProvider.release?.();
         throw error;
@@ -437,6 +448,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
           },
         );
         persistForkBindings(receipt.nativeId);
+        if (effectiveSettings?.permissionMode) {
+          rememberedPermissions.set(receipt.nativeId, effectiveSettings.permissionMode);
+        }
         return receipt;
       } catch (error) {
         await launchProvider.release?.();
@@ -593,6 +607,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
           context.onStream,
           confirm,
         );
+        if (effectiveSettings?.permissionMode) {
+          rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
+        }
         if (entry.process.ready) {
           const owner = entry.process;
           const registration = owner.pid ? await readRegistration(profile, owner.pid) : undefined;
@@ -622,7 +639,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         throw new PierError('send_in_progress', '原会话仍由当前发送进程持有。', 409);
       }
       try {
-        return await resumeClaude(
+        const receipt = await resumeClaude(
           launch,
           session,
           text,
@@ -634,6 +651,10 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
           context?.onStream,
           confirm,
         );
+        if (effectiveSettings?.permissionMode) {
+          rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
+        }
+        return receipt;
       } finally {
         await launchProvider.release?.();
       }

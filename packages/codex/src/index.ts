@@ -15,6 +15,7 @@ import type {
   ProviderProfile,
   QuestionResponse,
   ReplyModels,
+  ReplySettings,
   ResolvedProvider,
   SessionMcpProvider,
   SessionProviderResolver,
@@ -450,6 +451,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   };
   const activity = new ActivityReader(config.home);
   const legacy = new LegacyHistory(config.home);
+  const rememberedPermissions = new Map<string, string>();
   const listeners = new Set<(hint: NativeChange) => void>();
   let connection: Promise<CodexRpc> | undefined;
   let observedRpc: CodexRpc | undefined;
@@ -827,6 +829,17 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     const pendingQuestions = await questionsFor(rpc, projected, route);
     const steerableTurnId = await deliveryTurn(rpc, t, route);
     const queuedMessages = steerableTurnId ? await readQueue(rpc, t.id) : undefined;
+    const permissionMode = rememberedPermissions.get(t.id) ?? (await legacy.readPermissionMode(t));
+    const replySelection: ReplySettings | undefined =
+      t.model || permissionMode
+        ? {
+            ...(t.model && {
+              model: t.model,
+              ...(t.reasoningEffort && { effort: t.reasoningEffort }),
+            }),
+            ...(permissionMode && { permissionMode }),
+          }
+        : undefined;
     return {
       session: { ...summary(t), activity: observed.activity },
       access,
@@ -837,9 +850,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       ...(steerableTurnId && { steerableTurnId }),
       ...(queuedMessages && { queueableTurnId: steerableTurnId, queuedMessages }),
       ...(pendingQuestions.length && { pendingQuestions }),
-      ...(t.model && {
-        replySelection: { model: t.model, effort: t.reasoningEffort ?? undefined },
-      }),
+      ...(replySelection && { replySelection }),
       ...((route.mode === 'start' || route.mode === 'resume') && { canConfigureReply: true }),
       ...(route.mode === 'resume' && { resumesOnSend: true }),
       ...(route.mode === 'steer' && { interruptibleTurnId: route.turnId }),
@@ -924,6 +935,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           )
         )
           throw new PierError('codex_creation_history', '新会话尚未记录首条输入。', 502);
+        if (settings?.permissionMode) rememberedPermissions.set(nativeId, settings.permissionMode);
         return { nativeId, turnId: acceptedTurn };
       } catch (error) {
         if (acceptedTurn) {
@@ -991,6 +1003,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       if (observedRpc === target.rpc) controlSubscriptions.add(forkedId);
 
       if (!text?.trim() && !images.length) {
+        if (settings?.permissionMode) rememberedPermissions.set(forkedId, settings.permissionMode);
         return { nativeId: forkedId };
       }
       const identity = requestId ? { clientMessageId: requestId } : {};
@@ -1012,6 +1025,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         }),
         'turn/start',
       );
+      if (settings?.permissionMode) rememberedPermissions.set(forkedId, settings.permissionMode);
       return { nativeId: forkedId, turnId: result.turn.id, ...identity };
     },
     async observe(listener) {
@@ -1256,7 +1270,16 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         return { nativeId, queuedId: queued.id, clientMessageId };
       }
       if (route.mode === 'steer') {
-        if (settings)
+        const currentPermission =
+          rememberedPermissions.get(nativeId) ?? (await legacy.readPermissionMode(t));
+        const changesSettings = Boolean(
+          settings &&
+          (settings.model ||
+            settings.effort ||
+            settings.provider ||
+            (settings.permissionMode && settings.permissionMode !== currentPermission)),
+        );
+        if (changesSettings)
           throw new PierError(
             'reply_settings_unavailable',
             '本轮正在执行，请在下一轮更换模型或思考深度。',
@@ -1312,6 +1335,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         }),
         method,
       );
+      if (settings?.permissionMode) rememberedPermissions.set(nativeId, settings.permissionMode);
       return { nativeId, turnId: result.turn.id, ...identity };
     },
     async close() {
