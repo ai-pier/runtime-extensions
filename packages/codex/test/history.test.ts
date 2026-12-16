@@ -4,11 +4,11 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
-import { createCodexAdapter } from '../src/index.ts';
+import { createCodexAdapter, type CodexRpc } from '../src/index.ts';
 import { history } from '../src/messages.ts';
 import type { FullThread } from '../src/protocol.ts';
 import { changes } from '../src/notifications.ts';
-import type { NativeChange } from '@ai-pier/core';
+import type { NativeChange, SessionProviderResolver } from '@ai-pier/core';
 import { paginatedFixture } from './pagination-fixture.ts';
 
 const base: FullThread = {
@@ -595,4 +595,450 @@ test('command titles decode the single native shell argument and retain its orig
     assert.equal(entry.presentation.command?.text, title);
     assert.deepEqual((entry.presentation.input as { command: unknown }).command, command);
   }
+});
+
+const tinyPngBase64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGMQa3KGIwbiOABhUw2xXNfuuQAAAABJRU5ErkJggg==';
+const tinyJpegBytes = Buffer.from([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+  0x00, 0x01, 0x00, 0x00, 0xff, 0xd9,
+]);
+const tinyJpegBase64 = tinyJpegBytes.toString('base64');
+
+test('legacy rollout custom_tool_call_output inline images resolve through readImage without 404', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-legacy-img-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const dir = join(home, 'sessions');
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, 'rollout-2026-12-16-one.jsonl');
+  const row = (type: string, payload: unknown) =>
+    JSON.stringify({ timestamp: new Date().toISOString(), type, payload });
+  await writeFile(
+    path,
+    [
+      row('session_meta', { id: 'one' }),
+      row('event_msg', { type: 'task_started', turn_id: 'turn-1' }),
+      row('event_msg', { type: 'user_message', message: 'inspect screenshots' }),
+      row('response_item', {
+        type: 'custom_tool_call',
+        call_id: 'call_exec_img',
+        name: 'exec',
+        input: 'tools.view_image(...)',
+      }),
+      row('response_item', {
+        type: 'custom_tool_call_output',
+        call_id: 'call_exec_img',
+        output: [
+          { type: 'input_text', text: 'viewed 2 images' },
+          { type: 'input_image', image_url: `data:image/jpeg;base64,${tinyJpegBase64}` },
+          { type: 'input_image', image_url: `data:image/png;base64,${tinyPngBase64}` },
+        ],
+      }),
+      row('event_msg', { type: 'agent_message', message: 'done' }),
+      row('event_msg', { type: 'task_complete', turn_id: 'turn-1' }),
+    ].join('\n') + '\n',
+  );
+  const thread: FullThread = {
+    ...base,
+    path,
+    historyMode: 'legacy',
+    turns: [
+      {
+        id: 'turn-1',
+        status: 'completed',
+        items: [
+          {
+            id: 'item-1',
+            type: 'userMessage',
+            content: [{ type: 'text', text: 'inspect screenshots' }],
+          },
+          { id: 'item-2', type: 'agentMessage', text: 'done' },
+        ],
+      },
+    ],
+  };
+  let fullReads = 0;
+  const adapter = createCodexAdapter({
+    home,
+    rpc: {
+      async request(method, params) {
+        if (method === 'thread/read' && params.includeTurns) fullReads++;
+        return paginatedFixture(method, params, thread) ?? { thread };
+      },
+    },
+  });
+  const detail = await adapter.read('one');
+  const recent = await adapter.read('one', { recentTurns: 1 });
+  const keys = (messages: typeof detail.messages) =>
+    messages
+      .filter((m) => m.presentation?.kind === 'attachment' && m.presentation.imageKey)
+      .map((m) => (m.presentation?.kind === 'attachment' ? m.presentation.imageKey! : ''));
+  const detailKeys = keys(detail.messages);
+  assert.equal(detailKeys.length, 2);
+  assert.deepEqual(keys(recent.messages), detailKeys);
+  assert.doesNotMatch(JSON.stringify(detail.messages), new RegExp(tinyPngBase64.slice(0, 24)));
+  fullReads = 0;
+  const [jpeg, png] = await Promise.all(detailKeys.map((key) => adapter.readImage!('one', key)));
+  assert.equal(fullReads, 1, 'simultaneous image reads deduplicate into one media snapshot');
+  assert.deepEqual(Buffer.from(jpeg), tinyJpegBytes);
+  assert.deepEqual(Buffer.from(png), Buffer.from(tinyPngBase64, 'base64'));
+});
+
+test('non-default proxy provider Codex sessions route readImage and readHtml via readRpcFor', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-proxy-img-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const sessionsDir = join(home, 'sessions');
+  const vizDir = join(home, 'visualizations', '2026', '12', '16', 'proxy-thread');
+  await mkdir(sessionsDir, { recursive: true });
+  await mkdir(vizDir, { recursive: true });
+  const rolloutPath = join(sessionsDir, 'rollout-2026-12-16-proxy-thread.jsonl');
+  const htmlPath = join(vizDir, 'chart.html');
+  const htmlBody = '<main>proxy visualization</main>';
+  await writeFile(htmlPath, htmlBody);
+  const row = (type: string, payload: unknown) =>
+    JSON.stringify({ timestamp: new Date().toISOString(), type, payload });
+  await writeFile(
+    rolloutPath,
+    [
+      row('session_meta', { id: 'proxy-thread' }),
+      row('event_msg', { type: 'task_started', turn_id: 'turn-p1' }),
+      row('response_item', {
+        type: 'custom_tool_call',
+        call_id: 'call_proxy_img',
+        name: 'exec',
+        input: 'view',
+      }),
+      row('response_item', {
+        type: 'custom_tool_call_output',
+        call_id: 'call_proxy_img',
+        output: [{ type: 'input_image', image_url: `data:image/png;base64,${tinyPngBase64}` }],
+      }),
+      row('event_msg', { type: 'task_complete', turn_id: 'turn-p1' }),
+    ].join('\n') + '\n',
+  );
+  const marker =
+    '\uE200visualize\uE202' + JSON.stringify({ path: htmlPath, title: 'Proxy Chart' }) + '\uE201';
+  const proxyThread: FullThread = {
+    ...base,
+    id: 'proxy-thread',
+    cwd: process.cwd(),
+    path: rolloutPath,
+    historyMode: 'legacy',
+    status: { type: 'idle' },
+    turns: [
+      {
+        id: 'turn-p1',
+        status: 'completed',
+        items: [
+          { id: 'item-1', type: 'userMessage', content: [{ type: 'text', text: 'start' }] },
+          { id: 'item-2', type: 'agentMessage', text: marker },
+        ],
+      },
+    ],
+  };
+  const defaultCalls: string[] = [];
+  const proxyCalls: string[] = [];
+  const defaultRpc: CodexRpc = {
+    async request(method) {
+      defaultCalls.push(method);
+      throw new Error('default RPC must not be called for proxy-bound session: ' + method);
+    },
+  };
+  const listeners = new Set<(frame: unknown) => void>();
+  const proxyRpc: CodexRpc = {
+    observe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    async request(method, params) {
+      proxyCalls.push(method);
+      if (method === 'thread/start') return { thread: proxyThread };
+      if (method === 'turn/start') {
+        for (const fn of listeners) {
+          fn({
+            method: 'item/completed',
+            params: {
+              threadId: 'proxy-thread',
+              turnId: 'turn-p1',
+              item: { id: 'item-1', type: 'userMessage' },
+            },
+          });
+        }
+        return { turn: { id: 'turn-p1' } };
+      }
+      if (method === 'thread/loaded/list') return { data: ['proxy-thread'] };
+      return paginatedFixture(method, params, proxyThread) ?? { thread: proxyThread };
+    },
+  };
+  const assignments = new Map<string, string>();
+  const providers: SessionProviderResolver = {
+    list: () => [],
+    resolve: async (providerId) => ({
+      profile: {
+        id: providerId ?? 'gateway',
+        label: 'Gateway',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        baseUrl: 'http://127.0.0.1:4000/v1',
+        defaultModel: 'gpt-5.4',
+        hasCredentials: true,
+      },
+      apiKey: 'fixture-key',
+    }),
+    remember: (nativeId, providerId) => {
+      assignments.set(nativeId, providerId);
+    },
+    assigned: (nativeId) => assignments.get(nativeId),
+  };
+  const adapter = createCodexAdapter({
+    home,
+    rpc: defaultRpc,
+    proxyRpc: () => proxyRpc,
+    providers,
+  });
+  t.after(() => adapter.close?.());
+  await adapter.create!(process.cwd(), 'start', [], { provider: 'gateway' });
+  const detail = await adapter.read('proxy-thread');
+  const imageKey = detail.messages.find(
+    (m) => m.presentation?.kind === 'attachment' && m.presentation.imageKey,
+  )?.presentation;
+  const htmlRef = detail.messages.find(
+    (m) => m.presentation?.kind === 'visualization',
+  )?.presentation;
+  assert.ok(imageKey?.kind === 'attachment' && imageKey.imageKey);
+  assert.ok(htmlRef?.kind === 'visualization' && htmlRef.htmlKey);
+  assert.deepEqual(
+    Buffer.from(await adapter.readImage!('proxy-thread', imageKey.imageKey)),
+    Buffer.from(tinyPngBase64, 'base64'),
+  );
+  assert.equal(await adapter.readHtml!('proxy-thread', htmlRef.htmlKey), htmlBody);
+  assert.deepEqual(defaultCalls, []);
+  assert.ok(proxyCalls.length > 0);
+});
+
+test('inProgress and completed legacy turns keep 100% consistent image/HTML keys and serve live imageView items', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-live-img-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const sessionsDir = join(home, 'sessions');
+  const vizDir = join(home, 'visualizations', '2026', '12', '16', 'one');
+  await mkdir(sessionsDir, { recursive: true });
+  await mkdir(vizDir, { recursive: true });
+  const rolloutPath = join(sessionsDir, 'rollout-2026-12-16-one.jsonl');
+  const livePhotoPath = join(home, 'live-view.png');
+  const htmlPath = join(vizDir, 'live.html');
+  const htmlBody = '<section>live chart</section>';
+  await writeFile(livePhotoPath, Buffer.from(tinyPngBase64, 'base64'));
+  await writeFile(htmlPath, htmlBody);
+  const row = (type: string, payload: unknown) =>
+    JSON.stringify({ timestamp: new Date().toISOString(), type, payload });
+  const baseRollout = [
+    row('session_meta', { id: 'one' }),
+    row('event_msg', { type: 'task_started', turn_id: 'turn-1' }),
+    row('event_msg', { type: 'user_message', message: 'first' }),
+    row('event_msg', { type: 'agent_message', message: 'ok' }),
+    row('event_msg', { type: 'task_complete', turn_id: 'turn-1' }),
+    row('event_msg', { type: 'task_started', turn_id: 'turn-2' }),
+    row('event_msg', { type: 'user_message', message: 'second' }),
+    row('response_item', {
+      type: 'custom_tool_call',
+      call_id: 'call_live_exec',
+      name: 'exec',
+      input: 'tools.view_image(...)',
+    }),
+    row('response_item', {
+      type: 'custom_tool_call_output',
+      call_id: 'call_live_exec',
+      output: [{ type: 'input_image', image_url: `data:image/jpeg;base64,${tinyJpegBase64}` }],
+    }),
+  ];
+  await writeFile(rolloutPath, baseRollout.join('\n') + '\n');
+  const marker =
+    '\uE200visualize\uE202' + JSON.stringify({ path: htmlPath, title: 'Live Chart' }) + '\uE201';
+  const turn1: FullThread['turns'][number] = {
+    id: 'turn-1',
+    status: 'completed',
+    items: [
+      { id: 'item-1', type: 'userMessage', content: [{ type: 'text', text: 'first' }] },
+      { id: 'item-2', type: 'agentMessage', text: 'ok' },
+    ],
+  };
+  let completed = false;
+  const userContent = [
+    { type: 'text', text: 'second' },
+    { type: 'image', url: `data:image/png;base64,${tinyPngBase64}` },
+  ];
+  const makeThread = (view: 'read' | 'list'): FullThread => {
+    if (!completed) {
+      // Mirrors real Codex legacy app-server: thread/read uses global item-3/item-4 and omits
+      // live in-memory imageView, while thread/turns/list uses per-turn item-1/item-2 and includes imageView.
+      const turn2: FullThread['turns'][number] =
+        view === 'read'
+          ? {
+              id: 'turn-2',
+              status: 'inProgress',
+              items: [
+                { id: 'item-3', type: 'userMessage', content: userContent },
+                { id: 'item-4', type: 'agentMessage', text: marker },
+              ],
+            }
+          : {
+              id: 'turn-2',
+              status: 'inProgress',
+              items: [
+                { id: 'item-1', type: 'userMessage', content: userContent },
+                { id: 'exec-live-view', type: 'imageView', path: livePhotoPath },
+                { id: 'item-2', type: 'agentMessage', text: marker },
+              ],
+            };
+      return {
+        ...base,
+        path: rolloutPath,
+        historyMode: 'legacy',
+        status: { type: 'active' },
+        turns: [turn1, turn2],
+      };
+    }
+    // After completion & unload, reasoning shifts synthetic agentMessage ID from item-4 to item-5
+    // and ephemeral live imageView is no longer returned by Codex.
+    const completedTurn2: FullThread['turns'][number] = {
+      id: 'turn-2',
+      status: 'completed',
+      items: [
+        { id: 'item-3', type: 'userMessage', content: userContent },
+        { id: 'item-4', type: 'reasoning', summary: ['thinking'] },
+        { id: 'item-5', type: 'agentMessage', text: marker },
+      ],
+    };
+    return {
+      ...base,
+      path: rolloutPath,
+      historyMode: 'legacy',
+      status: { type: 'notLoaded' },
+      turns: [turn1, completedTurn2],
+    };
+  };
+  const adapter = createCodexAdapter({
+    home,
+    rpc: {
+      async request(method, params) {
+        if (method === 'thread/loaded/list') return { data: completed ? [] : ['one'] };
+        if (method === 'thread/turns/list')
+          return paginatedFixture(method, params, makeThread('list'));
+        if (method === 'thread/read') return { thread: makeThread('read') };
+        throw new Error('unexpected RPC: ' + method);
+      },
+    },
+  });
+  const liveFull = await adapter.read('one');
+  const liveRecent = await adapter.read('one', { recentTurns: 1 });
+  const keyOf = (
+    messages: typeof liveFull.messages,
+    pred: (m: (typeof liveFull.messages)[number]) => boolean,
+  ) => {
+    const p = messages.find(pred)?.presentation;
+    assert.ok(p?.kind === 'attachment' && p.imageKey);
+    return p.imageKey;
+  };
+  const htmlKeyOf = (messages: typeof liveFull.messages) => {
+    const p = messages.find((m) => m.presentation?.kind === 'visualization')?.presentation;
+    assert.ok(p?.kind === 'visualization' && p.htmlKey);
+    return p.htmlKey;
+  };
+  const liveUserImgFull = keyOf(
+    liveFull.messages,
+    (m) => m.nativeType === 'userMessage' && m.presentation?.kind === 'attachment',
+  );
+  const liveUserImgRecent = keyOf(
+    liveRecent.messages,
+    (m) => m.nativeType === 'userMessage' && m.presentation?.kind === 'attachment',
+  );
+  const liveToolImgFull = keyOf(
+    liveFull.messages,
+    (m) => m.nativeType === 'dynamicToolCall' && m.presentation?.kind === 'attachment',
+  );
+  const liveToolImgRecent = keyOf(
+    liveRecent.messages,
+    (m) => m.nativeType === 'dynamicToolCall' && m.presentation?.kind === 'attachment',
+  );
+  const liveViewImgRecent = keyOf(
+    liveRecent.messages,
+    (m) => m.nativeType === 'imageView' && m.presentation?.kind === 'attachment',
+  );
+  const liveHtmlFull = htmlKeyOf(liveFull.messages);
+  const liveHtmlRecent = htmlKeyOf(liveRecent.messages);
+
+  assert.equal(
+    liveUserImgFull,
+    liveUserImgRecent,
+    'user inline image key matches across thread/read and thread/turns/list',
+  );
+  assert.equal(
+    liveToolImgFull,
+    liveToolImgRecent,
+    'rollout tool image key matches across thread/read and thread/turns/list',
+  );
+  assert.equal(
+    liveHtmlFull,
+    liveHtmlRecent,
+    'visualization htmlKey matches across thread/read and thread/turns/list',
+  );
+
+  assert.deepEqual(
+    Buffer.from(await adapter.readImage!('one', liveUserImgRecent)),
+    Buffer.from(tinyPngBase64, 'base64'),
+  );
+  assert.deepEqual(Buffer.from(await adapter.readImage!('one', liveToolImgRecent)), tinyJpegBytes);
+  assert.deepEqual(
+    Buffer.from(await adapter.readImage!('one', liveViewImgRecent)),
+    Buffer.from(tinyPngBase64, 'base64'),
+  );
+  assert.equal(await adapter.readHtml!('one', liveHtmlRecent), htmlBody);
+
+  // Transition turn-2 to completed + unloaded (shifted synthetic item IDs).
+  completed = true;
+  await writeFile(
+    rolloutPath,
+    [...baseRollout, row('event_msg', { type: 'task_complete', turn_id: 'turn-2' })].join('\n') +
+      '\n',
+  );
+  const doneFull = await adapter.read('one');
+  const doneRecent = await adapter.read('one', { recentTurns: 1 });
+  const doneUserImg = keyOf(
+    doneFull.messages,
+    (m) => m.nativeType === 'userMessage' && m.presentation?.kind === 'attachment',
+  );
+  const doneToolImg = keyOf(
+    doneFull.messages,
+    (m) => m.nativeType === 'dynamicToolCall' && m.presentation?.kind === 'attachment',
+  );
+  const doneHtml = htmlKeyOf(doneFull.messages);
+
+  assert.equal(
+    doneUserImg,
+    liveUserImgRecent,
+    'user inline image key stays identical from inProgress to completed',
+  );
+  assert.equal(
+    doneToolImg,
+    liveToolImgRecent,
+    'rollout tool image key stays identical from inProgress to completed',
+  );
+  assert.equal(
+    doneHtml,
+    liveHtmlRecent,
+    'visualization htmlKey stays identical from inProgress to completed',
+  );
+  assert.equal(
+    keyOf(
+      doneRecent.messages,
+      (m) => m.nativeType === 'userMessage' && m.presentation?.kind === 'attachment',
+    ),
+    doneUserImg,
+  );
+  assert.deepEqual(
+    Buffer.from(await adapter.readImage!('one', liveUserImgRecent)),
+    Buffer.from(tinyPngBase64, 'base64'),
+  );
+  assert.deepEqual(Buffer.from(await adapter.readImage!('one', liveToolImgRecent)), tinyJpegBytes);
+  assert.equal(await adapter.readHtml!('one', liveHtmlRecent), htmlBody);
 });

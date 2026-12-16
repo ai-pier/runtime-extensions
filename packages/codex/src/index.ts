@@ -315,6 +315,32 @@ function projectObservedTurn<T extends FullThread>(t: T, activeTurnId?: string):
   return { ...t, turns };
 }
 
+async function mergeLiveLegacyTurn(rpc: CodexRpc, t: FullThread): Promise<FullThread> {
+  if (t.historyMode !== 'legacy' || t.status.type !== 'active') return t;
+  // In legacy mode, thread/read omits live in-memory items (e.g. imageView, latest tool calls)
+  // for an active turn, while thread/turns/list(itemsView: 'full') returns them.
+  const page = await readPage(
+    rpc,
+    'thread/turns/list',
+    { threadId: t.id, itemsView: 'full', sortDirection: 'desc' },
+    turn,
+    1,
+  );
+  const [latest] = page.data;
+  if (!latest) return t;
+  const index = t.turns.findIndex((entry) => entry.id === latest.id);
+  if (index === -1) return { ...t, turns: [...t.turns, latest] };
+  const existing = t.turns[index];
+  const liveIds = new Set(latest.items.map((entry) => entry.id));
+  const preserved = existing.items.filter(
+    (entry) => !/^item-\d+$/.test(entry.id) && !liveIds.has(entry.id),
+  );
+  const merged = preserved.length ? { ...latest, items: [...latest.items, ...preserved] } : latest;
+  const turns = [...t.turns];
+  turns[index] = merged;
+  return { ...t, turns };
+}
+
 async function owned(rpc: CodexRpc, nativeId: string) {
   const loaded = await pageAll(rpc, 'thread/loaded/list', {}, z.string());
   return loaded.includes(nativeId);
@@ -709,14 +735,21 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       });
     });
   }
-  // One native full read for simultaneous image requests. Nothing survives a completed read or native edit.
+  // One native full read for simultaneous image/HTML requests. Nothing survives a completed read or native edit.
   const mediaReads = new Map<string, Promise<FullThread>>();
   const mediaThread = (nativeId: string) => {
     let snapshot = mediaReads.get(nativeId);
     if (!snapshot) {
-      snapshot = open()
-        .then((rpc) => readTurns(rpc, nativeId, 'full'))
-        .finally(() => mediaReads.delete(nativeId));
+      const load = (async () => {
+        const rpc = await readRpcFor(nativeId);
+        const source = await readTurns(rpc, nativeId, 'full');
+        const observed = await activity.observe(source);
+        const current = await mergeLiveLegacyTurn(rpc, source);
+        return legacy.project(projectObservedTurn(current, observed.activeTurnId));
+      })();
+      snapshot = load.finally(() => {
+        if (mediaReads.get(nativeId) === snapshot) mediaReads.delete(nativeId);
+      });
       mediaReads.set(nativeId, snapshot);
     }
     return snapshot;

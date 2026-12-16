@@ -26,6 +26,8 @@ export function visualizationParts(
   itemId: string,
 ): Part[] {
   if (!text.includes('\uE200visualize\uE202')) return [{ text }];
+  // Codex legacy mode synthesizes item-N IDs that shift between live and persisted projections.
+  const syntheticItemId = /^item-\d+$/.test(itemId);
   const parts: Part[] = [];
   let last = 0,
     index = 0;
@@ -43,7 +45,13 @@ export function visualizationParts(
         const v = decoded.data;
         ref = {
           key: createHash('sha256')
-            .update(JSON.stringify([threadId, turnId, itemId, index, v.path]))
+            .update(
+              JSON.stringify(
+                syntheticItemId
+                  ? [threadId, turnId, 'path', index, v.path]
+                  : [threadId, turnId, itemId, index, v.path],
+              ),
+            )
             .digest('hex'),
           path: v.path,
           mode: v.mode === 'wide' ? 'wide' : 'regular',

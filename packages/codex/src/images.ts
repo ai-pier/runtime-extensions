@@ -42,9 +42,17 @@ function inline(url: unknown): Asset | undefined {
 /** Only native typed image fields can grant a capability; tool arguments and chat text never grant file access. */
 export function imagesOf(item: Item, turnId: string, threadId: string): ImageFact[] {
   const facts: ImageFact[] = [];
+  // Codex legacy mode synthesizes item-N IDs that shift between thread/read (global),
+  // thread/turns/list in-progress turns (per-turn), and unloaded rollouts (including reasoning).
+  const syntheticItemId = /^item-\d+$/.test(item.id);
   function add(asset: Asset | undefined, name: string, source: Source, index = 0) {
     if (!asset) return;
-    const locator = 'file' in asset ? ['path', asset.file] : ['item', item.id, index];
+    const locator =
+      'file' in asset
+        ? ['path', asset.file]
+        : syntheticItemId
+          ? ['inline', index, createHash('sha256').update(asset.base64).digest('hex')]
+          : ['item', item.id, index];
     const key = createHash('sha256')
       .update(JSON.stringify([threadId, turnId, source, ...locator]))
       .digest('hex');
