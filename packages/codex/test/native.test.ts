@@ -36,6 +36,10 @@ test(
     let receivedFollowup = false;
     let receivedImage = false;
     let askedApproval = false;
+    const testQuestions = process.env.PIER_CODEX_QUESTIONS === '1';
+    let askedQuestion = false;
+    let receivedAnswer = false;
+    let resumeQuestion: (() => void) | undefined;
     let fixtureTools: string[] = [];
     let holdModel = false;
     let heldRequest = false;
@@ -54,6 +58,22 @@ test(
         (item: { content?: unknown }) =>
           Array.isArray(item.content) && item.content.some((block) => block.type === 'input_image'),
       );
+      if (testQuestions && input.includes('native-question-fixture')) {
+        if (!askedQuestion) {
+          askedQuestion = true;
+          fixtureTools = JSON.parse(input).tools.map((tool: { name?: string }) => tool.name ?? '');
+          return {
+            id: 'fc_question',
+            call_id: 'call_question',
+            name: 'request_user_input_async',
+            arguments: JSON.stringify({
+              questions: [{ title: 'Where?', options: ['Home', 'Away'] }],
+            }),
+          };
+        }
+        receivedAnswer ||=
+          input.includes('send_user_message_question_reply') && input.includes('At a park');
+      }
       if (input.includes('native-approval-fixture') && !askedApproval) {
         fixtureTools = JSON.parse(input).tools.map((tool: { name?: string }) => tool.name ?? '');
         askedApproval = true;
@@ -69,6 +89,14 @@ test(
       return receivedFollowup ? 'fixture follow-up reply' : 'fixture original reply';
     });
     const model = createServer((req, res) => {
+      if (askedQuestion && !resumeQuestion && req.url?.includes('/responses')) {
+        req.pause();
+        resumeQuestion = () => {
+          respond(req, res);
+          req.resume();
+        };
+        return;
+      }
       if (holdModel && req.url?.includes('/responses')) {
         heldRequest = true;
         req.resume();
@@ -88,6 +116,31 @@ test(
     await once(model, 'listening');
     const address = model.address();
     assert.ok(address && typeof address === 'object');
+    // Codex only registers request_user_input_async for models advertising this capability.
+    const catalog = join(home, 'models.json');
+    if (testQuestions) {
+      await writeFile(
+        catalog,
+        JSON.stringify({
+          models: [
+            {
+              slug: 'fixture',
+              display_name: 'Fixture',
+              base_instructions: 'Test agent.',
+              supported_reasoning_levels: [{ effort: 'high', description: 'High' }],
+              shell_type: 'shell_command',
+              visibility: 'list',
+              supported_in_api: true,
+              priority: 1,
+              support_verbosity: false,
+              input_modalities: ['text', 'image'],
+              truncation_policy: { mode: 'tokens', limit: 10000 },
+              experimental_supported_tools: ['request_user_input_async'],
+            },
+          ],
+        }),
+      );
+    }
     await writeFile(
       join(home, 'config.toml'),
       [
@@ -95,6 +148,7 @@ test(
         'model = "fixture"',
         'approval_policy = "on-request"',
         'sandbox_mode = "read-only"',
+        ...(testQuestions ? ['model_catalog_json = ' + JSON.stringify(catalog)] : []),
         '[model_providers.fixture]',
         'name = "Fixture"',
         `base_url = "http://127.0.0.1:${address.port}/v1"`,
@@ -278,6 +332,69 @@ test(
     assert.equal(autoConfig.approvalPolicy, 'on-request');
     assert.equal(autoConfig.approvalsReviewer, 'auto_review');
     assert.equal(autoConfig.sandbox.type, 'workspaceWrite');
+    if (testQuestions) {
+      const turn = await adapter.send(nativeId, 'native-question-fixture');
+      const resume = await until(
+        async () => resumeQuestion,
+        Boolean,
+        'model after native question',
+      );
+      assert.ok(fixtureTools.includes('request_user_input_async'), fixtureTools.join(', '));
+      const fresh = createCodexAdapter(options);
+      try {
+        const current = await fresh.read(nativeId, { recentTurns: 1 });
+        const question = current.pendingQuestions?.[0];
+        assert.ok(
+          question,
+          'expected a pending question, got ' +
+            current.messages.map((m) => m.nativeType).join(', '),
+        );
+        assert.equal(question.turnId, turn.turnId);
+        assert.equal(question.questions[0].title, 'Where?');
+        assert.match(question.questions[0].id, /call_question/);
+        assert.equal(current.steerableTurnId, question.turnId);
+        assert.equal(current.queueableTurnId, question.turnId);
+        const steer = await fresh.send(nativeId, 'same turn', [], undefined, {
+          requestId: crypto.randomUUID(),
+          delivery: { mode: 'steer', turnId: question.turnId },
+        });
+        assert.equal(steer.turnId, turn.turnId);
+        const queued = await fresh.send(nativeId, 'next turn', [], undefined, {
+          requestId: crypto.randomUUID(),
+          delivery: { mode: 'queue', turnId: question.turnId },
+        });
+        assert.ok(queued.queuedId);
+        const refreshed = await fresh.read(nativeId);
+        assert.equal(refreshed.queuedMessages?.[0].id, queued.queuedId);
+        assert.equal(refreshed.pendingQuestions?.[0].key, question.key);
+        assert.ok(!refreshed.messages.some((m) => m.text === 'next turn'));
+        await fresh.answerQuestion!(
+          nativeId,
+          {
+            key: question.key,
+            action: 'submit',
+            answers: { [question.questions[0].id]: ['At a park'] },
+          },
+          'native-question-receipt',
+        );
+        assert.ok(!(await fresh.read(nativeId, { recentTurns: 1 })).pendingQuestions?.length);
+      } finally {
+        resume!();
+        await fresh.close?.();
+      }
+      await until(async () => completed.has(turn.turnId!), Boolean, 'native answer consumed');
+      assert.ok(receivedAnswer, 'model received the answer with its Codex envelope');
+      const answered = await until(
+        () => adapter.read(nativeId),
+        (d) =>
+          d.messages.some((m) => m.text === 'next turn' && m.turnId && completed.has(m.turnId)),
+        'queued message consumed by a subsequent turn',
+      );
+      assert.notEqual(answered.messages.find((m) => m.text === 'next turn')?.turnId, turn.turnId);
+      assert.equal(answered.messages.find((m) => m.text === 'same turn')?.turnId, turn.turnId);
+      assert.ok(!answered.pendingQuestions?.length);
+      assert.ok(answered.messages.some((m) => m.role === 'user' && m.text === 'At a park'));
+    }
     if (process.env.PIER_CODEX_APPROVAL === '1') {
       const approvalTurn = await adapter.send(nativeId, 'native-approval-fixture', [], {
         permissionMode: 'ask-user',

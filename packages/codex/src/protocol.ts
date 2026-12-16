@@ -48,7 +48,7 @@ export function decode<T>(schema: z.ZodType<T>, value: unknown, method: string):
   const result = schema.safeParse(value);
   if (!result.success) {
     const path = result.error.issues[0]?.path.join('.') || 'result';
-    if (method === 'turn/start' || method === 'turn/steer') {
+    if (method === 'turn/start' || method === 'turn/steer' || method === 'thread/queue/add') {
       throw new PierError('delivery_unknown', 'Codex 回执缺少 ' + path + '，请核对原会话', 502);
     }
     throw new PierError('codex_protocol', `Invalid Codex ${method} response at ${path}.`, 502);

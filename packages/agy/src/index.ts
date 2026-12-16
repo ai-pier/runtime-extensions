@@ -7,6 +7,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import {
   PierError,
+  validateQuestionResponse,
   validateReplySettings,
   type Access,
   type Activity,
@@ -55,6 +56,7 @@ import {
   type AcpSessionInitResult,
   type AcpSessionUpdate,
 } from './protocol.ts';
+import { agyQuestionResult, parseAgyQuestion, type AgyQuestion } from './questions.ts';
 import {
   applyToolBodyMode,
   buildHistoryPage,
@@ -117,6 +119,8 @@ export interface AgyOptions {
 
 interface ActiveTurn {
   turnId: string;
+  rpc: AgyRpc;
+  questions: Map<string | number, AgyQuestion>;
   requestId?: string;
   userText: string;
   userImagesCount: number;
@@ -189,6 +193,15 @@ function validateModeId(modeId?: string) {
   if (!agyPermissionModes.some((mode) => mode.id === modeId)) {
     throw new PierError('permission_mode_unavailable', 'Agy CLI 不支持此权限模式。', 409);
   }
+}
+
+function promptParams(sessionId: string, text: string, images: readonly ReplyImage[]) {
+  const prompt: Record<string, unknown>[] = [];
+  if (text) prompt.push({ type: 'text', text });
+  for (const image of images) {
+    prompt.push({ type: 'image', mimeType: image.mediaType, data: image.data });
+  }
+  return { sessionId, prompt };
 }
 
 export function createAgyAdapter(options: AgyOptions = {}): Adapter {
@@ -337,6 +350,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         const turn = entry.activeTurn;
         if (turn) {
           entry.activeTurn = undefined;
+          if (turn.questions.size) publish({ nativeId: entry.nativeId, scope: 'session' });
           flushTurnLiveText(entry.nativeId, turn);
           if (!turn.admitted) {
             turn.admitted = true;
@@ -354,6 +368,51 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
             transition: { type: 'turn.failed', turnId: turn.turnId },
           });
         }
+      }
+      return;
+    }
+
+    // Forms are independent of permission decisions, even in full-access mode.
+    if (frame.method === 'elicitation/create') {
+      const { id } = frame;
+      if (typeof id !== 'string' && typeof id !== 'number') return;
+      const params = asObject(frame.params);
+      const sessionId = str(params.sessionId);
+      const entry = managed.get(sessionId);
+      const turn = entry?.activeTurn;
+      if (!sourceRpc.respond) {
+        sourceRpc.respondError?.(id, -32601, 'Elicitation unavailable');
+        return;
+      }
+      if (!turn || entry?.rpc !== sourceRpc) {
+        sourceRpc.respond(id, { action: 'cancel' });
+        return;
+      }
+      if (turn.questions.has(id)) return;
+      const question = parseAgyQuestion(params, turn.turnId);
+      if (!question) {
+        if (sourceRpc.respondError)
+          sourceRpc.respondError(id, -32602, 'Unsupported elicitation form');
+        else sourceRpc.respond(id, { action: 'cancel' });
+        return;
+      }
+      turn.questions.set(id, question);
+      if (!turn.admitted) {
+        turn.admitted = true;
+        turn.admitResolve?.();
+      }
+      publish({ nativeId: sessionId, scope: 'session' });
+      return;
+    }
+
+    if (frame.method === '$/cancel_request') {
+      const id = asObject(frame.params).requestId;
+      if (typeof id !== 'string' && typeof id !== 'number') return;
+      for (const entry of managed.values()) {
+        if (entry.rpc !== sourceRpc || !entry.activeTurn?.questions.delete(id)) continue;
+        publish({ nativeId: entry.nativeId, scope: 'session' });
+        sourceRpc.respond?.(id, { action: 'cancel' });
+        return;
       }
       return;
     }
@@ -684,6 +743,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       return { state: 'waiting-approval', since: oldest.createdAt };
     }
     if (entry?.activeTurn) {
+      if (entry.activeTurn.questions.size) return { state: 'waiting-input' };
       return { state: 'running', since: entry.activeTurn.startedAt };
     }
     if (writers.has(session.nativeId)) {
@@ -692,6 +752,11 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       return { state: running ? 'running' : 'idle' };
     }
     return { state: 'idle' };
+  }
+
+  function steerTarget(entry?: ManagedSession) {
+    if (closed || !entry?.loaded || entry.pendingApprovals.size || !entry.rpc) return;
+    if (entry.activeTurn?.rpc === entry.rpc) return entry.activeTurn;
   }
 
   async function accessFor(session: StoredSession, writers: ReadonlySet<string>): Promise<Access> {
@@ -709,6 +774,9 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     const entry = managed.get(session.nativeId);
     if (entry?.pendingApprovals.size) {
       return { mode: 'read-only', reason: 'Agy CLI 正在等待原生审批。' };
+    }
+    if (entry?.activeTurn && !steerTarget(entry)) {
+      return { mode: 'read-only', reason: '原 Agy CLI 执行端已变更。' };
     }
     return { mode: 'reply' };
   }
@@ -904,6 +972,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         ? currentSelection(cachedModels?.catalog.models ?? [], snapshot.lastReplyModel)
         : undefined);
 
+    const steer = access.mode === 'reply' && steerTarget(entry);
     const detail: NativeDetail = {
       session: {
         nativeId: session.nativeId,
@@ -919,9 +988,13 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       ...(snapshot.lastReplyModel && { lastReplyModel: snapshot.lastReplyModel }),
       ...(replySelection && { replySelection }),
       canReview: (entry?.pendingApprovals.size ?? 0) > 0,
+      ...(entry?.activeTurn?.questions.size && {
+        pendingQuestions: [...entry.activeTurn.questions.values()].map((q) => q.card),
+      }),
       ...(access.mode === 'reply' && !entry?.activeTurn && { canConfigureReply: true }),
       ...(access.mode === 'reply' && !entry?.loaded && { resumesOnSend: true }),
       ...(entry?.activeTurn && { interruptibleTurnId: entry.activeTurn.turnId }),
+      ...(steer && { steerableTurnId: steer.turnId }),
     };
 
     return { detail, ...(observation && { history: observation }) };
@@ -988,6 +1061,8 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     const startedAt = new Date().toISOString();
     const turn: ActiveTurn = {
       turnId,
+      rpc,
+      questions: new Map(),
       requestId,
       userText: text,
       userImagesCount: images.length,
@@ -1006,12 +1081,6 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       entry.submittedRequests.set(baseTurnCount, requestId);
     }
 
-    const promptBlocks: Record<string, unknown>[] = [];
-    if (text) promptBlocks.push({ type: 'text', text });
-    for (const image of images) {
-      promptBlocks.push({ type: 'image', mimeType: image.mediaType, data: image.data });
-    }
-
     publish({
       nativeId: entry.nativeId,
       scope: 'messages',
@@ -1025,10 +1094,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     });
 
     let immediateFailure: unknown;
-    const promptPromise = rpc.request('session/prompt', {
-      sessionId: entry.nativeId,
-      prompt: promptBlocks,
-    });
+    const promptPromise = rpc.request('session/prompt', promptParams(entry.nativeId, text, images));
 
     // Background completion handler — runs until ACP finishes/cancels/errors this turn.
     promptPromise
@@ -1118,6 +1184,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
 
   return {
     agent: 'agy',
+    supportsTurnDelivery: true,
     supportsImageInput: true,
     supportsPierMcp: !!mcp,
     pierMcpAccess: (nativeId) => mcp?.access(nativeId),
@@ -1299,7 +1366,13 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       return receipt;
     },
     async send(nativeId, text, images = [], settings, context) {
-      const session = await resolveStoredOrRpcSession(nativeId);
+      if (context?.delivery?.mode === 'queue') {
+        throw new PierError('queue_unavailable', 'Agy CLI 不支持排队发送。', 409);
+      }
+      const session = context?.delivery
+        ? managed.get(nativeId)
+        : await resolveStoredOrRpcSession(nativeId);
+      if (!session) throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
       validateModeId(settings?.permissionMode);
       const writers = await checkWriters(profile, [nativeId]);
       const access = await accessFor(session, writers);
@@ -1307,7 +1380,41 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         throw new PierError('session_read_only', access.reason, 409);
       }
 
+      if (context?.delivery?.mode === 'steer') {
+        const turn = steerTarget(managed.get(nativeId));
+        if (!turn || turn.turnId !== context.delivery.turnId) {
+          throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
+        }
+        if (settings) {
+          throw new PierError('reply_settings_unavailable', '引导当前轮次时不能修改设置。', 409);
+        }
+        // A second prompt steers the existing turn. Only its original request owns completion,
+        // streams, questions and the first user message's history identity.
+        let result: unknown;
+        try {
+          result = await turn.rpc.request('session/prompt', promptParams(nativeId, text, images), {
+            timeoutMs: 3_000,
+          });
+        } catch (error) {
+          if (
+            error instanceof PierError &&
+            !['agy_timeout', 'agy_disconnected'].includes(error.code)
+          ) {
+            throw error;
+          }
+          throw new PierError('delivery_unknown', '未确认引导消息是否送达，请核对原会话。', 502);
+        }
+        if (asObject(result).stopReason !== 'end_turn') {
+          throw new PierError('delivery_unknown', 'Agy CLI 未确认引导消息，请核对原会话。', 502);
+        }
+        publish({ nativeId, scope: 'messages', changedTurn: turn.turnId });
+        // ACP does not echo a client message ID for steers.
+        return { nativeId, turnId: turn.turnId };
+      }
       const entry = getOrCreateManaged(session);
+      if (entry.activeTurn?.questions.size) {
+        throw new PierError('session_read_only', 'Agy CLI 正在等待回答。', 409);
+      }
       if (entry.activeTurn) {
         throw new PierError(
           'send_in_progress',
@@ -1387,7 +1494,27 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       if (!rpc.notify) {
         throw new PierError('agy_protocol', '当前 Agy CLI 连接不支持发送中断通知。', 502);
       }
+      const { questions } = entry.activeTurn;
       rpc.notify('session/cancel', { sessionId: nativeId });
+      if (questions.size) {
+        const ids = [...questions.keys()];
+        questions.clear();
+        publish({ nativeId, scope: 'session' });
+        for (const id of ids) rpc.respond?.(id, { action: 'cancel' });
+      }
+    },
+    async answerQuestion(nativeId, response) {
+      const entry = managed.get(nativeId);
+      const questions = entry?.activeTurn?.questions;
+      const match = questions && [...questions].find(([, q]) => q.card.key === response.key);
+      validateQuestionResponse(match?.[1].card, response);
+      if (!match || !questions || !entry?.rpc?.respond) {
+        throw new PierError('agy_disconnected', 'Agy CLI 连接已断开。', 503);
+      }
+      const [id, question] = match;
+      entry.rpc.respond(id, agyQuestionResult(question, response));
+      questions.delete(id);
+      publish({ nativeId, scope: 'session' });
     },
     async inspectApprovals(nativeId: string): Promise<Approval[]> {
       await resolveStoredOrRpcSession(nativeId);

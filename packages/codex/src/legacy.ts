@@ -2,6 +2,7 @@ import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { PierError } from '@ai-pier/core';
 import { rolloutFile } from './activity.ts';
+import { legacyQuestionIds } from './questions.ts';
 import type { FullThread, Thread } from './protocol.ts';
 
 type Item = FullThread['turns'][number]['items'][number];
@@ -85,7 +86,11 @@ export class LegacyHistory {
         const sameOrder =
           projected.length === assistant.length &&
           projected.every((item, index) => item.text === assistant[index].text);
-        const nativeIds = new Set(turn.items.map((i) => i.id));
+        const questionIds = legacyQuestionIds(
+          projected,
+          [...calls.values()].map((c) => c.item),
+        );
+        const nativeIds = new Set([...turn.items.map((i) => i.id), ...questionIds.values()]);
         const missing = [...calls.values()].filter((c) => !nativeIds.has(c.item.id));
         let chat = 0;
         let index = 0;
@@ -101,8 +106,9 @@ export class LegacyHistory {
             insertBeforeNextMessage();
             chat++;
           }
-          const sourceMessageId =
+          const recorded =
             sameOrder && item.type === 'agentMessage' ? assistant[answer++].id : undefined;
+          const sourceMessageId = questionIds.get(item.id) ?? recorded;
           items.push(sourceMessageId ? { ...item, sourceMessageId } : item);
         }
         items.push(...missing.slice(index).map((c) => c.item));

@@ -275,7 +275,7 @@ export async function connectAgy(
       'initialize',
       {
         protocolVersion: 1,
-        clientCapabilities: {},
+        clientCapabilities: { elicitation: { form: {} } },
         clientInfo: { name: 'ai-pier-agy', version: '0.1.0' },
       },
       { timeoutMs: 15_000 },

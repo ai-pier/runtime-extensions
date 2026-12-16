@@ -9,6 +9,8 @@ import { JSONRPCClient } from 'json-rpc-2.0';
 import { PierError } from '@ai-pier/core';
 
 export interface CodexRpc {
+  /** Whether this connection opted in to experimental RPCs. */
+  experimentalApi?: boolean;
   request(method: string, params: Record<string, unknown>): Promise<unknown>;
   observe?(listener: (frame: unknown) => void): () => void;
   openObserver?(disconnected: () => void): Promise<CodexRpc>;
@@ -178,6 +180,7 @@ export async function connectCodex(
     }
   };
   const rpc: CodexRpc = {
+    experimentalApi: options.experimentalApi,
     async request(method, params) {
       if (ended)
         throw new PierError('codex_disconnected', 'Codex app-server connection was closed.', 503);
@@ -193,7 +196,7 @@ export async function connectCodex(
         const detail = error instanceof Error ? error.message : 'RPC failed';
         // json-rpc-2.0 uses code 0 for local disconnect, timeout and write errors.
         if (
-          ['turn/start', 'turn/steer', 'turn/interrupt'].includes(method) &&
+          ['turn/start', 'turn/steer', 'turn/interrupt', 'thread/queue/add'].includes(method) &&
           (code === 0 || code == null)
         ) {
           throw new PierError(
@@ -202,6 +205,14 @@ export async function connectCodex(
             502,
           );
         }
+        if (
+          method.startsWith('thread/queue/') &&
+          (code === -32601 ||
+            /unknown variant|method not found|user message queue is unavailable|not supported by the configured thread store|requires experimental/i.test(
+              detail,
+            ))
+        )
+          throw new PierError('queue_unavailable', '当前 Codex 实例不支持原生排队。', 409);
         if (
           method === 'thread/read' &&
           /thread not found|no rollout found|unknown thread/i.test(detail)
