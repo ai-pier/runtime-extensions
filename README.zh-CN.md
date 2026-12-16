@@ -15,6 +15,7 @@ _按设备按需安装运行时适配器。每台设备保留原生会话历史�
   <a href="#安装与构建">安装与构建</a> &nbsp;·&nbsp;
   <a href="#配置说明">配置说明</a> &nbsp;·&nbsp;
   <a href="#联调验证">联调验证</a> &nbsp;·&nbsp;
+  <a href="#免密发布与协作者自助发包">发布指南</a> &nbsp;·&nbsp;
   <a href="https://github.com/ai-pier/pier/blob/main/docs/runtime-extensions.md">运行时扩展协议 v1</a>
 </p>
 
@@ -118,6 +119,55 @@ node scripts/verify.mjs --extension-repo /abs/path/to/custom-extension tests/cus
 ```
 
 执行 `node scripts/verify.mjs --help` 查看完整参数。完整扩展协议规范见主仓库 [安装与编写运行时扩展](https://github.com/ai-pier/pier/blob/main/docs/runtime-extensions.md)。
+
+---
+
+## 免密发布与协作者自助发包
+
+本仓库通过 [`.github/workflows/release.yml`](./.github/workflows/release.yml) 基于 npmjs **GitHub Actions OIDC Trusted Publishing**（启用 `id-token: write` 与 `npm publish --provenance` Sigstore 溯源签名）自动发布全部 4 个运行时扩展包，不绑定任何个人 npm 账号。
+
+- **协作者自助发布**：**任何拥有本仓库 `write` 权限的协作者**，在改动合入 `main` 后均可直接通过推送 Git Tag 或 GitHub Actions `workflow_dispatch` 完成发包——**无需 `npm login`、无需个人 npm Token、无需 2FA**。
+- **自动 dist-tag 分流**：正式语义化版本（如 `0.1.2` / `codex-v0.1.2`）自动发布到 `latest`；包含 `-` 的预发布版本（如 `0.1.2-rc.1` / `0.1.2-beta.1`）自动发布到 `next`。
+- **完整门禁与幂等跳过**：打包与发布前，CI 会自动核验 `npm >= 11.5.1`，检出 `ai-pier/pier` 最新 `main` 至 `../pier`，执行 `npm ci`、全部 4 个运行时编译以及 `node scripts/verify.mjs`（覆盖 `codex`、`claude`、`agy` 测试集）。逐包发布前通过 `npm view` 检测版本是否已存在，已发布的版本自动幂等跳过，可安全重跑。
+
+### 方式一：推送 Git Tag 自动发布（推荐）
+
+4 个运行时扩展包各自维护独立版本号。推荐按实际改动推送对应单包 tag，也支持推送 `v<semver>` 以同一版本号发布全部 4 个包：
+
+| 触发 Tag 格式       | 发布目标包                                  |
+| ------------------- | ------------------------------------------- |
+| `codex-v<semver>`   | `@ai-pier/runtime-codex`                    |
+| `claude-v<semver>`  | `@ai-pier/runtime-claude`                   |
+| `agy-v<semver>`     | `@ai-pier/runtime-agy`                      |
+| `agy-app-v<semver>` | `@ai-pier/runtime-agy-app`                  |
+| `v<semver>`         | 同时以 `<semver>` 发布全部 4 个运行时扩展包 |
+
+```sh
+git checkout main
+git pull --ff-only
+git tag codex-v<semver>
+git push origin codex-v<semver>
+```
+
+### 方式二：GitHub Actions 页面 / `gh workflow run` 手动触发（支持 `dry_run` 演练）
+
+在 GitHub 仓库的 **Actions → Release Runtime Packages to npm → Run workflow** 点击触发，或直接使用 `gh workflow run`。注意 `version` 参数**不带前缀 `v`**；设 `dry_run=true` 可先完整演练校验、打包与 `npm publish --dry-run` 而不真正发布：
+
+```sh
+# 1. 先演练单包或全量 dry-run（不会真正发布）
+gh workflow run release.yml -R ai-pier/runtime-extensions -f target=codex -f version=<semver> -f dry_run=true
+
+# 2. 正式发布（target 可选：all | codex | claude | agy | agy-app）
+gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|claude|agy|agy-app> -f version=<semver> -f dry_run=false
+```
+
+### 发布关键注意事项
+
+1. **双仓联动发布顺序（先主仓，后扩展仓）**：涉及 `@ai-pier/core` 契约或共享协议变更时，**必须先合入并发布主仓 `ai-pier/pier`**，再触发本仓发布。本仓 CI 会自动检出 `ai-pier/pier` 最新 `main` 至 `../pier`（`PIER_CORE_DIR=../pier`）执行类型检查与 `scripts/verify.mjs` 联调。
+2. **GitHub 多 Tag 推送限制（> 3 个）与并发队列**：单次 `git push` 超过 **3 个 tag** 时，GitHub 会直接抑制 Actions workflow 触发；同时 `release.yml` 配置了串行 `concurrency` 队列（`npm-release-runtime-extensions`，`cancel-in-progress: false`），最多保留 **1 个运行中 + 1 个排队中** 的任务，连续塞入第 3 个及以上任务时中间排队的任务会被自动取消。多包独立版本发布时，请**逐个或每次最多 2 个**触发，等上一批完成后再继续（若 4 个包统一同一版本号，可直接推一个 `v<semver>` 或使用 `target=all`）。
+3. **全新包名首次发布（Bootstrap）**：仅当本仓新增一个**从未在 npmjs 上存在过的全新包名**时，才需要 npm 组织管理员完成一次首次建包（本地首次发布或临时配置 `NPM_TOKEN` Secret 跑通后立即移除），并在 npmjs 该包的 **Settings → Publishing access / Trusted Publisher** 页面绑定 GitHub Actions Trusted Publisher：Organization 填 `ai-pier`，Repository 填 `runtime-extensions`，Workflow filename 填 `release.yml`，Environment 留空，勾选 `Allow npm publish` 与 `Allow npm dist-tag`；同时确认 `scripts/build-runtime.mjs` 生成的 `package.json` 包含正确的 `repository`、`homepage` 与 `bugs` 字段（否则 `--provenance` 会报 **HTTP 422**）。完成一次绑定后，后续全部版本均可由任意拥有 `write` 权限的协作者永久免密 OIDC 发包。
+
+双仓完整发布参考另见主仓[开发、测试与免密发布](https://github.com/ai-pier/pier/blob/main/docs/development.md#免密发布与协作者自助发包)。
 
 ---
 
