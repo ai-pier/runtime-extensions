@@ -947,7 +947,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const access = creation?.pierMcp;
       if (access && !mcp)
         throw new PierError('pier_mcp_unavailable', '当前 Codex 来源未配置 Pier MCP。', 409);
-      const servers = access && mcp?.servers(access);
+      const servers = access && mcp?.servers(access, { requestId: creation?.requestId });
       const permission = codexPermissionSettings(settings?.permissionMode);
       const threadPermission = codexThreadPermissionSettings(settings?.permissionMode);
       const target = await openForProvider(settings?.provider);
@@ -1053,7 +1053,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const inheritedMcp = pierMcp ?? mcp?.access(nativeId);
       if (inheritedMcp && !mcp)
         throw new PierError('pier_mcp_unavailable', '当前 Codex 来源未配置 Pier MCP。', 409);
-      const servers = inheritedMcp ? mcp!.servers(inheritedMcp) : undefined;
+      const servers = inheritedMcp ? mcp!.servers(inheritedMcp, { requestId }) : undefined;
       const forked = decode(
         z.object({ thread }),
         await target.rpc.request('thread/fork', {
@@ -1386,7 +1386,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
             ...threadPermission,
             ...(target.isProxy && { modelProvider: target.providerId }),
             ...(effectiveModel && { model: effectiveModel }),
-            ...(access && { config: { mcp_servers: mcp!.servers(access) } }),
+            ...(access && { config: { mcp_servers: mcp!.servers(access, { nativeId }) } }),
           }),
           'thread/resume',
         );
