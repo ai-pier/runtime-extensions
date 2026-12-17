@@ -17,6 +17,7 @@ import { PierService } from '@ai-pier/core/service';
 import { selectExchanges } from '@ai-pier/core/timeline';
 import extension from '../src/extension.ts';
 import { createAgyAdapter, type AgyRpc } from '../src/index.ts';
+import { connectAgy } from '../src/transport.ts';
 
 const sampleModels: ReplyModels = {
   controls: { model: true, effort: true },
@@ -2027,4 +2028,254 @@ test('Agy live overlay never appends an older unmatched ACP plan after a newer p
 
   resolvePrompt({ stopReason: 'end_turn' });
   await delay(20);
+});
+
+test('Agy list() recovers from stale idle ACP disconnect, coalesces concurrent reconnects, and never swallows fresh failures', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-acp-lifecycle-'));
+  const work = join(dir, 'work');
+  const profile = join(dir, 'profile');
+  await mkdir(work, { recursive: true });
+  await mkdir(profile, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. Reused idle connection drops right as two concurrent reconcile list() calls hit it.
+  let connectCount = 0;
+  let staleListCalls = 0;
+  const firstSession = {
+    sessionId: randomUUID(),
+    title: 'Recovered Session',
+    cwd: work,
+    updatedAt: '2026-12-17T01:00:00Z',
+  };
+  let closeFirstRpc!: () => void;
+
+  const recoveringAdapter = createAgyAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+    connectRpc: async (_opts, onClose) => {
+      connectCount++;
+      const idx = connectCount;
+      if (idx === 1) {
+        let isClosed = false;
+        const m = mockRpc(async (method) => {
+          assert.equal(method, 'session/list');
+          staleListCalls++;
+          if (staleListCalls === 1) return { sessions: [firstSession] };
+          // Simulate idle ACP subprocess dying right as the next reconcile request lands.
+          isClosed = true;
+          throw new PierError('agy_disconnected', 'Agy CLI ACP 连接已关闭。', 503);
+        });
+        closeFirstRpc = () => {
+          isClosed = true;
+          m.emit(null);
+          onClose?.();
+        };
+        return {
+          ...m.rpc,
+          get closed() {
+            return isClosed;
+          },
+          async close() {
+            closeFirstRpc();
+          },
+        };
+      }
+      // Small delay so concurrent callers coalesce onto this single replacement connection.
+      await delay(25);
+      const m = mockRpc(async (method) => {
+        assert.equal(method, 'session/list');
+        return { sessions: [firstSession] };
+      });
+      return m.rpc;
+    },
+  });
+  t.after(() => recoveringAdapter.close?.());
+
+  const service = new PierService(
+    [{ source: profile, adapter: recoveringAdapter, label: 'Agy CLI' }],
+    () => true,
+  );
+
+  // Establish connection #1.
+  const initial = await service.localList('reconcile');
+  assert.deepEqual(initial.issues, []);
+  assert.equal(initial.sessions.length, 1);
+  assert.equal(connectCount, 1);
+
+  // Fire two concurrent reconcile scans while connection #1 dies on request -> both must
+  // recover cleanly onto ONE shared connection #2 with zero sidebar issues.
+  const [r1, r2] = await Promise.all([
+    service.localList('reconcile'),
+    service.localList('reconcile'),
+  ]);
+  assert.deepEqual(r1.issues, []);
+  assert.deepEqual(r2.issues, []);
+  assert.equal(r1.sessions.length, 1);
+  assert.equal(r2.sessions.length, 1);
+  assert.equal(connectCount, 2);
+
+  // 2. Fresh connection failing on session/list must NOT retry blindly or swallow the error.
+  let freshConnects = 0;
+  const failingAdapter = createAgyAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+    connectRpc: async (_opts, onClose) => {
+      freshConnects++;
+      const m = mockRpc(async () => {
+        m.emit(null);
+        onClose?.();
+        throw new PierError('agy_disconnected', 'Agy CLI ACP 连接已关闭。', 503);
+      });
+      return m.rpc;
+    },
+  });
+  t.after(() => failingAdapter.close?.());
+
+  const failingService = new PierService(
+    [{ source: profile, adapter: failingAdapter, label: 'Agy CLI' }],
+    () => true,
+  );
+  const failed = await failingService.localList('reconcile');
+  assert.equal(freshConnects, 1);
+  assert.equal(failed.issues.length, 1);
+  assert.equal(failed.issues[0].code, 'agy_disconnected');
+
+  // 3. Rejected connectRpc (without calling onClose) and synchronous onClose must never poison the slot.
+  let flakyAttempt = 0;
+  const flakyAdapter = createAgyAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+    connectRpc: async (_opts, onClose) => {
+      flakyAttempt++;
+      if (flakyAttempt === 1) {
+        throw new PierError('agy_unavailable', '临时启动失败', 503);
+      }
+      if (flakyAttempt === 2) {
+        // Synchronous onClose before promise resolves must not hit TDZ or poison slot.
+        onClose?.();
+        return mockRpc(() => ({ sessions: [] })).rpc;
+      }
+      return mockRpc(() => ({ sessions: [firstSession] })).rpc;
+    },
+  });
+  t.after(() => flakyAdapter.close?.());
+
+  const issues1: PierError[] = [];
+  await flakyAdapter.list((e) => issues1.push(e), 'reconcile');
+  assert.equal(issues1[0]?.code, 'agy_unavailable');
+
+  const issues2: PierError[] = [];
+  await flakyAdapter.list((e) => issues2.push(e), 'reconcile');
+  assert.equal(issues2[0]?.code, 'agy_disconnected');
+
+  const issues3: PierError[] = [];
+  const recovered = await flakyAdapter.list((e) => issues3.push(e), 'reconcile');
+  assert.deepEqual(issues3, []);
+  assert.equal(recovered.length, 1);
+  assert.equal(flakyAttempt, 3);
+});
+
+test('connectAgy distinguishes spawn ENOENT and early exit from live disconnect, handles grandchild stdio, and notifies onClose before close() waits', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-transport-lifecycle-'));
+  const profile = join(dir, 'profile');
+  await mkdir(profile, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. Missing binary (ENOENT) must report agy_unavailable, never "ACP 连接已关闭".
+  await assert.rejects(
+    () => connectAgy({ profile, executable: join(dir, 'nonexistent-agy-binary') }),
+    (error: unknown) => {
+      assert.ok(error instanceof PierError);
+      assert.equal(error.code, 'agy_unavailable');
+      assert.doesNotMatch(error.message, /连接已关闭/);
+      return true;
+    },
+  );
+
+  // 2. Process crashing during initialize must report agy_unavailable, not agy_disconnected.
+  const crashCli = join(dir, 'crash-agy.mjs');
+  await writeFile(
+    crashCli,
+    `#!/usr/bin/env node
+process.stderr.write('fatal startup error\\n');
+process.exit(2);
+`,
+    { mode: 0o755 },
+  );
+  await assert.rejects(
+    () => connectAgy({ profile, executable: crashCli }),
+    (error: unknown) => {
+      assert.ok(error instanceof PierError);
+      assert.equal(error.code, 'agy_unavailable');
+      return true;
+    },
+  );
+
+  // 3. Process exiting while a grandchild still holds stdout/stderr open must still transition
+  // to closed and trigger onClose promptly (not hang until 15s request timeout).
+  const grandchildCli = join(dir, 'grandchild-agy.mjs');
+  await writeFile(
+    grandchildCli,
+    `#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/die-with-grandchild') {
+    const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 2000)'], { stdio: 'inherit' });
+    holder.unref();
+    process.exit(0);
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+  let closedFired = 0;
+  const rpcWithGrandchild = await connectAgy({ profile, executable: grandchildCli }, () => {
+    closedFired++;
+  });
+  await assert.rejects(
+    () => rpcWithGrandchild.request('session/die-with-grandchild', {}, { timeoutMs: 5_000 }),
+    { code: 'agy_disconnected' },
+  );
+  assert.equal(rpcWithGrandchild.closed, true);
+  assert.equal(closedFired, 1);
+
+  // 4. Explicit close() must invoke onClose immediately BEFORE awaiting slow child shutdown.
+  const slowExitCli = join(dir, 'slow-exit-agy.mjs');
+  await writeFile(
+    slowExitCli,
+    `#!/usr/bin/env node
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+  }
+});
+process.stdin.on('end', () => {
+  setTimeout(() => process.exit(0), 200);
+});
+`,
+    { mode: 0o755 },
+  );
+  let onCloseCalledSync = false;
+  const slowRpc = await connectAgy({ profile, executable: slowExitCli }, () => {
+    onCloseCalledSync = true;
+  });
+  const closing = slowRpc.close!();
+  assert.equal(onCloseCalledSync, true, 'onClose must fire immediately when close() starts');
+  assert.equal(slowRpc.closed, true);
+  await closing;
 });

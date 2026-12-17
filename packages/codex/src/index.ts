@@ -35,6 +35,7 @@ import { readVisualization } from './visualization.ts';
 import { readNativeImage } from './images.ts';
 import { LegacyHistory } from './legacy.ts';
 import { history, readToolBody } from './messages.ts';
+import { reconcileListedThreads } from './threads.ts';
 import { ActivityReader } from './activity.ts';
 import { connectCodex } from './transport.ts';
 import type { CodexRpc } from './transport.ts';
@@ -1263,7 +1264,15 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         },
         thread,
       );
-      return activity.sessions(threads.filter((t) => !t.ephemeral));
+      const uniqueThreads = await reconcileListedThreads(threads, async (nativeId) => {
+        try {
+          return await readThread(rpc, nativeId, thread, false);
+        } catch (error) {
+          if (error instanceof PierError && error.code === 'session_not_found') return undefined;
+          throw error;
+        }
+      });
+      return activity.sessions(uniqueThreads);
     },
     async read(nativeId, options) {
       const rpc = await readRpcFor(nativeId);

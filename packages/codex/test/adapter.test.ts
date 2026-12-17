@@ -3,6 +3,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { PierError } from '@ai-pier/core';
+import { PierService } from '@ai-pier/core/service';
 import { createCodexAdapter } from '../src/index.ts';
 import type { CodexRpc } from '../src/index.ts';
 import { paginatedFixture } from './pagination-fixture.ts';
@@ -973,4 +975,218 @@ test('Codex forwards SessionMcpScope across create, fork, and resume', async () 
     { nativeId: 'created-1', access: 'read-write', scope: { requestId: 'req-create' } },
     { nativeId: 'forked-1', access: 'read-write', scope: { requestId: 'req-fork' } },
   ]);
+});
+
+test('Codex list() reconciles duplicate thread IDs from rotated rollouts via authoritative thread/read', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-dup-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const sessionsDir = join(home, 'sessions', '2026', '12', '17');
+  await mkdir(sessionsDir, { recursive: true });
+
+  const dupId = '019b1000-0000-7000-8000-000000000001';
+  const otherId = '019b1000-0000-7000-8000-000000000002';
+  const stalePath = join(sessionsDir, `rollout-2026-12-17T00-00-00-${dupId}.jsonl`);
+  const rotatedPath = join(
+    sessionsDir,
+    `rollout-2026-12-17T00-01-00-${dupId}_019b2000-0000-7000-8000-000000000099.jsonl`,
+  );
+
+  // Stale base rollout ends with a failed turn; authoritative rotated rollout ends idle.
+  await writeFile(
+    stalePath,
+    [
+      JSON.stringify({
+        timestamp: '2026-12-17T00:00:00Z',
+        type: 'session_meta',
+        payload: { id: dupId },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-17T00:00:10Z',
+        type: 'event_msg',
+        payload: { type: 'turn_complete', turn_id: 't1', error: 'stale failure' },
+      }),
+    ].join('\n') + '\n',
+  );
+  await writeFile(
+    rotatedPath,
+    [
+      JSON.stringify({
+        timestamp: '2026-12-17T00:01:00Z',
+        type: 'session_meta',
+        payload: { id: dupId },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-17T00:05:00Z',
+        type: 'event_msg',
+        payload: { type: 'turn_complete', turn_id: 't2' },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const readThreadIds: string[] = [];
+  const rpc: CodexRpc = {
+    async request(method, params) {
+      if (method === 'thread/list') {
+        // Reproduces Codex app-server reconcile scan: stale rollout has higher mtime/updatedAt
+        // and appears first, while authoritative rotated rollout appears second.
+        return {
+          data: [
+            {
+              ...base,
+              id: dupId,
+              path: stalePath,
+              updatedAt: 1_797_466_200,
+              preview: 'stale-base-rollout',
+              status: { type: 'notLoaded' },
+            },
+            {
+              ...base,
+              id: dupId,
+              path: rotatedPath,
+              updatedAt: 1_797_465_900,
+              preview: 'authoritative-rotated',
+              status: { type: 'notLoaded' },
+            },
+            {
+              ...base,
+              id: otherId,
+              path: null,
+              updatedAt: 1_797_465_000,
+              preview: 'unique-session',
+              status: { type: 'idle' },
+            },
+          ],
+          nextCursor: null,
+        };
+      }
+      if (method === 'thread/read') {
+        readThreadIds.push(String(params.threadId));
+        assert.equal(params.includeTurns, false);
+        assert.equal(params.threadId, dupId);
+        // Real codex app-server thread/read resolves to the rotated rollout and may report
+        // session_meta creation timestamp as updatedAt.
+        return {
+          thread: {
+            ...base,
+            id: dupId,
+            path: rotatedPath,
+            updatedAt: 1_797_465_660,
+            preview: 'authoritative-rotated',
+            status: { type: 'notLoaded' },
+          },
+        };
+      }
+      throw new Error(`Unexpected RPC method: ${method}`);
+    },
+  };
+
+  const adapter = createCodexAdapter({ home, rpc });
+  const service = new PierService([{ source: home, adapter, label: 'Codex' }], () => true);
+  const catalog = await service.localList('reconcile');
+
+  assert.deepEqual(catalog.issues, []);
+  assert.deepEqual(
+    catalog.sessions.map((s) => s.nativeId),
+    [dupId, otherId],
+  );
+  // Only the conflicting duplicate ID should trigger an authoritative thread/read lookup.
+  assert.deepEqual(readThreadIds, [dupId]);
+
+  const dupSession = catalog.sessions.find((s) => s.nativeId === dupId);
+  assert.ok(dupSession);
+  assert.equal(dupSession.title, 'authoritative-rotated');
+  // Activity must come from the authoritative rotated rollout tail (idle), NOT the stale file (failed).
+  assert.equal(dupSession.activity.state, 'idle');
+  // UpdatedAt preserves the matched list candidate's mtime (1_797_465_900) rather than regressing.
+  assert.equal(dupSession.updatedAt, new Date(1_797_465_900 * 1000).toISOString());
+});
+
+test('Codex list() deduplicates pagination overlap, omits vanished duplicates, and propagates real errors', async () => {
+  const sharedPath = '/tmp/codex-shared-rollout.jsonl';
+  const readCalls: string[] = [];
+  const { adapter: overlapAdapter } = fixture((method, params) => {
+    if (method === 'thread/list') {
+      if (!params.cursor) {
+        return {
+          data: [
+            {
+              ...base,
+              id: 'overlap-1',
+              path: sharedPath,
+              updatedAt: 1_700_000_100,
+              status: { type: 'notLoaded' },
+            },
+          ],
+          nextCursor: 'p2',
+        };
+      }
+      return {
+        data: [
+          {
+            ...base,
+            id: 'overlap-1',
+            path: sharedPath,
+            updatedAt: 1_700_000_105,
+            status: { type: 'active' },
+          },
+          { ...base, id: 'page2-only', path: null, updatedAt: 1_700_000_050 },
+        ],
+        nextCursor: null,
+      };
+    }
+    if (method === 'thread/read') {
+      readCalls.push(String(params.threadId));
+      return { thread: base };
+    }
+    throw new Error(method);
+  });
+
+  const overlapList = await overlapAdapter.list();
+  assert.deepEqual(
+    overlapList.map((s) => s.nativeId),
+    ['overlap-1', 'page2-only'],
+  );
+  assert.equal(overlapList[0].activity?.state, 'running');
+  assert.equal(overlapList[0].updatedAt, new Date(1_700_000_105 * 1000).toISOString());
+  assert.deepEqual(readCalls, []);
+
+  // Vanished duplicate (session_not_found during thread/read) is omitted cleanly.
+  const { adapter: vanishedAdapter } = fixture((method) => {
+    if (method === 'thread/list') {
+      return {
+        data: [
+          { ...base, id: 'vanished', path: '/tmp/a.jsonl' },
+          { ...base, id: 'vanished', path: '/tmp/b.jsonl' },
+          { ...base, id: 'alive', path: '/tmp/c.jsonl' },
+        ],
+        nextCursor: null,
+      };
+    }
+    if (method === 'thread/read') {
+      throw new PierError('session_not_found', '没有找到这段 Codex 会话。', 404);
+    }
+    throw new Error(method);
+  });
+  assert.deepEqual(
+    (await vanishedAdapter.list()).map((s) => s.nativeId),
+    ['alive'],
+  );
+
+  // Real transport/protocol errors during conflict resolution must propagate honestly.
+  const { adapter: brokenAdapter } = fixture((method) => {
+    if (method === 'thread/list') {
+      return {
+        data: [
+          { ...base, id: 'broken', path: '/tmp/a.jsonl' },
+          { ...base, id: 'broken', path: '/tmp/b.jsonl' },
+        ],
+        nextCursor: null,
+      };
+    }
+    if (method === 'thread/read') {
+      throw new PierError('codex_rpc', 'Codex thread/read failed', 502);
+    }
+    throw new Error(method);
+  });
+  await assert.rejects(() => brokenAdapter.list(), { code: 'codex_rpc', status: 502 });
 });

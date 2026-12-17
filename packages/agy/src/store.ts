@@ -278,7 +278,7 @@ export async function listStoredSessions(profile: string): Promise<StoredSession
   let rows: SummaryRow[];
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
     if (hasAppDataDirColumn(db)) {
       rows = db
         .prepare(
@@ -337,7 +337,7 @@ export async function lookupStoredSession(
   let row: SummaryRow | undefined;
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
     if (hasAppDataDirColumn(db)) {
       row = db
         .prepare(
