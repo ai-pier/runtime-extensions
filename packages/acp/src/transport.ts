@@ -40,6 +40,7 @@ export interface AcpRpc {
   readonly agentInfo?: { name?: string; version?: string };
   readonly initializeResult?: AcpSessionInitResult;
   readonly supportsFork?: boolean;
+  readonly closed?: boolean;
   request(
     method: string,
     params?: Record<string, unknown>,
@@ -139,6 +140,17 @@ function mapSessionError(method: string, { code, message = '', data }: RpcError)
   }
 }
 
+const EXIT_DRAIN_MS = 250;
+const STDERR_TAIL_CHARS = 2048;
+
+function errorCodeOf(error: unknown, fallback: string): string {
+  if (error && typeof error === 'object' && 'code' in error && error.code !== undefined) {
+    return String(error.code);
+  }
+  if (error instanceof Error && error.name) return error.name;
+  return fallback;
+}
+
 export async function connectAcp(
   options: ConnectAcpOptions,
   onClose?: () => void,
@@ -181,21 +193,83 @@ export async function connectAcp(
       shell: false,
     });
   } catch (error) {
-    const code = error instanceof Error && 'code' in error ? String(error.code) : 'spawn_failed';
-    diagnostics.publish({ stage: 'spawn', code });
+    diagnostics.publish({ stage: 'spawn', code: errorCodeOf(error, 'spawn_failed') });
+    throw new PierError(`${errorPrefix}_unavailable`, `无法启动 ${name} ACP 服务。`, 503);
+  }
+
+  let stderrTail = '';
+  child.stderr.on('data', (chunk: Buffer | string) => {
+    const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    stderrTail = (stderrTail + text).slice(-STDERR_TAIL_CHARS);
+  });
+
+  // Guard stdin against unhandled async stream errors before spawn completes.
+  const ignoreEarlyStdinError = () => {};
+  child.stdin.on('error', ignoreEarlyStdinError);
+
+  let exitInfo: { exitCode: number | null; signal: NodeJS.Signals | null } | undefined;
+  try {
+    await new Promise<void>((resolveSpawn, rejectSpawn) => {
+      const cleanup = () => {
+        child.off('spawn', onSpawn);
+        child.off('error', onError);
+        child.off('exit', onExit);
+      };
+      const onSpawn = () => {
+        cleanup();
+        resolveSpawn();
+      };
+      const onError = (error: NodeJS.ErrnoException) => {
+        cleanup();
+        rejectSpawn(error);
+      };
+      const onExit = (exitCode: number | null, signal: NodeJS.Signals | null) => {
+        cleanup();
+        exitInfo = { exitCode, signal };
+        rejectSpawn(new Error(`${name} exited before spawn (${exitCode ?? signal ?? 'unknown'})`));
+      };
+      child.once('spawn', onSpawn);
+      child.once('error', onError);
+      child.once('exit', onExit);
+    });
+  } catch (error) {
+    const code = errorCodeOf(error, 'spawn_failed');
+    diagnostics.publish({
+      stage: 'spawn',
+      code,
+      ...(exitInfo && { exitCode: exitInfo.exitCode, signal: exitInfo.signal }),
+    });
+    if (code === 'ENOENT') {
+      throw new PierError(
+        `${errorPrefix}_unavailable`,
+        `未找到 ${name} 可执行文件，请检查安装与 PATH。`,
+        503,
+      );
+    }
     throw new PierError(`${errorPrefix}_unavailable`, `无法启动 ${name} ACP 服务。`, 503);
   }
 
   let nextId = 1;
   let closed = false;
+  let exited = false;
   let closedNotified = false;
+  let exitDrainTimer: NodeJS.Timeout | undefined;
+  let closePromise: Promise<void> | undefined;
   const pending = new Map<number, PendingCall>();
   const observers = new Set<(frame: Record<string, unknown> | null) => void>();
+
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const isDead = () => closed || exited || child.exitCode !== null || child.signalCode !== null;
 
   const notifyClose = () => {
     if (closedNotified) return;
     closedNotified = true;
     closed = true;
+    if (exitDrainTimer) {
+      clearTimeout(exitDrainTimer);
+      exitDrainTimer = undefined;
+    }
+    lines.close();
     for (const [id, call] of pending) {
       clearTimeout(call.timer);
       call.cleanupAbort?.();
@@ -215,21 +289,38 @@ export async function connectAcp(
     onClose?.();
   };
 
-  child.stdin.on('error', (error: NodeJS.ErrnoException) => {
-    diagnostics.publish({ stage: 'stdin', code: error.code });
-  });
-  child.stderr.resume();
-  child.once('error', (error) => {
-    const code = 'code' in error ? String(error.code) : error.name;
-    diagnostics.publish({ stage: 'process', code });
+  child.stdin.off('error', ignoreEarlyStdinError);
+  child.stdin.on('error', (error) => {
+    diagnostics.publish({ stage: 'stdin', code: errorCodeOf(error, 'stdin_error') });
     notifyClose();
   });
+  child.once('error', (error) => {
+    diagnostics.publish({ stage: 'process', code: errorCodeOf(error, 'process_error') });
+    notifyClose();
+  });
+  child.once('exit', (exitCode, signal) => {
+    exited = true;
+    exitInfo = { exitCode, signal };
+    diagnostics.publish({ stage: 'exit', exitCode, signal });
+    if (!closedNotified && !exitDrainTimer) {
+      // Allow buffered stdout frames to finish parsing before rejecting pending requests,
+      // while ensuring a grandchild inheriting stdio cannot hold this transport open forever.
+      exitDrainTimer = setTimeout(() => {
+        exitDrainTimer = undefined;
+        notifyClose();
+      }, EXIT_DRAIN_MS);
+      exitDrainTimer.unref();
+    }
+  });
   child.once('close', (exitCode, signal) => {
+    exited = true;
+    exitInfo ??= { exitCode, signal };
     diagnostics.publish({ stage: 'close', exitCode, signal });
     notifyClose();
   });
-
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  lines.once('close', () => {
+    notifyClose();
+  });
   lines.on('line', (raw) => {
     const line = raw.trim();
     if (!line) return;
@@ -277,15 +368,25 @@ export async function connectAcp(
   });
 
   function writeFrame(payload: Record<string, unknown>) {
-    if (closed || !child.stdin.writable) {
-      throw new PierError(`${errorPrefix}_disconnected`, `${name} ACP 连接不可写。`, 503);
+    if (isDead() || child.stdin.destroyed || !child.stdin.writable) {
+      notifyClose();
+      throw new PierError(`${errorPrefix}_disconnected`, `${name} ACP 连接已关闭。`, 503);
     }
-    child.stdin.write(JSON.stringify(payload) + '\n');
+    child.stdin.write(JSON.stringify(payload) + '\n', (error) => {
+      if (error) {
+        diagnostics.publish({ stage: 'stdin-write', code: errorCodeOf(error, 'write_error') });
+        notifyClose();
+      }
+    });
   }
 
   const rpc: AcpRpc = {
+    get closed() {
+      return isDead();
+    },
     request(method, params = {}, reqOptions) {
-      if (closed) {
+      if (isDead()) {
+        notifyClose();
         return Promise.reject(
           new PierError(`${errorPrefix}_disconnected`, `${name} ACP 连接已关闭。`, 503),
         );
@@ -341,35 +442,42 @@ export async function connectAcp(
         observers.delete(listener);
       };
     },
-    async close() {
-      if (closed) return;
-      closed = true;
-      lines.close();
-      child.stdin.end();
-      await new Promise<void>((resolve) => {
+    close() {
+      if (closePromise) return closePromise;
+      // Transition state and invoke onClose BEFORE awaiting child exit so concurrent callers
+      // never acquire a closing transport during the graceful shutdown window.
+      notifyClose();
+      try {
+        child.stdin.end();
+      } catch {
+        // Ignore close errors on already-closed stdin.
+      }
+      closePromise = new Promise<void>((resolveClose) => {
         if (child.exitCode !== null || child.signalCode !== null) {
-          resolve();
+          resolveClose();
           return;
         }
-        const timer = setTimeout(() => {
+        let killTimer: NodeJS.Timeout | undefined;
+        const done = () => {
+          clearTimeout(termTimer);
+          clearTimeout(killTimer);
+          child.off('exit', done);
+          child.off('close', done);
+          resolveClose();
+        };
+        const termTimer = setTimeout(() => {
           child.kill('SIGTERM');
-          const killTimer = setTimeout(() => {
+          killTimer = setTimeout(() => {
             child.kill('SIGKILL');
-            resolve();
+            done();
           }, 1500);
           killTimer.unref();
-          child.once('close', () => {
-            clearTimeout(killTimer);
-            resolve();
-          });
         }, 1500);
-        timer.unref();
-        child.once('close', () => {
-          clearTimeout(timer);
-          resolve();
-        });
+        termTimer.unref();
+        child.once('exit', done);
+        child.once('close', done);
       });
-      notifyClose();
+      return closePromise;
     },
   };
 
@@ -393,6 +501,9 @@ export async function connectAcp(
     diagnostics.publish({ stage: 'connected' });
     return {
       ...rpc,
+      get closed() {
+        return isDead();
+      },
       protocolVersion: init.protocolVersion,
       agentInfo: init.agentInfo ?? undefined,
       agentCapabilities: caps,
@@ -406,6 +517,19 @@ export async function connectAcp(
     };
   } catch (error) {
     await rpc.close?.();
+    if (error instanceof PierError && error.code === `${errorPrefix}_disconnected`) {
+      diagnostics.publish({
+        stage: 'initialize',
+        code: 'early_exit',
+        ...(exitInfo && { exitCode: exitInfo.exitCode, signal: exitInfo.signal }),
+        ...(stderrTail.trim() && { stderr: stderrTail.trim() }),
+      });
+      throw new PierError(
+        `${errorPrefix}_unavailable`,
+        `${name} ACP 服务启动后异常退出，请检查 ${name} 状态。`,
+        503,
+      );
+    }
     throw error;
   }
 }
