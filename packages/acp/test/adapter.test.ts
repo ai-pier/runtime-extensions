@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { chmod, copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -25,6 +25,7 @@ const image = { mediaType: 'image/png', data: 'YWJj' } as const;
 
 interface Frame {
   id?: number | string;
+  pid?: number;
   method?: string;
   params: Record<string, unknown>;
   result?: unknown;
@@ -46,6 +47,8 @@ async function fixture(t: TestContext) {
   async function mount(name: string, options: Record<string, unknown>) {
     const profile = join(dir, name);
     const data = join(profile, 'data');
+    await mkdir(data, { recursive: true });
+    await writeFile(join(data, 'trace.jsonl'), '');
     const { id, label } = extension.identify(options);
     const binding = await extension.create({
       env: { PATH: dir + delimiter + dirname(process.execPath) },
@@ -72,8 +75,9 @@ async function fixture(t: TestContext) {
       changes,
       launch: JSON.parse(readFileSync(join(data, 'launch.json'), 'utf8')),
       frames(method?: string): Frame[] {
-        return readFileSync(join(data, 'trace.jsonl'), 'utf8')
-          .trim()
+        const text = readFileSync(join(data, 'trace.jsonl'), 'utf8').trim();
+        if (!text) return [];
+        return text
           .split('\n')
           .map((line): Frame => JSON.parse(line))
           .filter((frame) => frame.method === method);
@@ -789,4 +793,149 @@ test('review regressions: resume metadata preserves incomplete history, requestI
         .then((p) => p.deliver()),
     { code: 'permission_mode_unavailable', status: 409 },
   );
+});
+
+test('round-2 review regressions: OpenCode MCP tier process isolation, native continuation cache invalidation, and additionalDirectories protection', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const caps = JSON.stringify({
+    loadSession: true,
+    sessionCapabilities: { list: {} },
+    mcpCapabilities: {},
+  });
+
+  // 1. OpenCode isolates child processes per MCP access tier (none vs read vs read-write) on the SAME cwd.
+  const openOpts = { preset: 'opencode', env: { MOCK_CAPS: caps } };
+  const open1 = await mount('opencode-iso', openOpts);
+  const svc1 = new PierService([open1], () => true);
+
+  const rw = await (
+    await svc1.prepareCreate(
+      'acp-opencode',
+      dir,
+      randomUUID(),
+      'rw turn',
+      undefined,
+      undefined,
+      'read-write',
+    )
+  ).deliver();
+  await open1.finished(rw);
+  const plain = await (
+    await svc1.prepareCreate('acp-opencode', dir, randomUUID(), 'plain turn')
+  ).deliver();
+  await open1.finished(plain);
+  const ro = await (
+    await svc1.prepareCreate(
+      'acp-opencode',
+      dir,
+      randomUUID(),
+      'ro turn',
+      undefined,
+      undefined,
+      'read',
+    )
+  ).deliver();
+  await open1.finished(ro);
+
+  const newFrames = open1.frames('session/new');
+  assert.equal(newFrames.length, 3);
+  const pids = new Set(newFrames.map((f) => f.pid));
+  assert.equal(
+    pids.size,
+    3,
+    `expected 3 distinct OpenCode PIDs for read-write/none/read tiers, got ${JSON.stringify(newFrames.map((f) => f.pid))}`,
+  );
+  await open1.close();
+
+  // After cold restart, read-write and none sessions STILL reopen in separate OpenCode processes with exact mcpServers!
+  const open2 = await mount('opencode-iso', openOpts);
+  const svc2 = new PierService([open2], () => true);
+  await svc2.read(rw.sessionId);
+  await svc2.read(plain.sessionId);
+  const loadFrames = open2.frames('session/load');
+  assert.equal(loadFrames.length, 2);
+  assert.notEqual(
+    loadFrames[0]!.pid,
+    loadFrames[1]!.pid,
+    'reopened read-write and plain OpenCode sessions must stay in separate child processes',
+  );
+  assert.equal((loadFrames[0]!.params.mcpServers as unknown[]).length, 1);
+  assert.equal((loadFrames[1]!.params.mcpServers as unknown[]).length, 0);
+  await open2.close();
+
+  // 2. Native CLI appending a new turn + advancing updatedAt invalidates Pier's cached snapshot on next list().
+  const gemOpts = { preset: 'gemini', env: { MOCK_CAPS: caps } };
+  const gem = await mount('native-refresh', gemOpts);
+  const gemSvc = new PierService([gem], () => true);
+  const g1 = await (
+    await gemSvc.prepareCreate('acp-gemini', dir, randomUUID(), 'first from pier')
+  ).deliver();
+  await gem.finished(g1);
+  const beforeNative = await gemSvc.read(g1.sessionId);
+  assert.equal(beforeNative.messages.length, 2);
+
+  // Simulate native CLI appending turn 2 to native.json with a newer updatedAt timestamp.
+  const nativeFile = join(gem.data, 'native.json');
+  const nativeStore = JSON.parse(await readFile(nativeFile, 'utf8')) as {
+    sessions: Record<
+      string,
+      { cwd: string; updatedAt?: string; updates: unknown[]; additionalDirectories?: string[] }
+    >;
+  };
+  const nativeEntry = nativeStore.sessions['session-1']!;
+  nativeEntry.updates.push(
+    {
+      sessionUpdate: 'user_message_chunk',
+      content: { type: 'text', text: 'second from native cli' },
+    },
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'native cli answer' } },
+  );
+  nativeEntry.updatedAt = new Date(Date.now() + 60_000).toISOString();
+  // Also seed an external multi-directory session to verify additionalDirectories guard!
+  nativeStore.sessions['ext-multidir'] = {
+    cwd: dir,
+    updatedAt: new Date(Date.now() + 60_000).toISOString(),
+    additionalDirectories: ['/external/authorized-elsewhere'],
+    updates: [
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'external turn' } },
+    ],
+  };
+  await writeFile(nativeFile, JSON.stringify(nativeStore));
+
+  // Directory refresh picks up the newer updatedAt and invalidates idle snapshot cache.
+  const listed = await gemSvc.list();
+  assert.ok(listed.sessions.some((s) => s.nativeId === 'ext-multidir'));
+
+  const afterNative = await gemSvc.read(g1.sessionId);
+  assert.deepEqual(
+    afterNative.messages.map((m) => m.text),
+    ['first from pier', 'reply: first from pier', 'second from native cli', 'native cli answer'],
+  );
+
+  // 3. External session with additionalDirectories MUST NOT trigger destructive session/load before OR after restart.
+  const extPublicId = listed.sessions.find((s) => s.nativeId === 'ext-multidir')!.id;
+  const loadsBeforeExt = gem.frames('session/load').length;
+  await assert.rejects(() => gemSvc.read(extPublicId), {
+    code: 'session_additional_directories_unsupported',
+    status: 409,
+  });
+  await assert.rejects(() => gemSvc.prepareSend(extPublicId, 'try send').then((p) => p.deliver()), {
+    code: 'session_additional_directories_unsupported',
+    status: 409,
+  });
+  assert.equal(
+    gem.frames('session/load').length,
+    loadsBeforeExt,
+    'must NEVER send session/load for sessions carrying unauthorized additionalDirectories',
+  );
+  await gem.close();
+
+  // After cold restart (without calling list() first!), persisted additionalDirectories STILL guards against session/load!
+  const gemReopened = await mount('native-refresh', gemOpts);
+  const gemSvc2 = new PierService([gemReopened], () => true);
+  await assert.rejects(() => gemSvc2.read(extPublicId), {
+    code: 'session_additional_directories_unsupported',
+    status: 409,
+  });
+  assert.equal(gemReopened.frames('session/load').length, 0);
 });

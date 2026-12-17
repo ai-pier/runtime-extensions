@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { resolve as resolvePath } from 'node:path';
 import {
   PierError,
   validateReplySettings,
@@ -29,6 +30,7 @@ import {
   connectAcp,
   decodeAcp,
   decodeBase64Image,
+  extractAdditionalDirectories,
   mergeSnapshots,
   normalizeTimestamp,
   observeSnapshot,
@@ -56,7 +58,11 @@ export interface AcpAdapterOptions {
   stateDir: string;
   source: string;
   mcp?: SessionMcpProvider;
+  /** Isolate ACP child processes by Pier MCP access tier (required for OpenCode's per-cwd MCP sharing). */
+  isolateMcpByAccess?: boolean;
 }
+
+type McpTier = 'none' | 'read' | 'read-write';
 
 interface Turn {
   id: string;
@@ -72,6 +78,7 @@ interface Turn {
 interface ManagedSession {
   rawSessionId: string;
   info: NativeSession;
+  additionalDirectories: string[];
   config: AcpSessionInitResult;
   snapshot: TranscriptSnapshot;
   historyComplete: boolean;
@@ -167,11 +174,17 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
   const managed = new Map<string, ManagedSession>();
   const listeners = new Set<(change: NativeChange) => void>();
   const observerId = randomUUID();
-  let connection: Promise<AcpRpc> | undefined;
+  const connections = new Map<McpTier, Promise<AcpRpc>>();
+  const liveRpcs = new Map<McpTier, AcpRpc>();
   let capabilities: NegotiatedAcpCapabilities | undefined;
   let initModes: PermissionMode[] = [];
   let models: ReplyModels | undefined;
   let closed = false;
+
+  function tierFor(access?: PierMcpAccess): McpTier {
+    if (!options.isolateMcpByAccess) return 'none';
+    return access ?? 'none';
+  }
 
   function publish(change: NativeChange) {
     for (const listener of [...listeners]) {
@@ -220,10 +233,12 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     if (config.models || config.configOptions) models = catalog(config);
   }
 
-  async function openRpc(): Promise<AcpRpc> {
+  async function openRpc(tier: McpTier = 'none'): Promise<AcpRpc> {
     if (closed) throw new PierError('acp_disconnected', 'ACP 适配器已关闭。', 503);
-    if (!connection) {
-      connection = connectAcp(
+    let pending = connections.get(tier);
+    if (!pending) {
+      let createdRpc: AcpRpc | undefined;
+      pending = connectAcp(
         {
           command: options.command,
           args: options.args,
@@ -231,38 +246,54 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
           labels: { name: label },
         },
         () => {
-          connection = undefined;
-          capabilities = undefined;
+          if (connections.get(tier) === pending) connections.delete(tier);
+          if (createdRpc && liveRpcs.get(tier) === createdRpc) liveRpcs.delete(tier);
+          if (liveRpcs.size === 0) capabilities = undefined;
           for (const entry of managed.values()) {
-            entry.rpc = undefined;
-            entry.historyComplete = false;
+            if (createdRpc && entry.rpc === createdRpc) {
+              entry.rpc = undefined;
+              entry.historyComplete = false;
+            }
           }
         },
       )
         .then((rpc) => {
+          createdRpc = rpc;
+          liveRpcs.set(tier, rpc);
           capabilities = rpc.capabilities;
-          initModes = [];
-          models = undefined;
-          recordConfig(rpc.initializeResult ?? {});
+          if (tier === 'none' || (!initModes.length && !models)) {
+            if (tier === 'none') {
+              initModes = [];
+              models = undefined;
+            }
+            recordConfig(rpc.initializeResult ?? {});
+          }
           rpc.observe!((frame) => {
             if (frame) handleFrame(rpc, frame);
           });
           return rpc;
         })
         .catch((error) => {
-          connection = undefined;
+          if (connections.get(tier) === pending) connections.delete(tier);
           throw error;
         });
+      connections.set(tier, pending);
     }
-    return connection;
+    return pending;
   }
 
-  function manage({ publicNativeId: nativeId, rawSessionId, cwd }: AcpLocatorRecord) {
+  function manage({
+    publicNativeId: nativeId,
+    rawSessionId,
+    cwd,
+    additionalDirectories,
+  }: AcpLocatorRecord) {
     let entry = managed.get(rawSessionId);
     if (!entry) {
       entry = {
         rawSessionId,
         info: { nativeId, cwd, title: '', updatedAt: normalizeTimestamp(null) },
+        additionalDirectories: [...additionalDirectories],
         snapshot: buildSnapshotFromAcpUpdates(nativeId, []),
         historyComplete: false,
         config: {},
@@ -270,6 +301,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       managed.set(rawSessionId, entry);
     }
     entry.info.cwd = cwd;
+    entry.additionalDirectories = [...additionalDirectories];
     return entry;
   }
 
@@ -291,6 +323,16 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       rawSessionId: sessionId,
       info: { nativeId, cwd },
     } = entry;
+    const extraDirs = entry.additionalDirectories.filter(
+      (dir) => !cwd || resolvePath(dir) !== resolvePath(cwd),
+    );
+    if (extraDirs.length > 0) {
+      throw new PierError(
+        'session_additional_directories_unsupported',
+        '该原生 ACP 会话包含未在 Pier 授权范围内的附加目录，已拒绝恢复以避免清空原会话的目录配置。',
+        409,
+      );
+    }
     const method = capabilities?.supportsLoadSession
       ? 'session/load'
       : forSend && capabilities?.supportsResumeSession
@@ -345,8 +387,9 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
   }
 
   async function load(nativeId: string, forSend = false) {
-    const rpc = await openRpc();
-    const entry = manage(await resolveRecord(nativeId));
+    const record = await resolveRecord(nativeId);
+    const rpc = await openRpc(tierFor(mcp?.access(record.publicNativeId)));
+    const entry = manage(record);
     if (!entry.turn && entry.rpc !== rpc) {
       entry.loading ??= restore(entry, rpc, forSend).finally(() => {
         entry.loading = undefined;
@@ -364,7 +407,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
   }
 
   async function list(reportIssue?: (error: PierError) => void) {
-    const rpc = await openRpc();
+    const rpc = await openRpc('none');
     const found = new Map<string, ManagedSession>();
     if (capabilities?.supportsListSessions) {
       const seen = new Set<string>();
@@ -376,10 +419,18 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         const page = decodeAcp(acpSessionListResult, raw, 'session/list');
         for (const item of page.sessions) {
           const cwd = item.cwd || locators.findByRawId(source, item.sessionId)?.cwd || '';
-          const entry = manage(locators.register(source, item.sessionId, cwd));
+          const additionalDirs = extractAdditionalDirectories(item);
+          const entry = manage(locators.register(source, item.sessionId, cwd, additionalDirs));
           if (item.title) entry.info.title = item.title;
           const updated = normalizeTimestamp(item.updatedAt);
-          if (updated > entry.info.updatedAt) entry.info.updatedAt = updated;
+          if (updated > entry.info.updatedAt) {
+            if (!entry.turn && !entry.loading && entry.rpc && capabilities?.supportsLoadSession) {
+              // Native client appended new turns while idle: invalidate cached snapshot so next read/send reloads.
+              entry.rpc = undefined;
+              entry.historyComplete = false;
+            }
+            entry.info.updatedAt = updated;
+          }
           found.set(item.sessionId, entry);
         }
         cursor = page.nextCursor ?? undefined;
@@ -396,7 +447,8 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     } else {
       for (const record of locators.listBySource(source)) {
         const live = managed.get(record.rawSessionId);
-        if (live?.rpc === rpc) {
+        const expectedRpc = liveRpcs.get(tierFor(mcp?.access(record.publicNativeId)));
+        if (live?.rpc && live.rpc === expectedRpc) {
           found.set(record.rawSessionId, live);
           continue;
         }
@@ -439,6 +491,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     const { sessionId, update } = parsed.data.params;
     const entry = managed.get(sessionId);
     if (!entry) return;
+    if (entry.rpc && entry.rpc !== rpc && !entry.replay) return;
     const { info, turn } = entry;
     const { nativeId } = info;
     const kind = update.sessionUpdate;
@@ -717,11 +770,11 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     settings,
     creation,
   ) => {
-    const rpc = await openRpc();
+    const access = creation?.pierMcp;
+    const rpc = await openRpc(tierFor(access));
     if (capabilities?.supportsNewSession === false)
       throw new PierError('create_unavailable', 'ACP Agent 不支持创建会话。', 409);
     checkImages(images);
-    const access = creation?.pierMcp;
     if (access && !(mcp && capabilities?.supportsStdioMcp))
       throw new PierError('pier_mcp_unavailable', '当前来源不支持 Pier MCP。', 409);
     const raw = await rpc.request(
@@ -731,7 +784,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     );
     const result = decodeAcp(acpSessionInitResult, raw, 'session/new');
     if (!result.sessionId) throw new PierError('acp_protocol', 'ACP Agent 未返回会话 ID。', 502);
-    const entry = manage(locators.register(source, result.sessionId, cwd));
+    const entry = manage(locators.register(source, result.sessionId, cwd, []));
     entry.rpc = rpc;
     entry.historyComplete = true;
     entry.info.title = text.trim().slice(0, 100);
@@ -842,7 +895,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     },
     async send(nativeId, text, images = [], settings, context) {
       if (images.length) {
-        await openRpc();
+        await openRpc(tierFor(mcp?.access(nativeId)));
         checkImages(images);
       }
       const entry = await load(nativeId, true);
@@ -883,8 +936,15 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       closed = true;
       listeners.clear();
       try {
-        const rpc = await connection?.catch(() => undefined);
-        await rpc?.close?.();
+        const pending = [...connections.values()];
+        connections.clear();
+        liveRpcs.clear();
+        await Promise.allSettled(
+          pending.map(async (p) => {
+            const rpc = await p.catch(() => undefined);
+            await rpc?.close?.();
+          }),
+        );
       } finally {
         managed.clear();
         locators.close();

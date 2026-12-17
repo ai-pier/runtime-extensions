@@ -60,5 +60,10 @@ export function resolveAcpConfig(
         ? (env.OPENCODE_CONFIG_DIR ??
           join(env.XDG_DATA_HOME ?? join(home, '.local/share'), 'opencode'))
         : (env.PIER_ACP_PROFILE ?? home));
-  return { ...options, env, source: `acp:${options.id}:${sourcePath(resolve(path))}` };
+  return {
+    ...options,
+    env,
+    source: `acp:${options.id}:${sourcePath(resolve(path))}`,
+    ...(options.preset === 'opencode' && { isolateMcpByAccess: true }),
+  };
 }

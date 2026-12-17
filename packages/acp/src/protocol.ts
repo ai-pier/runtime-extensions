@@ -9,12 +9,30 @@ import {
   type StdioMcpServer,
 } from '@ai-pier/core';
 
-export const acpSessionInfo = z.object({
+export const acpSessionInfo = z.looseObject({
   sessionId: z.string().min(1),
   cwd: z.string().default(''),
   title: z.string().nullish(),
   updatedAt: z.string().nullish(),
+  additionalDirectories: z.array(z.string()).nullish(),
+  _meta: z.record(z.string(), z.unknown()).nullish(),
 });
+
+export function extractAdditionalDirectories(item: {
+  additionalDirectories?: readonly string[] | null;
+  _meta?: Readonly<Record<string, unknown>> | null;
+}): string[] {
+  const fromTop = Array.isArray(item.additionalDirectories)
+    ? item.additionalDirectories.filter(
+        (dir): dir is string => typeof dir === 'string' && dir.trim().length > 0,
+      )
+    : [];
+  const metaDirs = item._meta?.additionalDirectories;
+  const fromMeta = Array.isArray(metaDirs)
+    ? metaDirs.filter((dir): dir is string => typeof dir === 'string' && dir.trim().length > 0)
+    : [];
+  return [...new Set([...fromTop, ...fromMeta])];
+}
 
 export const acpSessionListResult = z.object({
   sessions: z.array(acpSessionInfo).default([]),

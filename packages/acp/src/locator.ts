@@ -9,9 +9,41 @@ export type AcpLocatorRecord = {
   publicNativeId: string;
   rawSessionId: string;
   cwd: string;
+  additionalDirectories: string[];
 };
 
-const columns = 'source, public_native_id AS publicNativeId, raw_session_id AS rawSessionId, cwd';
+type AcpLocatorRow = {
+  source: string;
+  publicNativeId: string;
+  rawSessionId: string;
+  cwd: string;
+  additionalDirectoriesJson: string;
+};
+
+const columns =
+  'source, public_native_id AS publicNativeId, raw_session_id AS rawSessionId, cwd, additional_directories AS additionalDirectoriesJson';
+
+function parseAdditionalDirs(raw: unknown): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((d): d is string => typeof d === 'string' && d.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function toRecord(row: AcpLocatorRow | undefined): AcpLocatorRecord | undefined {
+  if (!row) return undefined;
+  return {
+    source: row.source,
+    publicNativeId: row.publicNativeId,
+    rawSessionId: row.rawSessionId,
+    cwd: row.cwd,
+    additionalDirectories: parseAdditionalDirs(row.additionalDirectoriesJson),
+  };
+}
 
 export class AcpLocatorStore {
   private readonly db: DatabaseSync;
@@ -28,47 +60,74 @@ export class AcpLocatorStore {
         public_native_id TEXT NOT NULL,
         raw_session_id TEXT NOT NULL,
         cwd TEXT NOT NULL,
+        additional_directories TEXT NOT NULL DEFAULT '[]',
         PRIMARY KEY (source, public_native_id),
         UNIQUE (source, raw_session_id)
       );
     `);
+    const tableCols = this.db.prepare('PRAGMA table_info(acp_locators)').all() as Array<{
+      name?: string;
+    }>;
+    if (!tableCols.some((c) => c.name === 'additional_directories')) {
+      this.db.exec(
+        "ALTER TABLE acp_locators ADD COLUMN additional_directories TEXT NOT NULL DEFAULT '[]'",
+      );
+    }
   }
 
-  register(source: string, rawSessionId: string, cwd: string): AcpLocatorRecord {
+  register(
+    source: string,
+    rawSessionId: string,
+    cwd: string,
+    additionalDirectories?: readonly string[],
+  ): AcpLocatorRecord {
     const valid = nativeIdPattern.test(rawSessionId);
     const owner = valid && this.findByPublicId(source, rawSessionId);
     const publicNativeId =
       valid && (!owner || owner.rawSessionId === rawSessionId)
         ? rawSessionId
         : 'acp_' + createHash('sha256').update(rawSessionId).digest('hex').slice(0, 32);
-    return this.db
+    const hasExplicitDirs = additionalDirectories !== undefined;
+    const dirsJson = JSON.stringify(additionalDirectories ?? []);
+    const row = this.db
       .prepare(
         `
-      INSERT INTO acp_locators VALUES (?, ?, ?, ?)
+      INSERT INTO acp_locators(source, public_native_id, raw_session_id, cwd, additional_directories)
+      VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(source, raw_session_id) DO UPDATE
-      SET cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE acp_locators.cwd END
+      SET cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE acp_locators.cwd END,
+          additional_directories = CASE WHEN ? = 1 THEN excluded.additional_directories ELSE acp_locators.additional_directories END
       RETURNING ${columns}
     `,
       )
-      .get(source, publicNativeId, rawSessionId, cwd) as AcpLocatorRecord;
+      .get(source, publicNativeId, rawSessionId, cwd, dirsJson, hasExplicitDirs ? 1 : 0) as
+      | AcpLocatorRow
+      | undefined;
+    return toRecord(row)!;
   }
 
   findByPublicId(source: string, publicNativeId: string) {
-    return this.db
-      .prepare(`SELECT ${columns} FROM acp_locators WHERE source = ? AND public_native_id = ?`)
-      .get(source, publicNativeId) as AcpLocatorRecord | undefined;
+    return toRecord(
+      this.db
+        .prepare(`SELECT ${columns} FROM acp_locators WHERE source = ? AND public_native_id = ?`)
+        .get(source, publicNativeId) as AcpLocatorRow | undefined,
+    );
   }
 
   findByRawId(source: string, rawSessionId: string) {
-    return this.db
-      .prepare(`SELECT ${columns} FROM acp_locators WHERE source = ? AND raw_session_id = ?`)
-      .get(source, rawSessionId) as AcpLocatorRecord | undefined;
+    return toRecord(
+      this.db
+        .prepare(`SELECT ${columns} FROM acp_locators WHERE source = ? AND raw_session_id = ?`)
+        .get(source, rawSessionId) as AcpLocatorRow | undefined,
+    );
   }
 
   listBySource(source: string) {
-    return this.db
-      .prepare(`SELECT ${columns} FROM acp_locators WHERE source = ?`)
-      .all(source) as AcpLocatorRecord[];
+    return (
+      this.db
+        .prepare(`SELECT ${columns} FROM acp_locators WHERE source = ?`)
+        .all(source) as AcpLocatorRow[]
+    ).map((row) => toRecord(row)!);
   }
 
   remove(source: string, publicNativeId: string) {
