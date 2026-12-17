@@ -167,7 +167,8 @@ jobs:
             packages/claude/test/synthetic-messages.test.ts \
             packages/agy/test/adapter.test.ts \
             packages/agy/test/app.test.ts \
-            packages/agy/test/store.test.ts
+            packages/agy/test/store.test.ts \
+            tests/agy-integration.test.ts
 
       - name: Pack target runtime tarball(s)
         env:

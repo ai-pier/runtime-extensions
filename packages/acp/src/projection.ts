@@ -492,9 +492,11 @@ export function buildSnapshotFromAcpUpdates(
     }
 
     if (kind === 'tool_call' || kind === 'tool_call_update') {
-      flushTextBuffers();
       const itemId = str(update.toolCallId) || `call-${currentTurnToolOrdinal++}`;
       const existing = toolIndexById.get(itemId);
+      if (kind === 'tool_call' || !existing) {
+        flushTextBuffers();
+      }
       const turnId = existing?.turnId ?? currentTurnId;
       const name = str(update.name) || existing?.name || 'tool';
       const title = str(update.title) || existing?.title || name;

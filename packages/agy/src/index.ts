@@ -122,6 +122,30 @@ export interface AgyOptions {
   listModels?: () => Promise<ReplyModels>;
   checkWriters?: (profile: string, nativeIds: readonly string[]) => Promise<Set<string>>;
   watchFiles?: boolean;
+  observeFiles?: (profile: string, publish: (change: NativeChange) => void) => Promise<() => void>;
+}
+
+interface StreamedAssistantSegment {
+  messageId: string;
+  sourceMessageId: string;
+  text: string;
+  textHash?: string;
+}
+
+interface SubmittedTurn {
+  baseTurnCount: number;
+  localBaseAnchored: boolean;
+  requestId?: string;
+  userTextHash: string;
+  hasUserImages: boolean;
+  extraTurns: number;
+  segments: StreamedAssistantSegment[];
+}
+
+interface ActiveStream {
+  rawKey: string;
+  messageId: string;
+  sourceMessageId: string;
 }
 
 interface ActiveTurn {
@@ -134,7 +158,11 @@ interface ActiveTurn {
   baseTurnCount: number;
   startedAt: string;
   onStream?: (update: NativeStreamUpdate) => void;
-  openStreams: Set<string>;
+  activeStream?: ActiveStream;
+  closedStreams: Set<string>;
+  streamSegmentSeq: number;
+  submittedTurn?: SubmittedTurn;
+  streamedById: Map<string, StreamedAssistantSegment>;
   liveAccumulated: Map<string, string>;
   livePhases: Map<string, Message['phase']>;
   liveChanged: Set<string>;
@@ -162,7 +190,7 @@ interface ManagedSession {
   currentSettings?: ReplySettings;
   activeTurn?: ActiveTurn;
   pendingApprovals: Map<string, PendingAgyApproval>;
-  submittedRequests: Map<number, string>;
+  submittedTurns: Map<number, SubmittedTurn>;
   idleTimer?: NodeJS.Timeout;
 }
 
@@ -208,6 +236,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
   );
   const mcp = options.mcp;
   const checkWriters = options.checkWriters ?? heldAgyWriters;
+  const watchAgyFiles = options.observeFiles ?? observeAgyFiles;
 
   const observerId = randomUUID();
   const listeners = new Set<(hint: NativeChange) => void>();
@@ -252,7 +281,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         updatedAt: info.updatedAt,
         loaded: false,
         pendingApprovals: new Map(),
-        submittedRequests: new Map(),
+        submittedTurns: new Map(),
       };
       managed.set(info.nativeId, entry);
     } else {
@@ -330,16 +359,171 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     }
   }
 
-  function closeOpenStreams(turn: ActiveTurn) {
-    if (!turn.onStream || !turn.openStreams.size) return;
-    for (const messageId of [...turn.openStreams]) {
-      turn.openStreams.delete(messageId);
-      try {
-        turn.onStream({ type: 'complete', messageId, sourceMessageId: messageId });
-      } catch {
-        // Ignore stream consumer errors.
+  function textDigest(text: string): string {
+    return createHash('sha256').update(text).digest('base64url');
+  }
+
+  function closeActiveStream(turn: ActiveTurn) {
+    if (!turn.onStream || !turn.activeStream) return;
+    const { messageId, sourceMessageId } = turn.activeStream;
+    turn.activeStream = undefined;
+    turn.closedStreams.add(messageId);
+    turn.liveSegmentIndex++;
+    const seg = turn.streamedById.get(messageId);
+    if (seg) {
+      const trimmed = seg.text.trim();
+      seg.textHash = trimmed ? textDigest(trimmed) : '';
+      seg.text = '';
+    }
+    try {
+      turn.onStream({ type: 'complete', messageId, sourceMessageId });
+    } catch {
+      // Ignore stream consumer errors.
+    }
+  }
+
+  function rangeMatchesSubmittedUser(
+    messages: readonly Message[],
+    range: TranscriptSnapshot['ranges'][number],
+    turn: SubmittedTurn,
+  ): boolean {
+    if (turn.userTextHash) {
+      for (let idx = range.start; idx < range.end; idx++) {
+        const msg = messages[idx];
+        if (msg.role === 'user') {
+          const trimmed = msg.text.trim();
+          if (trimmed && textDigest(trimmed) === turn.userTextHash) return true;
+        }
+      }
+      return false;
+    }
+    if (turn.hasUserImages) {
+      for (let idx = range.start; idx < range.end; idx++) {
+        const msg = messages[idx];
+        if (msg.role === 'user' && msg.nativeType === 'userImage') return true;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  function reconcileSubmittedTurns(
+    entry: ManagedSession,
+    messages: Message[],
+    ranges: TranscriptSnapshot['ranges'],
+    mutateMessages: boolean,
+    isFullReplay: boolean,
+  ): number | undefined {
+    if (!entry.submittedTurns.size || !ranges.length) return undefined;
+    const ordered = [...entry.submittedTurns.values()].sort(
+      (a, b) => a.baseTurnCount - b.baseTurnCount,
+    );
+    const resolved = new Map<SubmittedTurn, number>();
+    const claimed = new Set<number>();
+    const unanchored: SubmittedTurn[] = [];
+
+    for (const turn of ordered) {
+      const useExactIndex = turn.localBaseAnchored && !(isFullReplay && entry.forked);
+      if (useExactIndex) {
+        if (turn.baseTurnCount < ranges.length) {
+          resolved.set(turn, turn.baseTurnCount);
+          claimed.add(turn.baseTurnCount);
+        }
+      } else {
+        unanchored.push(turn);
       }
     }
+
+    let tailCursor = ranges.length - 1;
+    for (let i = unanchored.length - 1; i >= 0; i--) {
+      const turn = unanchored[i];
+      let matchedRangeIdx = -1;
+      const preferredMaxIdx = tailCursor - turn.extraTurns;
+      for (let idx = preferredMaxIdx; idx >= 0; idx--) {
+        if (claimed.has(idx)) continue;
+        if (rangeMatchesSubmittedUser(messages, ranges[idx], turn)) {
+          matchedRangeIdx = idx;
+          break;
+        }
+      }
+      if (matchedRangeIdx < 0 && turn.extraTurns > 0) {
+        const fallbackMinIdx = Math.max(0, preferredMaxIdx + 1);
+        for (let idx = tailCursor; idx >= fallbackMinIdx; idx--) {
+          if (claimed.has(idx)) continue;
+          if (rangeMatchesSubmittedUser(messages, ranges[idx], turn)) {
+            matchedRangeIdx = idx;
+            break;
+          }
+        }
+      }
+      if (matchedRangeIdx >= 0) {
+        resolved.set(turn, matchedRangeIdx);
+        claimed.add(matchedRangeIdx);
+        tailCursor = matchedRangeIdx - 1;
+      }
+    }
+
+    const aligned = [...resolved.entries()].sort((a, b) => a[1] - b[1]);
+    const active = entry.activeTurn;
+    let activeRangeIdx: number | undefined;
+
+    for (let i = 0; i < aligned.length; i++) {
+      const [turn, startTurnIdx] = aligned[i];
+      if (active?.submittedTurn === turn) activeRangeIdx = startTurnIdx;
+      const startRange = ranges[startTurnIdx];
+      if (!startRange) continue;
+      if (mutateMessages && turn.requestId) {
+        assignTurnInputSourceMessageId(messages, startRange, turn.requestId);
+      }
+      if (!turn.segments.length) continue;
+
+      const nextTurnIdx = aligned[i + 1]?.[1];
+      const maxEndTurnIdx = Math.min(
+        ranges.length - 1,
+        startTurnIdx + turn.extraTurns,
+        nextTurnIdx !== undefined ? nextTurnIdx - 1 : ranges.length - 1,
+      );
+      if (maxEndTurnIdx < startTurnIdx) continue;
+      const endMsgIdx = ranges[maxEndTurnIdx].end;
+
+      let diskCursor = startRange.start;
+      for (const seg of turn.segments) {
+        const expectedHash = seg.textHash;
+        const expectedText = expectedHash === undefined ? seg.text.trim() : '';
+        if (expectedHash === '' || (expectedHash === undefined && !expectedText)) continue;
+
+        let matchedIdx = -1;
+        for (let idx = diskCursor; idx < endMsgIdx; idx++) {
+          const msg = messages[idx];
+          if (msg.role !== 'assistant' || msg.nativeType !== 'agentMessage') continue;
+          const diskText = msg.text.trim();
+          const matches =
+            expectedHash !== undefined
+              ? diskText.length > 0 && textDigest(diskText) === expectedHash
+              : diskText === expectedText;
+          if (matches) {
+            matchedIdx = idx;
+            break;
+          }
+        }
+        if (matchedIdx < 0) continue;
+        if (mutateMessages) {
+          messages[matchedIdx] = {
+            ...messages[matchedIdx],
+            sourceMessageId: seg.sourceMessageId,
+          };
+        }
+        if (
+          active &&
+          active.submittedTurn === turn &&
+          active.activeStream?.messageId === seg.messageId
+        ) {
+          closeActiveStream(active);
+        }
+        diskCursor = matchedIdx + 1;
+      }
+    }
+    return activeRangeIdx;
   }
 
   function handleRpcFrame(sourceRpc: AgyRpc, frame: Record<string, unknown> | null) {
@@ -359,6 +543,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
           entry.activeTurn = undefined;
           if (turn.questions.size) publish({ nativeId: entry.nativeId, scope: 'session' });
           flushTurnLiveText(entry.nativeId, turn);
+          closeActiveStream(turn);
           if (!turn.admitted) {
             turn.admitted = true;
             turn.admitReject?.(new PierError('agy_disconnected', 'Agy CLI 连接已断开。', 503));
@@ -531,24 +716,53 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     if (kind === 'agent_message_chunk') {
       const content = asObject(update.content);
       const chunk = content.type === 'text' ? str(content.text) : '';
-      const messageId =
-        str(update.messageId) ||
-        (turn.liveSegmentIndex === 0
-          ? `${turn.turnId}-msg`
-          : `${turn.turnId}-msg-${turn.liveSegmentIndex}`);
       if (!chunk) return;
-      if (update.phase === 'commentary' || update.phase === 'final_answer') {
-        turn.livePhases.set(messageId, update.phase);
-      }
+      const explicitMessageId = str(update.messageId);
       if (turn.onStream) {
-        if (!turn.openStreams.has(messageId)) {
-          closeOpenStreams(turn);
-          turn.openStreams.add(messageId);
+        let messageId: string;
+        if (turn.activeStream && turn.activeStream.rawKey === explicitMessageId) {
+          messageId = turn.activeStream.messageId;
+        } else {
+          closeActiveStream(turn);
+          if (explicitMessageId) {
+            const candidate = turn.closedStreams.has(explicitMessageId)
+              ? `${explicitMessageId}-${turn.liveSegmentIndex}`
+              : explicitMessageId;
+            if (candidate.length <= 256 && !turn.closedStreams.has(candidate)) {
+              messageId = candidate;
+            } else {
+              do {
+                messageId = `${turn.turnId}-msg-${turn.liveSegmentIndex}`;
+                if (!turn.closedStreams.has(messageId)) break;
+                turn.liveSegmentIndex++;
+              } while (true);
+            }
+          } else {
+            messageId =
+              turn.liveSegmentIndex === 0
+                ? `${turn.turnId}-msg`
+                : `${turn.turnId}-msg-${turn.liveSegmentIndex}`;
+            while (turn.closedStreams.has(messageId)) {
+              turn.liveSegmentIndex++;
+              messageId = `${turn.turnId}-msg-${turn.liveSegmentIndex}`;
+            }
+          }
+          const sourceMessageId = `${turn.turnId}:s${turn.streamSegmentSeq++}`;
+          turn.activeStream = { rawKey: explicitMessageId, messageId, sourceMessageId };
+          if (!turn.streamedById.has(messageId)) {
+            const seg: StreamedAssistantSegment = { messageId, sourceMessageId, text: '' };
+            turn.streamedById.set(messageId, seg);
+            turn.submittedTurn?.segments.push(seg);
+          }
           try {
             turn.onStream({ type: 'start', messageId });
           } catch {
             // Ignore consumer errors.
           }
+        }
+        const seg = turn.streamedById.get(messageId);
+        if (seg && seg.text.length + chunk.length <= 4_000_000) {
+          seg.text += chunk;
         }
         try {
           turn.onStream({ type: 'delta', messageId, text: chunk });
@@ -556,6 +770,14 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
           // Ignore consumer errors.
         }
       } else if (listeners.size > 0) {
+        const messageId =
+          explicitMessageId ||
+          (turn.liveSegmentIndex === 0
+            ? `${turn.turnId}-msg`
+            : `${turn.turnId}-msg-${turn.liveSegmentIndex}`);
+        if (update.phase === 'commentary' || update.phase === 'final_answer') {
+          turn.livePhases.set(messageId, update.phase);
+        }
         const prev = turn.liveAccumulated.get(messageId) ?? '';
         if (prev.length + chunk.length <= 4_000_000) {
           turn.liveAccumulated.set(messageId, prev + chunk);
@@ -577,11 +799,11 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
           }
           flushTurnLiveText(sessionId, turn);
         }
-        if (turn.openStreams.size > 0 || turn.liveAccumulated.size > 0) {
+        if (!turn.onStream && turn.liveAccumulated.size > 0) {
           turn.liveSegmentIndex++;
         }
+        closeActiveStream(turn);
       }
-      closeOpenStreams(turn);
       const status = str(update.status).toLowerCase();
       const transitionType =
         status === 'completed' ||
@@ -606,6 +828,9 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     }
 
     if (kind === 'agent_thought_chunk' || kind === 'plan') {
+      if (kind === 'agent_thought_chunk' || Array.isArray(update.entries)) {
+        closeActiveStream(turn);
+      }
       publish({
         nativeId: sessionId,
         scope: 'messages',
@@ -871,28 +1096,27 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
   function applySubmittedRequestIds(
     nativeId: string,
     snapshot: TranscriptSnapshot,
+    isFullReplay = false,
   ): TranscriptSnapshot {
     const entry = managed.get(nativeId);
-    if (!entry?.submittedRequests.size && !entry?.activeTurn) return snapshot;
+    if (!entry?.submittedTurns.size && !entry?.activeTurn) {
+      return snapshot;
+    }
 
     let messages = [...snapshot.messages];
     const ranges = snapshot.ranges.map((r) => ({ ...r }));
     const toolBodies = new Map(snapshot.toolBodies);
     const images = new Map(snapshot.images);
 
-    // Annotate user turns submitted during this daemon's lifetime with their exact requestId
-    // so EventStore submission anchoring and submissionObserved reconcile seamlessly.
-    if (entry.submittedRequests.size) {
-      for (const [turnIdx, reqId] of entry.submittedRequests) {
-        const range = ranges[turnIdx];
-        if (!range) continue;
-        assignTurnInputSourceMessageId(messages, range, reqId);
-      }
-    }
+    // Align submitted user turns and flushed assistant messages with their exact requestId /
+    // streamed sourceMessageId so EventStore anchoring and canonicalMessage() reconcile seamlessly.
+    const activeRangeIdx = reconcileSubmittedTurns(entry, messages, ranges, true, isFullReplay);
 
     const active = entry.activeTurn;
     if (active) {
-      const flushed = ranges.length > active.baseTurnCount;
+      const flushed = active.submittedTurn
+        ? activeRangeIdx !== undefined
+        : ranges.length > active.baseTurnCount;
       if (!flushed) {
         // Disk hasn't flushed this turn's USER_INPUT yet: project the active turn cleanly.
         const start = messages.length;
@@ -1087,7 +1311,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     if (entry?.forked && !entry.preForkReplay) {
       entry.preForkReplay = replayed;
     }
-    return applySubmittedRequestIds(session.nativeId, replayed);
+    return applySubmittedRequestIds(session.nativeId, replayed, true);
   }
 
   async function readDetail(
@@ -1239,12 +1463,26 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     text: string,
     images: readonly ReplyImage[],
     baseTurnCount: number,
+    localBaseAnchored: boolean,
     requestId?: string,
     onStream?: (update: NativeStreamUpdate) => void,
   ): Promise<Receipt> {
     clearIdleTimer(entry);
     const turnId = `turn-${baseTurnCount}-${randomUUID().slice(0, 8)}`;
     const startedAt = new Date().toISOString();
+    const trimmedUserText = text.trim();
+    const submittedTurn: SubmittedTurn | undefined =
+      requestId || onStream
+        ? {
+            baseTurnCount,
+            localBaseAnchored,
+            requestId,
+            userTextHash: trimmedUserText ? textDigest(trimmedUserText) : '',
+            hasUserImages: images.length > 0,
+            extraTurns: 0,
+            segments: [],
+          }
+        : undefined;
     const turn: ActiveTurn = {
       turnId,
       rpc,
@@ -1255,7 +1493,10 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       baseTurnCount,
       startedAt,
       onStream,
-      openStreams: new Set(),
+      closedStreams: new Set(),
+      streamSegmentSeq: 0,
+      submittedTurn,
+      streamedById: new Map(),
       liveAccumulated: new Map(),
       livePhases: new Map(),
       liveChanged: new Set(),
@@ -1266,8 +1507,8 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     };
     entry.activeTurn = turn;
     entry.updatedAt = startedAt;
-    if (requestId) {
-      entry.submittedRequests.set(baseTurnCount, requestId);
+    if (submittedTurn) {
+      entry.submittedTurns.set(baseTurnCount, submittedTurn);
     }
 
     publish({
@@ -1299,14 +1540,13 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
           turn.admitResolve?.();
         }
         flushTurnLiveText(entry.nativeId, turn);
+        closeActiveStream(turn);
         if (cancelled) {
           try {
             turn.onStream?.({ type: 'interrupted' });
           } catch {
             // Ignore consumer errors.
           }
-        } else {
-          closeOpenStreams(turn);
         }
         if (entry.pendingApprovals.size > 0) {
           entry.pendingApprovals.clear();
@@ -1332,6 +1572,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
           turn.admitReject?.(error);
         }
         flushTurnLiveText(entry.nativeId, turn);
+        closeActiveStream(turn);
         try {
           turn.onStream?.({ type: 'turnFailed', turnId });
         } catch {
@@ -1564,6 +1805,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         text,
         images,
         0,
+        true,
         creation?.requestId,
         creation?.onStream && ((update) => creation.onStream!(nativeId, update)),
       );
@@ -1652,6 +1894,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         text ?? '',
         images,
         0,
+        true,
         requestId,
         onStream && ((update) => onStream(forkedId, update)),
       );
@@ -1704,6 +1947,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         if (asObject(result).stopReason !== 'end_turn') {
           throw new PierError('delivery_unknown', 'Agy CLI 未确认引导消息，请核对原会话。', 502);
         }
+        if (turn.submittedTurn) turn.submittedTurn.extraTurns++;
         publish({ nativeId, scope: 'messages', changedTurn: turn.turnId });
         // ACP does not echo a client message ID for steers.
         return { nativeId, turnId: turn.turnId };
@@ -1734,7 +1978,13 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       }
 
       const localBefore = await readTranscriptSnapshot(profile, nativeId).catch(() => undefined);
-      const baseTurnCount = localBefore?.ranges.length ?? 0;
+      const localBaseAnchored = Boolean(localBefore);
+      const nextSubmittedTurnIdx = entry.submittedTurns.size
+        ? Math.max(
+            ...[...entry.submittedTurns.values()].map((t) => t.baseTurnCount + 1 + t.extraTurns),
+          )
+        : 0;
+      const baseTurnCount = localBefore ? localBefore.ranges.length : nextSubmittedTurnIdx;
 
       const requestedMode = settings?.permissionMode;
       const effectiveMode =
@@ -1818,6 +2068,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         text,
         images,
         baseTurnCount,
+        localBaseAnchored,
         context?.requestId,
         context?.onStream,
       );
@@ -1880,7 +2131,23 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       let stopFiles: (() => void) | undefined;
       if (options.watchFiles !== false) {
         try {
-          stopFiles = await observeAgyFiles(profile, publish);
+          stopFiles = await watchAgyFiles(profile, (change) => {
+            const entry = managed.get(change.nativeId);
+            if (entry?.activeTurn?.activeStream) {
+              void readTranscriptSnapshot(profile, change.nativeId)
+                .then((local) => {
+                  if (!closed && local && entry.activeTurn?.activeStream) {
+                    reconcileSubmittedTurns(entry, local.messages, local.ranges, false, false);
+                  }
+                })
+                .catch(() => {})
+                .finally(() => {
+                  if (!closed) publish(change);
+                });
+              return;
+            }
+            publish(change);
+          });
         } catch (error) {
           diagnostics.publish({
             stage: 'watch',

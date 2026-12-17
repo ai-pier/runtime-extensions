@@ -8,11 +8,13 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   PierError,
+  type LiveMessage,
   type NativeChange,
   type NativeStreamUpdate,
   type ReplyModels,
   type SessionMcpProvider,
 } from '@ai-pier/core';
+import { canonicalMessage, projectLiveMessages } from '@ai-pier/core/live';
 import { PierService } from '@ai-pier/core/service';
 import { selectExchanges } from '@ai-pier/core/timeline';
 import extension from '../src/extension.ts';
@@ -317,7 +319,7 @@ test('create, stream, MCP injection, permission approval, and stale approval rej
   assert.deepEqual(streams.at(-1), {
     type: 'complete',
     messageId: 'step-1',
-    sourceMessageId: 'step-1',
+    sourceMessageId: `${receipt.turnId}:s0`,
   });
   assert.ok(observed.some((c) => c.transition?.type === 'turn.completed'));
 });
@@ -2278,4 +2280,575 @@ process.stdin.on('end', () => {
   assert.equal(onCloseCalledSync, true, 'onClose must fire immediately when close() starts');
   assert.equal(slowRpc.closed, true);
   await closing;
+});
+
+test('agy CLI aligns streamed assistant sourceMessageId with flushed transcript_full.jsonl across multi-round wakeups and retires live messages without duplicates', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-stream-reconcile-'));
+  const work = join(dir, 'work');
+  const profile = join(dir, 'profile');
+  await mkdir(work, { recursive: true });
+  await mkdir(profile, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const sid = randomUUID();
+  let resolvePrompt!: (value: unknown) => void;
+  const { rpc, emit } = mockRpc((method) => {
+    if (method === 'session/new') {
+      return { sessionId: sid, modes: { currentModeId: 'default', availableModes: [] } };
+    }
+    if (method === 'session/prompt') {
+      return new Promise((r) => {
+        resolvePrompt = r;
+      });
+    }
+    if (method === 'session/close') return {};
+    throw new Error('Unexpected RPC method: ' + method);
+  });
+
+  let emitFileChange!: (change: NativeChange) => void;
+  const adapter = createAgyAdapter({
+    profile,
+    rpc,
+    watchFiles: true,
+    observeFiles: async (_profile, publishChange) => {
+      emitFileChange = publishChange;
+      return () => {};
+    },
+    listModels: async () => sampleModels,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => adapter.close?.());
+
+  const timeline: string[] = [];
+  const observed: NativeChange[] = [];
+  const stopObserve = await adapter.observe!((hint) => {
+    observed.push(hint);
+    timeline.push(`observe:${hint.scope}`);
+  });
+  t.after(stopObserve);
+
+  const reqId = randomUUID();
+  const liveRows = new Map<string, LiveMessage>();
+  const streamEvents: NativeStreamUpdate[] = [];
+  const streamErrors: unknown[] = [];
+  function applyStreamUpdate(update: NativeStreamUpdate) {
+    streamEvents.push(update);
+    try {
+      if (update.type === 'start') {
+        assert.equal(
+          liveRows.has(update.messageId),
+          false,
+          `stream messageId must be unique: ${update.messageId}`,
+        );
+        liveRows.set(update.messageId, {
+          id: `live:${reqId}:${update.messageId}`,
+          turnId: reqId,
+          anchor: 'submission',
+          text: update.text ?? '',
+          at: new Date().toISOString(),
+        });
+      } else if (update.type === 'delta') {
+        const row = liveRows.get(update.messageId);
+        assert.ok(row && !row.sourceMessageId, `delta must target open stream ${update.messageId}`);
+        row.text += update.text;
+      } else if (update.type === 'complete') {
+        const row = liveRows.get(update.messageId);
+        assert.ok(
+          row && !row.sourceMessageId,
+          `complete must target open stream ${update.messageId}`,
+        );
+        row.sourceMessageId = update.sourceMessageId;
+        timeline.push(`complete:${update.messageId}`);
+      }
+    } catch (error) {
+      streamErrors.push(error);
+    }
+  }
+
+  await adapter.create!(work, '排查飞书插件绑定失败', [], undefined, {
+    requestId: reqId,
+    onStream: (_id, update) => applyStreamUpdate(update),
+  });
+
+  const logsDir = join(profile, 'brain', sid, '.system_generated', 'logs');
+  await mkdir(logsDir, { recursive: true });
+  const transcriptPath = join(logsDir, 'transcript_full.jsonl');
+
+  const writeRows = async (rows: unknown[]) => {
+    await writeFile(transcriptPath, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  };
+
+  const userRow = {
+    step_index: 0,
+    source: 'USER_EXPLICIT',
+    type: 'USER_INPUT',
+    status: 'DONE',
+    created_at: '2026-12-17T22:40:00Z',
+    content: '<USER_REQUEST>\n排查飞书插件绑定失败\n</USER_REQUEST>',
+  };
+
+  // Round 1: commentary text + tool call -> commentary stream closes on tool_call.
+  const commentaryText = '先运行全量单测和类型检查。';
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: commentaryText },
+      },
+    },
+  });
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-test',
+        name: 'run_command',
+        kind: 'command',
+        status: 'completed',
+      },
+    },
+  });
+
+  // Round 2 (exact screenshot scenario): assistant outputs progress text and pauses waiting for a
+  // background review task with NO tool_call and NO end_turn yet; Agy CLI flushes PLANNER_RESPONSE to disk.
+  const reviewProgressText =
+    '全量单测 (14/14)、类型检查、格式检查及发布包声明严检均已通过（0 报错），正在进行第 2 轮审查复查。';
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: reviewProgressText.slice(0, 18) },
+      },
+    },
+  });
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: reviewProgressText.slice(18) },
+      },
+    },
+  });
+
+  const round2Rows = [
+    userRow,
+    {
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-17T22:40:05Z',
+      content: commentaryText,
+      tool_calls: [{ name: 'run_command', args: { CommandLine: 'pnpm test' } }],
+    },
+    {
+      step_index: 2,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-17T22:40:15Z',
+      content: 'ok',
+    },
+    {
+      step_index: 3,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-17T22:40:22Z',
+      content: reviewProgressText,
+    },
+  ];
+  await writeRows(round2Rows);
+  timeline.length = 0;
+  // Initial transcript_full.jsonl creation emits scope: 'session' from watch.ts ('add' event).
+  emitFileChange({ nativeId: sid, scope: 'session' });
+
+  // Wait for observeFiles handler to close the flushed open stream BEFORE publishing the change.
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    if (timeline.includes('observe:session')) break;
+    await delay(10);
+  }
+  assert.equal(liveRows.size, 2);
+  for (const row of liveRows.values()) {
+    assert.ok(row.sourceMessageId, 'flushed stream should be completed before read');
+  }
+  const completeIdx = timeline.findIndex((entry) => entry.startsWith('complete:'));
+  const observeIdx = timeline.indexOf('observe:session');
+  assert.ok(
+    completeIdx >= 0 && observeIdx > completeIdx,
+    `complete must fire before publish(change), got ${JSON.stringify(timeline)}`,
+  );
+
+  const midDetail = await adapter.read(sid);
+  for (const row of liveRows.values()) {
+    assert.equal(
+      canonicalMessage(midDetail.messages, row),
+      true,
+      `expected canonical reconciliation for ${row.id}`,
+    );
+  }
+  const projectedMid = projectLiveMessages(midDetail.messages, [...liveRows.values()]);
+  assert.equal(
+    projectedMid.filter((m) => m.provisional).length,
+    0,
+    'no provisional duplicate should remain once flushed to transcript_full.jsonl',
+  );
+  assert.deepEqual(
+    projectedMid.filter((m) => m.role === 'assistant').map((m) => m.text),
+    [commentaryText, reviewProgressText],
+  );
+  for (const [id, row] of [...liveRows]) {
+    if (canonicalMessage(midDetail.messages, row)) liveRows.delete(id);
+  }
+  assert.equal(liveRows.size, 0);
+
+  // Round 3 & 4: tool-less wakeup followed by an identical short reply ("好的。") twice in the same turn.
+  // Monotonic matching must keep Round 4 provisional until its own disk row flushes (no cross-match to Round 3).
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: '好的。' },
+      },
+    },
+  });
+  const round3Rows = [
+    ...round2Rows,
+    {
+      step_index: 4,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      created_at: '2026-12-17T22:41:00Z',
+      content: '<SYSTEM_MESSAGE>wakeup 1</SYSTEM_MESSAGE>',
+    },
+    {
+      step_index: 5,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-17T22:41:05Z',
+      content: '好的。',
+    },
+  ];
+  await writeRows(round3Rows);
+  timeline.length = 0;
+  emitFileChange({ nativeId: sid, scope: 'messages' });
+  const round3Deadline = Date.now() + 5_000;
+  while (Date.now() < round3Deadline) {
+    if (timeline.includes('observe:messages')) break;
+    await delay(10);
+  }
+  const r3CompleteIdx = timeline.findIndex((entry) => entry.startsWith('complete:'));
+  const r3ObserveIdx = timeline.indexOf('observe:messages');
+  assert.ok(
+    r3CompleteIdx >= 0 && r3ObserveIdx > r3CompleteIdx,
+    `Round 3 flushed stream must close before publish(messages), got ${JSON.stringify(timeline)}`,
+  );
+  const round3Detail = await adapter.read(sid);
+  for (const [id, row] of [...liveRows]) {
+    assert.equal(canonicalMessage(round3Detail.messages, row), true);
+    liveRows.delete(id);
+  }
+
+  // Round 4 streams the exact same text "好的。", NOT flushed to disk yet -> must stay open & provisional!
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: '好的。' },
+      },
+    },
+  });
+  assert.equal(liveRows.size, 1);
+  const round4Row = [...liveRows.values()][0];
+  const beforeRound4Flush = await adapter.read(sid);
+  assert.equal(
+    round4Row.sourceMessageId,
+    undefined,
+    'unflushed identical text in Round 4 must NOT falsely match Round 3 disk message',
+  );
+  assert.equal(canonicalMessage(beforeRound4Flush.messages, round4Row), false);
+  const projectedBeforeFlush = projectLiveMessages(beforeRound4Flush.messages, [round4Row]);
+  assert.equal(projectedBeforeFlush.filter((m) => m.provisional).length, 1);
+
+  // Now Round 4 flushes and turn finishes -> reconciles cleanly with zero duplicates!
+  await writeRows([
+    ...round3Rows,
+    {
+      step_index: 6,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      created_at: '2026-12-17T22:42:00Z',
+      content: '<SYSTEM_MESSAGE>wakeup 2</SYSTEM_MESSAGE>',
+    },
+    {
+      step_index: 7,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-17T22:42:05Z',
+      content: '好的。',
+    },
+  ]);
+  resolvePrompt({ stopReason: 'end_turn' });
+  await delay(50);
+
+  const finalDetail = await adapter.read(sid);
+  assert.ok(round4Row.sourceMessageId);
+  assert.equal(canonicalMessage(finalDetail.messages, round4Row), true);
+  const projectedFinal = projectLiveMessages(finalDetail.messages, [round4Row]);
+  assert.equal(projectedFinal.filter((m) => m.provisional).length, 0);
+  assert.deepEqual(streamErrors, []);
+  assert.deepEqual(
+    projectedFinal.filter((m) => m.role === 'assistant').map((m) => m.text),
+    [commentaryText, reviewProgressText, '好的。', '好的。'],
+  );
+});
+
+test('agy CLI scopes streamed assistant alignment per turn (with steer), retires cancelled turns, and keeps reused explicit messageIds distinct', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-stream-guards-'));
+  const profile = join(dir, 'profile');
+  const work = join(dir, 'work');
+  await mkdir(profile, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const sid = randomUUID();
+  let promptCalls = 0;
+  let resolveTurn!: (value: unknown) => void;
+  const { rpc, emit } = mockRpc((method) => {
+    if (method === 'session/new') {
+      return { sessionId: sid, modes: { currentModeId: 'default', availableModes: [] } };
+    }
+    if (method === 'session/prompt') {
+      promptCalls += 1;
+      if (promptCalls === 2) return { stopReason: 'end_turn' };
+      return new Promise((r) => {
+        resolveTurn = r;
+      });
+    }
+    if (method === 'session/close') return {};
+    throw new Error('Unexpected RPC method: ' + method);
+  });
+
+  const adapter = createAgyAdapter({
+    profile,
+    rpc,
+    watchFiles: false,
+    listModels: async () => sampleModels,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => adapter.close?.());
+
+  const reqId = randomUUID();
+  const liveRows = new Map<string, LiveMessage>();
+  const streamErrors: unknown[] = [];
+  const receipt = await adapter.create!(work, '第一轮', [], undefined, {
+    requestId: reqId,
+    onStream: (_id, update) => {
+      try {
+        if (update.type === 'start') {
+          assert.equal(liveRows.has(update.messageId), false);
+          liveRows.set(update.messageId, {
+            id: `live:${reqId}:${update.messageId}`,
+            turnId: reqId,
+            anchor: 'submission',
+            text: update.text ?? '',
+            at: new Date().toISOString(),
+          });
+        } else if (update.type === 'delta') {
+          const row = liveRows.get(update.messageId);
+          assert.ok(row && !row.sourceMessageId);
+          row.text += update.text;
+        } else if (update.type === 'complete') {
+          const row = liveRows.get(update.messageId);
+          assert.ok(row && !row.sourceMessageId);
+          row.sourceMessageId = update.sourceMessageId;
+        }
+      } catch (error) {
+        streamErrors.push(error);
+      }
+    },
+  });
+
+  // 1. Explicit messageId 'm-1' closed -> switched to 'm-2' -> reused 'm-1' in two chunks without splitting!
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-1',
+        content: { type: 'text', text: '第一段' },
+      },
+    },
+  });
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-2',
+        content: { type: 'text', text: '第二段' },
+      },
+    },
+  });
+  // Steer the active turn and reuse explicit messageId 'm-1' in two chunks!
+  await adapter.send(sid, '补充引导', [], undefined, {
+    requestId: randomUUID(),
+    delivery: { mode: 'steer', turnId: receipt.turnId! },
+  });
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-1',
+        content: { type: 'text', text: '引导后' },
+      },
+    },
+  });
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-1',
+        content: { type: 'text', text: '被中断' },
+      },
+    },
+  });
+  // Unflushed ghost segment that must NOT steal a subsequent external turn's identical reply.
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-ghost',
+        content: { type: 'text', text: '外部回复' },
+      },
+    },
+  });
+
+  // Cancel the turn; Agy CLI persists CANCELED PLANNER_RESPONSE for '引导后被中断', plus an external Turn 3 exists on disk.
+  resolveTurn({ stopReason: 'cancelled' });
+  await delay(30);
+
+  const logsDir = join(profile, 'brain', sid, '.system_generated', 'logs');
+  await mkdir(logsDir, { recursive: true });
+  await writeFile(
+    join(logsDir, 'transcript_full.jsonl'),
+    [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-17T22:50:00Z',
+        content: '<USER_REQUEST>\n第一轮\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-17T22:50:01Z',
+        content: '第一段',
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-17T22:50:02Z',
+        content: '第二段',
+      },
+      {
+        step_index: 3,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-17T22:50:03Z',
+        content: '<USER_REQUEST>\n补充引导\n</USER_REQUEST>',
+      },
+      {
+        step_index: 4,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'CANCELED',
+        created_at: '2026-12-17T22:50:04Z',
+        content: '引导后被中断',
+      },
+      {
+        step_index: 5,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-17T22:51:00Z',
+        content: '<USER_REQUEST>\n外部终端提问\n</USER_REQUEST>',
+      },
+      {
+        step_index: 6,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-17T22:51:01Z',
+        content: '外部回复',
+      },
+    ]
+      .map((r) => JSON.stringify(r))
+      .join('\n') + '\n',
+  );
+
+  // Reused 'm-1' chunks must stay merged in one stream (4 total streams: m-1, m-2, m-1-*, m-ghost).
+  assert.equal(liveRows.size, 4);
+  const steeredStream = [...liveRows.values()].find((r) => r.text === '引导后被中断');
+  assert.ok(steeredStream?.sourceMessageId, 'cancelled turn must close open stream');
+  const ghostStream = liveRows.get('m-ghost')!;
+  assert.ok(ghostStream.sourceMessageId);
+
+  const detail = await adapter.read(sid);
+  assert.equal(
+    canonicalMessage(detail.messages, steeredStream),
+    true,
+    'post-steer CANCELED reply must reconcile cleanly',
+  );
+  assert.equal(
+    canonicalMessage(detail.messages, ghostStream),
+    false,
+    'unflushed segment from Turn 1 must NOT match external Turn 3 reply',
+  );
+  assert.deepEqual(streamErrors, []);
+  const externalReply = detail.messages.find((m) => m.text === '外部回复');
+  assert.equal(externalReply?.sourceMessageId, 'step-6');
 });
