@@ -1286,6 +1286,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           for (const loadedId of loadedIds) {
             try {
               const live = await readThread(proxyRpc, loadedId, thread, false);
+              if (live.ephemeral) continue;
               byId.set(live.id, live);
             } catch (error) {
               if (error instanceof PierError && error.code === 'session_not_found') continue;

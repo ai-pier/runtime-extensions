@@ -343,6 +343,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   emit({ type: 'user', uuid: 'different' });
   emit({ type: 'user', uuid, session_id: 'other' });
   if (uuid === 'other-result') emit({ type: 'result', subtype: 'success', user_message_uuid: 'other' });
+  if (uuid === 'merged') emit({ type: 'result', subtype: 'success', user_message_uuid: 'other', user_message_uuids: ['merged', 'other'] });
   if (uuid === 'short' || uuid === 'short-unconfirmed') emit({ type: 'result', subtype: 'success' });
   if (uuid === 'failed') emit({ type: 'result', subtype: 'error_during_execution' });
   break;
@@ -377,6 +378,7 @@ process.stdin.destroy();
   assert.deepEqual(postInitUpdates, [{ type: 'interrupted' }]);
   await assert.rejects(send('early'), { code: 'delivery_unknown' });
   await assert.rejects(send('other-result'), { code: 'delivery_unknown' });
+  assert.deepEqual(await send('merged'), { nativeId });
   await assert.rejects(send('short-unconfirmed'), { code: 'delivery_unknown' });
   assert.deepEqual(await send('short'), { nativeId });
   assert.deepEqual(await send('failed'), { nativeId, turnId: 'failed', turnStatus: 'failed' });
@@ -464,6 +466,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   for (const pid of [createMeta.pid, forkMeta.pid]) {
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
   }
+  await assert.rejects(
+    adapter.create!(dir, 'after close', [], { provider: 'proxy' }, { requestId: randomUUID() }),
+    { code: 'runtime_unavailable' },
+  );
+  assert.equal(releases, 2);
 });
 
 test('Claude tracks create and fork by the actual session until each child finishes', (t) =>

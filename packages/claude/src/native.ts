@@ -28,9 +28,12 @@ interface Result {
 export type TurnOutcome = { ok: true } | { ok: false; interrupted: boolean };
 
 function resultMatchesRequest(row: Result, requestId: string): boolean | undefined {
-  if (typeof row.user_message_uuid === 'string') return row.user_message_uuid === requestId;
-  if (Array.isArray(row.user_message_uuids)) return row.user_message_uuids.includes(requestId);
-  return undefined;
+  const hasArray = Array.isArray(row.user_message_uuids);
+  const hasSingle = typeof row.user_message_uuid === 'string';
+  if (!hasArray && !hasSingle) return undefined;
+  if (hasArray && row.user_message_uuids!.includes(requestId)) return true;
+  if (hasSingle && row.user_message_uuid === requestId) return true;
+  return false;
 }
 
 export interface ChildHandle {
@@ -74,6 +77,7 @@ export interface NativeLaunch {
   executable: string;
   env: NodeJS.ProcessEnv;
   mcpServers?: Record<string, StdioMcpServer>;
+  isClosed?(): boolean;
   onSpawn?(handle?: ChildHandle): void;
   onTurnEnd?(nativeId: string, outcome: TurnOutcome): void;
 }
@@ -190,6 +194,9 @@ async function startClaude(
   const profile = env.CLAUDE_CONFIG_DIR;
   if (!profile) throw new Error('The native profile is required to observe the new session');
   await mkdir(profile, { recursive: true, mode: 0o700 });
+  if (launch.isClosed?.()) {
+    throw new PierError('runtime_unavailable', `${agentName(agent)} 适配器已关闭。`, 503);
+  }
   let onChange = () => {};
   const watcher = watch(profile, { recursive: true }, () => onChange());
   const child = spawn(
@@ -332,6 +339,9 @@ export async function forkClaude(
   const profile = env.CLAUDE_CONFIG_DIR;
   if (!profile) throw new Error('The native profile is required to observe the forked session');
   await mkdir(profile, { recursive: true, mode: 0o700 });
+  if (launch.isClosed?.()) {
+    throw new PierError('runtime_unavailable', `${agentName(agent)} 适配器已关闭。`, 503);
+  }
   let onChange = () => {};
   const watcher = watch(profile, { recursive: true }, () => onChange());
   const child = spawn(

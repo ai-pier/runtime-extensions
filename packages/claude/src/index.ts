@@ -3,6 +3,7 @@ import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import {
   PierError,
+  agentName,
   nativeProviderId,
   submissionObserved,
   validateReplySettings,
@@ -182,6 +183,12 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   const listeners = new Set<(change: NativeChange) => void>();
   const active = new Set<string>();
   const backgroundChildren = new Set<ChildHandle>();
+  let adapterClosed = false;
+  function assertOpen() {
+    if (adapterClosed) {
+      throw new PierError('runtime_unavailable', `${agentName(agent)} 适配器已关闭。`, 503);
+    }
+  }
   const defaultPermissionMode =
     permissionMode && permissionMode !== 'manual' ? permissionMode : undefined;
   const retained = new Map<
@@ -367,12 +374,14 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     permissionModes,
     createModels: modelsFor,
     async create(cwd, text, images, settings, creation) {
+      assertOpen();
       await validatePermissionMode(permissionModes, settings?.permissionMode);
       const launchProvider = await resolveProviderLaunch(settings?.provider, settings?.model);
       let releaseTransferred = false;
       try {
         if (!launchProvider.isProxy && (settings?.model || settings?.effort))
           validateReplySettings(await modelsFor(cwd), settings, !!images?.length);
+        assertOpen();
         const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
           ? {
               ...settings,
@@ -397,6 +406,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
             mcpServers,
             permissionMode,
             extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
+            isClosed: () => adapterClosed,
             onSpawn(handle) {
               releaseTransferred = true;
               active.add(nativeId);
@@ -447,6 +457,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       }
     },
     async fork(nativeId, forkOptions) {
+      assertOpen();
       const sourceSession = await history.lookup(nativeId);
       const { text = '', images = [], settings, pierMcp, requestId, onStream } = forkOptions;
       if (!text.trim() && !images.length) {
@@ -464,6 +475,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       try {
         if (!launchProvider.isProxy && (settings?.model || settings?.effort))
           validateReplySettings(await modelsFor(sourceSession.cwd), settings, !!images.length);
+        assertOpen();
         const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
           ? {
               ...settings,
@@ -490,6 +502,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
             mcpServers,
             permissionMode,
             extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
+            isClosed: () => adapterClosed,
             onSpawn(handle) {
               releaseTransferred = true;
               active.add(candidateId);
@@ -549,6 +562,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     },
     locate: history.lookup,
     async close() {
+      adapterClosed = true;
       listeners.clear();
       await Promise.all([
         ...[...retained.values()].map(({ process }) => process.close()),
@@ -609,6 +623,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       return modelsFor(session.cwd);
     },
     async send(nativeId, text, images, settings, context) {
+      assertOpen();
       function checkIdle() {
         if (active.has(nativeId))
           throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
@@ -640,6 +655,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         // Ownership can change while discovering models. Check it once, at the
         // point just before launching the original session.
         const access = await accessFor(await readInventory(), session);
+        assertOpen();
         checkIdle();
         if (access.mode === 'read-only') throw new PierError('read_only', access.reason, 409);
         const mcpAccess = mcp?.access(nativeId);
@@ -672,6 +688,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
           if (entry && entry.identity !== identity) {
             await entry.process.close();
             const fresh = await accessFor(await readInventory(), session);
+            assertOpen();
             checkIdle();
             if (fresh.mode === 'read-only') throw new PierError('read_only', fresh.reason, 409);
             entry = undefined;

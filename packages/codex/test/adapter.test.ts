@@ -679,17 +679,18 @@ import { createInterface } from 'node:readline';
 const send = (frame) => console.log(JSON.stringify(frame));
 const isProxy = process.argv.some((arg) => arg.includes('proxy-gw'));
 const thread = ${JSON.stringify(proxyThread)};
+const ephemeralThread = { ...thread, id: 'ephemeral-1', ephemeral: true };
 const stale = { ...thread, status: { type: 'notLoaded' } };
 for await (const line of createInterface({ input: process.stdin })) {
-  const { method, id } = JSON.parse(line);
+  const { method, id, params } = JSON.parse(line);
   if (method === 'initialize') send({ id, result: { codexHome: process.env.CODEX_HOME } });
   else if (method === 'thread/start') send({ id, result: { thread } });
   else if (method === 'turn/start') {
     send({ id, result: { turn: { id: 't1' } } });
     send({ method: 'item/completed', params: { threadId: 'proxy-1', turnId: 't1', item: { id: 'u1', type: 'userMessage' } } });
   } else if (method === 'thread/list') send({ id, result: { data: [isProxy ? thread : stale], nextCursor: null } });
-  else if (method === 'thread/loaded/list') send({ id, result: { data: isProxy ? ['proxy-1'] : [], nextCursor: null } });
-  else if (method === 'thread/read') send({ id, result: { thread: isProxy ? thread : stale } });
+  else if (method === 'thread/loaded/list') send({ id, result: { data: isProxy ? ['proxy-1', 'ephemeral-1'] : [], nextCursor: null } });
+  else if (method === 'thread/read') send({ id, result: { thread: params?.threadId === 'ephemeral-1' ? ephemeralThread : (isProxy ? thread : stale) } });
   else if (method !== 'initialized') send({ id, result: {} });
 }
 `,
@@ -735,6 +736,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   await adapter.create!(home, 'hi', [], { provider: 'proxy-gw' });
   const listed = await adapter.list(undefined, 'indexed');
   assert.equal(listed.find((s) => s.nativeId === 'proxy-1')?.activity?.state, 'waiting-approval');
+  assert.equal(listed.some((s) => s.nativeId === 'ephemeral-1'), false);
   assert.equal((await adapter.lookup!('proxy-1')).activity?.state, 'waiting-approval');
 });
 
