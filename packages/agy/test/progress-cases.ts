@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  alignActiveTurnRanges,
   applyToolBodyMode,
   buildSnapshotFromAcpUpdates,
   buildSnapshotFromRows,
@@ -383,4 +384,176 @@ test('ACP focus updates retain call order and time, retract failed calls and pre
   });
   assert.equal(failed.messages.at(-1)?.presentation?.kind, 'tool');
   assert.equal(failed.toolBodies.has('turn-0/two'), true);
+});
+
+test('buildSnapshotFromRows settles background GENERIC RUNNING rows, merges mixed tool statuses deterministically, and aligns running activity immutably', () => {
+  const settled = buildSnapshotFromRows(
+    'sess-bg',
+    [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-17T14:38:22Z',
+        content: '<USER_REQUEST>\nRun background work\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-17T14:38:23Z',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test' } }],
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: '2026-12-17T14:38:24Z',
+        content: 'Tool is running as a background task',
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'COMPLETED',
+        created_at: '2026-12-17T14:39:00Z',
+        content: 'Done.',
+      },
+      // Turn 2 ends on a running background tool, then a new USER_INPUT supersedes it.
+      {
+        step_index: 4,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-17T14:40:00Z',
+        content: '<USER_REQUEST>\nSecond turn\n</USER_REQUEST>',
+      },
+      {
+        step_index: 5,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-17T14:40:01Z',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm run build' } }],
+      },
+      {
+        step_index: 6,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: '2026-12-17T14:40:02Z',
+        content: 'Building in background',
+      },
+      {
+        step_index: 7,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-17T14:41:00Z',
+        content: '<USER_REQUEST>\nThird turn\n</USER_REQUEST>',
+      },
+      {
+        step_index: 8,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'SUCCESS',
+        created_at: '2026-12-17T14:41:05Z',
+        content: 'All set.',
+      },
+    ],
+    'rev-bg',
+    512,
+  );
+  assert.deepEqual(
+    settled.ranges.map((r) => [r.id, r.status]),
+    [
+      ['turn-0', 'completed'],
+      ['turn-4', 'completed'],
+      ['turn-7', 'completed'],
+    ],
+  );
+
+  // alignActiveTurnRanges returns a new running range with distinct revision without mutating cached snapshot.
+  const aligned = alignActiveTurnRanges(settled, { state: 'running' });
+  assert.equal(aligned.ranges.at(-1)?.status, 'running');
+  assert.notEqual(aligned.ranges.at(-1)?.revision, settled.ranges.at(-1)?.revision);
+  assert.equal(settled.ranges.at(-1)?.status, 'completed');
+  assert.equal(alignActiveTurnRanges(settled, { state: 'idle' }), settled);
+
+  // Mixed RUNNING + CANCELLED in the same PLANNER_RESPONSE batch must resolve identically to interrupted
+  // regardless of tool order, and stay interrupted even after a subsequent USER_INPUT.
+  for (const pair of [
+    ['RUNNING', 'CANCELLED'],
+    ['CANCELLED', 'RUNNING'],
+  ] as const) {
+    const mixed = buildSnapshotFromRows(
+      'sess-mixed-' + pair.join('-'),
+      [
+        {
+          step_index: 0,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: '2026-12-17T15:00:00Z',
+          content: '<USER_REQUEST>\nMixed batch\n</USER_REQUEST>',
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-17T15:00:01Z',
+          tool_calls: [
+            { name: 'run_command', args: { CommandLine: 'cmd-a' } },
+            { name: 'run_command', args: { CommandLine: 'cmd-b' } },
+          ],
+        },
+        {
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: pair[0],
+          created_at: '2026-12-17T15:00:02Z',
+          content: 'out-a',
+        },
+        {
+          step_index: 3,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: pair[1],
+          created_at: '2026-12-17T15:00:03Z',
+          content: 'out-b',
+        },
+        {
+          step_index: 4,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: '2026-12-17T15:01:00Z',
+          content: '<USER_REQUEST>\nNext turn\n</USER_REQUEST>',
+        },
+        {
+          step_index: 5,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-17T15:01:05Z',
+          content: 'Recovered.',
+        },
+      ],
+      'rev-mixed',
+      256,
+    );
+    assert.deepEqual(
+      mixed.ranges.map((r) => [r.id, r.status]),
+      [
+        ['turn-0', 'interrupted'],
+        ['turn-4', 'completed'],
+      ],
+      `order ${pair.join(' -> ')} must yield identical interrupted status`,
+    );
+  }
 });

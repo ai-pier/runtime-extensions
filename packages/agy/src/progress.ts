@@ -5,7 +5,27 @@ import type {
   Message,
 } from '@ai-pier/core';
 import { isStepsPlan } from '@ai-pier/core/timeline';
-import { projectSnapshot, type TranscriptSnapshot } from '@ai-pier/adapter-acp/core';
+import {
+  projectSnapshot,
+  type TranscriptSnapshot,
+  type TurnRange,
+} from '@ai-pier/adapter-acp/core';
+
+export function runningRange(range: TurnRange): TurnRange {
+  if (range.status === 'running') return range;
+  return { ...range, status: 'running', revision: `${range.revision}:running` };
+}
+
+/** A native writer can still be running after an intermediate reply.
+ * Keep its activity overlay out of the cached transcript. */
+export function alignActiveTurnRanges(
+  snapshot: TranscriptSnapshot,
+  activity: Pick<Activity, 'state'>,
+): TranscriptSnapshot {
+  const last = snapshot.ranges.at(-1);
+  if (activity.state !== 'running' || !last || last.status === 'running') return snapshot;
+  return { ...snapshot, ranges: [...snapshot.ranges.slice(0, -1), runningRange(last)] };
+}
 
 export function projectAgySnapshot(
   nativeId: string,
@@ -13,25 +33,7 @@ export function projectAgySnapshot(
   activity: Activity,
   selection?: DetailReadOptions | { observe: HistoryObservationRequest },
 ) {
-  const { ranges } = snapshot;
-  const last = ranges.at(-1);
-  // DONE on a planner/tool row describes that step. The native writer still
-  // owns the turn until its answer or a terminal session state arrives.
-  if (
-    activity.state === 'running' &&
-    last?.status === 'completed' &&
-    snapshot.messages[last.end - 1]?.phase !== 'final_answer'
-  ) {
-    const { completedAt: _completedAt, ...turn } = last;
-    snapshot = {
-      ...snapshot,
-      ranges: [
-        ...ranges.slice(0, -1),
-        { ...turn, status: 'running', revision: last.revision + ':running' },
-      ],
-    };
-  }
-  return projectSnapshot(nativeId, snapshot, activity, selection);
+  return projectSnapshot(nativeId, alignActiveTurnRanges(snapshot, activity), activity, selection);
 }
 
 /** ACP may include extra native plan events. Match persisted calls in order,

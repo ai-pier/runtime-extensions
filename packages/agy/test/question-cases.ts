@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PierError, type NativeChange } from '@ai-pier/core';
+import { selectExchanges } from '@ai-pier/core/timeline';
 import { createAgyAdapter } from '../src/index.ts';
 import { mockRpc } from './mock-rpc.ts';
 
@@ -296,6 +297,7 @@ test('explicit ACP steering keeps the owning turn and pending form, including on
   assert.deepEqual(await steer(requestId), {
     nativeId: sessionId,
     turnId,
+    clientMessageId: requestId,
   });
   assert.deepEqual(calls.at(-1), {
     method: 'session/prompt',
@@ -328,4 +330,147 @@ test('explicit ACP steering keeps the owning turn and pending form, including on
   emit(null);
   await assert.rejects(steer(), { code: 'turn_changed' });
   assert.equal(prompts, 5);
+});
+
+test('Agy steered turn emits completion for the final steered turn while preserving original request correlation', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-steer-terminal-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const sid = randomUUID();
+  const logsDir = join(profile, 'brain', sid, '.system_generated', 'logs');
+  await mkdir(logsDir, { recursive: true });
+
+  let resolveInitial!: (value: unknown) => void;
+  const initialDone = new Promise((resolve) => {
+    resolveInitial = resolve;
+  });
+  let promptCalls = 0;
+  const { rpc } = mockRpc((method, _params, send) => {
+    if (method === 'session/new') return { sessionId: sid };
+    if (method === 'session/prompt') {
+      promptCalls++;
+      if (promptCalls === 1) {
+        queueMicrotask(() => {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                messageId: 'orig-1',
+                content: { type: 'text', text: 'original' },
+              },
+            },
+          });
+        });
+        return initialDone;
+      }
+      return { stopReason: 'end_turn' };
+    }
+    return {};
+  });
+
+  const adapter = createAgyAdapter({
+    profile,
+    rpc,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => adapter.close?.());
+
+  const transitions: NativeChange[] = [];
+  t.after(
+    await adapter.observe!((change) => {
+      if (change.transition) transitions.push(change);
+    }),
+  );
+
+  const requestId = randomUUID();
+  const receipt = await adapter.create!(profile, 'Initial prompt', [], undefined, { requestId });
+  assert.deepEqual(receipt, { nativeId: sid, clientMessageId: requestId });
+
+  const running = await adapter.read(sid);
+  assert.ok(running.steerableTurnId);
+  const steerRequestId = randomUUID();
+  const steerReceipt = await adapter.send(sid, 'Please revise', [], undefined, {
+    requestId: steerRequestId,
+    delivery: { mode: 'steer', turnId: running.steerableTurnId },
+  });
+  assert.deepEqual(steerReceipt, {
+    nativeId: sid,
+    turnId: running.steerableTurnId,
+    clientMessageId: steerRequestId,
+  });
+
+  await writeFile(
+    join(logsDir, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-17T10:10:00Z',
+        content: 'Initial prompt',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-17T10:10:01Z',
+        content: 'original',
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-17T10:10:02Z',
+        content: 'Please revise',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-17T10:10:03Z',
+        content: 'revised',
+      }),
+    ].join('\n') + '\n',
+  );
+
+  // While ACP prompt is still active after disk flush, readObserved exposes running status + distinct revision.
+  const midObserved = await adapter.readObserved!(sid, { changedTurns: [], rewritten: false });
+  assert.equal(midObserved.detail.turns?.at(-1)?.status, 'running');
+
+  resolveInitial({ stopReason: 'end_turn' });
+  await delay(30);
+
+  const completed = transitions.find((c) => c.transition?.type === 'turn.completed');
+  assert.equal(completed?.transition?.turnId, 'turn-2');
+  assert.equal(completed?.changedTurn, 'turn-2');
+
+  const detail = await adapter.read(sid);
+  const doneObserved = await adapter.readObserved!(sid, { changedTurns: [], rewritten: false });
+  assert.equal(doneObserved.detail.turns?.at(-1)?.status, 'completed');
+  assert.notEqual(
+    midObserved.history?.turns.at(-1)?.revision,
+    doneObserved.history?.turns.at(-1)?.revision,
+  );
+  const finalExchange = selectExchanges(
+    detail.messages.filter((m) => m.turnId === completed!.transition!.turnId && !m.provisional),
+  ).at(-1);
+  assert.equal(finalExchange?.answer.map((m) => m.text).join(''), 'revised');
+  // Original request AND confirmed steer request both correlate to their exact persisted disk turns.
+  const origUser = detail.messages.find(
+    (m) => m.role === 'user' && m.sourceMessageId === requestId && !m.provisional,
+  );
+  assert.equal(origUser?.turnId, 'turn-0');
+  assert.equal(detail.turns?.find((turn) => turn.id === 'turn-0')?.status, 'completed');
+  const steerUser = detail.messages.find(
+    (m) => m.role === 'user' && m.sourceMessageId === steerRequestId && !m.provisional,
+  );
+  assert.equal(steerUser?.turnId, 'turn-2');
+  assert.equal(detail.turns?.find((turn) => turn.id === 'turn-2')?.status, 'completed');
 });

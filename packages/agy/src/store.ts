@@ -10,6 +10,7 @@ import {
 } from '@ai-pier/adapter-acp/core';
 import { readRegularFile } from './local-file.ts';
 
+export { alignActiveTurnRanges } from './progress.ts';
 export {
   applyToolBodyMode,
   assignTurnInputSourceMessageId,

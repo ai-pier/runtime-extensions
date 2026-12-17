@@ -22,7 +22,14 @@ export const sampleModels: ReplyModels = {
 
 export function seedSummaryDb(
   profile: string,
-  sessions: Array<{ id: string; cwd: string; title: string; updatedAt: string; status?: string }>,
+  sessions: Array<{
+    id: string;
+    cwd: string;
+    title: string;
+    updatedAt: string;
+    status?: string;
+    notFullyIdle?: number;
+  }>,
 ) {
   const db = new DatabaseSync(join(profile, 'conversation_summaries.db'));
   db.exec(`
@@ -42,7 +49,7 @@ export function seedSummaryDb(
   const stmt = db.prepare(
     `INSERT OR REPLACE INTO conversation_summaries
      (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, parent_conversation_id, not_fully_idle, killed)
-     VALUES (?, ?, ?, 2, ?, ?, ?, '', 0, 0)`,
+     VALUES (?, ?, ?, 2, ?, ?, ?, '', ?, 0)`,
   );
   for (const s of sessions) {
     stmt.run(
@@ -52,6 +59,7 @@ export function seedSummaryDb(
       s.updatedAt,
       JSON.stringify(['file://' + s.cwd]),
       s.status ?? 'CASCADE_RUN_STATUS_IDLE',
+      s.notFullyIdle ?? 0,
     );
   }
   db.close();

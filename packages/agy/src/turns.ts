@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { type Message } from '@ai-pier/core';
-import { unpersistedPlans } from './progress.ts';
+import { runningRange, unpersistedPlans } from './progress.ts';
 import {
   assignTurnInputSourceMessageId,
   buildSnapshotFromAcpUpdates,
@@ -93,7 +93,7 @@ export function reconcileSubmittedTurns(
   for (let i = unanchored.length - 1; i >= 0; i--) {
     const turn = unanchored[i];
     let matchedRangeIdx = -1;
-    const preferredMaxIdx = tailCursor - turn.extraTurns;
+    const preferredMaxIdx = tailCursor - turn.steers.length;
     for (let idx = preferredMaxIdx; idx >= 0; idx--) {
       if (claimed.has(idx)) continue;
       if (rangeMatchesSubmittedUser(messages, ranges[idx], turn)) {
@@ -101,7 +101,7 @@ export function reconcileSubmittedTurns(
         break;
       }
     }
-    if (matchedRangeIdx < 0 && turn.extraTurns > 0) {
+    if (matchedRangeIdx < 0 && turn.steers.length > 0) {
       const fallbackMinIdx = Math.max(0, preferredMaxIdx + 1);
       for (let idx = tailCursor; idx >= fallbackMinIdx; idx--) {
         if (claimed.has(idx)) continue;
@@ -130,15 +130,22 @@ export function reconcileSubmittedTurns(
     if (mutateMessages && turn.requestId) {
       assignTurnInputSourceMessageId(messages, startRange, turn.requestId);
     }
-    if (!turn.segments.length) continue;
 
     const nextTurnIdx = aligned[i + 1]?.[1];
     const maxEndTurnIdx = Math.min(
       ranges.length - 1,
-      startTurnIdx + turn.extraTurns,
+      startTurnIdx + turn.steers.length,
       nextTurnIdx !== undefined ? nextTurnIdx - 1 : ranges.length - 1,
     );
     if (maxEndTurnIdx < startTurnIdx) continue;
+    if (mutateMessages && turn.steers.length) {
+      const { finalIdx } = persistedBoundary(messages, ranges, turn, startTurnIdx, maxEndTurnIdx);
+      for (let idx = startTurnIdx + 1; idx <= finalIdx; idx++) {
+        const { requestId } = turn.steers[idx - startTurnIdx - 1];
+        if (requestId) assignTurnInputSourceMessageId(messages, ranges[idx], requestId);
+      }
+    }
+    if (!turn.segments.length) continue;
     const endMsgIdx = ranges[maxEndTurnIdx].end;
 
     let diskCursor = startRange.start;
@@ -212,13 +219,15 @@ function rangeMatchesUserInput(
 function persistedBoundary(
   messages: readonly Message[],
   ranges: TranscriptSnapshot['ranges'],
-  turn: ActiveTurn,
+  turn: Pick<ActiveTurn, 'steers'>,
   startIdx: number,
+  maxEndTurnIdx = ranges.length - 1,
 ) {
   let finalIdx = startIdx;
   let updateOffset = 0;
   for (let s = 0; s < turn.steers.length; s++) {
     const candidateIdx = startIdx + 1 + s;
+    if (candidateIdx > maxEndTurnIdx) break;
     const candidate = ranges[candidateIdx];
     if (!candidate) break;
     const steer = turn.steers[s];
@@ -426,8 +435,8 @@ export function applySubmittedRequestIds(
         previousRevision: prevRev,
       });
     } else {
-      const last = ranges[ranges.length - 1];
-      last.status = 'running';
+      const last = runningRange(ranges[ranges.length - 1]);
+      ranges[ranges.length - 1] = last;
       if (liveProjection) {
         const extraLivePlans = unpersistedPlans(
           liveProjection.messages,

@@ -456,7 +456,8 @@ test('a persisted steer starts a new focus clock without replaying the previous 
     }) + '\n';
   const pending = { steps: [{ title: 'Review', status: 'pending' }] };
   const first = { focus: 'Reading' };
-  await adapter.create!(profile, 'Start', [], undefined, { requestId: randomUUID() });
+  // Only the steer has a request ID. It must still bind to the second native input.
+  await adapter.create!(profile, 'Start');
   call('update_steps', pending);
   call('update_focus', first);
   await writeFile(
@@ -472,12 +473,15 @@ test('a persisted steer starts a new focus clock without replaying the previous 
   const running = await adapter.read(sessionId);
   assert.equal(running.session.activity?.focus?.text, 'Reading');
   assert.ok(running.steerableTurnId);
-  await adapter.send(sessionId, 'Revise', [], undefined, {
-    requestId: randomUUID(),
+  const requestId = randomUUID();
+  const receipt = await adapter.send(sessionId, 'Revise', [], undefined, {
+    requestId,
     delivery: { mode: 'steer', turnId: running.steerableTurnId },
   });
   await appendFile(file, row(2, { type: 'USER_INPUT', content: 'Revise' }));
+  assert.equal(receipt.clientMessageId, requestId);
   const next = await adapter.read(sessionId, { recentTurns: 1 });
+  assert.equal(next.messages[0].sourceMessageId, requestId);
   assert.equal(next.session.activity?.focus, undefined);
   assert.deepEqual(next.latestPlan, running.latestPlan);
   assert.deepEqual(

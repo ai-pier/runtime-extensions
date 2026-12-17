@@ -402,3 +402,65 @@ process.stdin.on('end', () => {
   assert.equal(slowRpc.closed, true);
   await closing;
 });
+
+test('Agy external writer running activity aligns last persisted turn to running without mutating cache', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-ext-running-'));
+  const cwd = await mkdtemp(join(tmpdir(), 'agy-ext-cwd-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const sid = randomUUID();
+  const logsDir = join(profile, 'brain', sid, '.system_generated', 'logs');
+  await mkdir(logsDir, { recursive: true });
+  await writeFile(
+    join(logsDir, 'transcript_full.jsonl'),
+    [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-17T14:38:22Z',
+        content: '<USER_REQUEST>\nExternal run\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-17T14:39:00Z',
+        content: 'Intermediate answer.',
+      },
+    ]
+      .map((r) => JSON.stringify(r))
+      .join('\n') + '\n',
+  );
+  seedSummaryDb(profile, [
+    {
+      id: sid,
+      cwd,
+      title: 'External Run',
+      updatedAt: '2026-12-17T14:39:00Z',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 1,
+    },
+  ]);
+
+  let externalActive = true;
+  const adapter = createAgyAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => (externalActive ? new Set([sid]) : new Set()),
+  });
+  t.after(() => adapter.close?.());
+
+  const whileRunning = await adapter.read(sid);
+  assert.ok(whileRunning.session.activity);
+  assert.equal(whileRunning.session.activity.state, 'running');
+  assert.equal(whileRunning.turns?.[0]?.status, 'running');
+
+  externalActive = false;
+  const afterIdle = await adapter.read(sid);
+  assert.ok(afterIdle.session.activity);
+  assert.equal(afterIdle.session.activity.state, 'idle');
+  assert.equal(afterIdle.turns?.[0]?.status, 'completed');
+});

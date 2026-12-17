@@ -40,6 +40,22 @@ import type { AgyHistory } from './history.ts';
 import type { createEventHandler } from './events.ts';
 import { textDigest, resolvePersistedTurnSpan } from './turns.ts';
 
+// The active turn and its submission share a single ordered list of confirmed steers.
+function trackSubmission(entry: ManagedSession, turn: ActiveTurn) {
+  const text = turn.userText.trim();
+  const submitted: SubmittedTurn = {
+    baseTurnCount: turn.baseTurnCount,
+    localBaseAnchored: turn.localBaseAnchored,
+    requestId: turn.requestId,
+    userTextHash: text ? textDigest(text) : '',
+    hasUserImages: turn.userImages.length > 0,
+    steers: turn.steers,
+    segments: [],
+  };
+  turn.submittedTurn = submitted;
+  entry.submittedTurns.set(turn.baseTurnCount, submitted);
+}
+
 interface CommandContext {
   options: AgyOptions;
   profile: string;
@@ -133,19 +149,6 @@ export function createCommands({
     clearIdleTimer(entry);
     const turnId = `turn-${baseTurnCount}-${randomUUID().slice(0, 8)}`;
     const startedAt = new Date().toISOString();
-    const trimmedUserText = text.trim();
-    const submittedTurn: SubmittedTurn | undefined =
-      requestId || onStream
-        ? {
-            baseTurnCount,
-            localBaseAnchored,
-            requestId,
-            userTextHash: trimmedUserText ? textDigest(trimmedUserText) : '',
-            hasUserImages: images.length > 0,
-            extraTurns: 0,
-            segments: [],
-          }
-        : undefined;
     const turn: ActiveTurn = {
       turnId,
       rpc,
@@ -160,7 +163,6 @@ export function createCommands({
       onStream,
       closedStreams: new Set(),
       streamSegmentSeq: 0,
-      submittedTurn,
       streamedById: new Map(),
       liveAccumulated: new Map(),
       livePhases: new Map(),
@@ -172,9 +174,7 @@ export function createCommands({
     };
     entry.activeTurn = turn;
     entry.updatedAt = startedAt;
-    if (submittedTurn) {
-      entry.submittedTurns.set(baseTurnCount, submittedTurn);
-    }
+    if (requestId || onStream) trackSubmission(entry, turn);
 
     publish({
       nativeId: entry.nativeId,
@@ -395,8 +395,9 @@ export function createCommands({
       }
 
       if (context?.delivery?.mode === 'steer') {
-        const turn = steerTarget(managed.get(nativeId));
-        if (!turn || turn.turnId !== context.delivery.turnId) {
+        const entry = managed.get(nativeId);
+        const turn = steerTarget(entry);
+        if (!entry || !turn || turn.turnId !== context.delivery.turnId) {
           throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
         }
         if (settings) {
@@ -427,11 +428,11 @@ export function createCommands({
         if (asObject(result).stopReason !== 'end_turn') {
           throw new PierError('delivery_unknown', 'Agy CLI 未确认引导消息，请核对原会话。', 502);
         }
-        turn.steers.push({ text, hasImages: images.length > 0, updateOffset });
-        if (turn.submittedTurn) turn.submittedTurn.extraTurns++;
+        const { requestId } = context;
+        if (requestId && !turn.submittedTurn) trackSubmission(entry, turn);
+        turn.steers.push({ requestId, text, hasImages: images.length > 0, updateOffset });
         publish({ nativeId, scope: 'messages', changedTurn: turn.turnId });
-        // ACP does not echo a client message ID for steers.
-        return { nativeId, turnId: turn.turnId };
+        return { nativeId, turnId: turn.turnId, ...(requestId && { clientMessageId: requestId }) };
       }
       const entry = getOrCreateManaged(session);
       if (entry.activeTurn?.questions.size) {
@@ -462,7 +463,7 @@ export function createCommands({
       const localBaseAnchored = Boolean(localBefore);
       const nextSubmittedTurnIdx = entry.submittedTurns.size
         ? Math.max(
-            ...[...entry.submittedTurns.values()].map((t) => t.baseTurnCount + 1 + t.extraTurns),
+            ...[...entry.submittedTurns.values()].map((t) => t.baseTurnCount + 1 + t.steers.length),
           )
         : 0;
       const baseTurnCount = localBefore ? localBefore.ranges.length : nextSubmittedTurnIdx;

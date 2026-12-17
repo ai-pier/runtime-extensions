@@ -44,13 +44,20 @@ export interface StreamedAssistantSegment {
   textHash?: string;
 }
 
+interface SubmittedSteer {
+  requestId?: string;
+  text: string;
+  hasImages: boolean;
+  updateOffset: number;
+}
+
 export interface SubmittedTurn {
   baseTurnCount: number;
   localBaseAnchored: boolean;
   requestId?: string;
   userTextHash: string;
   hasUserImages: boolean;
-  extraTurns: number;
+  steers: SubmittedSteer[];
   segments: StreamedAssistantSegment[];
 }
 
@@ -69,7 +76,7 @@ export interface ActiveTurn {
   userImages: readonly ReplyImage[];
   baseTurnCount: number;
   localBaseAnchored: boolean;
-  steers: Array<{ text: string; hasImages: boolean; updateOffset: number }>;
+  steers: SubmittedSteer[];
   startedAt: string;
   onStream?: (update: NativeStreamUpdate) => void;
   activeStream?: ActiveStream;

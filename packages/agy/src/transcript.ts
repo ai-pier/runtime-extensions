@@ -169,6 +169,8 @@ export function buildSnapshotFromRows(
     const source = str(row.source);
 
     if (type === 'USER_INPUT' || source === 'USER_EXPLICIT') {
+      const prevMeta = turnMeta.get(currentTurnId);
+      if (prevMeta?.status === 'running') prevMeta.status = 'completed';
       currentTurnId = `turn-${stepIndex}`;
       focus = undefined;
       turnMeta.set(currentTurnId, { status: 'completed', ...(at && { startedAt: at }) });
@@ -221,7 +223,7 @@ export function buildSnapshotFromRows(
         if (st === 'RUNNING') meta.status = 'running';
         else if (st === 'ERROR' || st === 'FAILED') meta.status = 'failed';
         else if (st === 'CANCELLED' || st === 'CANCELED') meta.status = 'interrupted';
-        else if (st === 'DONE' && meta.status === 'running') meta.status = 'completed';
+        else if (st === 'DONE' || st === 'COMPLETED' || st === 'SUCCESS') meta.status = 'completed';
       }
 
       if (typeof row.thinking === 'string' && row.thinking.trim()) {
@@ -247,6 +249,8 @@ export function buildSnapshotFromRows(
         }
         i = cursor - 1;
 
+        let batchHasInterrupted = false;
+        let batchHasRunning = false;
         for (let k = 0; k < calls.length; k++) {
           const call = calls[k];
           const name = str(call.name) || 'tool';
@@ -261,7 +265,8 @@ export function buildSnapshotFromRows(
           const itemId = `step-${stepIndex}-tool-${k}`;
           const resultAt = resultRow?.created_at ? normalizeTimestamp(resultRow.created_at) : at;
           if (meta && resultAt) meta.completedAt = resultAt;
-          if (meta && status === 'running') meta.status = 'running';
+          if (status === 'interrupted') batchHasInterrupted = true;
+          else if (status === 'running') batchHasRunning = true;
           const progress = parseProgress(name, args, status);
           if (progress?.kind === 'focus') {
             focus = advanceFocus(focus, currentTurnId, {
@@ -308,6 +313,10 @@ export function buildSnapshotFromRows(
             ...(resultAt && { completedAt: resultAt }),
             presentation,
           });
+        }
+        if (meta) {
+          if (batchHasInterrupted) meta.status = 'interrupted';
+          else if (batchHasRunning) meta.status = 'running';
         }
       }
 
