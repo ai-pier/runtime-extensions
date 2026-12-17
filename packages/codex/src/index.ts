@@ -1257,7 +1257,8 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         {
           sortKey: 'updated_at',
           modelProviders: [],
-          sourceKinds: ['cli', 'vscode', 'exec', 'appServer', 'unknown'],
+          // Omit sourceKinds so Codex applies its native interactive-source default,
+          // matching Codex Desktop/CLI and excluding background `codex exec` runs.
           ...(scan === 'indexed' && { useStateDbOnly: true }),
         },
         thread,
