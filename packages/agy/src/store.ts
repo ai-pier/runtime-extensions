@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { LRUCache } from 'lru-cache';
 import {
   PierError,
+  type Activity,
+  type DetailReadOptions,
   type FileChange,
   type HistoryObservation,
   type HistoryObservationRequest,
@@ -24,6 +26,15 @@ import {
   type TranscriptPage,
   type TurnSummary,
 } from '@ai-pier/core';
+import { selectLatestPlan } from '@ai-pier/core/timeline';
+import {
+  advanceFocus,
+  parseProgress,
+  parsePlanSteps,
+  projectAcpItems,
+  type ProgressItem,
+  type TurnFocus,
+} from './progress.ts';
 import { readRegularFile } from './local-file.ts';
 import type { AcpSessionUpdate } from './protocol.ts';
 
@@ -57,6 +68,7 @@ export interface TurnRange extends ObservedTurn {
 }
 
 export interface TranscriptSnapshot {
+  focus?: TurnFocus;
   revision: string;
   bytes: number;
   messages: Message[];
@@ -77,6 +89,7 @@ const imageMediaTypes: Readonly<Record<string, string>> = {
   '.avif': 'image/avif',
 };
 
+const pendingSnapshots = new Map<string, Promise<TranscriptSnapshot>>();
 const snapshots = new LRUCache<string, TranscriptSnapshot>({
   max: 32,
   maxSize: 32 * 1024 * 1024,
@@ -85,82 +98,6 @@ const snapshots = new LRUCache<string, TranscriptSnapshot>({
 
 function str(value: unknown): string {
   return typeof value === 'string' ? value : '';
-}
-
-export type PlanStepStatus =
-  | 'pending'
-  | 'in_progress'
-  | 'completed'
-  | 'skipped'
-  | 'failed'
-  | 'cancelled';
-
-export interface PlanStep {
-  text: string;
-  status: PlanStepStatus;
-}
-
-export function normalizePlanStatus(raw: unknown): PlanStepStatus {
-  const token =
-    typeof raw === 'string'
-      ? raw
-          .trim()
-          .replace(/([a-z])([A-Z])/g, '$1_$2')
-          .toLowerCase()
-          .replace(/[\s-]+/g, '_')
-      : '';
-  switch (token) {
-    case 'in_progress':
-    case 'inprogress':
-    case 'running':
-    case 'active':
-    case 'working':
-      return 'in_progress';
-    case 'completed':
-    case 'complete':
-    case 'done':
-    case 'finished':
-    case 'success':
-      return 'completed';
-    case 'skipped':
-    case 'skip':
-      return 'skipped';
-    case 'failed':
-    case 'fail':
-    case 'error':
-      return 'failed';
-    case 'cancelled':
-    case 'canceled':
-    case 'interrupted':
-    case 'aborted':
-      return 'cancelled';
-    case 'pending':
-    case 'todo':
-    case 'not_started':
-    case 'queued':
-    default:
-      return 'pending';
-  }
-}
-
-export function isUpdateStepsName(value: string | undefined): boolean {
-  if (!value) return false;
-  const trimmed = value.trim();
-  return (
-    trimmed === 'update_steps' ||
-    trimmed.endsWith('.update_steps') ||
-    trimmed.endsWith(':update_steps')
-  );
-}
-
-export function parsePlanSteps(rawSteps: unknown): PlanStep[] {
-  if (!Array.isArray(rawSteps)) return [];
-  return rawSteps.flatMap((entry) => {
-    const item = asObject(entry);
-    const text = (str(item.title) || str(item.text) || str(item.content) || str(item.step)).trim();
-    if (!text) return [];
-    return [{ text, status: normalizePlanStatus(item.status) }];
-  });
 }
 
 function asObject(value: unknown): Record<string, unknown> {
@@ -629,6 +566,7 @@ export function buildSnapshotFromRows(
   let currentTurnId = 'turn-0';
   let lastReplyModel: string | undefined;
   let firstStepIndex: number | undefined;
+  let focus: TurnFocus | undefined;
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
@@ -642,6 +580,7 @@ export function buildSnapshotFromRows(
 
     if (type === 'USER_INPUT' || source === 'USER_EXPLICIT') {
       currentTurnId = `turn-${stepIndex}`;
+      focus = undefined;
       turnMeta.set(currentTurnId, { status: 'completed', ...(at && { startedAt: at }) });
       const { text, uploadedImages } = extractUserInput(str(row.content));
       const sourceMessageId = `step-${stepIndex}`;
@@ -732,21 +671,26 @@ export function buildSnapshotFromRows(
           const resultAt = resultRow?.created_at ? normalizeTimestamp(resultRow.created_at) : at;
           if (meta && resultAt) meta.completedAt = resultAt;
           if (meta && status === 'running') meta.status = 'running';
-          if (isUpdateStepsName(name) && status !== 'failed' && status !== 'interrupted') {
-            const steps = parsePlanSteps(args.steps);
-            if (steps.length > 0) {
-              messages.push({
-                id: `${currentTurnId}/${itemId}`,
-                turnId: currentTurnId,
-                nativeType: 'plan',
-                role: 'assistant',
-                text: '',
-                ...(at && { at }),
-                ...(resultAt && { completedAt: resultAt }),
-                presentation: { kind: 'plan', steps },
-              });
-              continue;
-            }
+          const progress = parseProgress(name, args, status);
+          if (progress?.kind === 'focus') {
+            focus = advanceFocus(focus, currentTurnId, {
+              text: progress.text,
+              ...(at && Date.parse(at) > 0 && { since: at }),
+            });
+            continue;
+          }
+          if (progress?.kind === 'plan') {
+            messages.push({
+              id: `${currentTurnId}/${itemId}`,
+              turnId: currentTurnId,
+              nativeType: 'plan',
+              role: 'assistant',
+              text: '',
+              ...(at && { at }),
+              ...(resultAt && { completedAt: resultAt }),
+              presentation: progress,
+            });
+            continue;
           }
           const { presentation, body } = buildToolPresentation(
             name,
@@ -811,6 +755,7 @@ export function buildSnapshotFromRows(
   return {
     revision,
     bytes,
+    ...(focus && { focus }),
     messages,
     ranges: buildTurnRanges(messages, turnMeta),
     toolBodies,
@@ -824,7 +769,7 @@ export function buildSnapshotFromAcpUpdates(
   nativeId: string,
   updates: readonly AcpSessionUpdate[],
 ): TranscriptSnapshot {
-  const messages: Message[] = [];
+  const items: ProgressItem[] = [];
   const toolBodies = new Map<string, StoredToolBody>();
   const images = new Map<string, StoredImage>();
   const turnMeta = new Map<
@@ -840,6 +785,7 @@ export function buildSnapshotFromAcpUpdates(
     string,
     {
       msgIndex: number;
+      receivedAt?: string;
       turnId: string;
       itemId: string;
       args: Record<string, unknown>;
@@ -877,7 +823,7 @@ export function buildSnapshotFromAcpUpdates(
           role: 'user',
           text: chunkText,
         };
-        messages.push(currentUserMsg);
+        items.push(currentUserMsg);
       } else {
         currentUserMsg.text += chunkText;
       }
@@ -895,7 +841,7 @@ export function buildSnapshotFromAcpUpdates(
           mediaType: content.mimeType,
           base64: content.data,
         });
-        messages.push({
+        items.push({
           id: `${currentTurnId}/image-${i}`,
           turnId: currentTurnId,
           sourceMessageId: currentUserMsg.sourceMessageId,
@@ -930,7 +876,7 @@ export function buildSnapshotFromAcpUpdates(
           text,
           presentation: { kind: 'reasoning' },
         };
-        messages.push(currentThoughtMsg);
+        items.push(currentThoughtMsg);
       } else {
         currentThoughtMsg.text += text;
       }
@@ -955,7 +901,7 @@ export function buildSnapshotFromAcpUpdates(
           role: 'assistant',
           text,
         };
-        messages.push(currentAssistantMsg);
+        items.push(currentAssistantMsg);
       } else {
         currentAssistantMsg.text += text;
         if (explicitPhase && !currentAssistantMsg.phase) {
@@ -1017,23 +963,25 @@ export function buildSnapshotFromAcpUpdates(
                   : 'unknown';
       const exitCode = typeof outputText === 'string' ? parseExitCode(outputText) : undefined;
       const itemId = existing?.itemId ?? toolCallId;
-      const planSteps =
-        (isUpdateStepsName(name) || isUpdateStepsName(title)) &&
-        status !== 'failed' &&
-        status !== 'interrupted'
-          ? parsePlanSteps(args.steps)
-          : [];
-      let msg: Message;
-      if (planSteps.length > 0) {
+      const progress = parseProgress(name, args, status, title);
+      const receivedAt = existing?.receivedAt ?? str(update.receivedAt);
+      let msg: ProgressItem;
+      if (progress) {
         toolBodies.delete(`${turnId}/${itemId}`);
-        msg = {
-          id: `${turnId}/${itemId}`,
-          turnId,
-          nativeType: 'plan',
-          role: 'assistant',
-          text: '',
-          presentation: { kind: 'plan', steps: planSteps },
-        };
+        msg =
+          progress.kind === 'focus'
+            ? {
+                turnId,
+                focus: { text: progress.text, ...(receivedAt && { since: receivedAt }) },
+              }
+            : {
+                id: `${turnId}/${itemId}`,
+                turnId,
+                nativeType: 'plan',
+                role: 'assistant',
+                text: '',
+                presentation: progress,
+              };
       } else {
         const { presentation, body } = buildToolPresentation(
           name,
@@ -1063,7 +1011,7 @@ export function buildSnapshotFromAcpUpdates(
         };
       }
       if (existing) {
-        messages[existing.msgIndex] = msg;
+        items[existing.msgIndex] = msg;
         existing.name = name;
         existing.title = title;
         existing.kind = toolKind;
@@ -1073,7 +1021,8 @@ export function buildSnapshotFromAcpUpdates(
         existing.changes = diffChanges;
       } else {
         toolIndexById.set(toolCallId, {
-          msgIndex: messages.length,
+          msgIndex: items.length,
+          receivedAt,
           turnId,
           itemId,
           args,
@@ -1084,7 +1033,7 @@ export function buildSnapshotFromAcpUpdates(
           output: rawOut,
           changes: diffChanges,
         });
-        messages.push(msg);
+        items.push(msg);
       }
       continue;
     }
@@ -1093,7 +1042,7 @@ export function buildSnapshotFromAcpUpdates(
       flushTextBuffers();
       const steps = parsePlanSteps(update.entries);
       if (steps.length) {
-        messages.push({
+        items.push({
           id: `${currentTurnId}/plan-${i}`,
           turnId: currentTurnId,
           nativeType: 'plan',
@@ -1105,28 +1054,10 @@ export function buildSnapshotFromAcpUpdates(
     }
   }
 
-  // In ACP replay, agent_message_chunk does not declare phase. Align with PLANNER_RESPONSE:
-  // assistant text preceding any tool call in the same turn is commentary; closing text with
-  // no subsequent tool call in that turn is final_answer.
-  const lastToolIndexByTurn = new Map<string, number>();
-  for (let idx = 0; idx < messages.length; idx++) {
-    const msg = messages[idx];
-    if (msg.turnId && (msg.presentation?.kind === 'tool' || msg.presentation?.kind === 'plan')) {
-      lastToolIndexByTurn.set(msg.turnId, idx);
-    }
-  }
-  for (let idx = 0; idx < messages.length; idx++) {
-    const msg = messages[idx];
-    if (msg.role !== 'assistant' || msg.nativeType !== 'agentMessage' || msg.presentation) {
-      continue;
-    }
-    if (msg.phase === 'commentary') continue;
-    const lastToolIndex = msg.turnId ? lastToolIndexByTurn.get(msg.turnId) : undefined;
-    msg.phase = lastToolIndex !== undefined && idx < lastToolIndex ? 'commentary' : 'final_answer';
-  }
-
-  const serialized = JSON.stringify(messages);
+  const { messages, focus } = projectAcpItems(items, currentTurnId);
+  const serialized = JSON.stringify({ messages, focus });
   return {
+    ...(focus && { focus }),
     revision: createHash('sha256').update(serialized).digest('base64url'),
     bytes: Buffer.byteLength(serialized),
     messages,
@@ -1161,8 +1092,21 @@ export async function readTranscriptSnapshot(
   const cached = snapshots.get(filePath);
   if (cached?.revision === revision) return cached;
 
+  // A change can wake the observer and several HTTP readers together. Only
+  // coalesce reads for exactly this file revision. A newer append starts its own read.
+  const key = JSON.stringify([filePath, revision]);
+  const pending = pendingSnapshots.get(key);
+  if (pending) return pending;
+  const reading = readRevision(filePath, nativeId, revision, Number(info.size)).finally(() => {
+    pendingSnapshots.delete(key);
+  });
+  pendingSnapshots.set(key, reading);
+  return reading;
+}
+
+async function readRevision(filePath: string, nativeId: string, revision: string, bytes: number) {
   const rows: RawTranscriptRow[] = [];
-  const stream = createReadStream(filePath, { encoding: 'utf8' });
+  const stream = createReadStream(filePath, { encoding: 'utf8', end: bytes - 1 });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
   let partial = false;
   try {
@@ -1186,8 +1130,11 @@ export async function readTranscriptSnapshot(
     stream.destroy();
   }
 
-  const snapshot = buildSnapshotFromRows(nativeId, rows, revision, Number(info.size));
-  const current = await stat(filePath, { bigint: true }).catch(() => undefined);
+  const snapshot = buildSnapshotFromRows(nativeId, rows, revision, bytes);
+  const current = await stat(filePath, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return undefined;
+    throw error;
+  });
   if (
     current &&
     `${current.dev}:${current.ino}:${current.size}:${current.mtimeNs}:${current.ctimeNs}` ===
@@ -1235,6 +1182,66 @@ function summarizeRanges(ranges: readonly TurnRange[]): TurnSummary[] {
   }));
 }
 
+function planMetadata(snapshot: TranscriptSnapshot) {
+  const latestPlan = selectLatestPlan(snapshot.messages);
+  return latestPlan ? { latestPlan } : {};
+}
+
+/** Read the same reconciled snapshot for full detail, bounded history and observation. */
+export function projectSnapshot(
+  nativeId: string,
+  snapshot: TranscriptSnapshot,
+  activity: Activity,
+  selection?: DetailReadOptions | { observe: HistoryObservationRequest },
+) {
+  const { focus, ranges } = snapshot;
+  const last = ranges.at(-1);
+  // DONE on a planner/tool row describes that step. The native writer still
+  // owns the turn until its answer or a terminal session state arrives.
+  if (
+    activity.state === 'running' &&
+    last?.status === 'completed' &&
+    snapshot.messages[last.end - 1]?.phase !== 'final_answer'
+  ) {
+    const { completedAt: _completedAt, ...turn } = last;
+    snapshot = {
+      ...snapshot,
+      ranges: [
+        ...ranges.slice(0, -1),
+        { ...turn, status: 'running', revision: last.revision + ':running' },
+      ],
+    };
+  }
+  if (activity.state === 'running' && focus && focus.turnId === last?.id) {
+    activity = {
+      ...activity,
+      focus: { text: focus.text, ...(focus.since && { since: focus.since }) },
+    };
+  }
+  let page: TranscriptPage;
+  let observation: HistoryObservation | undefined;
+  if (selection && 'observe' in selection) {
+    const observed = observeSnapshot(snapshot, selection.observe);
+    observation = observed.observation;
+    page = { messages: observed.messages, turns: observed.turns, ...planMetadata(snapshot) };
+  } else if (selection?.recentTurns !== undefined) {
+    page = paginateSnapshot(
+      nativeId,
+      snapshot,
+      selection.recentTurns,
+      undefined,
+      selection.toolBodies,
+    );
+  } else {
+    page = {
+      messages: applyToolBodyMode(snapshot.messages, snapshot.toolBodies, selection?.toolBodies),
+      turns: summarizeRanges(snapshot.ranges),
+      ...planMetadata(snapshot),
+    };
+  }
+  return { activity, page, observation };
+}
+
 export function paginateSnapshot(
   nativeId: string,
   snapshot: TranscriptSnapshot,
@@ -1259,6 +1266,7 @@ export function paginateSnapshot(
     snapshot.messages.slice(s, e).map((msg) => (msg.turnId ? msg : { ...msg, turnId: id })),
   );
   return {
+    ...planMetadata(snapshot),
     messages: applyToolBodyMode(windowMessages, snapshot.toolBodies, toolBodies),
     turns: summarizeRanges(selected),
     history: start > 0 ? { before: cursor(ranges[start]) } : {},
@@ -1412,26 +1420,6 @@ export function slicePrefixSnapshot(
     }
   }
 
-  // In ACP replay, agent_message_chunk does not declare phase. Align with PLANNER_RESPONSE:
-  // assistant text preceding any tool call in the same turn is commentary; closing text with
-  // no subsequent tool call in that turn is final_answer.
-  const lastToolIndexByTurn = new Map<string, number>();
-  for (let idx = 0; idx < messages.length; idx++) {
-    const msg = messages[idx];
-    if (msg.turnId && (msg.presentation?.kind === 'tool' || msg.presentation?.kind === 'plan')) {
-      lastToolIndexByTurn.set(msg.turnId, idx);
-    }
-  }
-  for (let idx = 0; idx < messages.length; idx++) {
-    const msg = messages[idx];
-    if (msg.role !== 'assistant' || msg.nativeType !== 'agentMessage' || msg.presentation) {
-      continue;
-    }
-    if (msg.phase === 'commentary') continue;
-    const lastToolIndex = msg.turnId ? lastToolIndexByTurn.get(msg.turnId) : undefined;
-    msg.phase = lastToolIndex !== undefined && idx < lastToolIndex ? 'commentary' : 'final_answer';
-  }
-
   const serialized = JSON.stringify(messages);
   return {
     revision: createHash('sha256').update(serialized).digest('base64url'),
@@ -1474,6 +1462,7 @@ export function mergeSnapshots(
     ranges: buildTurnRanges(messages, turnMeta),
     toolBodies,
     images,
+    ...(tail.focus && { focus: tail.focus }),
     lastReplyModel: tail.lastReplyModel ?? prefix.lastReplyModel,
     firstStepIndex: 0,
   };

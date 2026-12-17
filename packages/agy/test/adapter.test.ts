@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1772,7 +1772,32 @@ test('Agy live ACP update_steps and plan updates notify observers, survive overl
   });
   assert.ok(observed.some((c) => c.scope === 'messages' && c.changedTurn === receipt.turnId));
 
-  const liveOnly = await adapter.read(sid);
+  const focus = (id: string, text: string) =>
+    emit({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: id,
+          title: 'update_focus',
+          status: 'in_progress',
+          rawInput: { focus: text },
+        },
+      },
+    });
+  observed.length = 0;
+  focus('f1', 'Inspecting');
+  assert.ok(observed.some((c) => c.scope === 'messages' && c.changedTurn === receipt.turnId));
+  const liveOnly = await adapter.read(sid, { recentTurns: 1 });
+  assert.equal(liveOnly.session.activity?.focus?.text, 'Inspecting');
+  assert.ok(liveOnly.session.activity?.focus?.since);
+  assert.equal(liveOnly.latestPlan?.steps[0].text, 'Inspect');
+  assert.equal(
+    liveOnly.messages.some((m) => m.role === 'tool'),
+    false,
+  );
   const liveOnlyPlans = liveOnly.messages.filter((m) => m.presentation?.kind === 'plan');
   assert.equal(liveOnlyPlans.length, 1);
   assert.equal(liveOnlyPlans[0].text, '');
@@ -1815,7 +1840,12 @@ test('Agy live ACP update_steps and plan updates notify observers, survive overl
   });
   assert.ok(observed.some((c) => c.scope === 'messages' && c.changedTurn === receipt.turnId));
 
+  const afterUser = await adapter.read(sid);
+  assert.deepEqual(afterUser.session.activity?.focus, liveOnly.session.activity?.focus);
+  focus('f2', 'Shipping');
   const flushedMidTurn = await adapter.read(sid);
+  assert.equal(flushedMidTurn.session.activity?.focus?.text, 'Shipping');
+  assert.equal(flushedMidTurn.latestPlan?.steps[1].status, 'in_progress');
   const midTurnPlans = flushedMidTurn.messages.filter((m) => m.presentation?.kind === 'plan');
   assert.equal(midTurnPlans.length, 2);
   assert.deepEqual(midTurnPlans[1].presentation, {
@@ -1885,11 +1915,34 @@ test('Agy live ACP update_steps and plan updates notify observers, survive overl
   await writeFile(join(logsDir, 'transcript_full.jsonl'), persistedRows.join('\n') + '\n');
 
   const dedupedMidTurn = await adapter.read(sid);
+  assert.equal(dedupedMidTurn.session.activity?.focus?.text, 'Shipping');
   assert.equal(dedupedMidTurn.messages.filter((m) => m.presentation?.kind === 'plan').length, 2);
+
+  // The file can overtake ACP. Repeating an earlier label must not resurrect its old clock.
+  for (const [index, text] of ['Inspecting', 'Shipping', 'Inspecting'].entries()) {
+    persistedRows.push(
+      JSON.stringify({
+        step_index: 5 + index,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: `2026-12-16T03:00:0${5 + index}Z`,
+        tool_calls: [{ name: 'update_focus', args: { focus: text } }],
+      }),
+    );
+    await writeFile(join(logsDir, 'transcript_full.jsonl'), persistedRows.join('\n') + '\n');
+    const detail = await adapter.read(sid);
+    if (!index) assert.equal(detail.session.activity?.focus?.text, 'Shipping');
+    else
+      assert.deepEqual(detail.session.activity?.focus, {
+        text,
+        since: `2026-12-16T03:00:0${5 + index}.000Z`,
+      });
+  }
 
   resolvePrompt({ stopReason: 'end_turn' });
   await delay(20);
   const completedDetail = await adapter.read(sid);
+  assert.equal(completedDetail.session.activity?.focus, undefined);
   assert.equal(completedDetail.messages.filter((m) => m.presentation?.kind === 'plan').length, 2);
 });
 
@@ -2025,6 +2078,25 @@ test('Agy live overlay never appends an older unmatched ACP plan after a newer p
       { text: 'Task B', status: 'in_progress' },
     ],
   });
+
+  // The file can contain a newer snapshot identical to the first one.
+  // Replaying the intervening live plan here would incorrectly reopen Task B.
+  const persistedPlan = (step_index: number, steps: { title: string; status: string }[]) =>
+    JSON.stringify({
+      step_index,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      tool_calls: [{ name: 'update_steps', args: { steps } }],
+    }) + '\n';
+  const complete = { title: 'Task A', status: 'done' };
+  await appendFile(
+    join(logsDir, 'transcript_full.jsonl'),
+    persistedPlan(3, [complete, { title: 'Task B', status: 'in_progress' }]) +
+      persistedPlan(4, [complete]),
+  );
+  const caughtUp = await adapter.read(sid, { recentTurns: 1 });
+  assert.deepEqual(caughtUp.latestPlan?.steps, [{ text: 'Task A', status: 'completed' }]);
+  assert.equal(caughtUp.messages.filter((m) => m.presentation?.kind === 'plan').length, 3);
 
   resolvePrompt({ stopReason: 'end_turn' });
   await delay(20);

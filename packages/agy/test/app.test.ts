@@ -1055,3 +1055,117 @@ test('Agy App cold-start read normalizes update_steps from transcript_full.jsonl
   assert.ok(failed && failed.presentation?.kind === 'tool');
   assert.equal(failed.presentation.status, 'failed');
 });
+
+test('App publishes planner changes before tool output and recovers the latest checklist outside the window on a cold read', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'app-progress-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sid = randomUUID();
+  const profile = join(root, 'antigravity');
+  const logs = join(profile, 'brain', sid, '.system_generated', 'logs');
+  await mkdir(logs, { recursive: true });
+  const file = join(logs, 'transcript_full.jsonl');
+  const row = (step_index: number, type: string, fields: Record<string, unknown>) =>
+    JSON.stringify({
+      step_index,
+      type,
+      source: type === 'USER_INPUT' ? 'USER_EXPLICIT' : 'MODEL',
+      status: 'DONE',
+      created_at: `2026-12-16T06:00:${String(step_index).padStart(2, '0')}Z`,
+      ...fields,
+    }) + '\n';
+  const user = (index: number) =>
+    row(index, 'USER_INPUT', { content: '<USER_REQUEST>Continue</USER_REQUEST>' });
+  seedAppDb(profile, [
+    {
+      id: sid,
+      title: 'Build',
+      cwd: root,
+      updatedAt: '2026-12-16 06:00:00+00:00',
+      status: 'CASCADE_RUN_STATUS_RUNNING',
+    },
+  ]);
+  await writeFile(
+    file,
+    user(0) +
+      row(1, 'PLANNER_RESPONSE', {
+        tool_calls: [
+          {
+            name: 'update_steps',
+            args: {
+              steps: [
+                { title: 'Read', status: 'done' },
+                { title: 'Build', status: 'in_progress' },
+              ],
+            },
+          },
+          { name: 'update_focus', args: { focus: 'Old phase' } },
+        ],
+      }) +
+      row(2, 'GENERIC', { content: 'OK' }) +
+      row(3, 'GENERIC', { content: 'OK' }) +
+      user(4) +
+      user(5) +
+      user(6),
+  );
+  const options = { profile, checkWriters: async () => new Set([sid]) };
+  const adapter = createAgyAppAdapter(options);
+  t.after(() => adapter.close?.());
+  const initial = await adapter.read(sid, { recentTurns: 1 });
+  assert.ok(initial.history?.before);
+  assert.equal(initial.latestPlan?.steps[1].text, 'Build');
+  assert.equal(initial.session.activity?.focus, undefined);
+  const hints: NativeChange[] = [];
+  const stop = await adapter.observe!((change) => hints.push(change));
+  t.after(stop);
+  await writeFile(
+    file,
+    row(7, 'PLANNER_RESPONSE', {
+      status: 'RUNNING',
+      tool_calls: [
+        { name: 'update_focus', args: { focus: 'Verifying local build…' } },
+        { name: 'update_steps', args: { steps: [{ title: 'Verify', status: 'in_progress' }] } },
+      ],
+    }),
+    { flag: 'a' },
+  );
+  const deadline = Date.now() + 3000;
+  while (!hints.some((h) => h.nativeId === sid && h.scope === 'messages') && Date.now() < deadline)
+    await delay(20);
+  assert.ok(hints.some((h) => h.nativeId === sid && h.scope === 'messages'));
+  const observed = await adapter.readObserved!(sid, { changedTurns: [], rewritten: false });
+  assert.deepEqual(observed.detail.session.activity?.focus, {
+    text: 'Verifying local build…',
+    since: '2026-12-16T06:00:07.000Z',
+  });
+  assert.equal(observed.detail.latestPlan?.steps[0].text, 'Verify');
+  assert.equal(
+    observed.detail.messages.some((m) => m.role === 'tool'),
+    false,
+  );
+  await writeFile(
+    file,
+    row(8, 'GENERIC', { content: 'OK' }) +
+      row(9, 'GENERIC', { content: 'OK' }) +
+      user(10) +
+      user(11) +
+      user(12),
+    { flag: 'a' },
+  );
+  const cold = createAgyAppAdapter({
+    ...options,
+    watchFiles: false,
+    checkWriters: async () => new Set<string>(),
+  });
+  t.after(() => cold.close?.());
+  const detail = await cold.read(sid, { recentTurns: 2, toolBodies: 'on-demand' });
+  assert.equal(detail.session.activity?.state, 'idle');
+  assert.equal(detail.session.activity?.focus, undefined);
+  assert.deepEqual(detail.latestPlan, observed.detail.latestPlan);
+  assert.equal(
+    detail.messages.some((m) => m.presentation?.kind === 'plan'),
+    false,
+  );
+  assert.ok(detail.history?.before);
+  const older = await cold.readHistory!(sid, { before: detail.history.before, turns: 1 });
+  assert.deepEqual(older.latestPlan, detail.latestPlan);
+});

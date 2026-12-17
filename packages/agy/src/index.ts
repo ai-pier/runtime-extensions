@@ -58,9 +58,9 @@ import {
   type AcpSessionInitResult,
   type AcpSessionUpdate,
 } from './protocol.ts';
+import { unpersistedPlans } from './progress.ts';
 import { agyQuestionResult, parseAgyQuestion, type AgyQuestion } from './questions.ts';
 import {
-  applyToolBodyMode,
   assignTurnInputSourceMessageId,
   buildHistoryPage,
   buildSnapshotFromAcpUpdates,
@@ -68,8 +68,7 @@ import {
   lookupStoredSession,
   mergeSnapshots,
   normalizeTimestamp,
-  observeSnapshot,
-  paginateSnapshot,
+  projectSnapshot,
   readStoredImage,
   readTranscriptSnapshot,
   resolveStoredToolBody,
@@ -534,7 +533,11 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     }
 
     entry.updatedAt = new Date().toISOString();
-    turn.liveUpdates.push(update);
+    turn.liveUpdates.push(
+      kind === 'tool_call' || kind === 'tool_call_update'
+        ? { ...update, receivedAt: entry.updatedAt }
+        : update,
+    );
 
     if (kind === 'agent_message_chunk') {
       const content = asObject(update.content);
@@ -883,7 +886,8 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     const entry = managed.get(nativeId);
     if (!entry?.submittedRequests.size && !entry?.activeTurn) return snapshot;
 
-    let messages = [...snapshot.messages];
+    const messages = [...snapshot.messages];
+    let focus = snapshot.focus;
     const ranges = snapshot.ranges.map((r) => ({ ...r }));
     const toolBodies = new Map(snapshot.toolBodies);
     const images = new Map(snapshot.images);
@@ -901,6 +905,16 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     const active = entry.activeTurn;
     if (active) {
       const flushed = ranges.length > active.baseTurnCount;
+      const liveProjection = active.liveUpdates.length
+        ? buildSnapshotFromAcpUpdates(nativeId, active.liveUpdates)
+        : undefined;
+      const liveFocus = liveProjection?.focus;
+      // Once the native turn has caught up, its timestamps and subsequent
+      // phases are authoritative even when the ACP completion is delayed.
+      if (!flushed) focus = undefined;
+      if (liveFocus && liveFocus.position > (focus?.position ?? 0)) {
+        focus = { ...liveFocus, turnId: flushed ? ranges[ranges.length - 1].id : active.turnId };
+      }
       if (!flushed) {
         // Disk hasn't flushed this turn's USER_INPUT yet: project the active turn cleanly.
         const start = messages.length;
@@ -944,8 +958,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
             },
           });
         });
-        if (active.liveUpdates.length > 0) {
-          const liveProjection = buildSnapshotFromAcpUpdates(nativeId, active.liveUpdates);
+        if (liveProjection) {
           for (const msg of liveProjection.messages) {
             // Avoid duplicating streamed assistant text if onStream/liveText is already handling it;
             // keep tool calls, reasoning, and plans visible immediately.
@@ -972,50 +985,23 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       } else {
         const last = ranges[ranges.length - 1];
         last.status = 'running';
-        if (active.liveUpdates.length > 0) {
-          const liveProjection = buildSnapshotFromAcpUpdates(nativeId, active.liveUpdates);
-          const livePlans = liveProjection.messages.filter(
-            (msg) => msg.presentation?.kind === 'plan' && msg.presentation.steps?.length,
+        if (liveProjection) {
+          const extraLivePlans = unpersistedPlans(
+            liveProjection.messages,
+            messages.slice(last.start, last.end),
           );
-          if (livePlans.length > 0) {
-            const stepKey = (msg: Message) =>
-              msg.presentation?.kind === 'plan' ? JSON.stringify(msg.presentation.steps ?? []) : '';
-            const diskPlans = messages
-              .slice(last.start, last.end)
-              .filter((msg) => msg.presentation?.kind === 'plan' && msg.presentation.steps?.length);
-            let lastMatchedLiveIdx = -1;
-            if (diskPlans.length > 0) {
-              const latestDiskKey = stepKey(diskPlans[diskPlans.length - 1]);
-              for (let i = livePlans.length - 1; i >= 0; i--) {
-                if (stepKey(livePlans[i]) === latestDiskKey) {
-                  lastMatchedLiveIdx = i;
-                  break;
-                }
-              }
-              if (lastMatchedLiveIdx < 0) {
-                const diskKeys = new Set(diskPlans.map(stepKey));
-                for (let i = livePlans.length - 1; i >= 0; i--) {
-                  if (diskKeys.has(stepKey(livePlans[i]))) {
-                    lastMatchedLiveIdx = i;
-                    break;
-                  }
-                }
-              }
+          if (extraLivePlans.length) {
+            for (const planMsg of extraLivePlans) {
+              messages.push({
+                ...planMsg,
+                turnId: last.id,
+                id: `${last.id}/live-${planMsg.id}`,
+              });
             }
-            const extraLivePlans = livePlans.slice(lastMatchedLiveIdx + 1);
-            if (extraLivePlans.length > 0) {
-              for (const planMsg of extraLivePlans) {
-                messages.push({
-                  ...planMsg,
-                  turnId: last.id,
-                  id: `${last.id}/live-${planMsg.id}`,
-                });
-              }
-              last.end = messages.length;
-              last.revision = `${last.revision}:live-plan:${createHash('sha256')
-                .update(JSON.stringify(extraLivePlans.map((m) => m.presentation)))
-                .digest('base64url')}`;
-            }
+            last.end = messages.length;
+            last.revision = `${last.revision}:live-plan:${createHash('sha256')
+              .update(JSON.stringify(extraLivePlans.map((m) => m.presentation)))
+              .digest('base64url')}`;
           }
         }
       }
@@ -1023,6 +1009,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
 
     return {
       ...snapshot,
+      focus,
       messages,
       ranges,
       toolBodies,
@@ -1113,40 +1100,11 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     ]);
     const entry = managed.get(nativeId);
 
-    const isObserve = !!selection && 'observe' in selection;
-    const readOpts = isObserve ? undefined : selection;
-
-    let messages: Message[];
-    let turns: NativeDetail['turns'];
-    let historyCursor: NativeDetail['history'];
-    let observation: NativeObservation['history'];
-
-    if (isObserve) {
-      const observed = observeSnapshot(snapshot, selection.observe);
-      messages = observed.messages;
-      turns = observed.turns;
-      observation = observed.observation;
-    } else if (readOpts?.recentTurns !== undefined) {
-      const page = paginateSnapshot(
-        nativeId,
-        snapshot,
-        readOpts.recentTurns,
-        undefined,
-        readOpts.toolBodies,
-      );
-      messages = page.messages;
-      turns = page.turns;
-      historyCursor = page.history;
-    } else {
-      messages = applyToolBodyMode(snapshot.messages, snapshot.toolBodies, readOpts?.toolBodies);
-      turns = snapshot.ranges.map((r) => ({
-        id: r.id,
-        status: r.status,
-        previousRevision: r.previousRevision,
-        ...(r.startedAt && { startedAt: r.startedAt }),
-        ...(r.completedAt && { completedAt: r.completedAt }),
-      }));
-    }
+    const {
+      page,
+      observation,
+      activity: currentActivity,
+    } = projectSnapshot(nativeId, snapshot, activity, selection);
 
     const baseSelection =
       entry?.currentSettings ??
@@ -1173,12 +1131,10 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         title: session.title,
         cwd: session.cwd,
         updatedAt: session.updatedAt,
-        activity,
+        activity: currentActivity,
       },
       access,
-      messages,
-      turns,
-      ...(historyCursor && { history: historyCursor }),
+      ...page,
       ...(snapshot.lastReplyModel && { lastReplyModel: snapshot.lastReplyModel }),
       ...(replySelection && { replySelection }),
       canReview: (entry?.pendingApprovals.size ?? 0) > 0,

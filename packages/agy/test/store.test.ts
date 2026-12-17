@@ -252,8 +252,12 @@ test('transcript_full.jsonl parses multi-turn history, tools, pagination, on-dem
   ];
   await writeFile(join(logsDir, 'transcript_full.jsonl'), lines.join('\n') + '\n');
 
-  const snapshot = await readTranscriptSnapshot(profile, sid);
+  const [snapshot, concurrent] = await Promise.all([
+    readTranscriptSnapshot(profile, sid),
+    readTranscriptSnapshot(profile, sid),
+  ]);
   assert.ok(snapshot);
+  assert.equal(snapshot, concurrent);
   assert.equal(snapshot.lastReplyModel, 'gemini-4-hydrogen-low');
   assert.equal(snapshot.ranges.length, 2);
   assert.equal(snapshot.ranges[0].id, 'turn-0');
@@ -1106,4 +1110,88 @@ test('buildSnapshotFromAcpUpdates normalizes update_steps in place, cleans toolB
   if (cancelledRowMsg?.presentation?.kind === 'tool') {
     assert.equal(cancelledRowMsg.presentation.status, 'interrupted');
   }
+});
+
+test('focus is turn-local, preserves tool pairing and failures, and never becomes a tool body', () => {
+  const rows = [
+    { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>Check</USER_REQUEST>' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      created_at: '2026-12-16T01:02:03.123456Z',
+      tool_calls: [
+        { name: 'default_api.update_focus', args: { focus: '  Checking the build…  ' } },
+        { name: 'run_command', args: { CommandLine: 'build' } },
+        { name: 'update_focus', args: { focus: 'Rejected' } },
+        { name: 'update_focus', args: { focus: '  ' } },
+        { name: 'unrelated_update_focus', args: { focus: 'Ignored' } },
+      ],
+    },
+    ...['OK', 'build output', 'Encountered error: denied', 'empty', 'other'].map((content, i) => ({
+      step_index: i + 2,
+      type: 'GENERIC',
+      content,
+      status: 'DONE',
+    })),
+  ];
+  const snapshot = buildSnapshotFromRows('session', rows, 'rev', 200);
+  assert.deepEqual(snapshot.focus, {
+    turnId: 'turn-0',
+    position: 1,
+    text: 'Checking the build…',
+    since: '2026-12-16T01:02:03.123Z',
+  });
+  assert.equal(snapshot.messages.length, 5);
+  assert.equal(snapshot.toolBodies.size, 4);
+  assert.equal(snapshot.toolBodies.get('turn-0/step-1-tool-1')?.body.output, 'build output');
+  const failed = snapshot.messages[2].presentation;
+  assert.ok(failed?.kind === 'tool' && failed.status === 'failed');
+  const next = buildSnapshotFromRows(
+    'session',
+    [...rows, { step_index: 7, type: 'USER_INPUT', content: 'Next' }],
+    'new-rev',
+    240,
+  );
+  assert.equal(next.focus, undefined);
+});
+
+test('ACP focus updates retain call order and time, retract failed calls and preserve commentary', () => {
+  const updates = [
+    { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Test' } },
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking now.' } },
+    {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'one',
+      title: 'api:update_focus',
+      receivedAt: '2026-12-16T01:02:03Z',
+      status: 'in_progress',
+    },
+    { sessionUpdate: 'tool_call_update', toolCallId: 'one', rawInput: { focus: 'First' } },
+    {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'two',
+      name: 'update_focus',
+      args: { focus: 'Second' },
+    },
+    { sessionUpdate: 'tool_call_update', toolCallId: 'one', status: 'completed' },
+  ];
+  const live = buildSnapshotFromAcpUpdates('session', updates);
+  assert.equal(live.focus?.text, 'Second');
+  assert.equal(live.messages.length, 2);
+  assert.equal(live.messages[1].phase, 'commentary');
+  assert.equal(live.toolBodies.size, 0);
+  const failed = buildSnapshotFromAcpUpdates('session', [
+    ...updates,
+    { sessionUpdate: 'tool_call_update', toolCallId: 'two', status: 'failed' },
+  ]);
+  assert.deepEqual(failed.focus, {
+    turnId: 'turn-0',
+    position: 1,
+    text: 'First',
+    since: '2026-12-16T01:02:03Z',
+  });
+  assert.equal(failed.messages.at(-1)?.presentation?.kind, 'tool');
+  assert.equal(failed.toolBodies.has('turn-0/two'), true);
 });

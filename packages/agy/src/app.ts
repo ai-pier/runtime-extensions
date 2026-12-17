@@ -16,7 +16,6 @@ import {
   type DetailReadOptions,
   type HistoryObservationRequest,
   type HistoryRequest,
-  type Message,
   type NativeChange,
   type NativeDetail,
   type NativeHistoryPage,
@@ -38,14 +37,12 @@ import {
 import { heldAgyAppWriters } from './locks.ts';
 import { currentSelection, parseModelsFromCli, resolveAcpSelection } from './protocol.ts';
 import {
-  applyToolBodyMode,
   assignTurnInputSourceMessageId,
   buildHistoryPage,
   formatPromptWithImagePaths,
   listStoredSessions,
   lookupStoredSession,
-  observeSnapshot,
-  paginateSnapshot,
+  projectSnapshot,
   readStoredImage,
   readTranscriptSnapshot,
   resolveStoredToolBody,
@@ -511,40 +508,11 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     ]);
     const activity = activityFor(session, writers);
     const access: Access = health?.canSend ? { mode: 'reply' } : readOnlyAccess;
-    const isObserve = !!selection && 'observe' in selection;
-    const readOpts = isObserve ? undefined : selection;
-
-    let messages: Message[];
-    let turns: NativeDetail['turns'];
-    let historyCursor: NativeDetail['history'];
-    let observation: NativeObservation['history'];
-
-    if (isObserve) {
-      const observed = observeSnapshot(snapshot, selection.observe);
-      messages = observed.messages;
-      turns = observed.turns;
-      observation = observed.observation;
-    } else if (readOpts?.recentTurns !== undefined) {
-      const page = paginateSnapshot(
-        nativeId,
-        snapshot,
-        readOpts.recentTurns,
-        undefined,
-        readOpts.toolBodies,
-      );
-      messages = page.messages;
-      turns = page.turns;
-      historyCursor = page.history;
-    } else {
-      messages = applyToolBodyMode(snapshot.messages, snapshot.toolBodies, readOpts?.toolBodies);
-      turns = snapshot.ranges.map((range) => ({
-        id: range.id,
-        status: range.status,
-        previousRevision: range.previousRevision,
-        ...(range.startedAt && { startedAt: range.startedAt }),
-        ...(range.completedAt && { completedAt: range.completedAt }),
-      }));
-    }
+    const {
+      page,
+      observation,
+      activity: currentActivity,
+    } = projectSnapshot(nativeId, snapshot, activity, selection);
 
     const detail: NativeDetail = {
       session: {
@@ -552,13 +520,11 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
         title: session.title,
         cwd: session.cwd,
         updatedAt: session.updatedAt,
-        activity,
+        activity: currentActivity,
       },
       access,
       ...(access.mode === 'reply' && { canConfigureReply: true }),
-      messages,
-      turns,
-      ...(historyCursor && { history: historyCursor }),
+      ...page,
       ...(snapshot.lastReplyModel && { lastReplyModel: snapshot.lastReplyModel }),
     };
 
