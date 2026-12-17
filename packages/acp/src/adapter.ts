@@ -456,7 +456,21 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
           try {
             found.set(record.rawSessionId, await load(record.publicNativeId));
           } catch (error) {
-            if (!(error instanceof PierError && error.code === 'session_not_found')) throw error;
+            if (error instanceof PierError && error.code === 'session_not_found') continue;
+            if (
+              error instanceof PierError &&
+              (error.code === 'acp_auth_required' ||
+                error.code === 'acp_disconnected' ||
+                error.code === 'acp_unavailable')
+            ) {
+              throw error;
+            }
+            if (!reportIssue) throw error;
+            reportIssue(
+              error instanceof PierError
+                ? error
+                : new PierError('acp_protocol', `${label} 恢复部分会话失败。`, 502),
+            );
           }
         } else if (capabilities?.supportsResumeSession) {
           found.set(record.rawSessionId, manage(record));

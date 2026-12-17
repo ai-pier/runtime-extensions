@@ -938,4 +938,62 @@ test('round-2 review regressions: OpenCode MCP tier process isolation, native co
     status: 409,
   });
   assert.equal(gemReopened.frames('session/load').length, 0);
+  await gemReopened.close();
+
+  // 4. Without session/list (e.g. Gemini CLI), a single expired/broken locator returning -32603 must NOT break listing healthy or new sessions.
+  const gemNoListCaps = JSON.stringify({ loadSession: true });
+  const gemNoList1 = await mount('gemini-broken-record', {
+    preset: 'gemini',
+    env: { MOCK_CAPS: gemNoListCaps },
+  });
+  const gemNoListSvc1 = new PierService([gemNoList1], () => true);
+  const expiredSession = await (
+    await gemNoListSvc1.prepareCreate('acp-gemini', dir, randomUUID(), 'old expired session')
+  ).deliver();
+  await gemNoList1.finished(expiredSession);
+  const healthySession = await (
+    await gemNoListSvc1.prepareCreate('acp-gemini', dir, randomUUID(), 'healthy session')
+  ).deliver();
+  await gemNoList1.finished(healthySession);
+  await gemNoList1.close();
+
+  // Restart with the first session failing session/load with Gemini-style -32603 Internal error.
+  const gemNoList2 = await mount('gemini-broken-record', {
+    preset: 'gemini',
+    env: {
+      MOCK_CAPS: gemNoListCaps,
+      MOCK_LOAD_ERRORS: JSON.stringify({
+        [expiredSession.nativeId]: {
+          code: -32603,
+          message: 'Internal error',
+          data: { details: `Invalid session identifier: ${expiredSession.nativeId}` },
+        },
+      }),
+    },
+  });
+  const gemNoListSvc2 = new PierService([gemNoList2], () => true);
+  const partialList = await gemNoListSvc2.list();
+  assert.deepEqual(
+    partialList.sessions.map((s) => s.id),
+    [healthySession.sessionId],
+    'healthy session must still appear when another locator fails with -32603',
+  );
+  assert.equal(partialList.issues.length, 1);
+  assert.equal(partialList.issues[0]!.code, 'acp_protocol');
+
+  // Creating a brand-new session still shows up in list alongside the healthy session!
+  const brandNew = await (
+    await gemNoListSvc2.prepareCreate('acp-gemini', dir, randomUUID(), 'brand new session')
+  ).deliver();
+  await gemNoList2.finished(brandNew);
+  const listWithNew = await gemNoListSvc2.list();
+  assert.deepEqual(
+    listWithNew.sessions.map((s) => s.id).sort(),
+    [brandNew.sessionId, healthySession.sessionId].sort(),
+  );
+  // Generic -32603 must NOT have auto-deleted the locator record; direct strict list() without reportIssue still throws!
+  const locatorsAfter = new AcpLocatorStore(join(dir, 'state'));
+  assert.ok(locatorsAfter.findByPublicId(gemNoList2.source, expiredSession.nativeId));
+  locatorsAfter.close();
+  await assert.rejects(() => gemNoList2.adapter.list(), { code: 'acp_protocol', status: 502 });
 });

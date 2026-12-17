@@ -16,6 +16,7 @@ const nullAgentInfo = env.MOCK_NULL_AGENT_INFO === '1';
 const repeatCursor = env.MOCK_REPEAT_CURSOR === '1';
 const resumeMeta = env.MOCK_RESUME_META === '1';
 const loadError = env.MOCK_LOAD_ERROR ? JSON.parse(env.MOCK_LOAD_ERROR) : undefined;
+const loadErrorsById = env.MOCK_LOAD_ERRORS ? JSON.parse(env.MOCK_LOAD_ERRORS) : undefined;
 let createdCount = 0;
 function readStore() {
   if (!existsSync(file)) return { sessions: {} };
@@ -140,11 +141,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (!sessionsById[params?.sessionId]?.cwd) {
       send({ id, error: { code: -32002, message: 'Session not found' } });
     } else if (method === 'session/load' || method === 'session/resume') {
-      if (loadError) {
-        send({ id, error: loadError });
+      const targetId = params.sessionId;
+      const scopedError = loadErrorsById?.[targetId] ?? loadError;
+      if (scopedError) {
+        send({ id, error: scopedError });
         continue;
       }
-      const targetId = params.sessionId;
       if (method === 'session/load')
         sessionsById[targetId].updates.forEach((u) => replay(u, targetId));
       else if (resumeMeta)
