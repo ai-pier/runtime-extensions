@@ -126,6 +126,11 @@ test('Codex paginates native discovery and reads a thread without joining it', a
     (await adapter.list()).map((s) => s.nativeId),
     ['one', 'two'],
   );
+  const listCalls = calls.filter((c) => c.method === 'thread/list');
+  assert.equal(listCalls.length, 2);
+  for (const call of listCalls) {
+    assert.equal('sourceKinds' in call.params, false);
+  }
   const detail = await adapter.read('one');
   assert.deepEqual(
     detail.messages.map((m) => m.text),
