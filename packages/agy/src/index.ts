@@ -156,6 +156,8 @@ interface ActiveTurn {
   userText: string;
   userImages: readonly ReplyImage[];
   baseTurnCount: number;
+  localBaseAnchored: boolean;
+  steers: Array<{ text: string; hasImages: boolean }>;
   startedAt: string;
   onStream?: (update: NativeStreamUpdate) => void;
   activeStream?: ActiveStream;
@@ -171,7 +173,7 @@ interface ActiveTurn {
   liveTimer?: NodeJS.Timeout;
   liveUpdates: AcpSessionUpdate[];
   admitted: boolean;
-  admitResolve?: () => void;
+  admitResolve?: (turnId?: string) => void;
   admitReject?: (error: unknown) => void;
 }
 
@@ -191,6 +193,7 @@ interface ManagedSession {
   activeTurn?: ActiveTurn;
   pendingApprovals: Map<string, PendingAgyApproval>;
   submittedTurns: Map<number, SubmittedTurn>;
+  terminalOverrides: Map<string, 'failed' | 'interrupted'>;
   idleTimer?: NodeJS.Timeout;
 }
 
@@ -282,6 +285,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         loaded: false,
         pendingApprovals: new Map(),
         submittedTurns: new Map(),
+        terminalOverrides: new Map(),
       };
       managed.set(info.nativeId, entry);
     } else {
@@ -526,6 +530,165 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     return activeRangeIdx;
   }
 
+  function rangeMatchesUserInput(
+    messages: readonly Message[],
+    range: TranscriptSnapshot['ranges'][number],
+    text: string,
+    hasImages: boolean,
+  ): boolean {
+    const trimmed = text.trim();
+    if (trimmed) {
+      for (let idx = range.start; idx < range.end; idx++) {
+        const msg = messages[idx];
+        if (
+          msg.role === 'user' &&
+          msg.nativeType === 'userMessage' &&
+          msg.text.trim() === trimmed
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (hasImages) {
+      for (let idx = range.start; idx < range.end; idx++) {
+        const msg = messages[idx];
+        if (msg.role === 'user' && msg.nativeType === 'userImage') return true;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  async function resolvePersistedTurnSpan(
+    entry: ManagedSession,
+    turn: ActiveTurn,
+    cleanUnmatched = false,
+  ): Promise<{ initialTurnId: string; terminalTurnId: string; rangeIds: string[] } | undefined> {
+    try {
+      const snapshot = await readTranscriptSnapshot(profile, entry.nativeId);
+      if (!snapshot?.ranges.length) return undefined;
+      const { messages, ranges } = snapshot;
+
+      let startIdx = -1;
+      if (turn.localBaseAnchored) {
+        const range = ranges[turn.baseTurnCount];
+        if (
+          range &&
+          rangeMatchesUserInput(messages, range, turn.userText, turn.userImages.length > 0)
+        ) {
+          startIdx = turn.baseTurnCount;
+        } else if (
+          cleanUnmatched &&
+          range &&
+          turn.submittedTurn &&
+          entry.submittedTurns.get(turn.baseTurnCount) === turn.submittedTurn
+        ) {
+          entry.submittedTurns.delete(turn.baseTurnCount);
+        }
+      } else {
+        const preferredMax = Math.min(ranges.length - 1, ranges.length - 1 - turn.steers.length);
+        for (let idx = preferredMax; idx >= 0; idx--) {
+          if (
+            rangeMatchesUserInput(messages, ranges[idx], turn.userText, turn.userImages.length > 0)
+          ) {
+            startIdx = idx;
+            break;
+          }
+        }
+        if (startIdx < 0 && turn.steers.length > 0) {
+          for (let idx = ranges.length - 1; idx > preferredMax; idx--) {
+            if (
+              rangeMatchesUserInput(
+                messages,
+                ranges[idx],
+                turn.userText,
+                turn.userImages.length > 0,
+              )
+            ) {
+              startIdx = idx;
+              break;
+            }
+          }
+        }
+      }
+
+      if (startIdx < 0) return undefined;
+
+      let finalIdx = startIdx;
+      for (let s = 0; s < turn.steers.length; s++) {
+        const candidateIdx = startIdx + 1 + s;
+        const candidate = ranges[candidateIdx];
+        if (!candidate) break;
+        const steer = turn.steers[s];
+        if (!rangeMatchesUserInput(messages, candidate, steer.text, steer.hasImages)) break;
+        finalIdx = candidateIdx;
+      }
+
+      return {
+        initialTurnId: ranges[startIdx].id,
+        terminalTurnId: ranges[finalIdx].id,
+        rangeIds: ranges.slice(startIdx, finalIdx + 1).map((r) => r.id),
+      };
+    } catch (error) {
+      diagnostics.publish({
+        stage: 'turn-id',
+        code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+      });
+      return undefined;
+    }
+  }
+
+  async function finishPromptTurn(
+    entry: ManagedSession,
+    turn: ActiveTurn,
+    type: 'turn.completed' | 'turn.failed' | 'turn.interrupted',
+    error?: unknown,
+  ) {
+    // A disconnect also rejects session/prompt. Only the owner may finish this turn.
+    if (entry.activeTurn !== turn) return;
+    entry.activeTurn = undefined;
+    entry.pendingApprovals.clear();
+    const admitted = turn.admitted;
+    turn.admitted = true;
+    flushTurnLiveText(entry.nativeId, turn);
+    closeActiveStream(turn);
+
+    const span = await resolvePersistedTurnSpan(entry, turn, true);
+    if (span) {
+      if (type === 'turn.failed' || type === 'turn.interrupted') {
+        entry.terminalOverrides.set(
+          span.terminalTurnId,
+          type === 'turn.failed' ? 'failed' : 'interrupted',
+        );
+      } else {
+        for (const id of span.rangeIds) entry.terminalOverrides.delete(id);
+      }
+    }
+    const turnId = span?.terminalTurnId ?? turn.turnId;
+    if (!admitted) {
+      if (type === 'turn.failed') turn.admitReject?.(error);
+      else turn.admitResolve?.(span?.initialTurnId);
+    }
+    if (type !== 'turn.completed') {
+      try {
+        turn.onStream?.(
+          type === 'turn.failed' ? { type: 'turnFailed', turnId } : { type: 'interrupted' },
+        );
+      } catch {
+        // Ignore stream callback errors.
+      }
+    }
+    publish({
+      nativeId: entry.nativeId,
+      scope: 'messages',
+      changedTurn: turnId,
+      transition: { type, turnId },
+    });
+    publish({ nativeId: entry.nativeId, scope: 'session' });
+    scheduleIdleClose(entry);
+  }
+
   function handleRpcFrame(sourceRpc: AgyRpc, frame: Record<string, unknown> | null) {
     if (frame === null) {
       // Transport disconnected: fail only sessions owned by this transport.
@@ -540,25 +703,12 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         }
         const turn = entry.activeTurn;
         if (turn) {
-          entry.activeTurn = undefined;
-          if (turn.questions.size) publish({ nativeId: entry.nativeId, scope: 'session' });
-          flushTurnLiveText(entry.nativeId, turn);
-          closeActiveStream(turn);
-          if (!turn.admitted) {
-            turn.admitted = true;
-            turn.admitReject?.(new PierError('agy_disconnected', 'Agy CLI 连接已断开。', 503));
-          }
-          try {
-            turn.onStream?.({ type: 'turnFailed', turnId: turn.turnId });
-          } catch {
-            // Ignore stream callback errors.
-          }
-          publish({
-            nativeId: entry.nativeId,
-            scope: 'messages',
-            changedTurn: turn.turnId,
-            transition: { type: 'turn.failed', turnId: turn.turnId },
-          });
+          void finishPromptTurn(
+            entry,
+            turn,
+            'turn.failed',
+            new PierError('agy_disconnected', 'Agy CLI 连接已断开。', 503),
+          );
         }
       }
       return;
@@ -1099,7 +1249,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     isFullReplay = false,
   ): TranscriptSnapshot {
     const entry = managed.get(nativeId);
-    if (!entry?.submittedTurns.size && !entry?.activeTurn) {
+    if (!entry?.submittedTurns.size && !entry?.activeTurn && !entry?.terminalOverrides.size) {
       return snapshot;
     }
 
@@ -1111,6 +1261,28 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     // Align submitted user turns and flushed assistant messages with their exact requestId /
     // streamed sourceMessageId so EventStore anchoring and canonicalMessage() reconcile seamlessly.
     const activeRangeIdx = reconcileSubmittedTurns(entry, messages, ranges, true, isFullReplay);
+
+    if (entry.terminalOverrides.size) {
+      let rehashed = false;
+      for (const range of ranges) {
+        const override = entry.terminalOverrides.get(range.id);
+        if (!override) continue;
+        if (range.status === 'failed' || range.status === 'interrupted') {
+          entry.terminalOverrides.delete(range.id);
+        } else {
+          range.status = override;
+          range.revision = `${range.revision}:${override}`;
+          rehashed = true;
+        }
+      }
+      if (rehashed) {
+        const prefix = createHash('sha256');
+        for (const range of ranges) {
+          range.previousRevision = prefix.copy().digest('base64url');
+          prefix.update(range.revision);
+        }
+      }
+    }
 
     const active = entry.activeTurn;
     if (active) {
@@ -1491,6 +1663,8 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       userText: text,
       userImages: [...images],
       baseTurnCount,
+      localBaseAnchored,
+      steers: [],
       startedAt,
       onStream,
       closedStreams: new Set(),
@@ -1518,7 +1692,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       transition: { type: 'turn.started', turnId },
     });
 
-    const admission = new Promise<void>((resolveAdmit, rejectAdmit) => {
+    const admission = new Promise<string | undefined>((resolveAdmit, rejectAdmit) => {
       turn.admitResolve = resolveAdmit;
       turn.admitReject = rejectAdmit;
     });
@@ -1530,67 +1704,19 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     );
 
     // Background completion handler — runs until ACP finishes/cancels/errors this turn.
-    promptPromise
-      .then((raw) => {
+    promptPromise.then(
+      (raw) => {
         const result = acpPromptResult.safeParse(raw);
         const stopReason = result.success ? result.data.stopReason : 'end_turn';
         const cancelled = stopReason === 'cancelled' || stopReason === 'canceled';
-        if (!turn.admitted) {
-          turn.admitted = true;
-          turn.admitResolve?.();
-        }
-        flushTurnLiveText(entry.nativeId, turn);
-        closeActiveStream(turn);
-        if (cancelled) {
-          try {
-            turn.onStream?.({ type: 'interrupted' });
-          } catch {
-            // Ignore consumer errors.
-          }
-        }
-        if (entry.pendingApprovals.size > 0) {
-          entry.pendingApprovals.clear();
-        }
-        if (entry.activeTurn === turn) entry.activeTurn = undefined;
         entry.updatedAt = new Date().toISOString();
-        publish({
-          nativeId: entry.nativeId,
-          scope: 'messages',
-          changedTurn: turnId,
-          transition: {
-            type: cancelled ? 'turn.interrupted' : 'turn.completed',
-            turnId,
-          },
-        });
-        publish({ nativeId: entry.nativeId, scope: 'session' });
-        scheduleIdleClose(entry);
-      })
-      .catch((error) => {
+        return finishPromptTurn(entry, turn, cancelled ? 'turn.interrupted' : 'turn.completed');
+      },
+      (error) => {
         immediateFailure = error;
-        if (!turn.admitted) {
-          turn.admitted = true;
-          turn.admitReject?.(error);
-        }
-        flushTurnLiveText(entry.nativeId, turn);
-        closeActiveStream(turn);
-        try {
-          turn.onStream?.({ type: 'turnFailed', turnId });
-        } catch {
-          // Ignore consumer errors.
-        }
-        if (entry.pendingApprovals.size > 0) {
-          entry.pendingApprovals.clear();
-        }
-        if (entry.activeTurn === turn) entry.activeTurn = undefined;
-        publish({
-          nativeId: entry.nativeId,
-          scope: 'messages',
-          changedTurn: turnId,
-          transition: { type: 'turn.failed', turnId },
-        });
-        publish({ nativeId: entry.nativeId, scope: 'session' });
-        scheduleIdleClose(entry);
-      });
+        return finishPromptTurn(entry, turn, 'turn.failed', error);
+      },
+    );
 
     // Wait briefly for first ACP event, immediate completion/rejection, or settle window.
     const settleTimer = setTimeout(() => {
@@ -1602,17 +1728,18 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     settleTimer.unref();
 
     try {
-      await admission;
+      const admittedTurnId = await admission;
+      if (immediateFailure) throw immediateFailure;
+      const persistedTurnId =
+        admittedTurnId ?? (await resolvePersistedTurnSpan(entry, turn))?.initialTurnId;
+      return {
+        nativeId: entry.nativeId,
+        ...(persistedTurnId && { turnId: persistedTurnId }),
+        ...(requestId && { clientMessageId: requestId }),
+      };
     } finally {
       clearTimeout(settleTimer);
     }
-    if (immediateFailure) throw immediateFailure;
-
-    return {
-      nativeId: entry.nativeId,
-      turnId,
-      ...(requestId && { clientMessageId: requestId }),
-    };
   }
 
   return {
@@ -1947,6 +2074,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         if (asObject(result).stopReason !== 'end_turn') {
           throw new PierError('delivery_unknown', 'Agy CLI 未确认引导消息，请核对原会话。', 502);
         }
+        turn.steers.push({ text, hasImages: images.length > 0 });
         if (turn.submittedTurn) turn.submittedTurn.extraTurns++;
         publish({ nativeId, scope: 'messages', changedTurn: turn.turnId });
         // ACP does not echo a client message ID for steers.

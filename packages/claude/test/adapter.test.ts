@@ -4,7 +4,146 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, mkdtemp, readFile, writeFile, rm, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import type { NativeChange, NativeStreamUpdate } from '@ai-pier/core';
+import { visibleAnswer } from '@ai-pier/core/timeline';
 import { createClaudeAdapter, createClaudeCompatibleAdapter } from '../src/index.ts';
+
+test(
+  'Claude receipts and file notifications identify the same persisted turn once',
+  { timeout: 15_000 },
+  async (t) => {
+    const profile = await mkdtemp(join(tmpdir(), 'pier-claude-receipt-'));
+    const project = join(profile, 'projects', 'project');
+    await mkdir(project, { recursive: true });
+    const nativeId = randomUUID();
+    const file = join(project, nativeId + '.jsonl');
+    const seed = {
+      cwd: profile,
+      sessionId: nativeId,
+      timestamp: new Date().toISOString(),
+      isSidechain: false,
+      type: 'user',
+      uuid: randomUUID(),
+      parentUuid: null,
+      message: { role: 'user', content: 'seed' },
+    };
+    await writeFile(file, JSON.stringify(seed) + '\n');
+    const executable = join(profile, 'fixture.mjs');
+    await writeFile(
+      executable,
+      `#!/usr/bin/env node
+import { appendFileSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline';
+const file = ${JSON.stringify(file)};
+const session_id = ${JSON.stringify(nativeId)};
+const emit = (row) => console.log(JSON.stringify({ session_id, ...row }));
+emit({ type: 'system', subtype: 'init' });
+for await (const line of createInterface({ input: process.stdin })) {
+  const input = JSON.parse(line);
+  const prior = JSON.parse(readFileSync(file, 'utf8').trim().split('\\n').at(-1));
+  const prompt = input.message.content[0].text;
+  const failed = prompt === 'fail';
+  const row = (type, uuid, parentUuid, message) => JSON.stringify({
+    cwd: process.cwd(), sessionId: session_id, timestamp: new Date().toISOString(),
+    isSidechain: false, type, uuid, parentUuid, message,
+    isApiErrorMessage: type === 'assistant' && failed,
+  }) + '\\n';
+  emit(input);
+  appendFileSync(file, row('user', input.uuid, prior.uuid, input.message));
+  if (prompt === 'limit') {
+    emit({ type: 'result', subtype: 'error_max_turns', is_error: true });
+    continue;
+  }
+  appendFileSync(file, row('assistant', randomUUID(), input.uuid, {
+      role: 'assistant', model: failed ? '<synthetic>' : 'fixture', stop_reason: 'end_turn',
+      content: [{ type: 'text', text: failed ? 'Request timed out' : 'final answer' }],
+    }));
+  emit({ type: 'result', uuid: randomUUID(), subtype: 'success', is_error: failed });
+}
+`,
+      { mode: 0o700 },
+    );
+    const adapter = createClaudeCompatibleAdapter({
+      agent: 'claude',
+      profile,
+      executable,
+      env: process.env,
+      permissionMode: 'manual',
+      inventory: async () => ({ sessions: new Map(), reportsStatus: true }),
+    });
+    const events: NativeChange[] = [];
+    const stream: NativeStreamUpdate[] = [];
+    const external = randomUUID();
+    let resolveFlush!: () => void;
+    const flush = new Promise<void>((resolve) => {
+      resolveFlush = resolve;
+    });
+    const close = await adapter.observe!((change) => {
+      if (change.transition) events.push(change);
+      if (change.transition?.turnId === external) resolveFlush();
+    });
+    t.after(async () => {
+      close();
+      await adapter.close!();
+      await rm(profile, { recursive: true, force: true });
+    });
+    const ids = [randomUUID(), randomUUID()];
+    for (const [index, requestId] of ids.entries()) {
+      const failed = index === 1;
+      const receipt = await adapter.send(nativeId, failed ? 'fail' : 'ok', [], undefined, {
+        requestId,
+        onStream: (update) => stream.push(update),
+      });
+      assert.deepEqual(receipt, {
+        nativeId,
+        turnId: requestId,
+        ...(failed && { turnStatus: 'failed' }),
+      });
+      assert.deepEqual(events[index].transition, {
+        type: failed ? 'turn.failed' : 'turn.completed',
+        turnId: requestId,
+      });
+      const { detail } = await adapter.readObserved!(nativeId, {
+        changedTurns: [requestId],
+        rewritten: false,
+      });
+      const turn = detail.turns?.find((item) => item.id === requestId);
+      assert.equal(turn?.status, failed ? 'failed' : 'completed');
+      assert.ok(turn?.startedAt && turn.completedAt);
+      const answer = visibleAnswer(
+        detail.messages.filter((message) => message.turnId === requestId),
+      );
+      assert.equal(answer[0].text, failed ? '本轮回复超时' : 'final answer');
+    }
+    const limited = randomUUID();
+    assert.deepEqual(await adapter.send(nativeId, 'limit', [], undefined, { requestId: limited }), {
+      nativeId,
+      turnId: limited,
+      turnStatus: 'failed',
+    });
+    assert.equal((await adapter.read(nativeId)).turns?.at(-1)?.status, 'failed');
+    await appendFile(
+      file,
+      JSON.stringify({ ...seed, uuid: external, parentUuid: limited }) +
+        '\n' +
+        JSON.stringify({
+          ...seed,
+          type: 'assistant',
+          uuid: randomUUID(),
+          parentUuid: external,
+          message: { role: 'assistant', content: 'external', stop_reason: 'end_turn' },
+        }) +
+        '\n',
+    );
+    await flush;
+    assert.deepEqual(
+      events.map((event) => event.changedTurn),
+      [...ids, limited, external],
+    );
+    assert.deepEqual(stream, [{ type: 'turnFailed', turnId: ids[1] }]);
+  },
+);
 
 test('fresh adapter reads the native SDK branch and guards the exact session before posting', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-claude-fixture-'));
@@ -480,3 +619,231 @@ test('Claude cold-start JSONL read preserves toolUseResult for TodoWrite newTodo
     ],
   );
 });
+
+test(
+  'Claude create and fork hold intermediate end_turn until CLI error_during_execution settles',
+  { timeout: 15_000 },
+  async (t) => {
+    const profile = await mkdtemp(join(tmpdir(), 'pier-claude-create-fork-fail-'));
+    const project = join(profile, 'projects', 'project');
+    await mkdir(project, { recursive: true });
+    const sourceId = randomUUID();
+    const sourceFile = join(project, sourceId + '.jsonl');
+    const sourceUserUuid = randomUUID();
+    await writeFile(
+      sourceFile,
+      [
+        {
+          cwd: profile,
+          sessionId: sourceId,
+          timestamp: new Date().toISOString(),
+          isSidechain: false,
+          type: 'user',
+          uuid: sourceUserUuid,
+          parentUuid: null,
+          message: { role: 'user', content: 'seed prompt' },
+        },
+        {
+          cwd: profile,
+          sessionId: sourceId,
+          timestamp: new Date().toISOString(),
+          isSidechain: false,
+          type: 'assistant',
+          uuid: randomUUID(),
+          parentUuid: sourceUserUuid,
+          message: {
+            role: 'assistant',
+            model: 'fixture',
+            stop_reason: 'end_turn',
+            content: [{ type: 'text', text: 'seed reply' }],
+          },
+        },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join('\n') + '\n',
+    );
+
+    const executable = join(profile, 'fixture.mjs');
+    await writeFile(
+      executable,
+      `#!/usr/bin/env node
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline';
+const project = ${JSON.stringify(project)};
+const args = process.argv.slice(2);
+const sidIdx = args.indexOf('--session-id');
+const sessionId = sidIdx >= 0 ? args[sidIdx + 1] : randomUUID();
+const isFork = args.includes('--fork-session');
+const emit = (row) => console.log(JSON.stringify({ session_id: sessionId, ...row }));
+emit({ type: 'system', subtype: 'init' });
+for await (const line of createInterface({ input: process.stdin })) {
+  const input = JSON.parse(line);
+  const prompt = input.message.content[0].text;
+  const file = join(project, sessionId + '.jsonl');
+  const userUuid = input.uuid || randomUUID();
+  const rows = [];
+  let parentUuid = null;
+  if (prompt === 'with-prefix') {
+    const prefixUuid = randomUUID();
+    parentUuid = prefixUuid;
+    rows.push({
+      cwd: process.cwd(),
+      sessionId,
+      timestamp: new Date().toISOString(),
+      isSidechain: false,
+      type: 'user',
+      uuid: prefixUuid,
+      parentUuid: null,
+      message: {
+        role: 'user',
+        content: '<local-command-stdout>cleared</local-command-stdout>',
+      },
+    });
+  }
+  rows.push({
+    cwd: process.cwd(),
+    sessionId,
+    timestamp: new Date().toISOString(),
+    isSidechain: false,
+    type: 'user',
+    uuid: userUuid,
+    parentUuid,
+    message: input.message,
+  });
+  rows.push({
+    cwd: process.cwd(),
+    sessionId,
+    timestamp: new Date().toISOString(),
+    isSidechain: false,
+    type: 'assistant',
+    uuid: randomUUID(),
+    parentUuid: userUuid,
+    message: {
+      role: 'assistant',
+      model: 'fixture',
+      stop_reason: 'end_turn',
+      content: [{ type: 'text', text: isFork ? 'fork partial' : 'create partial' }],
+    },
+  });
+  writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\\n') + '\\n');
+  if (prompt === 'with-prefix') {
+    emit({ type: 'result', uuid: randomUUID(), subtype: 'success', is_error: false });
+    break;
+  }
+  // Wait until the test verifies in-flight state and writes the release gate file.
+  const gate = join(project, sessionId + '.release');
+  const timer = setInterval(() => {
+    if (!existsSync(gate)) return;
+    clearInterval(timer);
+    emit({
+      type: 'result',
+      uuid: randomUUID(),
+      subtype: 'error_during_execution',
+      is_error: true,
+    });
+    process.exit(1);
+  }, 20);
+  break;
+}
+`,
+      { mode: 0o700 },
+    );
+
+    const adapter = createClaudeCompatibleAdapter({
+      agent: 'claude',
+      profile,
+      executable,
+      env: process.env,
+      permissionMode: 'manual',
+      inventory: async () => ({ sessions: new Map(), reportsStatus: true }),
+    });
+    const transitions: Array<{ nativeId: string; type: string; turnId?: string }> = [];
+    const settled = new Map<string, { promise: Promise<void>; resolve: () => void }>();
+    const waitSettled = (id: string) => {
+      let entry = settled.get(id);
+      if (!entry) {
+        let resolve!: () => void;
+        const promise = new Promise<void>((r) => {
+          resolve = r;
+        });
+        entry = { promise, resolve };
+        settled.set(id, entry);
+      }
+      return entry.promise;
+    };
+    const close = await adapter.observe!((change) => {
+      if (change.transition) {
+        transitions.push({
+          nativeId: change.nativeId,
+          type: change.transition.type,
+          turnId: change.transition.turnId,
+        });
+        settled.get(change.nativeId)?.resolve();
+      }
+    });
+    t.after(async () => {
+      close();
+      await adapter.close!();
+      await rm(profile, { recursive: true, force: true });
+    });
+
+    // 1. create() writes an intermediate end_turn before CLI exits with error_during_execution.
+    const createReqId = randomUUID();
+    const created = await adapter.create!(profile, 'create-fail', [], undefined, {
+      requestId: createReqId,
+    });
+    assert.equal(created.turnId, createReqId);
+    // Before CLI settles, read() must still project the in-flight turn as running (not completed).
+    await new Promise((r) => setTimeout(r, 80));
+    const midCreateDetail = await adapter.read(created.nativeId);
+    assert.equal(midCreateDetail.session.activity?.state, 'running');
+    assert.equal(midCreateDetail.turns?.find((turn) => turn.id === createReqId)?.status, 'running');
+    assert.deepEqual(
+      transitions.filter((ev) => ev.nativeId === created.nativeId),
+      [],
+    );
+    await writeFile(join(project, created.nativeId + '.release'), 'go');
+    await waitSettled(created.nativeId);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(
+      transitions.filter((ev) => ev.nativeId === created.nativeId),
+      [{ nativeId: created.nativeId, type: 'turn.failed', turnId: createReqId }],
+    );
+    const createdDetail = await adapter.read(created.nativeId);
+    assert.equal(createdDetail.turns?.find((turn) => turn.id === createReqId)?.status, 'failed');
+
+    // 2. fork() writes an intermediate end_turn before CLI exits with error_during_execution.
+    const forkReqId = randomUUID();
+    const forked = await adapter.fork!(sourceId, {
+      text: 'fork-fail',
+      requestId: forkReqId,
+    });
+    assert.equal(forked.turnId, forkReqId);
+    await new Promise((r) => setTimeout(r, 80));
+    const midForkDetail = await adapter.read(forked.nativeId);
+    assert.equal(midForkDetail.session.activity?.state, 'running');
+    assert.equal(midForkDetail.turns?.find((turn) => turn.id === forkReqId)?.status, 'running');
+    assert.deepEqual(
+      transitions.filter((ev) => ev.nativeId === forked.nativeId),
+      [],
+    );
+    await writeFile(join(project, forked.nativeId + '.release'), 'go');
+    await waitSettled(forked.nativeId);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(
+      transitions.filter((ev) => ev.nativeId === forked.nativeId),
+      [{ nativeId: forked.nativeId, type: 'turn.failed', turnId: forkReqId }],
+    );
+    const forkedDetail = await adapter.read(forked.nativeId);
+    assert.equal(forkedDetail.turns?.find((turn) => turn.id === forkReqId)?.status, 'failed');
+
+    // 3. create() without requestId ignores pre-prompt prefix:* ranges during input confirmation.
+    const noReq = await adapter.create!(profile, 'with-prefix');
+    assert.ok(noReq.turnId);
+    assert.ok(!noReq.turnId.startsWith('prefix:'));
+    const prefixDetail = await adapter.read(noReq.nativeId);
+    assert.ok(prefixDetail.turns?.some((turn) => turn.id.startsWith('prefix:')));
+  },
+);

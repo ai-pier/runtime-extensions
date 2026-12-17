@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readdir, stat } from 'node:fs/promises';
-import { transcriptEntries } from './json-lines.ts';
+import { transcriptEntries, type TranscriptRecord } from './json-lines.ts';
 import { channel } from 'node:diagnostics_channel';
 import { join } from 'node:path';
 import { LRUCache } from 'lru-cache';
@@ -21,6 +21,7 @@ import {
   type NativeSession,
   type ObservedTurn,
   type TranscriptPage,
+  type TurnSummary,
 } from '@ai-pier/core';
 import { imageFromRows } from './images.ts';
 import { classifyMessage } from './synthetic-messages.ts';
@@ -126,7 +127,7 @@ async function nativeStart(path: string, id: string) {
   const maxBytes = Math.ceil((replyImageLimits.totalBytes * 4) / 3) + 256 * 1024;
   let cwd: string | undefined;
   let title: string | undefined;
-  for await (const row of transcriptEntries(path, maxBytes)) {
+  for await (const { entry: row } of transcriptEntries(path, maxBytes)) {
     if (row.sessionId !== id || row.isSidechain === true) continue;
     if (!cwd && typeof row.cwd === 'string' && row.cwd) cwd = row.cwd;
     if (!title && row.type === 'user') {
@@ -217,12 +218,17 @@ function lastModel(rows: readonly SessionMessage[]) {
 
 // Restore only facts belonging to rows on the SDK-selected branch. In particular,
 // the SDK flattens visibility flags into is_meta and omits local_command.content.
-function nativeRow(row: SessionMessage, raw?: SessionStoreEntry): HistoryRow {
-  if (!raw || raw.type !== row.type) return row;
+function nativeRow(row: SessionMessage, record?: TranscriptRecord): HistoryRow {
+  if (!record || record.entry.type !== row.type) return row;
+  const raw = record.entry;
   if (row.type === 'system' && raw.subtype === 'local_command' && typeof raw.content === 'string')
     return { ...row, message: { content: raw.content } };
-  if (row.type === 'assistant' && raw.isApiErrorMessage === true)
-    return { ...row, isApiErrorMessage: true };
+  if (row.type === 'assistant')
+    return {
+      ...row,
+      isApiErrorMessage: raw.isApiErrorMessage === true,
+      endByte: raw.forkedFrom ? undefined : record.endByte,
+    };
   if (row.type !== 'user') return row;
   return {
     ...row,
@@ -250,22 +256,19 @@ function nativeFailures(rows: readonly HistoryRow[]) {
 interface TurnRange extends ObservedTurn {
   start: number;
   end: number;
-  previousRevision: string;
+  summary: TurnSummary;
 }
 
-function turnRanges(
-  messages: readonly Message[],
-  unfinished: ReturnType<typeof projectTurns>['unfinishedTurns'],
-) {
+function turnRanges(messages: readonly Message[], summaries: ReadonlyMap<string, TurnSummary>) {
   const turns: TurnRange[] = [];
   const prefix = createHash('sha256');
-  const incomplete = new Set(unfinished.map(({ id }) => id));
   let start = 0;
   while (start < messages.length) {
     const first = messages[start];
     // Some native transcripts have metadata before the first user turn.
     const id = first.turnId ?? `prefix:${first.id}`;
-    const hash = createHash('sha256').update(JSON.stringify([id, incomplete.has(id)]) + '\n');
+    const summary = summaries.get(id) ?? { id, status: 'unknown' as const };
+    const hash = createHash('sha256').update(JSON.stringify(summary) + '\n');
     // A tool result can update an earlier turn. Hash after normalization, not raw row order.
     let end = start;
     do {
@@ -273,7 +276,13 @@ function turnRanges(
       end++;
     } while (end < messages.length && messages[end].turnId === first.turnId);
     const revision = hash.digest('base64url');
-    turns.push({ id, start, end, revision, previousRevision: prefix.copy().digest('base64url') });
+    turns.push({
+      id,
+      start,
+      end,
+      revision,
+      summary: { ...summary, previousRevision: prefix.copy().digest('base64url') },
+    });
     prefix.update(revision);
     start = end;
   }
@@ -285,9 +294,14 @@ async function readConversationRows(id: string, path: string) {
   // A native compaction boundary can reference an event that was never persisted.
   // Keep independently addressable history segments distinct rather than
   // inventing a parent that the native records cannot prove.
-  const segments: { entries: SessionStoreEntry[]; boundary?: string }[] = [{ entries: [] }];
-  let known = new Set<string>();
-  for await (const entry of transcriptEntries(path)) {
+  let current: {
+    entries: SessionStoreEntry[];
+    byId: Map<string, TranscriptRecord>;
+    boundary?: string;
+  } = { entries: [], byId: new Map() };
+  const segments = [current];
+  for await (const record of transcriptEntries(path)) {
+    const { entry } = record;
     let projected = entry;
     if (
       entry.type === 'system' &&
@@ -296,24 +310,20 @@ async function readConversationRows(id: string, path: string) {
     ) {
       if (typeof entry.logicalParentUuid !== 'string')
         throw new PierError('source_unavailable', '原生会话的压缩关联格式无效。', 502);
-      if (known.has(entry.logicalParentUuid)) {
+      if (current.byId.has(entry.logicalParentUuid)) {
         projected = { ...entry, parentUuid: entry.logicalParentUuid };
       } else {
         if (typeof entry.uuid !== 'string')
           throw new PierError('source_unavailable', '原生会话的压缩边界缺少标识。', 502);
-        segments.push({ entries: [], boundary: entry.uuid });
-        known = new Set<string>();
+        current = { entries: [], byId: new Map(), boundary: entry.uuid };
+        segments.push(current);
       }
     }
-    segments[segments.length - 1].entries.push(projected);
-    if (typeof entry.uuid === 'string') known.add(entry.uuid);
+    current.entries.push(projected);
+    if (typeof entry.uuid === 'string') current.byId.set(entry.uuid, record);
   }
   const result: HistoryRow[] = [];
   for (const segment of segments) {
-    const byId = new Map<string, SessionStoreEntry>();
-    for (const entry of segment.entries) {
-      if (typeof entry.uuid === 'string') byId.set(entry.uuid, entry);
-    }
     const rows = await getSessionMessages(id, {
       includeSystemMessages: true,
       sessionStore: {
@@ -332,7 +342,7 @@ async function readConversationRows(id: string, path: string) {
       if (!boundary) throw new PierError('source_unavailable', '无法确认原生会话的压缩边界。', 502);
       Object.assign(boundary, { history_gap: true });
     }
-    for (const row of rows) result.push(nativeRow(row, byId.get(row.uuid)));
+    for (const row of rows) result.push(nativeRow(row, segment.byId.get(row.uuid)));
   }
   if (segments.length > 1)
     diagnostics.publish({ stage: 'history-segments', count: segments.length });
@@ -344,16 +354,15 @@ async function readSnapshot(id: string, file: TranscriptFile) {
   const rows = await readConversationRows(id, file.path);
   const projection = projectTurns(rows);
   const messages = convertMessages(rows, id, nativeFailures(rows), projection);
-  const unfinished = projection.unfinishedTurns;
-  const ranges = turnRanges(messages, unfinished);
+  const ranges = turnRanges(messages, projection.turns);
   const snapshot = {
     revision: file.revision,
     bytes: Number(file.size),
     messages,
     ranges,
+    terminalEnds: projection.terminalEnds,
     lastReplyModel: lastModel(rows),
     openTurn: projection.openTurn,
-    unfinishedTurns: unfinished,
   };
   // An append during the SDK read can change the branch selected by the next read.
   const current = await fileAt(file.path);
@@ -394,6 +403,16 @@ function snapshotFor(id: string, file: TranscriptFile) {
   return pending;
 }
 
+export const readClaudeTerminals = (profile: string, id: string, baselineBytes: number) =>
+  readOriginal(profile, id, async (_, original) => {
+    const { ranges, terminalEnds } = await snapshotFor(id, original);
+    return ranges.flatMap(({ id, summary: { status } }) => {
+      const end = terminalEnds.get(id);
+      if (end === undefined || end <= baselineBytes) return [];
+      return status === 'completed' || status === 'failed' ? [{ id, status }] : [];
+    });
+  });
+
 function windowMessages(snapshot: Snapshot, ranges: readonly TurnRange[]) {
   return ranges.flatMap(({ start, end, id }) =>
     snapshot.messages
@@ -405,7 +424,7 @@ function windowMessages(snapshot: Snapshot, ranges: readonly TurnRange[]) {
 function historyPage(id: string, snapshot: Snapshot, count: number, before?: string) {
   const { ranges } = snapshot;
   const cursor = (turn: TurnRange) =>
-    `${id}.${encodeURIComponent(turn.id)}.${turn.previousRevision}`;
+    `${id}.${encodeURIComponent(turn.id)}.${turn.summary.previousRevision}`;
   const end =
     before === undefined ? ranges.length : ranges.findIndex((turn) => cursor(turn) === before);
   if (end < 0) throw new PierError('history_changed', '原生会话历史已变化，请刷新会话。', 409);
@@ -413,17 +432,14 @@ function historyPage(id: string, snapshot: Snapshot, count: number, before?: str
   const selected = ranges.slice(start, end);
   return {
     messages: windowMessages(snapshot, selected),
-    pageTurns: selected.map(({ id, previousRevision }) => ({ id, previousRevision })),
+    turns: selected.map(({ summary }) => summary),
     history: start > 0 ? { before: cursor(ranges[start]) } : {},
   };
 }
 
-interface HistoryProjection extends Pick<
-  Snapshot,
-  'messages' | 'openTurn' | 'unfinishedTurns' | 'lastReplyModel'
-> {
+interface HistoryProjection extends Pick<Snapshot, 'messages' | 'openTurn' | 'lastReplyModel'> {
   session: NativeSession;
-  pageTurns?: Pick<TurnRange, 'id' | 'previousRevision'>[];
+  turns: TurnSummary[];
   history?: TranscriptPage['history'];
   observation?: HistoryObservation;
 }
@@ -435,12 +451,11 @@ export const readClaudeHistory = (
 ) =>
   readOriginal(profile, id, async (path, original): Promise<HistoryProjection> => {
     const [session, snapshot] = await Promise.all([summary(id, path), snapshotFor(id, original)]);
-    const { openTurn, unfinishedTurns, lastReplyModel } = snapshot;
-    const state = { session, openTurn, unfinishedTurns, lastReplyModel };
-    if (typeof selection !== 'object') {
-      const page = selection === undefined ? undefined : historyPage(id, snapshot, selection);
-      return { ...state, messages: snapshot.messages, ...page };
-    }
+    const { openTurn, lastReplyModel } = snapshot;
+    const state = { session, openTurn, lastReplyModel };
+    if (typeof selection === 'number') return { ...state, ...historyPage(id, snapshot, selection) };
+    const turns = snapshot.ranges.map(({ summary }) => summary);
+    if (!selection) return { ...state, turns, messages: snapshot.messages };
     const checkpoint = new Map(selection.checkpoint?.map(({ id, revision }) => [id, revision]));
     const dirty = new Set(selection.changedTurns);
     const selected = selection.rewritten
@@ -452,7 +467,7 @@ export const readClaudeHistory = (
       turns: snapshot.ranges.map(({ id, revision }) => ({ id, revision })),
       readTurns: selected.map(({ id }) => id),
     };
-    return { ...state, messages: windowMessages(snapshot, selected), observation };
+    return { ...state, turns, messages: windowMessages(snapshot, selected), observation };
   });
 
 export async function readClaudeHistoryPage(profile: string, id: string, request: HistoryRequest) {
@@ -460,22 +475,7 @@ export async function readClaudeHistoryPage(profile: string, id: string, request
     throw new PierError('invalid_request', '历史游标不属于此会话。', 400);
   return readOriginal(profile, id, async (path, original): Promise<NativeHistoryPage> => {
     const [source, snapshot] = await Promise.all([summary(id, path), snapshotFor(id, original)]);
-    const { messages, pageTurns, history } = historyPage(
-      id,
-      snapshot,
-      request.turns,
-      request.before,
-    );
-    const incomplete = new Set(snapshot.unfinishedTurns.map(({ id }) => id));
-    return {
-      source,
-      messages,
-      history,
-      turns: pageTurns.map((turn) => ({
-        ...turn,
-        status: incomplete.has(turn.id) ? 'incomplete' : 'unknown',
-      })),
-    };
+    return { source, ...historyPage(id, snapshot, request.turns, request.before) };
   });
 }
 

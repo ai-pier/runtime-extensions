@@ -427,6 +427,7 @@ export function buildSnapshotFromRows(
         if (st === 'RUNNING') meta.status = 'running';
         else if (st === 'ERROR' || st === 'FAILED') meta.status = 'failed';
         else if (st === 'CANCELLED' || st === 'CANCELED') meta.status = 'interrupted';
+        else if (st === 'DONE' && meta.status === 'running') meta.status = 'completed';
       }
 
       if (typeof row.thinking === 'string' && row.thinking.trim()) {

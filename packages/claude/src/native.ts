@@ -11,6 +11,7 @@ import {
   type Agent,
   type NativeSession,
   type Receipt,
+  type TurnSummary,
   type ReplyImage,
   type ReplySettings,
   type StdioMcpServer,
@@ -115,7 +116,7 @@ async function startClaude(
   session: NativeSession,
   text: string,
   images: readonly ReplyImage[],
-  confirm: () => Promise<boolean>,
+  confirm: (failed?: boolean) => Promise<TurnSummary | undefined>,
   settings?: ReplySettings,
   requestId?: string,
   onStream?: (event: NativeStreamUpdate) => void,
@@ -123,52 +124,72 @@ async function startClaude(
 ): Promise<Receipt> {
   const profile = env.CLAUDE_CONFIG_DIR;
   if (!profile) throw new Error('The native profile is required to observe the new session');
-  await mkdir(profile, { recursive: true, mode: 0o700 });
+  let watcher: ReturnType<typeof watch> | undefined;
+  let closeNotified = false;
+  const notifyClose = () => {
+    if (closeNotified) return;
+    closeNotified = true;
+    return onClose?.();
+  };
   let onChange = () => {};
-  const watcher = watch(profile, { recursive: true }, () => onChange());
-  const child = spawn(
-    executable,
-    [
-      '--print',
-      '--session-id',
-      session.nativeId,
-      ...(settings?.model ? ['--model', settings.model] : []),
-      ...(settings?.effort ? ['--effort', settings.effort] : []),
-      '--input-format',
-      'stream-json',
-      '--output-format',
-      'stream-json',
-      '--verbose',
-      ...(onStream ? ['--include-partial-messages'] : []),
-      '--permission-mode',
-      settings?.permissionMode ?? permissionMode,
-      ...(extraArgs ?? []),
-      ...mcpArgs(mcpServers),
-    ],
-    { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'ignore'] },
-  );
+  const setup = async () => {
+    try {
+      await mkdir(profile, { recursive: true, mode: 0o700 });
+      watcher = watch(profile, { recursive: true }, () => onChange());
+      return {
+        activeWatcher: watcher,
+        child: spawn(
+          executable,
+          [
+            '--print',
+            '--session-id',
+            session.nativeId,
+            ...(settings?.model ? ['--model', settings.model] : []),
+            ...(settings?.effort ? ['--effort', settings.effort] : []),
+            '--input-format',
+            'stream-json',
+            '--output-format',
+            'stream-json',
+            '--verbose',
+            ...(onStream ? ['--include-partial-messages'] : []),
+            '--permission-mode',
+            settings?.permissionMode ?? permissionMode,
+            ...(extraArgs ?? []),
+            ...mcpArgs(mcpServers),
+          ],
+          { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'ignore'] },
+        ),
+      };
+    } catch (error) {
+      watcher?.close();
+      await notifyClose();
+      throw error;
+    }
+  };
+  const { activeWatcher, child } = await setup();
   const progress = onStream && textProgress(session.nativeId, onStream);
   const accepted = new Promise<Receipt>((resolve, reject) => {
     let acknowledged = false;
     let initialized = false;
     let checking = false;
     let changed = false;
-    const check = async () => {
-      if (!initialized || acknowledged) return;
-      if (checking) {
+    const check = async (failed?: boolean) => {
+      if (!initialized || (acknowledged && failed === undefined)) return;
+      if (checking && failed === undefined) {
         changed = true;
         return;
       }
       checking = true;
       try {
-        if (await confirm()) {
+        const turn = await confirm(failed);
+        if (turn) {
           acknowledged = true;
-          watcher.close();
-          resolve({ nativeId: session.nativeId });
+          activeWatcher.close();
+          resolve(turnReceipt(session.nativeId, turn));
         }
       } catch (error) {
         if (!(error instanceof PierError && error.code === 'session_not_found')) {
-          watcher.close();
+          activeWatcher.close();
           reject(error);
         }
       } finally {
@@ -182,13 +203,13 @@ async function startClaude(
     onChange = () => {
       void check();
     };
-    watcher.on('error', (error) => {
-      watcher.close();
+    activeWatcher.on('error', (error) => {
+      activeWatcher.close();
       reject(error);
     });
     const fail = () => {
       if (!acknowledged) {
-        watcher.close();
+        activeWatcher.close();
         reject(
           new PierError(
             'delivery_unknown',
@@ -200,19 +221,25 @@ async function startClaude(
     };
     let result: Result | undefined;
     child.once('error', () => {
-      void onClose?.();
+      void notifyClose();
       fail();
     });
-    child.once('close', () => {
-      void onClose?.();
-      fail();
-      if (
-        !result ||
-        result.session_id !== session.nativeId ||
-        result.subtype !== 'success' ||
-        result.is_error
-      )
-        progress?.publish({ type: 'interrupted' });
+    child.once('close', async () => {
+      try {
+        // A fast CLI may exit while the first confirmation is still reading the input.
+        if (result?.session_id === session.nativeId)
+          await check(result.subtype !== 'success' || result.is_error === true);
+        fail();
+        if (
+          !result ||
+          result.session_id !== session.nativeId ||
+          result.subtype !== 'success' ||
+          result.is_error
+        )
+          progress?.publish({ type: 'interrupted' });
+      } finally {
+        void notifyClose();
+      }
     });
     const lines = jsonLines(child.stdout);
     lines.on('data', (line: string) => {
@@ -246,7 +273,7 @@ export async function forkClaude(
   forkedNativeId: string,
   text: string,
   images: readonly ReplyImage[],
-  confirm: (actualNativeId: string) => Promise<boolean>,
+  confirm: (actualNativeId: string, failed?: boolean) => Promise<TurnSummary | undefined>,
   options: {
     settings?: ReplySettings;
     requestId?: string;
@@ -258,33 +285,52 @@ export async function forkClaude(
   const { settings, requestId, onForkedId, onStream, onClose } = options;
   const profile = env.CLAUDE_CONFIG_DIR;
   if (!profile) throw new Error('The native profile is required to observe the forked session');
-  await mkdir(profile, { recursive: true, mode: 0o700 });
+  let watcher: ReturnType<typeof watch> | undefined;
+  let closeNotified = false;
+  const notifyClose = () => {
+    if (closeNotified) return;
+    closeNotified = true;
+    return onClose?.();
+  };
   let onChange = () => {};
-  const watcher = watch(profile, { recursive: true }, () => onChange());
-  const child = spawn(
-    executable,
-    [
-      '--print',
-      '--resume',
-      sourceSession.nativeId,
-      '--fork-session',
-      '--session-id',
-      forkedNativeId,
-      ...(settings?.model ? ['--model', settings.model] : []),
-      ...(settings?.effort ? ['--effort', settings.effort] : []),
-      '--input-format',
-      'stream-json',
-      '--output-format',
-      'stream-json',
-      '--verbose',
-      ...(onStream ? ['--include-partial-messages'] : []),
-      '--permission-mode',
-      settings?.permissionMode ?? permissionMode,
-      ...(extraArgs ?? []),
-      ...mcpArgs(mcpServers),
-    ],
-    { cwd: sourceSession.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] },
-  );
+  const setup = async () => {
+    try {
+      await mkdir(profile, { recursive: true, mode: 0o700 });
+      watcher = watch(profile, { recursive: true }, () => onChange());
+      return {
+        activeWatcher: watcher,
+        child: spawn(
+          executable,
+          [
+            '--print',
+            '--resume',
+            sourceSession.nativeId,
+            '--fork-session',
+            '--session-id',
+            forkedNativeId,
+            ...(settings?.model ? ['--model', settings.model] : []),
+            ...(settings?.effort ? ['--effort', settings.effort] : []),
+            '--input-format',
+            'stream-json',
+            '--output-format',
+            'stream-json',
+            '--verbose',
+            ...(onStream ? ['--include-partial-messages'] : []),
+            '--permission-mode',
+            settings?.permissionMode ?? permissionMode,
+            ...(extraArgs ?? []),
+            ...mcpArgs(mcpServers),
+          ],
+          { cwd: sourceSession.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] },
+        ),
+      };
+    } catch (error) {
+      watcher?.close();
+      await notifyClose();
+      throw error;
+    }
+  };
+  const { activeWatcher, child } = await setup();
   let stderr = '';
   child.stderr.on('data', (chunk: Buffer) => {
     stderr = (stderr + chunk.toString()).slice(-8192);
@@ -304,25 +350,26 @@ export async function forkClaude(
     let checking = false;
     let changed = false;
     let reportedId = false;
-    const check = async () => {
-      if (!initialized || acknowledged) return;
-      if (checking) {
+    const check = async (failed?: boolean) => {
+      if (!initialized || (acknowledged && failed === undefined)) return;
+      if (checking && failed === undefined) {
         changed = true;
         return;
       }
       checking = true;
       try {
-        if (await confirm(actualNativeId)) {
+        const turn = await confirm(actualNativeId, failed);
+        if (turn) {
           acknowledged = true;
-          watcher.close();
+          activeWatcher.close();
           resolve({
-            nativeId: actualNativeId,
+            ...turnReceipt(actualNativeId, turn),
             ...(requestId && { clientMessageId: requestId }),
           });
         }
       } catch (error) {
         if (!(error instanceof PierError && error.code === 'session_not_found')) {
-          watcher.close();
+          activeWatcher.close();
           reject(error);
         }
       } finally {
@@ -336,13 +383,13 @@ export async function forkClaude(
     onChange = () => {
       void check();
     };
-    watcher.on('error', (error) => {
-      watcher.close();
+    activeWatcher.on('error', (error) => {
+      activeWatcher.close();
       reject(error);
     });
     const fail = () => {
       if (!acknowledged) {
-        watcher.close();
+        activeWatcher.close();
         if (/not logged in|authentication|unauthorized/i.test(stderr)) {
           reject(
             new PierError(
@@ -364,41 +411,46 @@ export async function forkClaude(
     };
     let result: Result | undefined;
     child.once('error', () => {
-      void onClose?.();
+      void notifyClose();
       fail();
     });
-    child.once('close', () => {
-      void onClose?.();
-      if (
-        !acknowledged &&
-        result &&
-        result.type === 'result' &&
-        result.subtype === 'success' &&
-        !result.is_error &&
-        result.session_id &&
-        result.session_id !== sourceSession.nativeId
-      ) {
-        actualNativeId = result.session_id;
-        if (!reportedId) {
-          reportedId = true;
-          onForkedId?.(actualNativeId);
+    child.once('close', async () => {
+      try {
+        if (result?.session_id === actualNativeId)
+          await check(result.subtype !== 'success' || result.is_error === true);
+        if (
+          !acknowledged &&
+          result &&
+          result.type === 'result' &&
+          result.subtype === 'success' &&
+          !result.is_error &&
+          result.session_id &&
+          result.session_id !== sourceSession.nativeId
+        ) {
+          actualNativeId = result.session_id;
+          if (!reportedId) {
+            reportedId = true;
+            onForkedId?.(actualNativeId);
+          }
+          acknowledged = true;
+          activeWatcher.close();
+          resolve({
+            nativeId: actualNativeId,
+            ...(requestId && { clientMessageId: requestId }),
+          });
+          return;
         }
-        acknowledged = true;
-        watcher.close();
-        resolve({
-          nativeId: actualNativeId,
-          ...(requestId && { clientMessageId: requestId }),
-        });
-        return;
+        fail();
+        if (
+          !result ||
+          result.session_id !== actualNativeId ||
+          result.subtype !== 'success' ||
+          result.is_error
+        )
+          progress?.publish({ type: 'interrupted' });
+      } finally {
+        void notifyClose();
       }
-      fail();
-      if (
-        !result ||
-        result.session_id !== actualNativeId ||
-        result.subtype !== 'success' ||
-        result.is_error
-      )
-        progress?.publish({ type: 'interrupted' });
     });
     const lines = jsonLines(child.stdout);
     lines.on('data', (line: string) => {
@@ -438,10 +490,10 @@ export async function resumeClaude(
   images: readonly ReplyImage[] = [],
   settings?: ReplySettings,
   create = false,
-  confirm?: () => Promise<boolean>,
+  confirm?: (failed?: boolean) => Promise<TurnSummary | undefined>,
   requestId?: string,
   onStream?: (event: NativeStreamUpdate) => void,
-  confirmDelivery?: (requestId: string) => Promise<boolean>,
+  confirmDelivery?: (failed: boolean) => Promise<TurnSummary | undefined>,
   onClose?: () => void | Promise<void>,
 ): Promise<Receipt> {
   if (create) {
@@ -561,13 +613,17 @@ export async function resumeClaude(
   return resultReceipt(result, agent, session.nativeId, publish, requestId, confirmDelivery);
 }
 
+function turnReceipt(nativeId: string, turn: TurnSummary): Receipt {
+  return { nativeId, turnId: turn.id, ...(turn.status === 'failed' && { turnStatus: 'failed' }) };
+}
+
 async function resultReceipt(
   result: Result | undefined,
   agent: NativeLaunch['agent'],
   nativeId: string,
   publish: (update: NativeStreamUpdate) => void,
   requestId?: string,
-  confirmDelivery?: (requestId: string) => Promise<boolean>,
+  confirmDelivery?: (failed: boolean) => Promise<TurnSummary | undefined>,
 ): Promise<Receipt> {
   if (!result || result.type !== 'result' || result.session_id !== nativeId) {
     publish({ type: 'interrupted' });
@@ -577,24 +633,25 @@ async function resultReceipt(
       502,
     );
   }
-  if (result.subtype !== 'success' || result.is_error) {
-    let confirmed = false;
-    if (requestId && confirmDelivery) {
-      try {
-        confirmed = await confirmDelivery(requestId);
-      } catch (error) {
-        channel('ai-pier.claude.native').publish({
-          agent,
-          stage: 'confirm-delivery',
-          requestId,
-          code: error instanceof PierError ? error.code : 'history_unavailable',
-        });
-      }
+  const failed = result.subtype !== 'success' || result.is_error === true;
+  let turn: TurnSummary | undefined;
+  if (confirmDelivery) {
+    try {
+      turn = await confirmDelivery(failed);
+    } catch (error) {
+      channel('ai-pier.claude.native').publish({
+        agent,
+        stage: 'confirm-delivery',
+        requestId,
+        code: error instanceof PierError ? error.code : 'history_unavailable',
+      });
     }
-    if (requestId && confirmed) {
-      publish({ type: 'turnFailed', turnId: requestId });
-      return { nativeId, turnId: requestId, turnStatus: 'failed' };
-    }
+  }
+  if (turn) {
+    if (turn.status === 'failed') publish({ type: 'turnFailed', turnId: turn.id });
+    return turnReceipt(nativeId, turn);
+  }
+  if (failed) {
     publish({ type: 'interrupted' });
     throw new PierError(
       'delivery_unknown',
@@ -696,7 +753,7 @@ export function openNativeContinuation(
       images: readonly ReplyImage[],
       requestId: string,
       onStream: ((event: NativeStreamUpdate) => void) | undefined,
-      confirmDelivery: (id: string) => Promise<boolean>,
+      confirmDelivery: (failed: boolean) => Promise<TurnSummary | undefined>,
     ) {
       if (active || closing)
         throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
