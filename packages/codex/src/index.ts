@@ -971,7 +971,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       if ((await originalDirectory(started.thread.cwd)) !== cwd)
         throw new PierError('codex_identity', '新会话的工作目录与请求不一致。', 502);
       const nativeId = started.thread.id;
-      if (access) mcp!.remember(nativeId, access);
+      if (access) mcp!.remember(nativeId, access, { requestId: creation?.requestId });
       if (target.isProxy) providers!.remember(nativeId, target.providerId);
       if (observedRpc === rpc) controlSubscriptions.add(nativeId);
       const firstInput = observeFirstInput(rpc, nativeId);
@@ -1070,7 +1070,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       if (forked.thread.id === nativeId)
         throw new PierError('codex_identity', 'Codex Fork 未生成独立的新会话标识。', 502);
       const forkedId = forked.thread.id;
-      if (inheritedMcp) mcp!.remember(forkedId, inheritedMcp);
+      if (inheritedMcp) mcp!.remember(forkedId, inheritedMcp, { requestId });
       if (target.isProxy) providers!.remember(forkedId, target.providerId);
       if (observedRpc === target.rpc) controlSubscriptions.add(forkedId);
 
