@@ -147,8 +147,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Install @ai-pier/core dependencies in ../pier
-        run: pnpm --dir ../pier install --frozen-lockfile --filter @ai-pier/core
+      - name: Install @ai-pier/core and Playwright dependencies in ../pier
+        run: |
+          pnpm --dir ../pier install --frozen-lockfile
+          pnpm --dir ../pier exec playwright install --with-deps chromium
 
       - name: Build all runtimes for verification
         env:
