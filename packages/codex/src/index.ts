@@ -1046,7 +1046,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const access = creation?.pierMcp;
       if (access && !mcp)
         throw new PierError('pier_mcp_unavailable', '当前 Codex 来源未配置 Pier MCP。', 409);
-      const servers = access && mcp?.servers(access);
+      const servers = access && mcp?.servers(access, { requestId: creation?.requestId });
       const permission = codexPermissionSettings(settings?.permissionMode);
       const threadPermission = codexThreadPermissionSettings(settings?.permissionMode);
       const target = await openForProvider(settings?.provider);
@@ -1070,7 +1070,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       if ((await originalDirectory(started.thread.cwd)) !== cwd)
         throw new PierError('codex_identity', '新会话的工作目录与请求不一致。', 502);
       const nativeId = started.thread.id;
-      if (access) mcp!.remember(nativeId, access);
+      if (access) mcp!.remember(nativeId, access, { requestId: creation?.requestId });
       if (target.isProxy) providers!.remember(nativeId, target.providerId);
       if (observedRpc === rpc) controlSubscriptions.add(nativeId);
       const firstInput = observeFirstInput(rpc, nativeId);
@@ -1152,7 +1152,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const inheritedMcp = pierMcp ?? mcp?.access(nativeId);
       if (inheritedMcp && !mcp)
         throw new PierError('pier_mcp_unavailable', '当前 Codex 来源未配置 Pier MCP。', 409);
-      const servers = inheritedMcp ? mcp!.servers(inheritedMcp) : undefined;
+      const servers = inheritedMcp ? mcp!.servers(inheritedMcp, { requestId }) : undefined;
       const forked = decode(
         z.object({ thread }),
         await target.rpc.request('thread/fork', {
@@ -1169,7 +1169,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       if (forked.thread.id === nativeId)
         throw new PierError('codex_identity', 'Codex Fork 未生成独立的新会话标识。', 502);
       const forkedId = forked.thread.id;
-      if (inheritedMcp) mcp!.remember(forkedId, inheritedMcp);
+      if (inheritedMcp) mcp!.remember(forkedId, inheritedMcp, { requestId });
       if (target.isProxy) providers!.remember(forkedId, target.providerId);
       if (observedRpc === target.rpc) controlSubscriptions.add(forkedId);
 
@@ -1486,7 +1486,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
             ...threadPermission,
             ...(target.isProxy && { modelProvider: target.providerId }),
             ...(effectiveModel && { model: effectiveModel }),
-            ...(access && { config: { mcp_servers: mcp!.servers(access) } }),
+            ...(access && { config: { mcp_servers: mcp!.servers(access, { nativeId }) } }),
           }),
           'thread/resume',
         );

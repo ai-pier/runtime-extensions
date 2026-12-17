@@ -887,3 +887,90 @@ test('Codex reports replySelection.permissionMode from memory and rollout turn_c
     });
   }
 });
+
+test('Codex forwards SessionMcpScope across create, fork, and resume', async () => {
+  const cwd = process.cwd();
+  const createdThread = { ...base, id: 'created-1', cwd, historyMode: 'legacy' };
+  const forkedThread = { ...base, id: 'forked-1', cwd, historyMode: 'legacy' };
+  const unloadedForkedThread = { ...forkedThread, status: { type: 'notLoaded' } };
+  const serverScopes: Array<{ access: string; scope: unknown }> = [];
+  const remembered: Array<{ nativeId: string; access: string; scope: unknown }> = [];
+  const storedAccess = new Map<string, 'read' | 'read-write'>();
+  const mcp = {
+    access: (nativeId: string) => storedAccess.get(nativeId),
+    servers: (access: 'read' | 'read-write', scope?: { requestId?: string; nativeId?: string }) => {
+      serverScopes.push({ access, scope });
+      return { pier_sessions: { command: 'pier-mcp', args: [access] } };
+    },
+    remember: (
+      nativeId: string,
+      access: 'read' | 'read-write',
+      scope?: { requestId?: string; nativeId?: string },
+    ) => {
+      remembered.push({ nativeId, access, scope });
+      storedAccess.set(nativeId, access);
+    },
+  };
+
+  let createdReady = false;
+  const observers = new Set<(frame: unknown) => void>();
+  const rpc: CodexRpc = {
+    async request(method, params) {
+      if (method === 'thread/turns/list' || method === 'thread/items/list') {
+        return paginatedFixture(method, params, unloadedForkedThread);
+      }
+      if (method === 'thread/start') return { thread: createdThread };
+      if (method === 'thread/fork') return { thread: forkedThread };
+      if (method === 'thread/resume') return { thread: forkedThread };
+      if (method === 'thread/loaded/list') return { data: [] };
+      if (method === 'thread/read') {
+        if (params.threadId === 'forked-1') return { thread: unloadedForkedThread };
+        assert.ok(createdReady);
+        return { thread: createdThread };
+      }
+      if (method === 'turn/start') {
+        if (params.threadId === 'created-1') {
+          queueMicrotask(() => {
+            createdReady = true;
+            for (const observer of observers) {
+              observer({
+                method: 'item/completed',
+                params: {
+                  threadId: 'created-1',
+                  turnId: 't',
+                  item: { id: 'u', type: 'userMessage' },
+                },
+              });
+            }
+          });
+        }
+        return { turn: { id: 't' } };
+      }
+      throw new Error(`Unexpected RPC method: ${method}`);
+    },
+    observe(observer) {
+      observers.add(observer);
+      return () => {
+        observers.delete(observer);
+      };
+    },
+  };
+
+  const adapter = createCodexAdapter({ rpc, mcp });
+  await adapter.create!(cwd, 'hello', [], undefined, {
+    requestId: 'req-create',
+    pierMcp: 'read-write',
+  });
+  await adapter.fork!('created-1', { requestId: 'req-fork', text: 'fork prompt' });
+  await adapter.send('forked-1', 'resume follow-up');
+
+  assert.deepEqual(serverScopes, [
+    { access: 'read-write', scope: { requestId: 'req-create' } },
+    { access: 'read-write', scope: { requestId: 'req-fork' } },
+    { access: 'read-write', scope: { nativeId: 'forked-1' } },
+  ]);
+  assert.deepEqual(remembered, [
+    { nativeId: 'created-1', access: 'read-write', scope: { requestId: 'req-create' } },
+    { nativeId: 'forked-1', access: 'read-write', scope: { requestId: 'req-fork' } },
+  ]);
+});
