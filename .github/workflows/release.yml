@@ -157,6 +157,7 @@ jobs:
             packages/claude/test/timeline.test.ts \
             packages/claude/test/watch.test.ts \
             packages/claude/test/diagnostics.test.ts \
+            packages/claude/test/synthetic-messages.test.ts \
             packages/agy/test/adapter.test.ts \
             packages/agy/test/app.test.ts \
             packages/agy/test/store.test.ts
