@@ -25,7 +25,13 @@ import {
 } from './activity.ts';
 import { createProfileReader } from './profile-reader.ts';
 import { observeClaude } from './watch.ts';
-import { forkClaude, openNativeContinuation, resumeClaude, type TurnOutcome } from './native.ts';
+import {
+  forkClaude,
+  openNativeContinuation,
+  resumeClaude,
+  type ChildHandle,
+  type TurnOutcome,
+} from './native.ts';
 import { createReplyModelReader } from './reply-models.ts';
 import { createPermissionReader, validatePermissionMode } from './permissions.ts';
 import { randomUUID } from 'node:crypto';
@@ -175,6 +181,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   const rememberedPermissions = new Map<string, string>();
   const listeners = new Set<(change: NativeChange) => void>();
   const active = new Set<string>();
+  const backgroundChildren = new Set<ChildHandle>();
   const defaultPermissionMode =
     permissionMode && permissionMode !== 'manual' ? permissionMode : undefined;
   const retained = new Map<
@@ -381,6 +388,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         const mcpServers = access && mcp?.servers(access);
         if (access) mcp!.remember(nativeId, access);
         if (launchProvider.isProxy) providers!.remember(nativeId, launchProvider.providerId);
+        let childHandle: ChildHandle | undefined;
         const receipt = await resumeClaude(
           {
             agent,
@@ -389,9 +397,13 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
             mcpServers,
             permissionMode,
             extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
-            onSpawn() {
+            onSpawn(handle) {
               releaseTransferred = true;
               active.add(nativeId);
+              if (handle) {
+                childHandle = handle;
+                backgroundChildren.add(handle);
+              }
             },
             onTurnEnd: (id, outcome) => endTurn(id, creation?.requestId, outcome),
           },
@@ -420,7 +432,10 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
           creation?.requestId,
           creation?.onStream && ((update) => creation.onStream!(nativeId, update)),
           undefined,
-          launchProvider.release,
+          async () => {
+            if (childHandle) backgroundChildren.delete(childHandle);
+            await launchProvider.release?.();
+          },
         );
         if (effectiveSettings?.permissionMode) {
           rememberedPermissions.set(receipt.nativeId, effectiveSettings.permissionMode);
@@ -466,6 +481,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
           if (inheritedMcp) mcp!.remember(actualId, inheritedMcp);
           if (launchProvider.isProxy) providers!.remember(actualId, launchProvider.providerId);
         };
+        let childHandle: ChildHandle | undefined;
         const receipt = await forkClaude(
           {
             agent,
@@ -474,9 +490,13 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
             mcpServers,
             permissionMode,
             extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
-            onSpawn() {
+            onSpawn(handle) {
               releaseTransferred = true;
               active.add(candidateId);
+              if (handle) {
+                childHandle = handle;
+                backgroundChildren.add(handle);
+              }
             },
             onTurnEnd: (id, outcome) => endTurn(id, requestId, outcome),
           },
@@ -503,7 +523,10 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
               persistForkBindings(actualId);
             },
             onStream,
-            onClose: launchProvider.release,
+            onClose: async () => {
+              if (childHandle) backgroundChildren.delete(childHandle);
+              await launchProvider.release?.();
+            },
           },
         );
         persistForkBindings(receipt.nativeId);
@@ -527,7 +550,10 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     locate: history.lookup,
     async close() {
       listeners.clear();
-      await Promise.all([...retained.values()].map(({ process }) => process.close()));
+      await Promise.all([
+        ...[...retained.values()].map(({ process }) => process.close()),
+        ...[...backgroundChildren].map((child) => child.close()),
+      ]);
       await history.close();
     },
     readHistory: history.page,
@@ -655,10 +681,10 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
               launch,
               session,
               effectiveSettings,
-              () => {
+              async () => {
                 clearTimeout(retained.get(nativeId)?.timeout);
                 retained.delete(nativeId);
-                void launchProvider.release?.();
+                await launchProvider.release?.();
               },
               {
                 async onTurnEnd(outcome) {

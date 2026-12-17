@@ -1243,7 +1243,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     },
     async lookup(nativeId) {
       return (
-        await activity.sessions([await readThread(await open(), nativeId, thread, false)])
+        await activity.sessions([await readThread(await readRpcFor(nativeId), nativeId, thread, false)])
       )[0];
     },
     inspectApprovals: (id) => review(id),
@@ -1277,6 +1277,24 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           throw error;
         }
       });
+      if (proxyPool.size > 0) {
+        const byId = new Map(uniqueThreads.map((item) => [item.id, item]));
+        for (const [providerId, entry] of [...proxyPool.entries()]) {
+          if (proxyPool.get(providerId) !== entry) continue;
+          const proxyRpc = await entry.rpc;
+          const loadedIds = await pageAll(proxyRpc, 'thread/loaded/list', {}, z.string());
+          for (const loadedId of loadedIds) {
+            try {
+              const live = await readThread(proxyRpc, loadedId, thread, false);
+              byId.set(live.id, live);
+            } catch (error) {
+              if (error instanceof PierError && error.code === 'session_not_found') continue;
+              throw error;
+            }
+          }
+        }
+        return activity.sessions([...byId.values()]);
+      }
       return activity.sessions(uniqueThreads);
     },
     async read(nativeId, options) {

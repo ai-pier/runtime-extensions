@@ -325,7 +325,7 @@ test('Claude adapter remembers and reports replySelection.permissionMode on crea
   });
 });
 
-test('Claude continuation requires initialized matching replay or a verified result', async (t) => {
+test('Claude continuation requires initialized matching replay or verified delivery and keeps post-init failures unknown', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-claude-replay-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const executable = join(dir, 'cli.mjs');
@@ -339,9 +339,11 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (uuid === 'auth') { console.error('Not logged in'); break; }
   emit({ type: 'user', uuid });
   emit({ type: 'system', subtype: 'init' });
+  if (uuid === 'auth-after-init') { console.error('Not logged in'); break; }
   emit({ type: 'user', uuid: 'different' });
   emit({ type: 'user', uuid, session_id: 'other' });
-  if (uuid === 'short') emit({ type: 'result', subtype: 'success' });
+  if (uuid === 'other-result') emit({ type: 'result', subtype: 'success', user_message_uuid: 'other' });
+  if (uuid === 'short' || uuid === 'short-unconfirmed') emit({ type: 'result', subtype: 'success' });
   if (uuid === 'failed') emit({ type: 'result', subtype: 'error_during_execution' });
   break;
 }
@@ -350,7 +352,7 @@ process.stdin.destroy();
     { mode: 0o700 },
   );
   const nativeId = randomUUID();
-  async function send(requestId: string) {
+  async function send(requestId: string, updates: NativeStreamUpdate[] = []) {
     const writer = openNativeContinuation(
       { agent: 'claude', permissionMode: 'manual', executable, env: process.env },
       { nativeId, cwd: dir, title: '', updatedAt: new Date().toISOString() },
@@ -358,15 +360,110 @@ process.stdin.destroy();
       () => {},
     );
     try {
-      return await writer.send('test', [], requestId, undefined, async (id) => id === 'failed');
+      return await writer.send(
+        'test',
+        [],
+        requestId,
+        (u) => updates.push(u),
+        async (id) => id === 'failed' || id === 'short',
+      );
     } finally {
       await writer.close();
     }
   }
   await assert.rejects(send('auth'), { code: 'claude_auth_required' });
+  const postInitUpdates: NativeStreamUpdate[] = [];
+  await assert.rejects(send('auth-after-init', postInitUpdates), { code: 'delivery_unknown' });
+  assert.deepEqual(postInitUpdates, [{ type: 'interrupted' }]);
   await assert.rejects(send('early'), { code: 'delivery_unknown' });
+  await assert.rejects(send('other-result'), { code: 'delivery_unknown' });
+  await assert.rejects(send('short-unconfirmed'), { code: 'delivery_unknown' });
   assert.deepEqual(await send('short'), { nativeId });
   assert.deepEqual(await send('failed'), { nativeId, turnId: 'failed', turnStatus: 'failed' });
+});
+
+test('Claude adapter.close terminates running background create and fork children and cleans up proxy settings', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-claude-close-bg-'));
+  const profile = join(dir, 'profile');
+  const project = join(profile, 'projects', dir.replace(/[^a-zA-Z0-9]/g, '-'));
+  await mkdir(project, { recursive: true });
+  const seedId = randomUUID();
+  await writeFile(
+    join(project, seedId + '.jsonl'),
+    JSON.stringify({
+      type: 'user',
+      uuid: randomUUID(),
+      parentUuid: null,
+      sessionId: seedId,
+      cwd: dir,
+      timestamp: new Date().toISOString(),
+      message: { role: 'user', content: 'seed' },
+    }) + '\n',
+  );
+  const executable = join(dir, 'claude-bg.mjs');
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import { randomUUID } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+const args = process.argv.slice(2);
+if (args[0] === 'agents') { console.log('[]'); process.exit(0); }
+const settings = args[args.indexOf('--settings') + 1];
+const keepAlive = setInterval(() => {}, 1000);
+process.on('SIGTERM', () => { clearInterval(keepAlive); process.exit(0); });
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const frame = JSON.parse(line);
+  const id = args.includes('--fork-session') ? randomUUID() : frame.session_id;
+  writeFileSync(join(${JSON.stringify(dir)}, frame.uuid + '.meta'), JSON.stringify({ pid: process.pid, settings }));
+  const row = { type: 'user', uuid: frame.uuid, parentUuid: null, sessionId: id, cwd: process.cwd(), timestamp: new Date().toISOString(), isSidechain: false, message: frame.message };
+  writeFileSync(join(${JSON.stringify(project)}, id + '.jsonl'), JSON.stringify(row) + '\\n');
+  console.log(JSON.stringify({ session_id: id, type: 'system', subtype: 'init' }));
+});
+`,
+    { mode: 0o700 },
+  );
+  let releases = 0;
+  const adapter = createClaudeCompatibleAdapter({
+    agent: 'claude',
+    profile,
+    executable,
+    env: process.env,
+    inventory: async () => ({ sessions: new Map(), reportsStatus: true }),
+    providers: {
+      list: () => [],
+      assigned: () => 'proxy',
+      remember() {},
+      resolve: async () => ({
+        profile: { id: 'proxy', label: 'Proxy', mode: 'proxy', hasCredentials: false },
+        release: async () => {
+          releases++;
+        },
+      }),
+    },
+  });
+  t.after(async () => {
+    await adapter.close?.();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const createReq = randomUUID();
+  const forkReq = randomUUID();
+  await adapter.create!(dir, 'bg create', [], { provider: 'proxy' }, { requestId: createReq });
+  await adapter.fork!(seedId, { text: 'bg fork', requestId: forkReq });
+  const createMeta = JSON.parse(await readFile(join(dir, createReq + '.meta'), 'utf8'));
+  const forkMeta = JSON.parse(await readFile(join(dir, forkReq + '.meta'), 'utf8'));
+  assert.ok(existsSync(createMeta.settings));
+  assert.ok(existsSync(forkMeta.settings));
+  assert.equal(releases, 0);
+
+  await adapter.close!();
+  assert.equal(releases, 2);
+  assert.equal(existsSync(dirname(createMeta.settings)), false);
+  assert.equal(existsSync(dirname(forkMeta.settings)), false);
+  for (const pid of [createMeta.pid, forkMeta.pid]) {
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  }
 });
 
 test('Claude tracks create and fork by the actual session until each child finishes', (t) =>
