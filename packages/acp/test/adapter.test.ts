@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -1224,4 +1225,82 @@ test('ACP live turnId, sourceMessageId, tool bodyRef, and imageKey stay identica
     Buffer.from(await svc2.readImage(created.sessionId, imageKey2)).toString(),
     'png-turn-2-bytes',
   );
+});
+
+test('consecutive early rejections emit no turn lifecycle events and turn_requests persistence errors never crash or hang delivery', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const caps = JSON.stringify({ loadSession: true });
+  const mounted = await mount('reject-and-sqlite-err', {
+    preset: 'gemini',
+    env: { MOCK_CAPS: caps },
+  });
+  const svc = new PierService([mounted], () => true);
+
+  const created = await (
+    await svc.prepareCreate('acp-gemini', dir, randomUUID(), 'initial turn')
+  ).deliver();
+  await mounted.finished(created);
+
+  // 1. Two consecutive immediate -32602 rejections must NEVER emit turn.started or turn.failed transitions
+  //    (which would collide on the same deterministic turnId in EventStore's unique lifecycle index).
+  const observedTransitions: Array<{ type: string; turnId?: string }> = [];
+  const stopObserve = await mounted.adapter.observe!((change) => {
+    if (change.nativeId === created.nativeId && change.transition) {
+      observedTransitions.push({
+        type: change.transition.type,
+        turnId: 'turnId' in change.transition ? change.transition.turnId : undefined,
+      });
+    }
+  });
+  t.after(() => stopObserve());
+
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(
+      () =>
+        svc
+          .prepareSend(created.sessionId, 'reject-prompt', [], undefined, randomUUID())
+          .then((p) => p.deliver()),
+      { code: 'invalid_request', status: 400 },
+    );
+  }
+  assert.deepEqual(
+    observedTransitions.filter((tr) => tr.type === 'turn.started' || tr.type === 'turn.failed'),
+    [],
+    'unadmitted early rejections must not emit turn.started or turn.failed lifecycle events',
+  );
+
+  // 2. If locators.sqlite fails during recordTurnRequest (e.g. disk full / trigger abort),
+  //    admitTurn MUST still resolve deliver() cleanly without crashing or hanging!
+  const dbPath = join(dir, 'state', 'acp', 'locators.sqlite');
+  const faultDb = new DatabaseSync(dbPath);
+  faultDb.exec(`
+    CREATE TRIGGER block_turn_requests_update
+    BEFORE UPDATE OF turn_requests ON acp_locators
+    BEGIN
+      SELECT RAISE(ABORT, 'simulated_sqlite_full');
+    END;
+  `);
+  t.after(() => {
+    try {
+      faultDb.exec('DROP TRIGGER IF EXISTS block_turn_requests_update');
+    } catch {
+      /* ignore */
+    }
+    faultDb.close();
+  });
+
+  // Both immediate-reply turn AND silent turn (settled via 180ms timer) succeed without crash/hang!
+  const afterFault = await (
+    await svc.prepareSend(created.sessionId, 'still works', [], undefined, randomUUID())
+  ).deliver();
+  await mounted.finished(afterFault);
+  assert.equal(afterFault.turnId, 'turn-1');
+
+  const silentReqId = randomUUID();
+  const silentReceipt = await (
+    await svc.prepareSend(created.sessionId, 'silent', [], undefined, silentReqId)
+  ).deliver();
+  assert.equal(silentReceipt.turnId, 'turn-2');
+  await mounted.adapter.interrupt!(created.nativeId, silentReceipt.turnId);
+  await mounted.finished(silentReceipt, 'turn.interrupted');
 });

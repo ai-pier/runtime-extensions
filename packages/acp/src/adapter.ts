@@ -328,8 +328,18 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     if (turn.admitted) return;
     turn.admitted = true;
     if (turn.requestId && entry.historyComplete) {
-      locators.recordTurnRequest(source, entry.info.nativeId, turn.id, turn.requestId);
+      try {
+        locators.recordTurnRequest(source, entry.info.nativeId, turn.id, turn.requestId);
+      } catch {
+        // Best-effort replay hint: live turn is already admitted and holds requestId in memory.
+      }
     }
+    publish({
+      nativeId: entry.info.nativeId,
+      scope: 'messages',
+      changedTurn: turn.id,
+      transition: { type: 'turn.started', turnId: turn.id },
+    });
     turn.admitResolve?.();
   }
 
@@ -752,12 +762,6 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
 
     let immediateError: unknown;
     const pending = rpc.request('session/prompt', params);
-    publish({
-      nativeId,
-      scope: 'messages',
-      changedTurn: turnId,
-      transition: { type: 'turn.started', turnId },
-    });
 
     function finish(status: 'failed' | 'interrupted' | 'completed', recordSnapshot = true) {
       info.updatedAt = new Date().toISOString();
@@ -765,6 +769,10 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       turn.approvals.clear();
       entry.turn = undefined;
       closeStream(turn);
+      if (!recordSnapshot) {
+        publish({ nativeId, scope: 'session' });
+        return;
+      }
       if (status === 'interrupted') emitStream(onStream, { type: 'interrupted' });
       else if (status === 'failed') emitStream(onStream, { type: 'turnFailed', turnId });
       publish({
