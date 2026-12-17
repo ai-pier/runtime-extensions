@@ -49,16 +49,28 @@ async function fixture(t: TestContext) {
     const data = join(profile, 'data');
     await mkdir(data, { recursive: true });
     await writeFile(join(data, 'trace.jsonl'), '');
+    const mcpCalls: Array<{
+      kind: 'servers' | 'remember';
+      access: PierMcpAccess;
+      key?: string;
+      scope?: { nativeId?: string; requestId?: string };
+    }> = [];
     const { id, label } = extension.identify(options);
     const binding = await extension.create({
       env: { PATH: dir + delimiter + dirname(process.execPath) },
       stateDir: join(dir, 'state'),
       options: { profile, ...options },
       sessionMcp: (source) => ({
-        servers: (access) => ({
-          pier: { command: 'pier', args: ['mcp'], env: { ACCESS: access } },
-        }),
-        remember: (key, access) => grants.set(source + '/' + key, access),
+        servers: (access, scope) => {
+          mcpCalls.push({ kind: 'servers', access, scope });
+          return {
+            pier: { command: 'pier', args: ['mcp'], env: { ACCESS: access } },
+          };
+        },
+        remember: (key, access, scope) => {
+          mcpCalls.push({ kind: 'remember', key, access, scope });
+          grants.set(source + '/' + key, access);
+        },
         access: (key) => grants.get(source + '/' + key),
       }),
     });
@@ -73,6 +85,7 @@ async function fixture(t: TestContext) {
       profile,
       data,
       changes,
+      mcpCalls,
       launch: JSON.parse(readFileSync(join(data, 'launch.json'), 'utf8')),
       frames(method?: string): Frame[] {
         const text = readFileSync(join(data, 'trace.jsonl'), 'utf8').trim();
@@ -996,4 +1009,70 @@ test('round-2 review regressions: OpenCode MCP tier process isolation, native co
   assert.ok(locatorsAfter.findByPublicId(gemNoList2.source, expiredSession.nativeId));
   locatorsAfter.close();
   await assert.rejects(() => gemNoList2.adapter.list(), { code: 'acp_protocol', status: 502 });
+});
+
+test('ACP forwards SessionMcpScope across create & restart load, and propagates early session/prompt rejections', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const caps = JSON.stringify({
+    loadSession: true,
+    mcpCapabilities: {},
+  });
+  const gemOpts = { preset: 'gemini', env: { MOCK_CAPS: caps } };
+  const first = await mount('mcp-scope', gemOpts);
+  const svc1 = new PierService([first], () => true);
+
+  const createReqId = randomUUID();
+  const created = await (
+    await svc1.prepareCreate(
+      'acp-gemini',
+      dir,
+      createReqId,
+      'scoped hello',
+      undefined,
+      undefined,
+      'read-write',
+    )
+  ).deliver();
+  await first.finished(created);
+
+  assert.ok(
+    first.mcpCalls.some(
+      (c) =>
+        c.kind === 'servers' && c.access === 'read-write' && c.scope?.requestId === createReqId,
+    ),
+    'session/new must pass { requestId } to mcp.servers',
+  );
+  assert.ok(
+    first.mcpCalls.some(
+      (c) =>
+        c.kind === 'remember' &&
+        c.key === created.nativeId &&
+        c.access === 'read-write' &&
+        c.scope?.requestId === createReqId,
+    ),
+    'create must pass { requestId } to mcp.remember',
+  );
+
+  // Immediate -32602 rejection on session/prompt must reject deliver() rather than returning a fake Receipt
+  await assert.rejects(
+    () => svc1.prepareSend(created.sessionId, 'reject-prompt').then((p) => p.deliver()),
+    { code: 'invalid_request', status: 400 },
+  );
+  // Session remains healthy and accepts subsequent prompts cleanly after an early rejection
+  const followUp = await (await svc1.prepareSend(created.sessionId, 'after reject')).deliver();
+  await first.finished(followUp);
+  await first.close();
+
+  // After cold restart without session/list, list() calls session/load and MUST forward { nativeId } to mcp.servers
+  const second = await mount('mcp-scope', gemOpts);
+  const svc2 = new PierService([second], () => true);
+  const catalog = await svc2.list();
+  assert.equal(catalog.sessions.length, 1);
+  assert.ok(
+    second.mcpCalls.some(
+      (c) =>
+        c.kind === 'servers' && c.access === 'read-write' && c.scope?.nativeId === created.nativeId,
+    ),
+    'cold-restart session/load must pass { nativeId } to mcp.servers to preserve restricted MCP scope',
+  );
 });

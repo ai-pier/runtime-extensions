@@ -15,6 +15,7 @@ import {
   type ReplyModels,
   type ReplySettings,
   type SessionMcpProvider,
+  type SessionMcpScope,
 } from '@ai-pier/core';
 import {
   acpPromptResult,
@@ -69,6 +70,9 @@ interface Turn {
   startedAt: string;
   requestId?: string;
   cancelling: boolean;
+  admitted: boolean;
+  admitResolve?: () => void;
+  admitReject?: (error: unknown) => void;
   approvals: Map<string, PendingAcpApproval>;
   updates: AcpSessionUpdate[];
   onStream?: (update: NativeStreamUpdate) => void;
@@ -311,11 +315,19 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     return manage(record);
   }
 
-  function mcpParams(access?: PierMcpAccess) {
+  function mcpParams(access?: PierMcpAccess, scope?: SessionMcpScope) {
     return {
       mcpServers:
-        capabilities?.supportsStdioMcp && mcp && access ? toAcpMcpServers(mcp.servers(access)) : [],
+        capabilities?.supportsStdioMcp && mcp && access
+          ? toAcpMcpServers(mcp.servers(access, scope))
+          : [],
     };
+  }
+
+  function admitTurn(turn: Turn) {
+    if (turn.admitted) return;
+    turn.admitted = true;
+    turn.admitResolve?.();
   }
 
   async function restore(entry: ManagedSession, rpc: AcpRpc, forSend: boolean) {
@@ -346,7 +358,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     try {
       const raw = await rpc.request(
         method,
-        { sessionId, cwd, ...mcpParams(mcp?.access(nativeId)) },
+        { sessionId, cwd, ...mcpParams(mcp?.access(nativeId), { nativeId }) },
         { timeoutMs: 25_000 },
       );
       const result = decodeAcp(acpSessionInitResult, raw, method);
@@ -495,6 +507,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         rpc.respond!(id, cancelled);
         return;
       }
+      admitTurn(turn);
       turn.approvals.set(pending.card.key, pending);
       publish({ nativeId: entry.info.nativeId, scope: 'session' });
       return;
@@ -530,6 +543,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         entry.replay.push(update);
         return;
       }
+      if (turn) admitTurn(turn);
       if (!turn || kind === 'user_message_chunk') return;
       info.updatedAt = new Date().toISOString();
       const turnId = turn.id;
@@ -671,7 +685,8 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         recordConfig({ models: { ...config.models, currentModelId: modelId } }, entry);
       }
     }
-    if (effort && modelOption && effort !== current.current?.effort) {
+    const afterModel = catalog(entry.config);
+    if (effort && modelOption && effort !== afterModel.current?.effort) {
       const effortOption = option('thought_level');
       if (!effortOption) settingsUnavailable();
       await setOption(effortOption.id, effort);
@@ -715,6 +730,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       requestId,
       onStream,
       cancelling: false,
+      admitted: false,
       approvals: new Map(),
       updates: (params.prompt.length ? params.prompt : [{ type: 'text', text }]).map((content) => ({
         sessionUpdate: 'user_message_chunk',
@@ -723,8 +739,12 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     };
     entry.turn = turn;
 
+    const admission = new Promise<void>((resolveAdmit, rejectAdmit) => {
+      turn.admitResolve = resolveAdmit;
+      turn.admitReject = rejectAdmit;
+    });
+
     let immediateError: unknown;
-    let settledSynchronously = false;
     const pending = rpc.request('session/prompt', params);
     publish({
       nativeId,
@@ -733,9 +753,9 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       transition: { type: 'turn.started', turnId },
     });
 
-    function finish(status: 'failed' | 'interrupted' | 'completed') {
+    function finish(status: 'failed' | 'interrupted' | 'completed', recordSnapshot = true) {
       info.updatedAt = new Date().toISOString();
-      entry.snapshot = snapshotFor(entry, status);
+      if (recordSnapshot) entry.snapshot = snapshotFor(entry, status);
       turn.approvals.clear();
       entry.turn = undefined;
       closeStream(turn);
@@ -754,26 +774,41 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       (raw) => {
         try {
           const { stopReason } = decodeAcp(acpPromptResult, raw, 'session/prompt');
+          admitTurn(turn);
           finish(
             stopReason === 'cancelled' || stopReason === 'canceled' ? 'interrupted' : 'completed',
           );
         } catch (error) {
+          const wasAdmitted = turn.admitted;
           immediateError = error;
-          settledSynchronously = true;
-          finish('failed');
+          if (!turn.admitted) {
+            turn.admitted = true;
+            turn.admitReject?.(error);
+          }
+          finish('failed', wasAdmitted);
         }
       },
       (error) => {
+        const wasAdmitted = turn.admitted;
         immediateError = error;
-        settledSynchronously = true;
-        finish('failed');
+        if (!turn.admitted) {
+          turn.admitted = true;
+          turn.admitReject?.(error);
+        }
+        finish('failed', wasAdmitted);
       },
     );
 
-    // Yield one microtask so synchronous transport write failures reject immediately,
-    // while in-flight generation returns its receipt immediately without holding the send lock.
-    await Promise.resolve();
-    if (settledSynchronously) throw immediateError;
+    // Wait briefly for the first ACP event, immediate completion/rejection, or settle window
+    // so early protocol rejections (e.g. -32602) never return a false completed delivery receipt.
+    const settleTimer = setTimeout(() => admitTurn(turn), 180);
+    settleTimer.unref();
+    try {
+      await admission;
+    } finally {
+      clearTimeout(settleTimer);
+    }
+    if (immediateError) throw immediateError;
     return { nativeId, turnId, ...(requestId && { clientMessageId: requestId }) };
   }
 
@@ -791,9 +826,10 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     checkImages(images);
     if (access && !(mcp && capabilities?.supportsStdioMcp))
       throw new PierError('pier_mcp_unavailable', '当前来源不支持 Pier MCP。', 409);
+    const createScope = creation?.requestId ? { requestId: creation.requestId } : undefined;
     const raw = await rpc.request(
       'session/new',
-      { cwd, ...mcpParams(access) },
+      { cwd, ...mcpParams(access, createScope) },
       { timeoutMs: 25_000 },
     );
     const result = decodeAcp(acpSessionInitResult, raw, 'session/new');
@@ -803,7 +839,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     entry.historyComplete = true;
     entry.info.title = text.trim().slice(0, 100);
     const { nativeId } = entry.info;
-    if (access) mcp!.remember(nativeId, access);
+    if (access) mcp!.remember(nativeId, access, createScope);
     entry.config = rpc.initializeResult ?? {};
     recordConfig(result, entry);
     publish({ nativeId, scope: 'session' });

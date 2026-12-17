@@ -163,7 +163,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       for (const content of params.prompt)
         target.updates.push({ sessionUpdate: 'user_message_chunk', content });
       const text = params.prompt[0].text;
-      if (text === 'approve') {
+      if (text === 'reject-prompt') {
+        prompt = null;
+        send({ id, error: { code: -32602, message: 'Invalid prompt parameters' } });
+      } else if (text === 'approve') {
         permission('first', 'always');
         permission('second', 'once', { name: null, title: null, kind: null, locations: null });
       } else if (text === 'silent') {
