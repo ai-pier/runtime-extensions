@@ -38,6 +38,7 @@ import {
 import { heldAgyAppWriters } from './locks.ts';
 import { currentSelection, parseModelsFromCli, resolveAcpSelection } from './protocol.ts';
 import {
+  alignActiveTurnRanges,
   applyToolBodyMode,
   assignTurnInputSourceMessageId,
   buildHistoryPage,
@@ -510,6 +511,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
       bridge.health(),
     ]);
     const activity = activityFor(session, writers);
+    const effectiveSnapshot = alignActiveTurnRanges(snapshot, activity);
     const access: Access = health?.canSend ? { mode: 'reply' } : readOnlyAccess;
     const isObserve = !!selection && 'observe' in selection;
     const readOpts = isObserve ? undefined : selection;
@@ -520,14 +522,14 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     let observation: NativeObservation['history'];
 
     if (isObserve) {
-      const observed = observeSnapshot(snapshot, selection.observe);
+      const observed = observeSnapshot(effectiveSnapshot, selection.observe);
       messages = observed.messages;
       turns = observed.turns;
       observation = observed.observation;
     } else if (readOpts?.recentTurns !== undefined) {
       const page = paginateSnapshot(
         nativeId,
-        snapshot,
+        effectiveSnapshot,
         readOpts.recentTurns,
         undefined,
         readOpts.toolBodies,
@@ -536,8 +538,12 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
       turns = page.turns;
       historyCursor = page.history;
     } else {
-      messages = applyToolBodyMode(snapshot.messages, snapshot.toolBodies, readOpts?.toolBodies);
-      turns = snapshot.ranges.map((range) => ({
+      messages = applyToolBodyMode(
+        effectiveSnapshot.messages,
+        effectiveSnapshot.toolBodies,
+        readOpts?.toolBodies,
+      );
+      turns = effectiveSnapshot.ranges.map((range) => ({
         id: range.id,
         status: range.status,
         previousRevision: range.previousRevision,

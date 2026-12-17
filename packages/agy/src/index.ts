@@ -61,6 +61,7 @@ import {
 } from './protocol.ts';
 import { agyQuestionResult, parseAgyQuestion, type AgyQuestion } from './questions.ts';
 import {
+  alignActiveTurnRanges,
   applyToolBodyMode,
   assignTurnInputSourceMessageId,
   buildHistoryPage,
@@ -132,6 +133,12 @@ interface StreamedAssistantSegment {
   textHash?: string;
 }
 
+interface SubmittedSteer {
+  requestId?: string;
+  text: string;
+  hasImages: boolean;
+}
+
 interface SubmittedTurn {
   baseTurnCount: number;
   localBaseAnchored: boolean;
@@ -139,6 +146,7 @@ interface SubmittedTurn {
   userTextHash: string;
   hasUserImages: boolean;
   extraTurns: number;
+  steers: SubmittedSteer[];
   segments: StreamedAssistantSegment[];
 }
 
@@ -157,7 +165,7 @@ interface ActiveTurn {
   userImages: readonly ReplyImage[];
   baseTurnCount: number;
   localBaseAnchored: boolean;
-  steers: Array<{ text: string; hasImages: boolean }>;
+  steers: SubmittedSteer[];
   startedAt: string;
   onStream?: (update: NativeStreamUpdate) => void;
   activeStream?: ActiveStream;
@@ -479,7 +487,6 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       if (mutateMessages && turn.requestId) {
         assignTurnInputSourceMessageId(messages, startRange, turn.requestId);
       }
-      if (!turn.segments.length) continue;
 
       const nextTurnIdx = aligned[i + 1]?.[1];
       const maxEndTurnIdx = Math.min(
@@ -488,6 +495,24 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         nextTurnIdx !== undefined ? nextTurnIdx - 1 : ranges.length - 1,
       );
       if (maxEndTurnIdx < startTurnIdx) continue;
+      if (mutateMessages && turn.steers.length) {
+        let steerCursor = startTurnIdx + 1;
+        for (const steer of turn.steers) {
+          if (steerCursor > maxEndTurnIdx) break;
+          const candidate = ranges[steerCursor];
+          if (
+            !candidate ||
+            !rangeMatchesUserInput(messages, candidate, steer.text, steer.hasImages)
+          ) {
+            break;
+          }
+          if (steer.requestId) {
+            assignTurnInputSourceMessageId(messages, candidate, steer.requestId);
+          }
+          steerCursor++;
+        }
+      }
+      if (!turn.segments.length) continue;
       const endMsgIdx = ranges[maxEndTurnIdx].end;
 
       let diskCursor = startRange.start;
@@ -1359,7 +1384,10 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         });
       } else {
         const last = ranges[ranges.length - 1];
-        last.status = 'running';
+        if (last.status !== 'running') {
+          last.status = 'running';
+          last.revision = `${last.revision}:running`;
+        }
         if (active.liveUpdates.length > 0) {
           const liveProjection = buildSnapshotFromAcpUpdates(nativeId, active.liveUpdates);
           const livePlans = liveProjection.messages.filter(
@@ -1500,6 +1528,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       accessFor(session, writers),
     ]);
     const entry = managed.get(nativeId);
+    const effectiveSnapshot = alignActiveTurnRanges(snapshot, activity);
 
     const isObserve = !!selection && 'observe' in selection;
     const readOpts = isObserve ? undefined : selection;
@@ -1510,14 +1539,14 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     let observation: NativeObservation['history'];
 
     if (isObserve) {
-      const observed = observeSnapshot(snapshot, selection.observe);
+      const observed = observeSnapshot(effectiveSnapshot, selection.observe);
       messages = observed.messages;
       turns = observed.turns;
       observation = observed.observation;
     } else if (readOpts?.recentTurns !== undefined) {
       const page = paginateSnapshot(
         nativeId,
-        snapshot,
+        effectiveSnapshot,
         readOpts.recentTurns,
         undefined,
         readOpts.toolBodies,
@@ -1526,8 +1555,12 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       turns = page.turns;
       historyCursor = page.history;
     } else {
-      messages = applyToolBodyMode(snapshot.messages, snapshot.toolBodies, readOpts?.toolBodies);
-      turns = snapshot.ranges.map((r) => ({
+      messages = applyToolBodyMode(
+        effectiveSnapshot.messages,
+        effectiveSnapshot.toolBodies,
+        readOpts?.toolBodies,
+      );
+      turns = effectiveSnapshot.ranges.map((r) => ({
         id: r.id,
         status: r.status,
         previousRevision: r.previousRevision,
@@ -1652,6 +1685,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
             userTextHash: trimmedUserText ? textDigest(trimmedUserText) : '',
             hasUserImages: images.length > 0,
             extraTurns: 0,
+            steers: [],
             segments: [],
           }
         : undefined;
@@ -2044,8 +2078,9 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       }
 
       if (context?.delivery?.mode === 'steer') {
-        const turn = steerTarget(managed.get(nativeId));
-        if (!turn || turn.turnId !== context.delivery.turnId) {
+        const entry = managed.get(nativeId);
+        const turn = steerTarget(entry);
+        if (!entry || !turn || turn.turnId !== context.delivery.turnId) {
           throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
         }
         if (settings) {
@@ -2074,11 +2109,36 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         if (asObject(result).stopReason !== 'end_turn') {
           throw new PierError('delivery_unknown', 'Agy CLI 未确认引导消息，请核对原会话。', 502);
         }
-        turn.steers.push({ text, hasImages: images.length > 0 });
-        if (turn.submittedTurn) turn.submittedTurn.extraTurns++;
+        const steerEntry: SubmittedSteer = {
+          ...(context.requestId && { requestId: context.requestId }),
+          text,
+          hasImages: images.length > 0,
+        };
+        turn.steers.push(steerEntry);
+        if (!turn.submittedTurn && context.requestId) {
+          const trimmedInitial = turn.userText.trim();
+          const submitted: SubmittedTurn = {
+            baseTurnCount: turn.baseTurnCount,
+            localBaseAnchored: turn.localBaseAnchored,
+            userTextHash: trimmedInitial ? textDigest(trimmedInitial) : '',
+            hasUserImages: turn.userImages.length > 0,
+            extraTurns: 0,
+            steers: [],
+            segments: [],
+          };
+          turn.submittedTurn = submitted;
+          entry.submittedTurns.set(turn.baseTurnCount, submitted);
+        }
+        if (turn.submittedTurn) {
+          turn.submittedTurn.extraTurns++;
+          turn.submittedTurn.steers.push(steerEntry);
+        }
         publish({ nativeId, scope: 'messages', changedTurn: turn.turnId });
-        // ACP does not echo a client message ID for steers.
-        return { nativeId, turnId: turn.turnId };
+        return {
+          nativeId,
+          turnId: turn.turnId,
+          ...(context.requestId && { clientMessageId: context.requestId }),
+        };
       }
       const entry = getOrCreateManaged(session);
       if (entry.activeTurn?.questions.size) {

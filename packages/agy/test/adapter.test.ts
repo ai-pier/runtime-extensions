@@ -76,7 +76,14 @@ function mockRpc(
 
 function seedSummaryDb(
   profile: string,
-  sessions: Array<{ id: string; cwd: string; title: string; updatedAt: string; status?: string }>,
+  sessions: Array<{
+    id: string;
+    cwd: string;
+    title: string;
+    updatedAt: string;
+    status?: string;
+    notFullyIdle?: number;
+  }>,
 ) {
   const db = new DatabaseSync(join(profile, 'conversation_summaries.db'));
   db.exec(`
@@ -96,7 +103,7 @@ function seedSummaryDb(
   const stmt = db.prepare(
     `INSERT OR REPLACE INTO conversation_summaries
      (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, parent_conversation_id, not_fully_idle, killed)
-     VALUES (?, ?, ?, 2, ?, ?, ?, '', 0, 0)`,
+     VALUES (?, ?, ?, 2, ?, ?, ?, '', ?, 0)`,
   );
   for (const s of sessions) {
     stmt.run(
@@ -106,6 +113,7 @@ function seedSummaryDb(
       s.updatedAt,
       JSON.stringify(['file://' + s.cwd]),
       s.status ?? 'CASCADE_RUN_STATUS_IDLE',
+      s.notFullyIdle ?? 0,
     );
   }
   db.close();
@@ -698,6 +706,7 @@ test('explicit ACP steering keeps the owning turn and pending form, including on
   assert.deepEqual(await steer(requestId), {
     nativeId: sessionId,
     turnId,
+    clientMessageId: requestId,
   });
   assert.deepEqual(calls.at(-1), {
     method: 'session/prompt',
@@ -3232,9 +3241,15 @@ test('Agy steered turn emits completion for the final steered turn while preserv
 
   const running = await adapter.read(sid);
   assert.ok(running.steerableTurnId);
-  await adapter.send(sid, 'Please revise', [], undefined, {
-    requestId: randomUUID(),
+  const steerRequestId = randomUUID();
+  const steerReceipt = await adapter.send(sid, 'Please revise', [], undefined, {
+    requestId: steerRequestId,
     delivery: { mode: 'steer', turnId: running.steerableTurnId },
+  });
+  assert.deepEqual(steerReceipt, {
+    nativeId: sid,
+    turnId: running.steerableTurnId,
+    clientMessageId: steerRequestId,
   });
 
   await writeFile(
@@ -3275,6 +3290,10 @@ test('Agy steered turn emits completion for the final steered turn while preserv
     ].join('\n') + '\n',
   );
 
+  // While ACP prompt is still active after disk flush, readObserved exposes running status + distinct revision.
+  const midObserved = await adapter.readObserved!(sid, { changedTurns: [], rewritten: false });
+  assert.equal(midObserved.detail.turns?.at(-1)?.status, 'running');
+
   resolveInitial({ stopReason: 'end_turn' });
   await delay(30);
 
@@ -3283,14 +3302,85 @@ test('Agy steered turn emits completion for the final steered turn while preserv
   assert.equal(completed?.changedTurn, 'turn-2');
 
   const detail = await adapter.read(sid);
+  const doneObserved = await adapter.readObserved!(sid, { changedTurns: [], rewritten: false });
+  assert.equal(doneObserved.detail.turns?.at(-1)?.status, 'completed');
+  assert.notEqual(
+    midObserved.history?.turns.at(-1)?.revision,
+    doneObserved.history?.turns.at(-1)?.revision,
+  );
   const finalExchange = selectExchanges(
     detail.messages.filter((m) => m.turnId === completed!.transition!.turnId && !m.provisional),
   ).at(-1);
   assert.equal(finalExchange?.answer.map((m) => m.text).join(''), 'revised');
-  // Original request remains correlated to turn-0 for matters-next consumed() tracking.
+  // Original request AND confirmed steer request both correlate to their exact persisted disk turns.
   const origUser = detail.messages.find(
     (m) => m.role === 'user' && m.sourceMessageId === requestId && !m.provisional,
   );
   assert.equal(origUser?.turnId, 'turn-0');
   assert.equal(detail.turns?.find((turn) => turn.id === 'turn-0')?.status, 'completed');
+  const steerUser = detail.messages.find(
+    (m) => m.role === 'user' && m.sourceMessageId === steerRequestId && !m.provisional,
+  );
+  assert.equal(steerUser?.turnId, 'turn-2');
+  assert.equal(detail.turns?.find((turn) => turn.id === 'turn-2')?.status, 'completed');
+});
+
+test('Agy external writer running activity aligns last persisted turn to running without mutating cache', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-ext-running-'));
+  const cwd = await mkdtemp(join(tmpdir(), 'agy-ext-cwd-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const sid = randomUUID();
+  const logsDir = join(profile, 'brain', sid, '.system_generated', 'logs');
+  await mkdir(logsDir, { recursive: true });
+  await writeFile(
+    join(logsDir, 'transcript_full.jsonl'),
+    [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-17T14:38:22Z',
+        content: '<USER_REQUEST>\nExternal run\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-17T14:39:00Z',
+        content: 'Intermediate answer.',
+      },
+    ]
+      .map((r) => JSON.stringify(r))
+      .join('\n') + '\n',
+  );
+  seedSummaryDb(profile, [
+    {
+      id: sid,
+      cwd,
+      title: 'External Run',
+      updatedAt: '2026-12-17T14:39:00Z',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 1,
+    },
+  ]);
+
+  let externalActive = true;
+  const adapter = createAgyAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => (externalActive ? new Set([sid]) : new Set()),
+  });
+  t.after(() => adapter.close?.());
+
+  const whileRunning = await adapter.read(sid);
+  assert.equal(whileRunning.session.activity.state, 'running');
+  assert.equal(whileRunning.turns?.[0]?.status, 'running');
+
+  externalActive = false;
+  const afterIdle = await adapter.read(sid);
+  assert.equal(afterIdle.session.activity.state, 'idle');
+  assert.equal(afterIdle.turns?.[0]?.status, 'completed');
 });
