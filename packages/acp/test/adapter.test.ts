@@ -1076,3 +1076,152 @@ test('ACP forwards SessionMcpScope across create & restart load, and propagates 
     'cold-restart session/load must pass { nativeId } to mcp.servers to preserve restricted MCP scope',
   );
 });
+
+test('ACP live turnId, sourceMessageId, tool bodyRef, and imageKey stay identical across native CLI reload and cold restart', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const caps = JSON.stringify({
+    loadSession: true,
+    sessionCapabilities: { list: {} },
+    promptCapabilities: { image: true },
+  });
+  const gemOpts = { preset: 'gemini', env: { MOCK_CAPS: caps } };
+  const first = await mount('turn-stability', gemOpts);
+  const svc1 = new PierService([first], () => true);
+
+  const img0 = {
+    mediaType: 'image/png' as const,
+    data: Buffer.from('png-turn-0-bytes').toString('base64'),
+  };
+  const img2 = {
+    mediaType: 'image/png' as const,
+    data: Buffer.from('png-turn-2-bytes').toString('base64'),
+  };
+
+  // 1. Live turn-0 with tools + image attachment
+  const req0 = randomUUID();
+  const created = await (
+    await svc1.prepareCreate('acp-gemini', dir, req0, 'tools', [img0])
+  ).deliver();
+  await first.finished(created);
+  assert.equal(created.turnId, 'turn-0');
+
+  const live0 = await svc1.read(created.sessionId, { toolBodies: 'on-demand' });
+  const live0Tool = live0.messages.find(
+    (m) => m.turnId === 'turn-0' && m.presentation?.kind === 'tool' && m.presentation.bodyRef,
+  );
+  const live0Img = live0.messages.find(
+    (m) =>
+      m.turnId === 'turn-0' && m.presentation?.kind === 'attachment' && m.presentation.imageKey,
+  );
+  assert.ok(live0Tool?.presentation?.kind === 'tool' && live0Tool.presentation.bodyRef);
+  assert.ok(live0Img?.presentation?.kind === 'attachment' && live0Img.presentation.imageKey);
+  const bodyRef0 = live0Tool.presentation.bodyRef;
+  const imageKey0 = live0Img.presentation.imageKey;
+  assert.equal(bodyRef0.turnId, 'turn-0');
+  assert.equal(
+    live0.messages.find((m) => m.turnId === 'turn-0' && m.nativeType === 'userMessage')
+      ?.sourceMessageId,
+    req0,
+  );
+  assert.equal(live0Img.sourceMessageId, req0);
+
+  // 2. Simulate native CLI appending turn-1 + newer updatedAt -> list() invalidates cache -> session/load replays!
+  const nativeFile = join(first.data, 'native.json');
+  const nativeStore = JSON.parse(await readFile(nativeFile, 'utf8')) as {
+    sessions: Record<string, { cwd: string; updatedAt?: string; updates: unknown[] }>;
+  };
+  const nativeEntry = nativeStore.sessions[created.nativeId]!;
+  nativeEntry.updates.push(
+    { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'native turn 1' } },
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'native reply 1' } },
+  );
+  nativeEntry.updatedAt = new Date(Date.now() + 60_000).toISOString();
+  await writeFile(nativeFile, JSON.stringify(nativeStore));
+
+  await svc1.list();
+  const afterNative = await svc1.read(created.sessionId, { toolBodies: 'on-demand' });
+  assert.deepEqual(
+    afterNative.turns?.map((turn) => turn.id),
+    ['turn-0', 'turn-1'],
+  );
+  // Cached bodyRef0, imageKey0, and req0 sourceMessageId MUST remain valid after session/load!
+  assert.equal(
+    afterNative.messages.find((m) => m.turnId === 'turn-0' && m.nativeType === 'userMessage')
+      ?.sourceMessageId,
+    req0,
+  );
+  assert.equal(
+    afterNative.messages.find((m) => m.turnId === 'turn-0' && m.nativeType === 'userImage')
+      ?.sourceMessageId,
+    req0,
+  );
+  const loadedBody0 = await svc1.readToolBody(created.sessionId, bodyRef0);
+  assert.ok(loadedBody0.output !== undefined || loadedBody0.changes?.length);
+  assert.equal(
+    Buffer.from(await svc1.readImage(created.sessionId, imageKey0)).toString(),
+    'png-turn-0-bytes',
+  );
+
+  // 3. Rejected prompt must NOT shift turn index or poison turn_requests; subsequent live turn-2 gets exact 'turn-2'
+  await assert.rejects(
+    () => svc1.prepareSend(created.sessionId, 'reject-prompt').then((p) => p.deliver()),
+    { code: 'invalid_request', status: 400 },
+  );
+  const req2 = randomUUID();
+  const sent2 = await (
+    await svc1.prepareSend(created.sessionId, 'tools', [img2], undefined, req2)
+  ).deliver();
+  await first.finished(sent2);
+  assert.equal(sent2.turnId, 'turn-2');
+
+  const live2 = await svc1.read(created.sessionId, { toolBodies: 'on-demand' });
+  const live2Tool = live2.messages.find(
+    (m) => m.turnId === 'turn-2' && m.presentation?.kind === 'tool' && m.presentation.bodyRef,
+  );
+  const live2Img = live2.messages.find(
+    (m) =>
+      m.turnId === 'turn-2' && m.presentation?.kind === 'attachment' && m.presentation.imageKey,
+  );
+  assert.ok(live2Tool?.presentation?.kind === 'tool' && live2Tool.presentation.bodyRef);
+  assert.ok(live2Img?.presentation?.kind === 'attachment' && live2Img.presentation.imageKey);
+  const bodyRef2 = live2Tool.presentation.bodyRef;
+  const imageKey2 = live2Img.presentation.imageKey;
+  assert.equal(bodyRef2.turnId, 'turn-2');
+  await first.close();
+
+  // 4. Cold restart: session/load replays all 3 turns -> BOTH turn-0 and turn-2 preserve turnId, reqId, bodyRef, imageKey!
+  const second = await mount('turn-stability', gemOpts);
+  const svc2 = new PierService([second], () => true);
+  const replayed = await svc2.read(created.sessionId, { toolBodies: 'on-demand' });
+  assert.deepEqual(
+    replayed.turns?.map((turn) => turn.id),
+    ['turn-0', 'turn-1', 'turn-2'],
+  );
+  assert.equal(
+    replayed.messages.find((m) => m.turnId === 'turn-0' && m.nativeType === 'userMessage')
+      ?.sourceMessageId,
+    req0,
+  );
+  assert.equal(
+    replayed.messages.find((m) => m.turnId === 'turn-2' && m.nativeType === 'userMessage')
+      ?.sourceMessageId,
+    req2,
+  );
+  assert.equal(
+    replayed.messages.find((m) => m.turnId === 'turn-2' && m.nativeType === 'userImage')
+      ?.sourceMessageId,
+    req2,
+  );
+  const replayedBody0 = await svc2.readToolBody(created.sessionId, bodyRef0);
+  const replayedBody2 = await svc2.readToolBody(created.sessionId, bodyRef2);
+  assert.ok(replayedBody0.output !== undefined || replayedBody0.changes?.length);
+  assert.ok(replayedBody2.output !== undefined || replayedBody2.changes?.length);
+  assert.equal(
+    Buffer.from(await svc2.readImage(created.sessionId, imageKey0)).toString(),
+    'png-turn-0-bytes',
+  );
+  assert.equal(
+    Buffer.from(await svc2.readImage(created.sessionId, imageKey2)).toString(),
+    'png-turn-2-bytes',
+  );
+});

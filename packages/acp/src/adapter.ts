@@ -324,9 +324,12 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     };
   }
 
-  function admitTurn(turn: Turn) {
+  function admitTurn(entry: ManagedSession, turn: Turn) {
     if (turn.admitted) return;
     turn.admitted = true;
+    if (turn.requestId && entry.historyComplete) {
+      locators.recordTurnRequest(source, entry.info.nativeId, turn.id, turn.requestId);
+    }
     turn.admitResolve?.();
   }
 
@@ -366,7 +369,8 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         throw new PierError('source_identity_mismatch', '原生会话身份不一致。', 502);
       recordConfig(result, entry);
       if (method === 'session/load') {
-        entry.snapshot = buildSnapshotFromAcpUpdates(nativeId, replay);
+        const turnRequests = locators.findByPublicId(source, nativeId)?.turnRequests;
+        entry.snapshot = buildSnapshotFromAcpUpdates(nativeId, replay, 0, undefined, turnRequests);
         entry.historyComplete = true;
         entry.info.title ||=
           entry.snapshot.messages.find((m) => m.role === 'user')?.text.slice(0, 100) ?? '';
@@ -507,7 +511,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         rpc.respond!(id, cancelled);
         return;
       }
-      admitTurn(turn);
+      admitTurn(entry, turn);
       turn.approvals.set(pending.card.key, pending);
       publish({ nativeId: entry.info.nativeId, scope: 'session' });
       return;
@@ -543,7 +547,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         entry.replay.push(update);
         return;
       }
-      if (turn) admitTurn(turn);
+      if (turn) admitTurn(entry, turn);
       if (!turn || kind === 'user_message_chunk') return;
       info.updatedAt = new Date().toISOString();
       const turnId = turn.id;
@@ -719,7 +723,9 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     const { info, rawSessionId, rpc } = entry;
     if (!rpc) throw new PierError('acp_disconnected', 'ACP 连接已关闭。', 503);
     const { nativeId } = info;
-    const turnId = `turn-${entry.snapshot.ranges.length}-${randomUUID().slice(0, 8)}`;
+    const turnId = entry.historyComplete
+      ? `turn-${entry.snapshot.ranges.length}`
+      : `turn-${entry.snapshot.ranges.length}-${randomUUID().slice(0, 8)}`;
     const params = buildAcpPromptParams(rawSessionId, text, images);
     const startedAt = new Date().toISOString();
     info.updatedAt = startedAt;
@@ -774,7 +780,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       (raw) => {
         try {
           const { stopReason } = decodeAcp(acpPromptResult, raw, 'session/prompt');
-          admitTurn(turn);
+          admitTurn(entry, turn);
           finish(
             stopReason === 'cancelled' || stopReason === 'canceled' ? 'interrupted' : 'completed',
           );
@@ -801,7 +807,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
 
     // Wait briefly for the first ACP event, immediate completion/rejection, or settle window
     // so early protocol rejections (e.g. -32602) never return a false completed delivery receipt.
-    const settleTimer = setTimeout(() => admitTurn(turn), 180);
+    const settleTimer = setTimeout(() => admitTurn(entry, turn), 180);
     settleTimer.unref();
     try {
       await admission;

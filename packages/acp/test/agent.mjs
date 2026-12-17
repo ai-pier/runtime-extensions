@@ -160,102 +160,104 @@ for await (const line of createInterface({ input: process.stdin })) {
       activeSessionId = params.sessionId;
       cancelled = false;
       const target = getSession(activeSessionId);
-      for (const content of params.prompt)
-        target.updates.push({ sessionUpdate: 'user_message_chunk', content });
       const text = params.prompt[0].text;
       if (text === 'reject-prompt') {
         prompt = null;
         send({ id, error: { code: -32602, message: 'Invalid prompt parameters' } });
-      } else if (text === 'approve') {
-        permission('first', 'always');
-        permission('second', 'once', { name: null, title: null, kind: null, locations: null });
-      } else if (text === 'silent') {
-        // Wait silently until session/cancel arrives without emitting any output first.
-      } else if (text === 'stream-hold') {
-        chunk('partial ', 'agent_message_chunk', activeSessionId);
-        chunk('answer', 'agent_message_chunk', activeSessionId);
-      } else if (text === 'meta-interleaved') {
-        chunk('hel', 'agent_message_chunk', activeSessionId);
-        replay(
-          { sessionUpdate: 'available_commands_update', availableCommands: [] },
-          activeSessionId,
-        );
-        chunk('lo', 'agent_message_chunk', activeSessionId);
-        finish();
-      } else if (text === 'switch-mode') {
-        emit({ sessionUpdate: 'current_mode_update', currentModeId: 'ask' }, activeSessionId);
-        chunk('switched', 'agent_message_chunk', activeSessionId);
-        finish();
-      } else if (text === 'interrupt') {
-        emit(
-          {
-            sessionUpdate: 'tool_call',
-            toolCallId: 'run',
-            kind: 'execute',
-            title: 'pwd',
-            status: 'in_progress',
-          },
-          activeSessionId,
-        );
-        permission('before', 'once');
-        permission('also-before', 'once');
       } else {
-        if (text === 'tools') {
-          chunk('think', 'agent_thought_chunk', activeSessionId);
-          chunk('ing', 'agent_thought_chunk', activeSessionId);
+        for (const content of params.prompt)
+          target.updates.push({ sessionUpdate: 'user_message_chunk', content });
+        if (text === 'approve') {
+          permission('first', 'always');
+          permission('second', 'once', { name: null, title: null, kind: null, locations: null });
+        } else if (text === 'silent') {
+          // Wait silently until session/cancel arrives without emitting any output first.
+        } else if (text === 'stream-hold') {
+          chunk('partial ', 'agent_message_chunk', activeSessionId);
+          chunk('answer', 'agent_message_chunk', activeSessionId);
+        } else if (text === 'meta-interleaved') {
+          chunk('hel', 'agent_message_chunk', activeSessionId);
+          replay(
+            { sessionUpdate: 'available_commands_update', availableCommands: [] },
+            activeSessionId,
+          );
+          chunk('lo', 'agent_message_chunk', activeSessionId);
+          finish();
+        } else if (text === 'switch-mode') {
+          emit({ sessionUpdate: 'current_mode_update', currentModeId: 'ask' }, activeSessionId);
+          chunk('switched', 'agent_message_chunk', activeSessionId);
+          finish();
+        } else if (text === 'interrupt') {
           emit(
             {
               sessionUpdate: 'tool_call',
-              toolCallId: 'read',
-              title: 'Read',
-              kind: 'read',
-              locations: [{ path: '/a' }],
+              toolCallId: 'run',
+              kind: 'execute',
+              title: 'pwd',
               status: 'in_progress',
             },
             activeSessionId,
           );
-          emit(
-            {
-              sessionUpdate: 'tool_call_update',
-              toolCallId: 'read',
-              status: 'completed',
-              content: [{ type: 'content', content: { type: 'text', text: 'old' } }],
-            },
-            activeSessionId,
-          );
-          emit(
-            {
-              sessionUpdate: 'tool_call',
-              toolCallId: 'edit',
-              title: 'Edit',
-              kind: 'edit',
-              status: 'completed',
-              content: [
-                { type: 'diff', path: '/a', oldText: 'old', newText: 'new' },
-                { type: 'diff', path: '/b', oldText: null, newText: 'created' },
-              ],
-            },
-            activeSessionId,
-          );
-          emit(
-            {
-              sessionUpdate: 'config_option_update',
-              configOptions: [
-                {
-                  id: 'policy',
-                  category: 'mode',
-                  type: 'select',
-                  currentValue: 'ask',
-                  options: [{ value: 'ask', name: 'Ask' }],
-                },
-              ],
-            },
-            activeSessionId,
-          );
+          permission('before', 'once');
+          permission('also-before', 'once');
+        } else {
+          if (text === 'tools') {
+            chunk('think', 'agent_thought_chunk', activeSessionId);
+            chunk('ing', 'agent_thought_chunk', activeSessionId);
+            emit(
+              {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'read',
+                title: 'Read',
+                kind: 'read',
+                locations: [{ path: '/a' }],
+                status: 'in_progress',
+              },
+              activeSessionId,
+            );
+            emit(
+              {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'read',
+                status: 'completed',
+                content: [{ type: 'content', content: { type: 'text', text: 'old' } }],
+              },
+              activeSessionId,
+            );
+            emit(
+              {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'edit',
+                title: 'Edit',
+                kind: 'edit',
+                status: 'completed',
+                content: [
+                  { type: 'diff', path: '/a', oldText: 'old', newText: 'new' },
+                  { type: 'diff', path: '/b', oldText: null, newText: 'created' },
+                ],
+              },
+              activeSessionId,
+            );
+            emit(
+              {
+                sessionUpdate: 'config_option_update',
+                configOptions: [
+                  {
+                    id: 'policy',
+                    category: 'mode',
+                    type: 'select',
+                    currentValue: 'ask',
+                    options: [{ value: 'ask', name: 'Ask' }],
+                  },
+                ],
+              },
+              activeSessionId,
+            );
+          }
+          chunk('reply: ', 'agent_message_chunk', activeSessionId);
+          chunk(text, 'agent_message_chunk', activeSessionId);
+          finish();
         }
-        chunk('reply: ', 'agent_message_chunk', activeSessionId);
-        chunk(text, 'agent_message_chunk', activeSessionId);
-        finish();
       }
     } else if (method === 'session/cancel') {
       cancelled = true;

@@ -339,6 +339,7 @@ export function buildSnapshotFromAcpUpdates(
   updates: readonly AcpSessionUpdate[],
   firstTurnIndex = 0,
   firstTurnId?: string,
+  turnRequestIds?: Readonly<Record<string, string>>,
 ): TranscriptSnapshot {
   const messages: Message[] = [];
   const toolBodies = new Map<string, StoredToolBody>();
@@ -349,6 +350,8 @@ export function buildSnapshotFromAcpUpdates(
   >();
   let turnIndex = firstTurnIndex;
   let currentTurnId = firstTurnId ?? `turn-${turnIndex}`;
+  let currentTurnImageOrdinal = 0;
+  let currentTurnToolOrdinal = 0;
   let currentUserMsg: Message | undefined;
   let currentAssistantMsg: Message | undefined;
   let currentThoughtMsg: Message | undefined;
@@ -384,6 +387,8 @@ export function buildSnapshotFromAcpUpdates(
       const chunkText = content.type === 'text' ? str(content.text) : '';
       if (!currentUserMsg) {
         toolIndexById.clear();
+        currentTurnImageOrdinal = 0;
+        currentTurnToolOrdinal = 0;
         currentTurnId =
           turnIndex === firstTurnIndex && firstTurnId ? firstTurnId : `turn-${turnIndex}`;
         turnIndex++;
@@ -391,7 +396,7 @@ export function buildSnapshotFromAcpUpdates(
         currentUserMsg = {
           id: `${currentTurnId}/user`,
           turnId: currentTurnId,
-          sourceMessageId: `${currentTurnId}-user`,
+          sourceMessageId: turnRequestIds?.[currentTurnId] || `${currentTurnId}-user`,
           nativeType: 'userMessage',
           role: 'user',
           text: chunkText,
@@ -405,8 +410,9 @@ export function buildSnapshotFromAcpUpdates(
         typeof content.data === 'string' &&
         typeof content.mimeType === 'string'
       ) {
+        const imageOrdinal = currentTurnImageOrdinal++;
         const key = createHash('sha256')
-          .update(JSON.stringify([nativeId, currentTurnId, 'input-b64', i]))
+          .update(JSON.stringify([nativeId, currentTurnId, 'input-b64', imageOrdinal]))
           .digest('hex');
         images.set(key, {
           key,
@@ -415,7 +421,7 @@ export function buildSnapshotFromAcpUpdates(
           base64: content.data,
         });
         messages.push({
-          id: `${currentTurnId}/image-${i}`,
+          id: `${currentTurnId}/image-${imageOrdinal}`,
           turnId: currentTurnId,
           sourceMessageId: currentUserMsg.sourceMessageId,
           nativeType: 'userImage',
@@ -487,7 +493,7 @@ export function buildSnapshotFromAcpUpdates(
 
     if (kind === 'tool_call' || kind === 'tool_call_update') {
       flushTextBuffers();
-      const itemId = str(update.toolCallId) || `call-${i}`;
+      const itemId = str(update.toolCallId) || `call-${currentTurnToolOrdinal++}`;
       const existing = toolIndexById.get(itemId);
       const turnId = existing?.turnId ?? currentTurnId;
       const name = str(update.name) || existing?.name || 'tool';

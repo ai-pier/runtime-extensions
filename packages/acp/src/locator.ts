@@ -10,6 +10,7 @@ export type AcpLocatorRecord = {
   rawSessionId: string;
   cwd: string;
   additionalDirectories: string[];
+  turnRequests: Record<string, string>;
 };
 
 type AcpLocatorRow = {
@@ -18,10 +19,11 @@ type AcpLocatorRow = {
   rawSessionId: string;
   cwd: string;
   additionalDirectoriesJson: string;
+  turnRequestsJson: string;
 };
 
 const columns =
-  'source, public_native_id AS publicNativeId, raw_session_id AS rawSessionId, cwd, additional_directories AS additionalDirectoriesJson';
+  'source, public_native_id AS publicNativeId, raw_session_id AS rawSessionId, cwd, additional_directories AS additionalDirectoriesJson, turn_requests AS turnRequestsJson';
 
 function parseAdditionalDirs(raw: unknown): string[] {
   if (typeof raw !== 'string' || !raw.trim()) return [];
@@ -34,6 +36,21 @@ function parseAdditionalDirs(raw: unknown): string[] {
   }
 }
 
+function parseTurnRequests(raw: unknown): Record<string, string> {
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.trim()) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 function toRecord(row: AcpLocatorRow | undefined): AcpLocatorRecord | undefined {
   if (!row) return undefined;
   return {
@@ -42,6 +59,7 @@ function toRecord(row: AcpLocatorRow | undefined): AcpLocatorRecord | undefined 
     rawSessionId: row.rawSessionId,
     cwd: row.cwd,
     additionalDirectories: parseAdditionalDirs(row.additionalDirectoriesJson),
+    turnRequests: parseTurnRequests(row.turnRequestsJson),
   };
 }
 
@@ -61,6 +79,7 @@ export class AcpLocatorStore {
         raw_session_id TEXT NOT NULL,
         cwd TEXT NOT NULL,
         additional_directories TEXT NOT NULL DEFAULT '[]',
+        turn_requests TEXT NOT NULL DEFAULT '{}',
         PRIMARY KEY (source, public_native_id),
         UNIQUE (source, raw_session_id)
       );
@@ -72,6 +91,9 @@ export class AcpLocatorStore {
       this.db.exec(
         "ALTER TABLE acp_locators ADD COLUMN additional_directories TEXT NOT NULL DEFAULT '[]'",
       );
+    }
+    if (!tableCols.some((c) => c.name === 'turn_requests')) {
+      this.db.exec("ALTER TABLE acp_locators ADD COLUMN turn_requests TEXT NOT NULL DEFAULT '{}'");
     }
   }
 
@@ -128,6 +150,17 @@ export class AcpLocatorStore {
         .prepare(`SELECT ${columns} FROM acp_locators WHERE source = ?`)
         .all(source) as AcpLocatorRow[]
     ).map((row) => toRecord(row)!);
+  }
+
+  recordTurnRequest(source: string, publicNativeId: string, turnId: string, requestId: string) {
+    const record = this.findByPublicId(source, publicNativeId);
+    if (!record || record.turnRequests[turnId] === requestId) return;
+    const next = { ...record.turnRequests, [turnId]: requestId };
+    this.db
+      .prepare(
+        'UPDATE acp_locators SET turn_requests = ? WHERE source = ? AND public_native_id = ?',
+      )
+      .run(JSON.stringify(next), source, publicNativeId);
   }
 
   remove(source: string, publicNativeId: string) {
