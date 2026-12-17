@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process';
+import { existsSync, globSync } from 'node:fs';
 import { cp, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, isAbsolute, join, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const requested = [];
@@ -88,7 +89,8 @@ try {
     }
   }
   await writeFile(configuration, JSON.stringify(modules));
-  const env = { ...process.env, PIER_RUNTIME_CONFIG: configuration };
+  const env = { ...process.env };
+  delete env.PIER_RUNTIME_CONFIG;
   function pnpm(...args) {
     const result = spawnSync('pnpm', args, { cwd: sandbox, env, stdio: 'inherit' });
     if (result.error) throw result.error;
@@ -99,7 +101,26 @@ try {
   pnpm('build');
   if (env.PIER_TEST_DISTRIBUTION === '1' || env.PIER_NATIVE_SETUP === '1')
     pnpm('pack:distribution');
-  pnpm('test', ...selectors);
+  // Only extension tests own this manifest. Core tests start isolated daemons
+  // with their own stateDir/runtimes.json, which a process-wide override masks.
+  const files = selectors.length
+    ? selectors
+    : globSync(['tests/*.test.{ts,mjs}', 'packages/*/test/*.test.{ts,mjs}'], {
+        cwd: sandbox,
+      }).sort();
+  if (!files.length) throw new Error('No test files selected');
+  const extensions = [];
+  const standalone = [];
+  for (const file of files) {
+    const path = relative(sandbox, resolve(sandbox, file));
+    const owned = repositories.some((root) => existsSync(join(root, path)));
+    (owned ? extensions : standalone).push(file);
+  }
+  if (standalone.length) pnpm('test', ...standalone);
+  if (extensions.length) {
+    env.PIER_RUNTIME_CONFIG = configuration;
+    pnpm('test', ...extensions);
+  }
 } finally {
   await rm(sandbox, { force: true, recursive: true });
 }

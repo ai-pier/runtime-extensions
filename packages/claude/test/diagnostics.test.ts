@@ -46,3 +46,74 @@ test('native authentication rejection before initialization is distinguished fro
     },
   );
 });
+
+test('Relay/Claude stdout preserves JSON string separators and ignores replay, task and subagent frames', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-claude-stdout-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const executable = join(dir, 'cli');
+  const nativeId = 'native';
+  const delta = 'one\u2028two\u2029three';
+  const event = (event: object) => ({ type: 'stream_event', event });
+  const text = (text: string) =>
+    event({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } });
+  const frames = [
+    { type: 'command_lifecycle' },
+    { type: 'system', subtype: 'init' },
+    event({ type: 'message_start', message: { id: 'msg' } }),
+    event({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+    { type: 'system', subtype: 'task_started' },
+    { type: 'system', subtype: 'task_progress' },
+    {
+      type: 'system',
+      subtype: 'task_notification',
+      summary: 'private',
+      status: 'failed',
+      output_file: '/tmp/private',
+    },
+    {
+      type: 'user',
+      isReplay: true,
+      uuid: 'request',
+      message: { content: '<task-notification>private</task-notification>' },
+    },
+    { ...text('hidden'), parent_agent_id: 'child' },
+    { ...text('hidden'), parent_tool_use_id: 'tool' },
+    text(delta),
+    {
+      type: 'assistant',
+      uuid: 'answer',
+      message: { id: 'msg', content: [{ type: 'text', text: delta }] },
+    },
+    event({ type: 'content_block_stop', index: 0 }),
+    event({ type: 'message_delta', delta: { stop_reason: 'end_turn' } }),
+    event({ type: 'message_stop' }),
+    { type: 'result', subtype: 'success', is_error: false },
+  ]
+    .map((row) => JSON.stringify({ session_id: nativeId, ...row }))
+    .join('\r\n');
+  await writeFile(
+    executable,
+    '#!/usr/bin/env node\nprocess.stdin.resume();process.stdout.write(' +
+      JSON.stringify(frames) +
+      ');\n',
+    { mode: 0o700 },
+  );
+  const updates: unknown[] = [];
+  const receipt = await resumeClaude(
+    { agent: 'relay', permissionMode: 'dontAsk', executable, env: process.env },
+    { nativeId, title: '', cwd: dir, updatedAt: new Date().toISOString() },
+    'hello',
+    [],
+    undefined,
+    false,
+    undefined,
+    'request',
+    (e) => updates.push(e),
+  );
+  assert.deepEqual(receipt, { nativeId });
+  assert.deepEqual(updates, [
+    { type: 'start', messageId: 'msg:0' },
+    { type: 'delta', messageId: 'msg:0', text: delta },
+    { type: 'complete', messageId: 'msg:0', sourceMessageId: 'answer' },
+  ]);
+});

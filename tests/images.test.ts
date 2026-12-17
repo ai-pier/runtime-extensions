@@ -134,6 +134,8 @@ test(
       if (r.url().includes('/images/')) imageRequests.push(r.url());
     });
     await page.goto(f.baseUrl + '/#token=' + encodeURIComponent(f.token));
+    const imageSession = `[data-testid="session-row"][data-session-id$="${main}"]`;
+    await page.locator(imageSession).click();
     const strip = page.getByTestId('turn-images').last();
     await strip.getByRole('button', { name: '查看 view.png' }).scrollIntoViewIfNeeded();
     await strip.getByAltText('view.png').waitFor();
@@ -186,7 +188,8 @@ test(
       hasTouch: true,
     });
     await mobile.goto(f.baseUrl + '/#token=' + encodeURIComponent(f.token));
-    await mobile.getByTestId('session-row').first().tap();
+    await mobile.getByTestId('mobile-sidebar-toggle').tap();
+    await mobile.locator(imageSession).tap();
     await mobile.getByRole('button', { name: '查看 view.png' }).tap();
     const mobileDialog = mobile.getByRole('dialog', { name: '图片预览' }),
       area = mobileDialog.locator('.turn-image-viewport');

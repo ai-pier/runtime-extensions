@@ -1,5 +1,7 @@
 import { claudeImages } from './images.ts';
-import type { SessionMessage } from '@anthropic-ai/claude-agent-sdk';
+import { blocksFrom } from './synthetic-messages.ts';
+import { projectTurns, terminalStops, type HistoryRow } from './turns.ts';
+export { latestOpenTurn, unfinishedTurns } from './turns.ts';
 import { PierError, type Message, type Presentation } from '@ai-pier/core';
 import {
   applyResult,
@@ -10,24 +12,6 @@ import {
   type Block,
   type ToolMessage,
 } from './tool-step.ts';
-
-/** The pinned SDK returns these additional fields for its parent-linked projection. */
-interface HistoryRow extends SessionMessage {
-  timestamp?: string;
-  history_gap?: boolean;
-  isCompactSummary?: boolean;
-  is_meta?: boolean;
-  toolUseResult?: unknown;
-  tool_use_result?: unknown;
-  tool_result_meta?: {
-    id: string;
-    non_execution_kind?: string;
-    call_ended?: string;
-    input_invalid?: boolean;
-    input_changed?: boolean;
-    rewritten_by_plugin?: boolean;
-  }[];
-}
 
 type PlanStepStatus = 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed' | 'cancelled';
 
@@ -248,83 +232,6 @@ const isCall = (type: string) =>
   type === 'tool_use' || type === 'server_tool_use' || type === 'mcp_tool_use';
 const isResult = (type: string) => type === 'tool_result' || type.endsWith('_tool_result');
 
-function blocksFrom(message: Record<string, unknown>): Block[] {
-  if (typeof message.content === 'string') return [{ type: 'text', text: message.content }];
-  return Array.isArray(message.content) ? message.content.map(object) : [];
-}
-
-function isPrompt(row: HistoryRow, blocks: Block[]) {
-  return (
-    row.type === 'user' &&
-    !row.is_meta &&
-    !row.isCompactSummary &&
-    blocks.some((block) => ['text', 'image', 'document'].includes(String(block.type)))
-  );
-}
-
-/** A tool-use stop without a later assistant response leaves that native turn unfinished. */
-export function unfinishedTurns(rows: HistoryRow[]) {
-  const turns: { id: string; lastStop?: string }[] = [];
-  for (const row of rows) {
-    const message = object(row.message);
-    if (isPrompt(row, blocksFrom(message))) turns.push({ id: row.uuid });
-    if (row.type === 'assistant' && turns.length)
-      turns[turns.length - 1].lastStop = string(message.stop_reason);
-  }
-  return turns.flatMap((turn, index) =>
-    turn.lastStop === 'tool_use' ? [{ id: turn.id, latest: index === turns.length - 1 }] : [],
-  );
-}
-
-const terminalStops = new Set([
-  'end_turn',
-  'stop_sequence',
-  'max_tokens',
-  'refusal',
-  'model_context_window_exceeded',
-]);
-
-export function latestOpenTurn(rows: HistoryRow[]) {
-  let turn: { id: string; startedAt: string; changedAt: string; compacted?: true } | undefined;
-  let compacted: { id: string; startedAt: string; changedAt: string; compacted: true } | undefined;
-  for (const row of rows) {
-    if (row.parent_agent_id || row.parent_tool_use_id) continue;
-    if (row.history_gap) {
-      turn = undefined;
-      compacted = undefined;
-      continue;
-    }
-    if (row.isCompactSummary && row.type === 'user') {
-      if (turn && row.timestamp) turn.changedAt = row.timestamp;
-      else
-        compacted = row.timestamp
-          ? { id: row.uuid, startedAt: row.timestamp, changedAt: row.timestamp, compacted: true }
-          : undefined;
-      continue;
-    }
-    if (row.is_meta) continue;
-    const message = object(row.message);
-    if (isPrompt(row, blocksFrom(message))) {
-      turn = row.timestamp
-        ? { id: row.uuid, startedAt: row.timestamp, changedAt: row.timestamp }
-        : undefined;
-      compacted = undefined;
-    } else if (row.type === 'assistant' && terminalStops.has(String(message.stop_reason))) {
-      turn = undefined;
-      compacted = undefined;
-    } else {
-      // The SDK starts the active branch at the compacted summary. A later
-      // assistant event shows that the same native turn continued after it.
-      if (!turn && compacted && row.type === 'assistant') {
-        turn = compacted;
-        compacted = undefined;
-      }
-      if (turn && row.timestamp && row.type !== 'system') turn.changedAt = row.timestamp;
-    }
-  }
-  return turn;
-}
-
 function describe(
   block: Block,
   type: string,
@@ -447,12 +354,12 @@ export function convertMessages(
   rows: HistoryRow[],
   id: string,
   failures: ReadonlyMap<string, string> = new Map(),
+  projection = projectTurns(rows),
 ): Message[] {
   const messages: Message[] = [];
   const pending = new Map<string, ToolMessage>();
   const pendingPlans = new Map<string, PendingPlan>();
   const phases = assistantPhases(rows, failures);
-  let turnId: string | undefined;
   let baseTasks: TrackedTask[] = [];
   const pendingTaskOps: PendingTaskOp[] = [];
   let nextTaskSeq = 1;
@@ -505,6 +412,7 @@ export function convertMessages(
   for (const [rowIndex, row] of rows.entries()) {
     if (row.session_id !== id)
       throw new PierError('source_identity_mismatch', 'Claude 历史不属于这段会话', 502);
+    const turnId = projection.turnIds[rowIndex];
     const failure = failures.get(row.uuid);
     if (failure) {
       messages.push({
@@ -520,7 +428,6 @@ export function convertMessages(
       continue;
     }
     if (row.history_gap) {
-      turnId = undefined;
       baseTasks = [];
       pendingTaskOps.length = 0;
       nextTaskSeq = 1;
@@ -539,8 +446,8 @@ export function convertMessages(
       });
       continue;
     }
-    const value = object(row.message);
-    const blocks = blocksFrom(value);
+    const input = projection.inputs.get(row);
+    const blocks = input?.blocks ?? blocksFrom(object(row.message));
     if (row.isCompactSummary) {
       messages.push({
         id: row.uuid + ':0',
@@ -553,7 +460,6 @@ export function convertMessages(
       });
       continue;
     }
-    if (isPrompt(row, blocks)) turnId = row.uuid;
     const rowPhase = phases[rowIndex];
     const singleResultRow = blocks.filter((b) => isResult(string(b.type) ?? '')).length === 1;
     const rowToolResult = singleResultRow ? (row.toolUseResult ?? row.tool_use_result) : undefined;
@@ -566,7 +472,13 @@ export function convertMessages(
         nativeType: type,
         turnId,
       };
-      if (isCall(type)) {
+      const notices = input?.notices.get(index);
+      if (notices) {
+        for (const [ordinal, notice] of notices.entries()) {
+          const id = ordinal ? base.id + '/notice/' + ordinal : base.id;
+          messages.push({ ...base, ...notice, id, role: 'system' });
+        }
+      } else if (isCall(type)) {
         const tool = toolCall(block, type);
         const nativeName = type === 'tool_use' ? string(block.name) : undefined;
         if (nativeName === 'TodoWrite') {
@@ -778,7 +690,7 @@ export function convertMessages(
         if (item) {
           messages.push({
             ...base,
-            role: row.is_meta ? 'system' : row.type,
+            role: row.is_meta || (input && !input.isPrompt) ? 'system' : row.type,
             ...(rowPhase && type === 'text' && { phase: rowPhase }),
             ...item,
           });
