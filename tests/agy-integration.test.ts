@@ -10,26 +10,12 @@ import { chromium } from 'playwright';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { createAgyAdapter, createAgyAppAdapter, type AgyRpc } from '../packages/agy/src/index.ts';
-import type { ReplyModels } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 
-const models: ReplyModels = {
-  controls: { model: true, effort: true },
-  current: { model: 'gemini-4-neon', effort: 'high' },
-  models: [
-    {
-      id: 'gemini-4-neon',
-      name: 'Gemini 4 Neon',
-      efforts: [
-        { id: 'low', description: 'Low' },
-        { id: 'high', description: 'High' },
-      ],
-      defaultEffort: 'high',
-      acceptsImages: true,
-    },
-  ],
-};
+import { models } from './agy-http-fixture.ts';
+import './agy-stream-cases.ts';
+import './agy-replay-cases.ts';
 
 test('Agy CLI full HTTP daemon flow: runtime discovery, create, stream, approval, interrupt, pagination, and tool body', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-agy-http-'));
@@ -149,7 +135,8 @@ test('Agy CLI full HTTP daemon flow: runtime discovery, create, stream, approval
   });
   const publicId = receipt.sessionId!;
   assert.equal(receipt.nativeId, sid);
-  assert.ok(receipt.turnId);
+  assert.equal(receipt.clientMessageId, createReqId);
+  assert.equal(receipt.turnId, undefined);
 
   // 3. Stream live assistant chunks & verify live endpoint
   emit({
@@ -227,7 +214,9 @@ test('Agy CLI full HTTP daemon flow: runtime discovery, create, stream, approval
   ]);
 
   // 5. Interrupt running turn via HTTP API
-  await client.interrupt(publicId, receipt.turnId!, randomUUID());
+  const runningDetail = await client.read(publicId);
+  assert.ok(runningDetail.interruptibleTurnId);
+  await client.interrupt(publicId, runningDetail.interruptibleTurnId, randomUUID());
   assert.equal(cancelled, true);
   await delay(30);
 
@@ -347,12 +336,14 @@ test('Agy CLI full HTTP daemon flow: runtime discovery, create, stream, approval
   assert.equal(zeroForkDetail.replySelection?.permissionMode, 'plan');
   assert.equal(zeroForkDetail.messages[0]?.text, 'Turn one');
 
-  const promptFork = await client.fork(publicId, randomUUID(), {
+  const promptForkReqId = randomUUID();
+  const promptFork = await client.fork(publicId, promptForkReqId, {
     text: 'Read-only fork prompt',
     settings: { permissionMode: 'plan' },
   });
   assert.equal(promptFork.nativeId, promptForkSid);
-  assert.ok(promptFork.turnId);
+  assert.equal(promptFork.clientMessageId, promptForkReqId);
+  assert.equal(promptFork.turnId, undefined);
   assert.ok(promptFork.sessionId && promptFork.sessionId !== publicId);
   emit({
     jsonrpc: '2.0',

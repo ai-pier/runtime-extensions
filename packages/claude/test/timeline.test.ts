@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { imageFromRows } from '../src/images.ts';
 import { convertMessages, latestOpenTurn, unfinishedTurns } from '../src/timeline.ts';
+import { projectTurns } from '../src/turns.ts';
 import { selectExchanges } from '@ai-pier/core/timeline';
 
 const id = 'session-id';
@@ -37,6 +38,39 @@ test('an unfinished native tool call does not promote progress text to a final a
   assert.equal(
     selectExchanges(convertMessages([...rows, final], id))[0].answer[0].text,
     'It is a workspace.',
+  );
+});
+
+test('only top-level assistant stops close a prompt, and an API error wins over a normal stop', () => {
+  const startedAt = '2026-01-01T00:00:00Z';
+  const completedAt = '2026-01-01T00:00:05Z';
+  const prompt = { ...row('first', 'user', 'inspect'), timestamp: startedAt };
+  const answer = {
+    ...row('answer', 'assistant', 'done'),
+    message: { content: 'done', stop_reason: 'end_turn' },
+    timestamp: completedAt,
+  };
+  const rows = [
+    prompt,
+    { ...answer, parent_agent_id: 'child' },
+    { ...answer, is_meta: true },
+    { ...answer, message: { content: 'partial', stop_reason: null } },
+  ];
+  assert.equal(projectTurns(rows).turns.get('first')?.status, 'running');
+  const tool = { ...answer, message: { content: 'working', stop_reason: 'tool_use' } };
+  const { turns } = projectTurns([
+    ...rows,
+    answer,
+    tool,
+    { ...prompt, uuid: 'second' },
+    { ...answer, isApiErrorMessage: true },
+  ]);
+  assert.deepEqual(
+    [...turns.values()],
+    [
+      { id: 'first', status: 'incomplete', startedAt },
+      { id: 'second', status: 'failed', startedAt, completedAt },
+    ],
   );
 });
 

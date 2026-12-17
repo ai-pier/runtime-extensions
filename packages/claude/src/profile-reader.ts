@@ -66,6 +66,7 @@ export function createProfileReader(profile: string) {
       request('read', id, selection),
     page: (id: string, options: PageRequest) => request('page', id, options),
     openTurn: (id: string) => request('openTurn', id),
+    terminals: (id: string, baselineBytes: number) => request('terminals', id, baselineBytes),
     image: (id: string, key: string) => request('image', id, key),
     async close() {
       fail();

@@ -12,6 +12,7 @@ import {
   readClaudeHistoryPage,
   readClaudeImage,
   readClaudeOpenTurn,
+  readClaudeTerminals,
 } from './history.ts';
 
 type ErrorInfo = { code: string; message: string; status: number };
@@ -33,6 +34,10 @@ export type HistoryRequests = {
     value: Awaited<ReturnType<typeof readClaudeHistoryPage>>;
   };
   openTurn: { args: [id: string]; value: Awaited<ReturnType<typeof readClaudeOpenTurn>> };
+  terminals: {
+    args: [id: string, baselineBytes: number];
+    value: Awaited<ReturnType<typeof readClaudeTerminals>>;
+  };
   image: { args: [id: string, key: string]; value: Awaited<ReturnType<typeof readClaudeImage>> };
 };
 export type HistoryRequest = {
@@ -65,6 +70,7 @@ const methods = {
     readClaudeHistory(profile, id, selection),
   page: (id: string, request: PageRequest) => readClaudeHistoryPage(profile, id, request),
   openTurn: (id: string) => readClaudeOpenTurn(profile, id),
+  terminals: (id: string, baselineBytes: number) => readClaudeTerminals(profile, id, baselineBytes),
   image: (id: string, key: string) => readClaudeImage(profile, id, key),
 };
 port.on('message', async (request: HistoryRequest) => {
@@ -86,6 +92,9 @@ port.on('message', async (request: HistoryRequest) => {
         break;
       case 'openTurn':
         value = await methods.openTurn(...request.args);
+        break;
+      case 'terminals':
+        value = await methods.terminals(...request.args);
         break;
       case 'image':
         value = await methods.image(...request.args);

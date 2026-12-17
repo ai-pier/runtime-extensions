@@ -72,12 +72,16 @@ try {
   );
   const configuration = join(sandbox, 'runtimes.json');
   const modules = [];
+  await readFile(join(common, 'dist/acp/index.js'));
   for (const path of repositories) {
     const output = join(path, 'dist');
     const files = await readdir(output, { withFileTypes: true });
     for (const folder of files.filter(
       (entry) =>
-        entry.isDirectory() && entry.name !== 'packages' && !entry.name.startsWith('provider-'),
+        entry.isDirectory() &&
+        entry.name !== 'acp' &&
+        entry.name !== 'packages' &&
+        !entry.name.startsWith('provider-'),
     )) {
       const module = join(output, folder.name, 'index.js');
       await readFile(module);

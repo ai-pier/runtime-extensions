@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { NativeChange } from '@ai-pier/core';
-import { createClaudeAdapter } from '../src/index.ts';
+import { createClaudeAdapter, createClaudeCompatibleAdapter } from '../src/index.ts';
 
 test(
   'observes main transcript and process changes without replaying old history or subagent files',
@@ -72,5 +72,82 @@ test(
     );
     await expectChange(existing, () => unlink(record));
     assert.ok(emitted.every((hint) => hint.nativeId !== nestedId));
+  },
+);
+
+test(
+  'only newly persisted terminal records on the main branch emit once',
+  { timeout: 15_000 },
+  async (t) => {
+    const profile = await mkdtemp(join(tmpdir(), 'pier-claude-terminal-'));
+    const project = join(profile, 'projects', 'project');
+    await mkdir(project, { recursive: true });
+    const nativeId = randomUUID();
+    const file = join(project, nativeId + '.jsonl');
+    let parentUuid: string | null = null;
+    function line(type: string, uuid: string, stop?: string, failed = false) {
+      const record = {
+        type,
+        uuid,
+        parentUuid,
+        sessionId: nativeId,
+        cwd: profile,
+        isSidechain: false,
+        timestamp: new Date().toISOString(),
+        message: { role: type, content: '中文\u2028text', stop_reason: stop },
+        isApiErrorMessage: failed,
+      };
+      parentUuid = uuid;
+      return JSON.stringify(record) + '\r\n';
+    }
+    const pending = randomUUID();
+    await writeFile(
+      file,
+      line('user', randomUUID()) +
+        line('assistant', randomUUID(), 'end_turn') +
+        line('user', pending) +
+        line('assistant', randomUUID(), 'tool_use'),
+    );
+    const adapter = createClaudeCompatibleAdapter({
+      agent: 'claude',
+      profile,
+      executable: 'claude',
+      env: process.env,
+      permissionMode: 'manual',
+      inventory: async () => ({ sessions: new Map(), reportsStatus: true }),
+    });
+    const bus = new EventEmitter();
+    const events: NativeChange[] = [];
+    const close = await adapter.observe!((change) => {
+      if (change.transition) events.push(change);
+      bus.emit(change.transition?.type ?? 'hint');
+    });
+    t.after(async () => {
+      close();
+      await adapter.close!();
+      await rm(profile, { recursive: true, force: true });
+    });
+    async function append(rows: string, expected: string) {
+      const hint = once(bus, expected);
+      await appendFile(file, rows);
+      await hint;
+    }
+    const rename =
+      JSON.stringify({ type: 'custom-title', sessionId: nativeId, customTitle: 'new' }) + '\n';
+    await append(rename, 'hint');
+    assert.deepEqual(events, []);
+    const failed = randomUUID();
+    await append(line('assistant', randomUUID(), 'end_turn'), 'turn.completed');
+    await append(
+      line('user', failed) + line('assistant', randomUUID(), 'end_turn', true),
+      'turn.failed',
+    );
+    assert.deepEqual(
+      events.map(({ nativeId, changedTurn, transition }) => [nativeId, changedTurn, transition]),
+      [
+        [nativeId, pending, { type: 'turn.completed', turnId: pending }],
+        [nativeId, failed, { type: 'turn.failed', turnId: failed }],
+      ],
+    );
   },
 );

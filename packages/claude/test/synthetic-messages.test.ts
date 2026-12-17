@@ -324,11 +324,15 @@ test('fresh workers classify native and SDK facts consistently in the catalog, p
     line('user', completed, { origin });
   await writeFile(file, prefix + first + reply);
   const reader = createProfileReader(profile);
+  let detailRevision: string;
   try {
     assert.equal((await reader.list()).sessions[0].title, 'Real prompt here');
     assert.equal((await reader.lookup(id)).title, 'Real prompt here');
     assert.equal(await reader.openTurn(id), undefined);
     const detail = await reader.read(id);
+    const turn = detail.turns.find((turn) => turn.id === firstId);
+    assert.ok(turn?.previousRevision);
+    detailRevision = turn.previousRevision;
     assert.equal(detail.session.title, 'Real prompt here');
     assert.deepEqual(
       detail.messages.filter((m) => m.role === 'user').map((m) => m.turnId),
@@ -358,12 +362,18 @@ test('fresh workers classify native and SDK facts consistently in the catalog, p
   assert.equal(latest.session.title, 'Manual');
   assert.equal(latest.messages.length, 2);
   assert.equal(latest.openTurn?.id, latest.messages[0].sourceMessageId);
+  assert.equal(latest.turns[0].status, 'running');
   assert.ok(latest.history?.before);
   const older = await fresh.page(id, { before: latest.history.before, turns: 1 });
-  assert.deepEqual(
-    older.turns?.map((t) => t.id),
-    [firstId],
-  );
+  assert.deepEqual(older.turns, [
+    {
+      id: firstId,
+      status: 'completed',
+      startedAt: timestamp,
+      completedAt: timestamp,
+      previousRevision: detailRevision,
+    },
+  ]);
   const merged = prependTranscript(
     { messages: latest.messages, history: latest.history },
     latest.history.before,

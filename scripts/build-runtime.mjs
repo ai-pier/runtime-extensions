@@ -30,6 +30,7 @@ export async function buildRuntime({
     ]),
   );
   aliases['@ai-pier/adapter-claude/compatible'] = join(common, 'packages/claude/src/index.ts');
+  aliases['@ai-pier/adapter-acp/core'] = join(common, 'packages/acp/src/core.ts');
   for (const entry of ['launch', 'protocol'])
     aliases['@ai-pier/codex-runtime/' + entry] = join(
       common,

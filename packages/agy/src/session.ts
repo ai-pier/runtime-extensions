@@ -1,0 +1,223 @@
+import { channel } from 'node:diagnostics_channel';
+import { realpath, stat } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
+import {
+  PierError,
+  type Message,
+  type NativeChange,
+  type NativeSession,
+  type NativeStreamUpdate,
+  type PierMcpAccess,
+  type ReplyImage,
+  type ReplyModels,
+  type ReplySettings,
+  type SessionMcpProvider,
+} from '@ai-pier/core';
+import { type PendingAgyApproval } from './approvals.ts';
+import {
+  agyPermissionModes,
+  type AcpSessionInitResult,
+  type AcpSessionUpdate,
+} from './protocol.ts';
+import { type AgyQuestion } from './questions.ts';
+import { type TranscriptSnapshot } from './store.ts';
+import { type AgyRpc, type ConnectAgyOptions } from './transport.ts';
+
+export const diagnostics = channel('ai-pier.agy.observation');
+export interface AgyOptions {
+  profile?: string;
+  executable?: string;
+  env?: NodeJS.ProcessEnv;
+  rpc?: AgyRpc;
+  connectRpc?: (options: ConnectAgyOptions, onClose?: () => void) => Promise<AgyRpc>;
+  mcp?: SessionMcpProvider;
+  listModels?: () => Promise<ReplyModels>;
+  checkWriters?: (profile: string, nativeIds: readonly string[]) => Promise<Set<string>>;
+  watchFiles?: boolean;
+  observeFiles?: (profile: string, publish: (change: NativeChange) => void) => Promise<() => void>;
+}
+
+export interface StreamedAssistantSegment {
+  messageId: string;
+  sourceMessageId: string;
+  text: string;
+  textHash?: string;
+}
+
+export interface SubmittedTurn {
+  baseTurnCount: number;
+  localBaseAnchored: boolean;
+  requestId?: string;
+  userTextHash: string;
+  hasUserImages: boolean;
+  extraTurns: number;
+  segments: StreamedAssistantSegment[];
+}
+
+interface ActiveStream {
+  rawKey: string;
+  messageId: string;
+  sourceMessageId: string;
+}
+
+export interface ActiveTurn {
+  turnId: string;
+  rpc: AgyRpc;
+  questions: Map<string | number, AgyQuestion>;
+  requestId?: string;
+  userText: string;
+  userImages: readonly ReplyImage[];
+  baseTurnCount: number;
+  localBaseAnchored: boolean;
+  steers: Array<{ text: string; hasImages: boolean; updateOffset: number }>;
+  startedAt: string;
+  onStream?: (update: NativeStreamUpdate) => void;
+  activeStream?: ActiveStream;
+  closedStreams: Set<string>;
+  streamSegmentSeq: number;
+  submittedTurn?: SubmittedTurn;
+  streamedById: Map<string, StreamedAssistantSegment>;
+  liveAccumulated: Map<string, string>;
+  livePhases: Map<string, Message['phase']>;
+  liveChanged: Set<string>;
+  liveSegmentIndex: number;
+  seenToolCallIds: Set<string>;
+  liveTimer?: NodeJS.Timeout;
+  liveUpdates: AcpSessionUpdate[];
+  admitted: boolean;
+  admitResolve?: (turnId?: string) => void;
+  admitReject?: (error: unknown) => void;
+}
+
+export interface ManagedSession {
+  nativeId: string;
+  cwd: string;
+  title: string;
+  updatedAt: string;
+  loaded: boolean;
+  forked?: boolean;
+  preForkReplay?: TranscriptSnapshot;
+  skipPermissions?: boolean;
+  preferredMode?: string;
+  rpc?: AgyRpc;
+  mcpAccess?: PierMcpAccess;
+  currentSettings?: ReplySettings;
+  activeTurn?: ActiveTurn;
+  pendingApprovals: Map<string, PendingAgyApproval>;
+  submittedTurns: Map<number, SubmittedTurn>;
+  terminalOverrides: Map<string, 'failed' | 'interrupted'>;
+  idleTimer?: NodeJS.Timeout;
+}
+
+export async function originalDirectory(cwd: string): Promise<string | undefined> {
+  if (!isAbsolute(cwd)) return undefined;
+  try {
+    const canonical = await realpath(cwd);
+    if ((await stat(canonical)).isDirectory()) return canonical;
+  } catch (error) {
+    if (
+      !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(
+        (error as NodeJS.ErrnoException).code ?? '',
+      )
+    ) {
+      throw error;
+    }
+  }
+  return undefined;
+}
+
+export function asObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+export function str(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+export function validateModeId(modeId?: string) {
+  if (!modeId) return;
+  if (!agyPermissionModes.some((mode) => mode.id === modeId)) {
+    throw new PierError('permission_mode_unavailable', 'Agy CLI 不支持此权限模式。', 409);
+  }
+}
+
+export function clearIdleTimer(entry: ManagedSession) {
+  if (entry.idleTimer) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = undefined;
+  }
+}
+
+export type RunReadOnlyRpc = <T>(
+  skipPermissions: boolean,
+  operation: (rpc: AgyRpc) => Promise<T>,
+) => Promise<T>;
+export type RecordAcpModels = (result: AcpSessionInitResult, entry?: ManagedSession) => ReplyModels;
+export type ChangePublisher = (change: NativeChange) => void;
+
+const idleSessionTimeoutMs = 30_000;
+const maxIdleLoadedSessions = 8;
+
+export function createSessionRegistry() {
+  const managed = new Map<string, ManagedSession>();
+  function getOrCreateManaged(
+    info: Pick<NativeSession, 'nativeId' | 'cwd' | 'title' | 'updatedAt'>,
+  ) {
+    let entry = managed.get(info.nativeId);
+    if (!entry) {
+      entry = {
+        nativeId: info.nativeId,
+        cwd: info.cwd,
+        title: info.title,
+        updatedAt: info.updatedAt,
+        loaded: false,
+        pendingApprovals: new Map(),
+        submittedTurns: new Map(),
+        terminalOverrides: new Map(),
+      };
+      managed.set(info.nativeId, entry);
+    } else {
+      if (info.cwd) entry.cwd = info.cwd;
+      if (info.title) entry.title = info.title;
+      if (info.updatedAt && info.updatedAt > entry.updatedAt) entry.updatedAt = info.updatedAt;
+    }
+    return entry;
+  }
+
+  function scheduleIdleClose(entry: ManagedSession) {
+    clearIdleTimer(entry);
+    if (!entry.loaded || entry.activeTurn || entry.pendingApprovals.size > 0) return;
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = undefined;
+      if (!entry.loaded || entry.activeTurn || entry.pendingApprovals.size > 0) return;
+      void unloadSession(entry);
+    }, idleSessionTimeoutMs);
+    entry.idleTimer.unref();
+
+    // Cap idle loaded sessions while never evicting active turns.
+    const idleLoaded = [...managed.values()].filter(
+      (item) => item.loaded && !item.activeTurn && item.pendingApprovals.size === 0,
+    );
+    if (idleLoaded.length > maxIdleLoadedSessions) {
+      void unloadSession(idleLoaded[0]);
+    }
+  }
+
+  async function unloadSession(entry: ManagedSession) {
+    clearIdleTimer(entry);
+    const rpc = entry.rpc;
+    entry.rpc = undefined;
+    if (!entry.loaded) return;
+    entry.loaded = false;
+    try {
+      await rpc?.request('session/close', { sessionId: entry.nativeId }, { timeoutMs: 5_000 });
+    } catch {
+      // Ignore close failures on disconnected transports.
+    }
+  }
+
+  return { managed, getOrCreateManaged, scheduleIdleClose, unloadSession };
+}
+export type SessionRegistry = ReturnType<typeof createSessionRegistry>;
