@@ -41,7 +41,7 @@ import { connectCodex } from './transport.ts';
 import type { CodexRpc } from './transport.ts';
 import { decode, fullThread, item, nativeModel, summary, thread, turn } from './protocol.ts';
 import type { FullThread } from './protocol.ts';
-import { liveApproval, waitingForApproval } from './approvals.ts';
+import { liveApproval, observeApprovals, waitingForApproval } from './approvals.ts';
 import { answerAsync, asyncCards, liveQuestions, observeInputs } from './questions.ts';
 
 export type { CodexRpc } from './transport.ts';
@@ -676,6 +676,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     }
     const rpc = await connection;
     observeInputs(rpc);
+    observeApprovals(rpc);
     if (listeners.size && observedRpc !== rpc) {
       stopObserving?.();
       observedRpc = rpc;
@@ -788,6 +789,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     try {
       const rpc = await nextRpc;
       observeInputs(rpc);
+      observeApprovals(rpc);
       if (listeners.size && !entry.stopObserving)
         entry.stopObserving = changes(rpc, publish, planCallbacks);
       return { rpc, providerId: resolved.profile.id, isProxy: true, profile: resolved.profile };
@@ -907,8 +909,11 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       }
       return await liveApproval(rpc, t, decision);
     }
-    // A separate observer performs a fresh warm join: pending request IDs are scoped to this live owner.
-    const rpc = options.rpc ?? (await connectCodex({ ...config, experimentalApi: true }, () => {}));
+    // Only the original stdio process owns its pending requests. Socket observers can rejoin.
+    const control = connection ? await connection : options.rpc;
+    const rpc = control
+      ? ((await control.openObserver?.(() => {})) ?? control)
+      : await connectCodex(config, () => {});
     try {
       const t = await readTurns(rpc, id, 'approval');
       if (!waitingForApproval(t) || !(await owned(rpc, id))) {
@@ -918,7 +923,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       }
       return await liveApproval(rpc, t, decision);
     } finally {
-      if (!options.rpc) await rpc.close?.();
+      if (rpc !== control) await rpc.close?.();
     }
   };
   async function activeOwner(rpc: CodexRpc, t: FullThread) {

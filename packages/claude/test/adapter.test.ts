@@ -1,10 +1,13 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { appendFile, mkdir, mkdtemp, readFile, writeFile, rm, utimes } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
+import type { NativeChange, NativeStreamUpdate } from '@ai-pier/core';
 import { createClaudeAdapter, createClaudeCompatibleAdapter } from '../src/index.ts';
+import { openNativeContinuation } from '../src/native.ts';
 
 test('fresh adapter reads the native SDK branch and guards the exact session before posting', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-claude-fixture-'));
@@ -321,6 +324,281 @@ test('Claude adapter remembers and reports replySelection.permissionMode on crea
     permissionMode: 'acceptEdits',
   });
 });
+
+test('Claude continuation requires initialized matching replay or a verified result', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-claude-replay-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const executable = join(dir, 'cli.mjs');
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+for await (const line of createInterface({ input: process.stdin })) {
+  const { uuid, session_id } = JSON.parse(line);
+  const emit = row => console.log(JSON.stringify({ session_id, ...row }));
+  if (uuid === 'auth') { console.error('Not logged in'); break; }
+  emit({ type: 'user', uuid });
+  emit({ type: 'system', subtype: 'init' });
+  emit({ type: 'user', uuid: 'different' });
+  emit({ type: 'user', uuid, session_id: 'other' });
+  if (uuid === 'short') emit({ type: 'result', subtype: 'success' });
+  if (uuid === 'failed') emit({ type: 'result', subtype: 'error_during_execution' });
+  break;
+}
+process.stdin.destroy();
+`,
+    { mode: 0o700 },
+  );
+  const nativeId = randomUUID();
+  async function send(requestId: string) {
+    const writer = openNativeContinuation(
+      { agent: 'claude', permissionMode: 'manual', executable, env: process.env },
+      { nativeId, cwd: dir, title: '', updatedAt: new Date().toISOString() },
+      undefined,
+      () => {},
+    );
+    try {
+      return await writer.send('test', [], requestId, undefined, async (id) => id === 'failed');
+    } finally {
+      await writer.close();
+    }
+  }
+  await assert.rejects(send('auth'), { code: 'claude_auth_required' });
+  await assert.rejects(send('early'), { code: 'delivery_unknown' });
+  assert.deepEqual(await send('short'), { nativeId });
+  assert.deepEqual(await send('failed'), { nativeId, turnId: 'failed', turnStatus: 'failed' });
+});
+
+test('Claude tracks create and fork by the actual session until each child finishes', (t) =>
+  checkBackgroundTurns(t, ['create', 'fork']));
+
+test('Claude continuation streams after replay and keeps proxy settings until child exit', (t) =>
+  checkBackgroundTurns(t, ['send', 'fail', 'interrupt']));
+
+test('Claude releases proxy resources and active state when spawn fails with ENOENT', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-claude-enoent-'));
+  const profile = join(dir, 'profile');
+  const project = join(profile, 'projects', dir.replace(/[^a-zA-Z0-9]/g, '-'));
+  await mkdir(project, { recursive: true });
+  const existingId = randomUUID();
+  await writeFile(
+    join(project, existingId + '.jsonl'),
+    JSON.stringify({
+      type: 'user',
+      uuid: randomUUID(),
+      parentUuid: null,
+      sessionId: existingId,
+      cwd: dir,
+      timestamp: new Date().toISOString(),
+      message: { role: 'user', content: 'seed' },
+    }) + '\n',
+  );
+  let releases = 0;
+  const missingExecutable = join(dir, 'missing-claude-binary');
+  const adapter = createClaudeCompatibleAdapter({
+    agent: 'claude',
+    profile,
+    executable: missingExecutable,
+    env: process.env,
+    inventory: async () => ({ sessions: new Map(), reportsStatus: true }),
+    providers: {
+      list: () => [],
+      assigned: () => 'proxy',
+      remember() {},
+      resolve: async () => ({
+        profile: { id: 'proxy', label: 'Proxy', mode: 'proxy', hasCredentials: false },
+        release: async () => {
+          releases++;
+        },
+      }),
+    },
+  });
+  t.after(async () => {
+    await adapter.close?.();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await assert.rejects(
+    adapter.create!(dir, 'hi', [], { provider: 'proxy' }, { requestId: randomUUID() }),
+    { code: 'delivery_unknown' },
+  );
+  await assert.rejects(
+    adapter.fork!(existingId, { text: 'fork hi', requestId: randomUUID() }),
+    { code: 'delivery_unknown' },
+  );
+  await assert.rejects(
+    adapter.send(existingId, 'send hi', [], undefined, { requestId: randomUUID() }),
+    { code: 'delivery_unknown' },
+  );
+  await t.waitFor(() => {
+    assert.equal(releases, 3);
+  });
+  // Session must not be stuck active/read-only after failed spawn.
+  assert.equal((await adapter.read(existingId)).access.mode, 'reply');
+});
+
+async function checkBackgroundTurns(
+  t: TestContext,
+  actions: ('create' | 'fork' | 'send' | 'fail' | 'interrupt')[],
+) {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-claude-background-'));
+  const profile = join(dir, 'profile');
+  const project = join(profile, 'projects', dir.replace(/[^a-zA-Z0-9]/g, '-'));
+  await mkdir(project, { recursive: true });
+  await mkdir(join(profile, 'sessions'));
+  const executable = join(dir, 'claude.mjs');
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import { randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, unlinkSync, watchFile, unwatchFile, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+const args = process.argv.slice(2);
+const sessions = join(process.env.CLAUDE_CONFIG_DIR, 'sessions');
+if (args[0] === 'agents') {
+  console.log(JSON.stringify(readdirSync(sessions).map(f => JSON.parse(readFileSync(join(sessions, f))))));
+  process.exit(0);
+}
+const settings = args[args.indexOf('--settings') + 1];
+setTimeout(() => process.exit(2), 8000).unref();
+createInterface({ input: process.stdin }).on('line', line => {
+  const frame = JSON.parse(line);
+  const id = args.includes('--fork-session') ? randomUUID() : frame.session_id;
+  const { uuid, message } = frame;
+  const action = message.content[0].text;
+  if (action === 'send') {
+    const registration = join(sessions, process.pid + '.json');
+    writeFileSync(registration, JSON.stringify({ pid: process.pid, sessionId: id }));
+    process.on('exit', () => unlinkSync(registration));
+  }
+  const emit = row => console.log(JSON.stringify({ session_id: id, ...row }));
+  writeFileSync(uuid + '.settings', settings);
+  process.on('exit', () => writeFileSync(uuid + '.exit', String(existsSync(settings))));
+  const gate = uuid + '.finish';
+  watchFile(gate, { interval: 10 }, stat => {
+    if (!stat.nlink) return;
+    unwatchFile(gate);
+    if (action === 'interrupt') process.exit(1);
+    if (action === 'send') {
+      const stream = event => emit({ type: 'stream_event', event });
+      stream({ type: 'message_start', message: { id: 'm' } });
+      stream({ type: 'content_block_start', index: 0, content_block: { type: 'text' } });
+      stream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'reply' } });
+      emit({ type: 'assistant', uuid: 'a', message: { id: 'm', content: [{ type: 'text', text: 'reply' }] } });
+    }
+    emit({ type: 'result', subtype: action === 'fail' ? 'error_during_execution' : 'success' });
+  });
+  if (args.includes('--session-id')) {
+    const row = { type: 'user', uuid, parentUuid: null, sessionId: id, cwd: process.cwd(),
+      timestamp: new Date().toISOString(), isSidechain: false, message };
+    writeFileSync(join(${JSON.stringify(project)}, id + '.jsonl'), JSON.stringify(row) + '\\n');
+  }
+  emit({ type: 'system', subtype: 'init' });
+  if (args.includes('--replay-user-messages')) emit({ type: 'user', uuid });
+});
+`,
+    { mode: 0o700 },
+  );
+  const adapter = createClaudeAdapter({
+    profile,
+    executable,
+    providers: {
+      list: () => [],
+      assigned: () => 'proxy',
+      remember() {},
+      resolve: async () => ({
+        profile: { id: 'proxy', label: 'Proxy', mode: 'proxy', hasCredentials: false },
+      }),
+    },
+  });
+  const changes: NativeChange[] = [];
+  let stop: (() => void) | undefined;
+  t.after(async () => {
+    stop?.();
+    await adapter.close!();
+    await rm(dir, { recursive: true, force: true });
+  });
+  let nativeId: string = randomUUID();
+  if (actions[0] === 'send') {
+    const seed = {
+      type: 'user',
+      uuid: randomUUID(),
+      parentUuid: null,
+      sessionId: nativeId,
+      cwd: dir,
+      timestamp: new Date().toISOString(),
+      message: { role: 'user', content: 'seed' },
+    };
+    await writeFile(join(project, nativeId + '.jsonl'), JSON.stringify(seed) + '\n');
+  }
+  stop = await adapter.observe!((change) => changes.push(change));
+  let retainedSettings: string | undefined;
+  for (const action of actions) {
+    const type =
+      action === 'fail'
+        ? 'turn.failed'
+        : action === 'interrupt'
+          ? 'turn.interrupted'
+          : 'turn.completed';
+    const requestId = randomUUID();
+    const updates: NativeStreamUpdate[] = [];
+    if (action === 'create') {
+      ({ nativeId } = await adapter.create!(dir, action, [], { provider: 'proxy' }, { requestId }));
+    } else if (action === 'fork') {
+      ({ nativeId } = await adapter.fork!(nativeId, { text: action, requestId }));
+    } else {
+      const receipt = await adapter.send(nativeId, action, [], undefined, {
+        requestId,
+        onStream: (update) => updates.push(update),
+      });
+      assert.deepEqual(receipt, { nativeId, clientMessageId: requestId });
+    }
+    const settings = await readFile(join(dir, requestId + '.settings'), 'utf8');
+    assert.ok(existsSync(settings));
+    const detail = await adapter.read(nativeId);
+    assert.ok(detail.access.mode === 'read-only');
+    assert.equal(detail.access.reasonCode, 'session_in_use');
+    assert.equal(detail.session.activity?.state, 'running');
+    await assert.rejects(
+      adapter.send(nativeId, 'overlap', [], undefined, { requestId: randomUUID() }),
+      { code: 'send_in_progress' },
+    );
+    assert.deepEqual(updates, []);
+    // The child cannot emit a result or any text until after the receipt and ownership checks.
+    await writeFile(join(dir, requestId + '.finish'), '');
+    await t.waitFor(
+      () => {
+        assert.ok(
+          changes.some(
+            (c) =>
+              c.nativeId === nativeId &&
+              c.transition?.turnId === requestId &&
+              c.transition.type === type,
+          ),
+        );
+        if (action !== 'send') assert.ok(!existsSync(dirname(settings)));
+      },
+      { interval: 10 },
+    );
+    if (action !== 'send')
+      assert.equal(await readFile(join(dir, requestId + '.exit'), 'utf8'), 'true');
+    if (action === 'send') {
+      assert.ok(existsSync(settings));
+      retainedSettings = settings;
+      assert.deepEqual(updates, [
+        { type: 'start', messageId: 'm:0' },
+        { type: 'delta', messageId: 'm:0', text: 'reply' },
+        { type: 'complete', messageId: 'm:0', sourceMessageId: 'a' },
+      ]);
+    } else if (action === 'fail') {
+      assert.equal(settings, retainedSettings);
+      assert.deepEqual(updates, [{ type: 'turnFailed', turnId: requestId }]);
+    } else if (action === 'interrupt') {
+      assert.deepEqual(updates, [{ type: 'interrupted' }]);
+    }
+    assert.equal((await adapter.read(nativeId)).access.mode, 'reply');
+  }
+}
 
 test('Claude cold-start JSONL read preserves toolUseResult for TodoWrite newTodos and TaskCreate/TaskUpdate', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-claude-plan-jsonl-'));

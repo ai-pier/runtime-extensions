@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { codexTurnEnd } from '@ai-pier/codex-runtime/protocol';
 import { z } from 'zod';
 import { PierError } from '@ai-pier/core';
 import type { Approval } from '@ai-pier/core';
@@ -24,6 +25,37 @@ const resolved = z.object({
   method: z.literal('serverRequest/resolved'),
   params: z.object({ threadId: z.string(), requestId: z.union([z.string(), z.number()]) }),
 });
+const outstandingApprovals = new WeakMap<CodexRpc, Map<string | number, unknown>>();
+
+export function observeApprovals(rpc: CodexRpc) {
+  if (rpc.openObserver || !rpc.observe || !rpc.respond || outstandingApprovals.has(rpc)) return;
+  const approvals = new Map<string | number, z.infer<typeof baseRequest>>();
+  outstandingApprovals.set(rpc, approvals);
+  rpc.observe((frame) => {
+    if (frame === null) return approvals.clear();
+    const { method, params } = frame as {
+      method: string;
+      params?: { threadId?: string; requestId?: number | string };
+    };
+    if (
+      method === 'item/commandExecution/requestApproval' ||
+      method === 'item/fileChange/requestApproval'
+    ) {
+      const parsed = baseRequest.safeParse(frame);
+      if (parsed.success) approvals.set(parsed.data.id, parsed.data);
+    } else if (method === 'serverRequest/resolved' && params?.requestId != null) {
+      if (approvals.get(params.requestId)?.params.threadId === params.threadId)
+        approvals.delete(params.requestId);
+    } else if (approvals.size) {
+      const end = codexTurnEnd(method, params);
+      if (end || method === 'thread/closed') {
+        for (const [id, { params: p }] of approvals)
+          if (p.threadId === params?.threadId && (!end || p.turnId === end.turnId))
+            approvals.delete(id);
+      }
+    }
+  });
+}
 
 export function waitingForApproval(t: FullThread) {
   return (
@@ -105,6 +137,7 @@ export async function liveApproval(
         return { decision: decision.choice };
       },
     },
+    outstandingApprovals.get(rpc),
   );
 }
 

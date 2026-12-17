@@ -8,6 +8,7 @@ import {
   validateReplySettings,
   type Adapter,
   type HistoryObservationRequest,
+  type NativeChange,
   type NativeObservation,
   type NativeSession,
   type ReplySettings,
@@ -24,7 +25,7 @@ import {
 } from './activity.ts';
 import { createProfileReader } from './profile-reader.ts';
 import { observeClaude } from './watch.ts';
-import { forkClaude, openNativeContinuation, resumeClaude } from './native.ts';
+import { forkClaude, openNativeContinuation, resumeClaude, type TurnOutcome } from './native.ts';
 import { createReplyModelReader } from './reply-models.ts';
 import { createPermissionReader, validatePermissionMode } from './permissions.ts';
 import { randomUUID } from 'node:crypto';
@@ -172,6 +173,8 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   const modelsFor = createReplyModelReader(executable, env);
   const permissionModes = createPermissionReader(executable, env, permissionMode);
   const rememberedPermissions = new Map<string, string>();
+  const listeners = new Set<(change: NativeChange) => void>();
+  const active = new Set<string>();
   const defaultPermissionMode =
     permissionMode && permissionMode !== 'manual' ? permissionMode : undefined;
   const retained = new Map<
@@ -182,6 +185,39 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       timeout?: NodeJS.Timeout;
     }
   >();
+  function endTurn(nativeId: string, requestId: string | undefined, outcome: TurnOutcome) {
+    if (!active.delete(nativeId)) return;
+    const type = outcome.ok
+      ? 'turn.completed'
+      : outcome.interrupted
+        ? 'turn.interrupted'
+        : 'turn.failed';
+    for (const publish of listeners) {
+      publish({
+        nativeId,
+        scope: 'messages',
+        ...(requestId && { transition: { type, turnId: requestId } }),
+      });
+      publish({ nativeId, scope: 'session' });
+    }
+  }
+  async function retainWriter(nativeId: string) {
+    const entry = retained.get(nativeId);
+    if (!entry?.process.ready) return;
+    const owner = entry.process;
+    const registration = owner.pid ? await readRegistration(profile, owner.pid) : undefined;
+    // Only the native process registry can prove this writer still owns the original session.
+    if (registration?.sessionId !== nativeId || !owner.ready || retained.get(nativeId) !== entry) {
+      await owner.close();
+      return;
+    }
+    entry.timeout = setTimeout(() => void owner.close(), 30_000);
+    entry.timeout.unref();
+    retained.delete(nativeId);
+    retained.set(nativeId, entry);
+    const idle = [...retained.values()].filter((item) => item.timeout && item.process.ready);
+    if (idle.length > 4) void idle[0].process.close();
+  }
   async function resolveProviderLaunch(providerId?: string, requestedModel?: string) {
     const requested = providerId ?? nativeProviderId;
     if (requested === nativeProviderId) {
@@ -237,6 +273,13 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     };
   }
   async function accessFor(inventory: Inventory, session: NativeSession) {
+    if (active.has(session.nativeId)) {
+      return {
+        mode: 'read-only' as const,
+        reasonCode: 'session_in_use' as const,
+        reason: '会话正在执行，请等待当前轮次结束。',
+      };
+    }
     const access = await sessionAccess(inventory, session, retained.get(session.nativeId)?.process);
     if (access.mode === 'reply' && options.checkWritable) {
       const reason = await options.checkWritable();
@@ -250,6 +293,12 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     readOpenTurn = () => history.openTurn(session.nativeId),
   ): Promise<NativeSession> {
     const activity = await sessionActivity(profile, inventory, session.nativeId, readOpenTurn);
+    if (
+      active.has(session.nativeId) &&
+      activity.state !== 'waiting-input' &&
+      activity.state !== 'running'
+    )
+      return { ...session, activity: { state: 'running' } };
     return { ...session, activity };
   }
   async function lookupOriginal(nativeId: string) {
@@ -272,7 +321,11 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     const incomplete = new Set(
       unfinishedTurns
         .filter(
-          (turn) => !turn.latest || (!('reason' in inventory) && !inventory.sessions.has(nativeId)),
+          (turn) =>
+            !turn.latest ||
+            (!active.has(nativeId) &&
+              !('reason' in inventory) &&
+              !inventory.sessions.has(nativeId)),
         )
         .map(({ id }) => id),
     );
@@ -328,7 +381,6 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         const mcpServers = access && mcp?.servers(access);
         if (access) mcp!.remember(nativeId, access);
         if (launchProvider.isProxy) providers!.remember(nativeId, launchProvider.providerId);
-        releaseTransferred = true;
         const receipt = await resumeClaude(
           {
             agent,
@@ -337,6 +389,11 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
             mcpServers,
             permissionMode,
             extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
+            onSpawn() {
+              releaseTransferred = true;
+              active.add(nativeId);
+            },
+            onTurnEnd: (id, outcome) => endTurn(id, creation?.requestId, outcome),
           },
           { nativeId, cwd, title: '', updatedAt: new Date().toISOString() },
           text,
@@ -388,34 +445,27 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       const targetProvider =
         settings?.provider ?? providers?.assigned(nativeId) ?? nativeProviderId;
       const launchProvider = await resolveProviderLaunch(targetProvider, settings?.model);
-      if (!launchProvider.isProxy && (settings?.model || settings?.effort)) {
-        try {
-          validateReplySettings(await modelsFor(sourceSession.cwd), settings, !!images.length);
-        } catch (error) {
-          await launchProvider.release?.();
-          throw error;
-        }
-      }
-      const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
-        ? {
-            ...settings,
-            ...(settings?.model || launchProvider.defaultModel
-              ? { model: settings?.model ?? launchProvider.defaultModel }
-              : {}),
-          }
-        : settings;
-      const inheritedMcp = pierMcp ?? mcp?.access(nativeId);
-      if (inheritedMcp && !mcp) {
-        await launchProvider.release?.();
-        throw new PierError('pier_mcp_unavailable', '当前来源未配置 Pier MCP。', 409);
-      }
-      const mcpServers = inheritedMcp ? mcp!.servers(inheritedMcp) : undefined;
-      const candidateId = randomUUID();
-      const persistForkBindings = (actualId: string) => {
-        if (inheritedMcp) mcp!.remember(actualId, inheritedMcp);
-        if (launchProvider.isProxy) providers!.remember(actualId, launchProvider.providerId);
-      };
+      let releaseTransferred = false;
       try {
+        if (!launchProvider.isProxy && (settings?.model || settings?.effort))
+          validateReplySettings(await modelsFor(sourceSession.cwd), settings, !!images.length);
+        const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
+          ? {
+              ...settings,
+              ...(settings?.model || launchProvider.defaultModel
+                ? { model: settings?.model ?? launchProvider.defaultModel }
+                : {}),
+            }
+          : settings;
+        const inheritedMcp = pierMcp ?? mcp?.access(nativeId);
+        if (inheritedMcp && !mcp)
+          throw new PierError('pier_mcp_unavailable', '当前来源未配置 Pier MCP。', 409);
+        const mcpServers = inheritedMcp ? mcp!.servers(inheritedMcp) : undefined;
+        const candidateId = randomUUID();
+        const persistForkBindings = (actualId: string) => {
+          if (inheritedMcp) mcp!.remember(actualId, inheritedMcp);
+          if (launchProvider.isProxy) providers!.remember(actualId, launchProvider.providerId);
+        };
         const receipt = await forkClaude(
           {
             agent,
@@ -424,6 +474,11 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
             mcpServers,
             permissionMode,
             extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
+            onSpawn() {
+              releaseTransferred = true;
+              active.add(candidateId);
+            },
+            onTurnEnd: (id, outcome) => endTurn(id, requestId, outcome),
           },
           sourceSession,
           candidateId,
@@ -442,7 +497,11 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
           {
             settings: effectiveSettings,
             requestId,
-            onForkedId: persistForkBindings,
+            onForkedId(actualId) {
+              active.delete(candidateId);
+              active.add(actualId);
+              persistForkBindings(actualId);
+            },
             onStream,
             onClose: launchProvider.release,
           },
@@ -453,13 +512,21 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         }
         return receipt;
       } catch (error) {
-        await launchProvider.release?.();
+        if (!releaseTransferred) await launchProvider.release?.();
         throw error;
       }
     },
-    observe: (publish) => observeClaude(profile, readInventory, publish),
+    async observe(publish) {
+      const stop = await observeClaude(profile, readInventory, publish);
+      listeners.add(publish);
+      return () => {
+        listeners.delete(publish);
+        stop();
+      };
+    },
     locate: history.lookup,
     async close() {
+      listeners.clear();
       await Promise.all([...retained.values()].map(({ process }) => process.close()));
       await history.close();
     },
@@ -516,6 +583,11 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       return modelsFor(session.cwd);
     },
     async send(nativeId, text, images, settings, context) {
+      function checkIdle() {
+        if (active.has(nativeId))
+          throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
+      }
+      checkIdle();
       const session = await history.lookup(nativeId);
       const assignedProvider = providers?.assigned(nativeId) ?? nativeProviderId;
       if (settings?.provider && settings.provider !== assignedProvider) {
@@ -527,136 +599,120 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       }
       await validatePermissionMode(permissionModes, settings?.permissionMode);
       const launchProvider = await resolveProviderLaunch(assignedProvider, settings?.model);
-      if (!launchProvider.isProxy && (settings?.model || settings?.effort)) {
-        try {
-          validateReplySettings(await modelsFor(session.cwd), settings, !!images?.length);
-        } catch (error) {
-          await launchProvider.release?.();
-          throw error;
-        }
-      }
-      const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
-        ? {
-            ...settings,
-            ...(settings?.model || launchProvider.defaultModel
-              ? { model: settings?.model ?? launchProvider.defaultModel }
-              : {}),
-          }
-        : settings;
-      // Ownership can change while discovering models. Check it once, at the
-      // point just before launching the original session.
-      const access = await accessFor(await readInventory(), session);
-      if (access.mode === 'read-only') {
-        await launchProvider.release?.();
-        throw new PierError('read_only', access.reason, 409);
-      }
-      const mcpAccess = mcp?.access(nativeId);
-      const launch = {
-        agent,
-        executable,
-        env: launchProvider.env,
-        permissionMode,
-        extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
-        mcpServers: mcpAccess && mcp!.servers(mcpAccess),
-      };
-      const confirm = async (requestId: string) => {
-        const original = await history.read(nativeId);
-        return submissionObserved(original.messages, requestId);
-      };
-      if (context?.requestId) {
-        const identity = JSON.stringify([
-          session.cwd,
-          effectiveSettings?.model,
-          effectiveSettings?.effort,
-          effectiveSettings?.permissionMode,
-          mcpAccess,
-          launchProvider.fingerprint,
-        ]);
-        let entry = retained.get(nativeId);
-        if (entry && !entry.process.ready) {
-          await launchProvider.release?.();
-          throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
-        }
-        if (entry && entry.identity !== identity) {
-          await entry.process.close();
-          const fresh = await accessFor(await readInventory(), session);
-          if (fresh.mode === 'read-only') {
-            await launchProvider.release?.();
-            throw new PierError('read_only', fresh.reason, 409);
-          }
-          entry = undefined;
-        }
-        let releaseTransferred = false;
-        if (!entry) {
-          const releaseOnClose = launchProvider.release;
-          releaseTransferred = true;
-          const process = openNativeContinuation(launch, session, effectiveSettings, () => {
-            clearTimeout(retained.get(nativeId)?.timeout);
-            retained.delete(nativeId);
-            void releaseOnClose?.();
-          });
-          entry = { identity, process };
-          retained.set(nativeId, entry);
-        }
-        if (!releaseTransferred) await launchProvider.release?.();
-        clearTimeout(entry.timeout);
-        const receipt = await entry.process.send(
-          text,
-          images ?? [],
-          context.requestId,
-          context.onStream,
-          confirm,
-        );
-        if (effectiveSettings?.permissionMode) {
-          rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
-        }
-        if (entry.process.ready) {
-          const owner = entry.process;
-          const registration = owner.pid ? await readRegistration(profile, owner.pid) : undefined;
-          // A result proves this turn ran. Only the native process registry can
-          // prove this writer can be kept for a later turn on the original ID.
-          if (
-            registration?.sessionId !== nativeId ||
-            !owner.ready ||
-            retained.get(nativeId) !== entry
-          ) {
-            await owner.close();
-            return receipt;
-          }
-          entry.timeout = setTimeout(() => void owner.close(), 30_000);
-          entry.timeout.unref();
-          // Keep the most recently used idle writers. Active turns never
-          // consume this budget or get evicted by another session.
-          retained.delete(nativeId);
-          retained.set(nativeId, entry);
-          const idle = [...retained.values()].filter((item) => item.process.ready);
-          if (idle.length > 4) void idle[0].process.close();
-        }
-        return receipt;
-      }
-      if (retained.has(nativeId)) {
-        await launchProvider.release?.();
-        throw new PierError('send_in_progress', '原会话仍由当前发送进程持有。', 409);
-      }
+      let releaseTransferred = false;
       try {
-        const receipt = await resumeClaude(
-          launch,
-          session,
-          text,
-          images,
-          effectiveSettings,
-          false,
-          undefined,
-          context?.requestId,
-          context?.onStream,
-          confirm,
-        );
+        if (!launchProvider.isProxy && (settings?.model || settings?.effort))
+          validateReplySettings(await modelsFor(session.cwd), settings, !!images?.length);
+        const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
+          ? {
+              ...settings,
+              ...(settings?.model || launchProvider.defaultModel
+                ? { model: settings?.model ?? launchProvider.defaultModel }
+                : {}),
+            }
+          : settings;
+        // Ownership can change while discovering models. Check it once, at the
+        // point just before launching the original session.
+        const access = await accessFor(await readInventory(), session);
+        checkIdle();
+        if (access.mode === 'read-only') throw new PierError('read_only', access.reason, 409);
+        const mcpAccess = mcp?.access(nativeId);
+        const launch = {
+          agent,
+          executable,
+          env: launchProvider.env,
+          permissionMode,
+          extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
+          mcpServers: mcpAccess && mcp!.servers(mcpAccess),
+          onSpawn() {
+            releaseTransferred = true;
+          },
+        };
+        const confirm = async (requestId: string) => {
+          const original = await history.read(nativeId);
+          return submissionObserved(original.messages, requestId);
+        };
+        let receipt;
+        if (context?.requestId) {
+          const identity = JSON.stringify([
+            session.cwd,
+            effectiveSettings?.model,
+            effectiveSettings?.effort,
+            effectiveSettings?.permissionMode,
+            mcpAccess,
+            launchProvider.fingerprint,
+          ]);
+          let entry = retained.get(nativeId);
+          if (entry && entry.identity !== identity) {
+            await entry.process.close();
+            const fresh = await accessFor(await readInventory(), session);
+            checkIdle();
+            if (fresh.mode === 'read-only') throw new PierError('read_only', fresh.reason, 409);
+            entry = undefined;
+          }
+          if (!entry) {
+            const process = openNativeContinuation(
+              launch,
+              session,
+              effectiveSettings,
+              () => {
+                clearTimeout(retained.get(nativeId)?.timeout);
+                retained.delete(nativeId);
+                void launchProvider.release?.();
+              },
+              {
+                async onTurnEnd(outcome) {
+                  if (outcome.ok) await retainWriter(nativeId);
+                  endTurn(nativeId, outcome.requestId, outcome);
+                },
+              },
+            );
+            entry = { identity, process };
+            retained.set(nativeId, entry);
+          }
+          clearTimeout(entry.timeout);
+          entry.timeout = undefined;
+          active.add(nativeId);
+          try {
+            receipt = await entry.process.send(
+              text,
+              images ?? [],
+              context.requestId,
+              context.onStream,
+              confirm,
+            );
+          } catch (error) {
+            active.delete(nativeId);
+            throw error;
+          }
+        } else {
+          if (retained.has(nativeId))
+            throw new PierError('send_in_progress', '原会话仍由当前发送进程持有。', 409);
+          active.add(nativeId);
+          try {
+            receipt = await resumeClaude(
+              launch,
+              session,
+              text,
+              images,
+              effectiveSettings,
+              false,
+              undefined,
+              context?.requestId,
+              context?.onStream,
+              confirm,
+              launchProvider.release,
+            );
+          } finally {
+            active.delete(nativeId);
+          }
+        }
         if (effectiveSettings?.permissionMode) {
           rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
         }
         return receipt;
       } finally {
-        await launchProvider.release?.();
+        if (!releaseTransferred) await launchProvider.release?.();
       }
     },
   };
