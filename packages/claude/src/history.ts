@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
-import { createInterface } from 'node:readline';
+import { transcriptEntries } from './json-lines.ts';
 import { channel } from 'node:diagnostics_channel';
 import { join } from 'node:path';
 import { LRUCache } from 'lru-cache';
@@ -24,11 +23,12 @@ import {
   type TranscriptPage,
 } from '@ai-pier/core';
 import { imageFromRows } from './images.ts';
-import { convertMessages, latestOpenTurn, unfinishedTurns } from './timeline.ts';
+import { classifyMessage } from './synthetic-messages.ts';
+import { convertMessages } from './timeline.ts';
+import { latestOpenTurn, projectTurns, type HistoryRow } from './turns.ts';
 import { object, string } from './tool-step.ts';
 
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
-const planToolNames = new Set(['TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList']);
 const diagnostics = channel('ai-pier.claude.history');
 const missing = () => new PierError('session_not_found', '原生来源中没有找到这段会话', 404);
 const conflict = () =>
@@ -74,7 +74,7 @@ type TranscriptFile = NonNullable<Awaited<ReturnType<typeof fileAt>>>;
 
 // The SDK catalog chooses the latest UUID copy; its UUID reader stops at the first project
 // containing that filename. A physical location is not part of SDKSessionInfo. Check the local
-// index by filename and leave metadata, conversation branches and content to the native SDK.
+// index by filename before reading any raw metadata for an SDK-selected session.
 async function transcriptFiles(paths: string[]) {
   return (await Promise.all(paths.map(fileAt))).filter((owner) => owner !== undefined);
 }
@@ -94,16 +94,18 @@ async function readOriginal<T>(
 ) {
   const original = await originalFile(profile, id);
   const result = await read(original.path, original);
-  const current = await originalFile(profile, id);
+  checkIdentity(original, await originalFile(profile, id));
+  return result;
+}
+function checkIdentity(original: TranscriptFile, current: TranscriptFile) {
   if (
     current.path !== original.path ||
     current.dev !== original.dev ||
     current.ino !== original.ino
   )
     throw conflict();
-  return result;
 }
-async function ambiguousSessions(profile: string, ids: Set<string>) {
+async function catalogPaths(profile: string, ids: Set<string>) {
   const candidates = new Map<string, string[]>();
   for (const dir of await projects(profile)) {
     for (const entry of await directories(dir)) {
@@ -116,101 +118,72 @@ async function ambiguousSessions(profile: string, ids: Set<string>) {
       else candidates.set(id, [path]);
     }
   }
-  const duplicates = new Set<string>();
-  for (const [id, paths] of candidates) {
-    // Like the SDK's UUID reader, disregard an empty placeholder or a vanished file.
-    if (paths.length > 1 && (await transcriptFiles(paths)).length > 1) duplicates.add(id);
-  }
-  return duplicates;
-}
-
-export function sessionSummary(info: SDKSessionInfo): NativeSession {
-  return {
-    nativeId: info.sessionId,
-    title: info.customTitle || info.firstPrompt || '',
-    cwd: info.cwd ?? '',
-    updatedAt: new Date(info.lastModified).toISOString(),
-  };
+  return candidates;
 }
 
 async function nativeStart(path: string, id: string) {
   // Inline images can put the first complete user record past the SDK's metadata window.
   const maxBytes = Math.ceil((replyImageLimits.totalBytes * 4) / 3) + 256 * 1024;
-  const stream = createReadStream(path, { encoding: 'utf8', end: maxBytes - 1 });
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
   let cwd: string | undefined;
   let title: string | undefined;
-  try {
-    for await (const line of lines) {
-      let row;
-      try {
-        row = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (row?.sessionId !== id || row.isSidechain === true) continue;
-      if (!cwd && typeof row.cwd === 'string' && row.cwd) cwd = row.cwd;
-      if (!title && row.type === 'user' && !row.isMeta && !row.isCompactSummary) {
-        const content = object(row.message).content;
-        const text =
-          typeof content === 'string'
-            ? content
-            : Array.isArray(content)
-              ? content.map(object).find((block) => block.type === 'text')?.text
-              : undefined;
-        if (typeof text === 'string' && text.trim()) {
-          title = Array.from(text.trim().replace(/\s+/g, ' ')).slice(0, 120).join('');
-        } else if (
-          Array.isArray(content) &&
-          content.some((block) => object(block).type === 'image')
-        ) {
-          title = '图片会话';
-        }
-      }
-      if (cwd && title) break;
+  for await (const row of transcriptEntries(path, maxBytes)) {
+    if (row.sessionId !== id || row.isSidechain === true) continue;
+    if (!cwd && typeof row.cwd === 'string' && row.cwd) cwd = row.cwd;
+    if (!title && row.type === 'user') {
+      const prompt = classifyMessage(row).title;
+      if (prompt) title = Array.from(prompt.replace(/\s+/g, ' ')).slice(0, 120).join('');
     }
-  } finally {
-    lines.close();
-    stream.destroy();
+    if (cwd && title) break;
   }
   return { cwd, title };
 }
 
-async function completeSummary(
-  info: SDKSessionInfo,
-  readStart: () => ReturnType<typeof nativeStart>,
-) {
-  const session = sessionSummary(info);
-  if (!session.cwd || !session.title) {
-    const start = await readStart();
-    if (!session.cwd && start.cwd) session.cwd = start.cwd;
-    if (!session.title && start.title) session.title = start.title;
-    diagnostics.publish({
-      stage: 'native-start',
-      reason: 'sdk-metadata-missing',
-      cwdFound: !!start.cwd,
-      titleFound: !!start.title,
-    });
-  }
-  if (!session.title) session.title = '未命名会话';
-  return session;
+async function completeSummary(info: SDKSessionInfo, path: string): Promise<NativeSession> {
+  // SDK firstPrompt has already lost flags such as origin and can even be a
+  // rewritten command. Only a named session can bypass native prompt selection.
+  const start =
+    !info.cwd || !info.customTitle ? await nativeStart(path, info.sessionId) : undefined;
+  return {
+    nativeId: info.sessionId,
+    title: info.customTitle || start?.title || '未命名会话',
+    cwd: info.cwd || start?.cwd || '',
+    updatedAt: new Date(info.lastModified).toISOString(),
+  };
 }
 
 export async function listClaudeSessions(profile: string) {
   const listed = await listSessions();
-  const ambiguous = await ambiguousSessions(profile, new Set(listed.map((info) => info.sessionId)));
-  return {
-    sessions: await Promise.all(
-      listed
-        .filter((info) => !ambiguous.has(info.sessionId))
-        .map((info) =>
-          completeSummary(info, () =>
-            readOriginal(profile, info.sessionId, (path) => nativeStart(path, info.sessionId)),
-          ),
-        ),
-    ),
-    conflict: ambiguous.size ? conflict() : undefined,
-  };
+  const ids = new Set(listed.map((info) => info.sessionId));
+  // Scan project directories once per catalog snapshot, not once per title.
+  // Bound open streams even for profiles with thousands of inline-image prompts.
+  const paths = await catalogPaths(profile, ids);
+  const owners = new Map<string, TranscriptFile>();
+  const sessions: NativeSession[] = [];
+  let ambiguous = false;
+  const batchSize = 16;
+  for (let i = 0; i < listed.length; i += batchSize) {
+    const batch = await Promise.all(
+      listed.slice(i, i + batchSize).map(async (info) => {
+        const files = await transcriptFiles(paths.get(info.sessionId) ?? []);
+        if (files.length > 1) {
+          ambiguous = true;
+          return;
+        }
+        if (!files.length) throw missing();
+        owners.set(info.sessionId, files[0]);
+        return completeSummary(info, files[0].path);
+      }),
+    );
+    for (const session of batch) if (session) sessions.push(session);
+  }
+  const after = await catalogPaths(profile, ids);
+  for (const [id, owner] of owners) {
+    const files = await transcriptFiles(after.get(id) ?? []);
+    if (!files.length) throw missing();
+    if (files.length > 1) throw conflict();
+    checkIdentity(owner, files[0]);
+  }
+  return { sessions, conflict: ambiguous ? conflict() : undefined };
 }
 
 async function summary(id: string, path: string) {
@@ -218,7 +191,7 @@ async function summary(id: string, path: string) {
   if (!info) throw missing();
   if (info.sessionId !== id)
     throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
-  return completeSummary(info, () => nativeStart(path, id));
+  return completeSummary(info, path);
 }
 
 export const findClaudeSession = (profile: string, id: string) =>
@@ -242,38 +215,34 @@ function lastModel(rows: readonly SessionMessage[]) {
   }
 }
 
-// The SDK preserves synthetic assistant rows, but omits their native error marker.
-// Read that metadata only for rows already selected by the SDK's branch projection.
-async function nativeFailures(path: string, rows: readonly SessionMessage[]) {
-  const candidates = new Set(
-    rows
-      .filter((row) => row.type === 'assistant' && object(row.message).model === '<synthetic>')
-      .map((row) => row.uuid),
-  );
+// Restore only facts belonging to rows on the SDK-selected branch. In particular,
+// the SDK flattens visibility flags into is_meta and omits local_command.content.
+function nativeRow(row: SessionMessage, raw?: SessionStoreEntry): HistoryRow {
+  if (!raw || raw.type !== row.type) return row;
+  if (row.type === 'system' && raw.subtype === 'local_command' && typeof raw.content === 'string')
+    return { ...row, message: { content: raw.content } };
+  if (row.type === 'assistant' && raw.isApiErrorMessage === true)
+    return { ...row, isApiErrorMessage: true };
+  if (row.type !== 'user') return row;
+  return {
+    ...row,
+    origin: raw.origin,
+    isMeta: raw.isMeta,
+    isVisibleInTranscriptOnly: raw.isVisibleInTranscriptOnly,
+    isCompactSummary: raw.isCompactSummary === true,
+    sourceToolUseID: raw.sourceToolUseID,
+    toolUseResult: raw.toolUseResult,
+  };
+}
+
+function nativeFailures(rows: readonly HistoryRow[]) {
   const failures = new Map<string, string>();
-  if (!candidates.size) return failures;
-  const input = createReadStream(path, { encoding: 'utf8' });
-  const lines = createInterface({ input, crlfDelay: Infinity });
-  try {
-    for await (const line of lines) {
-      let row;
-      try {
-        row = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (!candidates.delete(row?.uuid)) continue;
-      if (row.type === 'assistant' && row.isApiErrorMessage === true) {
-        const content = object(row.message).content;
-        const text =
-          Array.isArray(content) && content.length === 1 ? object(content[0]).text : undefined;
-        failures.set(row.uuid, text === 'Request timed out' ? '本轮回复超时' : '本轮回复失败');
-      }
-      if (!candidates.size) break;
-    }
-  } finally {
-    lines.close();
-    input.destroy();
+  for (const row of rows) {
+    if (!row.isApiErrorMessage || object(row.message).model !== '<synthetic>') continue;
+    const content = object(row.message).content;
+    const text =
+      Array.isArray(content) && content.length === 1 ? object(content[0]).text : undefined;
+    failures.set(row.uuid, text === 'Request timed out' ? '本轮回复超时' : '本轮回复失败');
   }
   return failures;
 }
@@ -284,7 +253,10 @@ interface TurnRange extends ObservedTurn {
   previousRevision: string;
 }
 
-function turnRanges(messages: readonly Message[], unfinished: ReturnType<typeof unfinishedTurns>) {
+function turnRanges(
+  messages: readonly Message[],
+  unfinished: ReturnType<typeof projectTurns>['unfinishedTurns'],
+) {
   const turns: TurnRange[] = [];
   const prefix = createHash('sha256');
   const incomplete = new Set(unfinished.map(({ id }) => id));
@@ -310,37 +282,12 @@ function turnRanges(messages: readonly Message[], unfinished: ReturnType<typeof 
 
 /** Restore the native logical parent at compaction boundaries before the SDK selects its branch. */
 async function readConversationRows(id: string, path: string) {
-  const entries: SessionStoreEntry[] = [];
-  const stream = createReadStream(path, { encoding: 'utf8' });
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
-  let partial = false;
-  try {
-    for await (const line of lines) {
-      if (!line.trim()) continue;
-      if (partial) throw new PierError('source_unavailable', '原生会话包含无法解析的记录。', 502);
-      try {
-        const value: unknown = JSON.parse(line);
-        if (
-          value &&
-          typeof value === 'object' &&
-          typeof (value as { type?: unknown }).type === 'string'
-        )
-          entries.push(value as SessionStoreEntry);
-      } catch {
-        // The owner can be appending the final line while the snapshot is read.
-        partial = true;
-      }
-    }
-  } finally {
-    lines.close();
-    stream.destroy();
-  }
   // A native compaction boundary can reference an event that was never persisted.
   // Keep independently addressable history segments distinct rather than
   // inventing a parent that the native records cannot prove.
   const segments: { entries: SessionStoreEntry[]; boundary?: string }[] = [{ entries: [] }];
   let known = new Set<string>();
-  for (const entry of entries) {
+  for await (const entry of transcriptEntries(path)) {
     let projected = entry;
     if (
       entry.type === 'system' &&
@@ -361,36 +308,12 @@ async function readConversationRows(id: string, path: string) {
     segments[segments.length - 1].entries.push(projected);
     if (typeof entry.uuid === 'string') known.add(entry.uuid);
   }
-  const planCallIds = new Set<string>();
-  const rawPlanToolResults = new Map<string, unknown>();
-  for (const entry of entries) {
-    const raw = object(entry);
-    const content = object(raw.message).content;
-    if (!Array.isArray(content)) continue;
-    if (entry.type === 'assistant') {
-      for (const part of content) {
-        const block = object(part);
-        const name = string(block.name);
-        const callId = string(block.id);
-        if (block.type === 'tool_use' && name && callId && planToolNames.has(name)) {
-          planCallIds.add(callId);
-        }
-      }
-    } else if (
-      entry.type === 'user' &&
-      typeof entry.uuid === 'string' &&
-      raw.toolUseResult !== undefined
-    ) {
-      const resultBlocks = content
-        .map(object)
-        .filter((block) => block.type === 'tool_result' && typeof block.tool_use_id === 'string');
-      if (resultBlocks.length === 1 && planCallIds.has(String(resultBlocks[0].tool_use_id))) {
-        rawPlanToolResults.set(entry.uuid, raw.toolUseResult);
-      }
-    }
-  }
-  const result: SessionMessage[] = [];
+  const result: HistoryRow[] = [];
   for (const segment of segments) {
+    const byId = new Map<string, SessionStoreEntry>();
+    for (const entry of segment.entries) {
+      if (typeof entry.uuid === 'string') byId.set(entry.uuid, entry);
+    }
     const rows = await getSessionMessages(id, {
       includeSystemMessages: true,
       sessionStore: {
@@ -409,13 +332,7 @@ async function readConversationRows(id: string, path: string) {
       if (!boundary) throw new PierError('source_unavailable', '无法确认原生会话的压缩边界。', 502);
       Object.assign(boundary, { history_gap: true });
     }
-    if (rawPlanToolResults.size > 0) {
-      for (const row of rows) {
-        const toolUseResult = rawPlanToolResults.get(row.uuid);
-        if (toolUseResult !== undefined) Object.assign(row, { toolUseResult });
-      }
-    }
-    result.push(...rows);
+    for (const row of rows) result.push(nativeRow(row, byId.get(row.uuid)));
   }
   if (segments.length > 1)
     diagnostics.publish({ stage: 'history-segments', count: segments.length });
@@ -425,8 +342,9 @@ async function readConversationRows(id: string, path: string) {
 async function readSnapshot(id: string, file: TranscriptFile) {
   const start = performance.now();
   const rows = await readConversationRows(id, file.path);
-  const messages = convertMessages(rows, id, await nativeFailures(file.path, rows));
-  const unfinished = unfinishedTurns(rows);
+  const projection = projectTurns(rows);
+  const messages = convertMessages(rows, id, nativeFailures(rows), projection);
+  const unfinished = projection.unfinishedTurns;
   const ranges = turnRanges(messages, unfinished);
   const snapshot = {
     revision: file.revision,
@@ -434,7 +352,7 @@ async function readSnapshot(id: string, file: TranscriptFile) {
     messages,
     ranges,
     lastReplyModel: lastModel(rows),
-    openTurn: latestOpenTurn(rows),
+    openTurn: projection.openTurn,
     unfinishedTurns: unfinished,
   };
   // An append during the SDK read can change the branch selected by the next read.

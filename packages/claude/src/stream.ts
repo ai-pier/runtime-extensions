@@ -12,7 +12,13 @@ export function nativeTextStream(sessionId: string, publish: (event: NativeStrea
   const blocks = new Map<string, Map<number, string>>();
   return (value: unknown) => {
     const row = record(value);
-    if (!row || row.session_id !== sessionId || row.parent_tool_use_id != null) return;
+    if (
+      !row ||
+      row.session_id !== sessionId ||
+      row.parent_tool_use_id != null ||
+      row.parent_agent_id != null
+    )
+      return;
     if (row.type === 'stream_event') {
       const event = record(row.event);
       if (!event) return;

@@ -145,7 +145,6 @@ test(
               aggregatedOutput: 'fixture failed',
               exitCode: 2,
             },
-            { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: markdown },
             {
               id: 'plan',
               type: 'dynamicToolCall',
@@ -153,6 +152,7 @@ test(
               status: 'completed',
               arguments: { plan: [{ step: '整理原生记录', status: 'completed' }] },
             },
+            { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: markdown },
           ],
         },
         {
@@ -258,6 +258,7 @@ test(
         await route.continue();
       });
       await page.goto(address + '/#token=' + journal.token, { waitUntil: 'domcontentloaded' });
+      await page.getByTestId('session-row').filter({ hasText: session.title }).click();
       const connectionNote = page.locator('.connection-note');
       await connectionNote.waitFor();
       releaseUpstream();

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { createInterface } from 'node:readline';
+import { jsonLines } from './json-lines.ts';
 import { watch } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { once } from 'node:events';
@@ -214,8 +214,8 @@ async function startClaude(
       )
         progress?.publish({ type: 'interrupted' });
     });
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    lines.on('line', (line) => {
+    const lines = jsonLines(child.stdout);
+    lines.on('data', (line: string) => {
       let row: Result;
       try {
         row = JSON.parse(line);
@@ -400,8 +400,8 @@ export async function forkClaude(
       )
         progress?.publish({ type: 'interrupted' });
     });
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    lines.on('line', (line) => {
+    const lines = jsonLines(child.stdout);
+    lines.on('data', (line: string) => {
       let row: Result;
       try {
         row = JSON.parse(line);
@@ -489,8 +489,8 @@ export async function resumeClaude(
   let stderrCode: string | undefined;
   const progress = onStream && textProgress(session.nativeId, onStream);
   const publish = (event: NativeStreamUpdate) => progress?.publish(event);
-  const lines = createInterface({ input: command.stdout, crlfDelay: Infinity });
-  lines.on('line', (line) => {
+  const lines = jsonLines(command.stdout);
+  lines.on('data', (line: string) => {
     if (!line.trim()) return;
     try {
       const row: Result = JSON.parse(line);
@@ -614,7 +614,7 @@ export function openNativeContinuation(
 ) {
   const { nativeId } = session;
   const child = resumeProcess(launch, session, settings, true, true, true);
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const lines = jsonLines(child.stdout);
   let active:
     | {
         requestId: string;
@@ -645,7 +645,7 @@ export function openNativeContinuation(
     closing = true;
     child.kill();
   });
-  lines.on('line', (line) => {
+  lines.on('data', (line: string) => {
     if (!line.trim() || !active || closing) return;
     let row: Result;
     try {
