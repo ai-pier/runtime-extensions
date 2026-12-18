@@ -15,6 +15,7 @@ export function identify(options: RuntimeContext['options']) {
 
 export default {
   protocolVersion: runtimeProtocolVersion,
+  hosting: 'broker' as const,
   id: 'acp',
   label: 'ACP Agent',
   identify,

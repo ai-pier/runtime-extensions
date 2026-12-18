@@ -10,6 +10,7 @@ import { createCodexAdapter } from './index.ts';
 
 export default {
   protocolVersion: runtimeProtocolVersion,
+  hosting: 'broker' as const,
   id: 'codex',
   label: 'Codex',
   create({ env, options: input, sessionMcp, providers, quotaScope }) {

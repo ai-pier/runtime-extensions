@@ -6,6 +6,7 @@ import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import {
   PierError,
+  agentName,
   nativeProviderId,
   normalizeWaiting,
   validateReplySettings,
@@ -29,7 +30,7 @@ import {
 } from './activity.ts';
 import { createProfileReader } from './profile-reader.ts';
 import { observeClaude } from './watch.ts';
-import { forkClaude, openNativeContinuation, resumeClaude } from './native.ts';
+import { forkClaude, openNativeContinuation, resumeClaude, type ChildHandle } from './native.ts';
 import { createReplyModelReader } from './reply-models.ts';
 import { createPermissionReader, validatePermissionMode } from './permissions.ts';
 import { randomUUID } from 'node:crypto';
@@ -295,6 +296,13 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   const modelsFor = createReplyModelReader(executable, env);
   const permissionModes = createPermissionReader(executable, env, permissionMode);
   const rememberedPermissions = new Map<string, string>();
+  const backgroundChildren = new Set<ChildHandle>();
+  let adapterClosed = false;
+  function assertOpen() {
+    if (adapterClosed) {
+      throw new PierError('runtime_unavailable', `${agentName(agent)} 适配器已关闭。`, 503);
+    }
+  }
   const defaultPermissionMode =
     permissionMode && permissionMode !== 'manual' ? permissionMode : undefined;
   const retained = new Map<
@@ -360,6 +368,13 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     };
   }
   async function accessFor(inventory: Inventory, session: NativeSession) {
+    if (inFlight.has(session.nativeId)) {
+      return {
+        mode: 'read-only' as const,
+        reasonCode: 'session_in_use' as const,
+        reason: '会话正在执行，请等待当前轮次结束。',
+      };
+    }
     const access = await sessionAccess(inventory, session, retained.get(session.nativeId)?.process);
     if (access.mode === 'reply' && options.checkWritable) {
       const reason = await options.checkWritable();
@@ -460,12 +475,14 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     permissionModes,
     createModels: modelsFor,
     async create(cwd, text, images, settings, creation) {
+      assertOpen();
       await validatePermissionMode(permissionModes, settings?.permissionMode);
       const launchProvider = await resolveProviderLaunch(settings?.provider, settings?.model);
       let releaseTransferred = false;
       try {
         if (!launchProvider.isProxy && (settings?.model || settings?.effort))
           validateReplySettings(await modelsFor(cwd), settings, !!images?.length);
+        assertOpen();
         const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
           ? {
               ...settings,
@@ -486,48 +503,65 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
           launchProvider.providerId,
           launchProvider.isProxy ? undefined : quota.sessionScope(nativeId),
         );
-        releaseTransferred = true;
+        let childHandle: ChildHandle | undefined;
         const hold = holdSession(nativeId, creation?.requestId);
-        const receipt = await resumeClaude(
-          {
-            agent,
-            executable,
-            env: launchProvider.env,
-            onQuotaEvent: (raw, nativeId) => quota.ingest(raw, nativeId, launchProvider.providerId),
-            mcpServers,
-            permissionMode,
-            extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
-          },
-          { nativeId, cwd, title: '', updatedAt: new Date().toISOString() },
-          text,
-          images,
-          effectiveSettings,
-          true,
-          (failed) =>
-            confirmInput(nativeId, cwd, creation?.requestId, text, images?.length ?? 0, failed),
-          creation?.requestId,
-          creation?.onStream && ((update) => creation.onStream!(nativeId, update)),
-          undefined,
-          () => {
-            hold.release();
-            return launchProvider.release?.();
-          },
-        );
-        await providers?.remember(
-          receipt.nativeId,
-          launchProvider.providerId,
-          launchProvider.isProxy ? undefined : quota.sessionScope(receipt.nativeId),
-        );
-        if (effectiveSettings?.permissionMode) {
-          rememberedPermissions.set(receipt.nativeId, effectiveSettings.permissionMode);
+        let holdTransferred = false;
+        try {
+          const receipt = await resumeClaude(
+            {
+              agent,
+              executable,
+              env: launchProvider.env,
+              onQuotaEvent: (raw, id) => quota.ingest(raw, id, launchProvider.providerId),
+              mcpServers,
+              permissionMode,
+              extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
+              isClosed: () => adapterClosed,
+              onSpawn(handle) {
+                releaseTransferred = true;
+                holdTransferred = true;
+                if (handle) {
+                  childHandle = handle;
+                  backgroundChildren.add(handle);
+                }
+              },
+            },
+            { nativeId, cwd, title: '', updatedAt: new Date().toISOString() },
+            text,
+            images,
+            effectiveSettings,
+            true,
+            (failed) =>
+              confirmInput(nativeId, cwd, creation?.requestId, text, images?.length ?? 0, failed),
+            creation?.requestId,
+            creation?.onStream && ((update) => creation.onStream!(nativeId, update)),
+            undefined,
+            async () => {
+              if (childHandle) backgroundChildren.delete(childHandle);
+              hold.release();
+              await launchProvider.release?.();
+            },
+          );
+          await providers?.remember(
+            receipt.nativeId,
+            launchProvider.providerId,
+            launchProvider.isProxy ? undefined : quota.sessionScope(receipt.nativeId),
+          );
+          if (effectiveSettings?.permissionMode) {
+            rememberedPermissions.set(receipt.nativeId, effectiveSettings.permissionMode);
+          }
+          return receipt;
+        } catch (error) {
+          if (!holdTransferred) hold.release();
+          throw error;
         }
-        return receipt;
       } catch (error) {
         if (!releaseTransferred) await launchProvider.release?.();
         throw error;
       }
     },
     async fork(nativeId, forkOptions) {
+      assertOpen();
       const sourceSession = await history.lookup(nativeId);
       const {
         text = '',
@@ -548,37 +582,39 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       const targetProvider =
         settings?.provider ?? providers?.assigned(nativeId) ?? nativeProviderId;
       const launchProvider = await resolveProviderLaunch(targetProvider, settings?.model);
-      if (!launchProvider.isProxy && (settings?.model || settings?.effort)) {
-        try {
-          validateReplySettings(await modelsFor(sourceSession.cwd), settings, !!images.length);
-        } catch (error) {
-          await launchProvider.release?.();
-          throw error;
-        }
-      }
-      const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
-        ? {
-            ...settings,
-            ...(settings?.model || launchProvider.defaultModel
-              ? { model: settings?.model ?? launchProvider.defaultModel }
-              : {}),
-          }
-        : settings;
-      const inheritedMcp = pierMcp ?? mcp?.access(nativeId);
-      if (inheritedMcp && !mcp) {
-        await launchProvider.release?.();
-        throw new PierError('pier_mcp_unavailable', '当前来源未配置 Pier MCP。', 409);
-      }
-      const mcpServers = inheritedMcp ? mcp!.servers(inheritedMcp) : undefined;
-      const candidateId = randomUUID();
-      if (options.quotaScope && !launchProvider.isProxy)
-        await quota.account(sourceSession.cwd, candidateId);
-      const hold = holdSession(candidateId, requestId);
-      const persistForkBindings = (actualId: string) => {
-        hold.add(actualId);
-        if (inheritedMcp) mcp!.remember(actualId, inheritedMcp);
-      };
+      let releaseTransferred = false;
+      let hold: ReturnType<typeof holdSession> | undefined;
+      let holdTransferred = false;
       try {
+        if (!launchProvider.isProxy && (settings?.model || settings?.effort))
+          validateReplySettings(await modelsFor(sourceSession.cwd), settings, !!images.length);
+        assertOpen();
+        const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
+          ? {
+              ...settings,
+              ...(settings?.model || launchProvider.defaultModel
+                ? { model: settings?.model ?? launchProvider.defaultModel }
+                : {}),
+            }
+          : settings;
+        const inheritedMcp = pierMcp ?? mcp?.access(nativeId);
+        if (inheritedMcp && !mcp)
+          throw new PierError('pier_mcp_unavailable', '当前来源未配置 Pier MCP。', 409);
+        const mcpServers = inheritedMcp ? mcp!.servers(inheritedMcp) : undefined;
+        const candidateId = randomUUID();
+        if (options.quotaScope && !launchProvider.isProxy)
+          await quota.account(sourceSession.cwd, candidateId);
+        hold = holdSession(candidateId, requestId);
+        const persistForkBindings = (actualId: string) => {
+          hold!.add(actualId);
+          if (inheritedMcp) mcp!.remember(actualId, inheritedMcp);
+          void providers?.remember(
+            actualId,
+            launchProvider.providerId,
+            launchProvider.isProxy ? undefined : quota.sessionScope(actualId),
+          );
+        };
+        let childHandle: ChildHandle | undefined;
         const receipt = await forkClaude(
           {
             agent,
@@ -588,6 +624,15 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
             mcpServers,
             permissionMode,
             extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
+            isClosed: () => adapterClosed,
+            onSpawn(handle) {
+              releaseTransferred = true;
+              holdTransferred = true;
+              if (handle) {
+                childHandle = handle;
+                backgroundChildren.add(handle);
+              }
+            },
           },
           sourceSession,
           candidateId,
@@ -600,9 +645,10 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
             requestId,
             onForkedId: persistForkBindings,
             onStream,
-            onClose: () => {
-              hold.release();
-              return launchProvider.release?.();
+            onClose: async () => {
+              if (childHandle) backgroundChildren.delete(childHandle);
+              hold!.release();
+              await launchProvider.release?.();
             },
           },
         );
@@ -617,8 +663,8 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         }
         return receipt;
       } catch (error) {
-        hold.release();
-        await launchProvider.release?.();
+        if (!holdTransferred) hold?.release();
+        if (!releaseTransferred) await launchProvider.release?.();
         throw error;
       }
     },
@@ -649,7 +695,13 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     },
     locate: history.lookup,
     async close() {
-      await Promise.all([...retained.values()].map(({ process }) => process.close()));
+      adapterClosed = true;
+      for (const observer of observers) observer.close();
+      observers.clear();
+      await Promise.all([
+        ...[...retained.values()].map(({ process }) => process.close()),
+        ...[...backgroundChildren].map((child) => child.close()),
+      ]);
       await history.close();
     },
     async readHistory(nativeId, request) {
@@ -710,6 +762,12 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       return modelsFor(session.cwd);
     },
     async send(nativeId, text, images, settings, context) {
+      assertOpen();
+      function checkIdle() {
+        if (inFlight.has(nativeId))
+          throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
+      }
+      checkIdle();
       const session = await history.lookup(nativeId);
       const assignedProvider = providers?.assigned(nativeId) ?? nativeProviderId;
       if (settings?.provider && settings.provider !== assignedProvider) {
@@ -721,161 +779,156 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       }
       await validatePermissionMode(permissionModes, settings?.permissionMode);
       const launchProvider = await resolveProviderLaunch(assignedProvider, settings?.model);
-      if (options.quotaScope && !launchProvider.isProxy) await quota.account(session.cwd, nativeId);
-      if (!launchProvider.isProxy && (settings?.model || settings?.effort)) {
-        try {
+      let releaseTransferred = false;
+      try {
+        if (options.quotaScope && !launchProvider.isProxy)
+          await quota.account(session.cwd, nativeId);
+        if (!launchProvider.isProxy && (settings?.model || settings?.effort))
           validateReplySettings(await modelsFor(session.cwd), settings, !!images?.length);
-        } catch (error) {
-          await launchProvider.release?.();
-          throw error;
-        }
-      }
-      const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
-        ? {
-            ...settings,
-            ...(settings?.model || launchProvider.defaultModel
-              ? { model: settings?.model ?? launchProvider.defaultModel }
-              : {}),
-          }
-        : settings;
-      // Ownership can change while discovering models. Check it once, at the
-      // point just before launching the original session.
-      const access = await accessFor(await readInventory(), session);
-      if (access.mode === 'read-only') {
-        await launchProvider.release?.();
-        throw new PierError('read_only', access.reason, 409);
-      }
-      const mcpAccess = mcp?.access(nativeId);
-      const launch = {
-        onQuotaEvent: (raw: unknown, nativeId: string) =>
-          quota.ingest(raw, nativeId, launchProvider.providerId),
-        agent,
-        executable,
-        env: launchProvider.env,
-        permissionMode,
-        extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
-        mcpServers: mcpAccess && mcp!.servers(mcpAccess),
-      };
-      const confirm = (failed: boolean, previous?: Set<string>) =>
-        confirmInput(
-          nativeId,
-          session.cwd,
-          context?.requestId,
-          text,
-          images?.length ?? 0,
-          failed,
-          previous,
-        );
-      if (context?.requestId) {
-        const identity = JSON.stringify([
-          session.cwd,
-          effectiveSettings?.model,
-          effectiveSettings?.effort,
-          effectiveSettings?.permissionMode,
-          mcpAccess,
-          launchProvider.fingerprint,
-        ]);
-        let entry = retained.get(nativeId);
-        if (entry && !entry.process.ready) {
-          await launchProvider.release?.();
-          throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
-        }
-        if (entry && entry.identity !== identity) {
-          await entry.process.close();
-          const fresh = await accessFor(await readInventory(), session);
-          if (fresh.mode === 'read-only') {
-            await launchProvider.release?.();
-            throw new PierError('read_only', fresh.reason, 409);
-          }
-          entry = undefined;
-        }
-        let releaseTransferred = false;
-        if (!entry) {
-          const releaseOnClose = launchProvider.release;
-          releaseTransferred = true;
-          const process = openNativeContinuation(launch, session, effectiveSettings, () => {
-            clearTimeout(retained.get(nativeId)?.timeout);
-            retained.delete(nativeId);
-            void releaseOnClose?.();
-          });
-          entry = { identity, process };
-          retained.set(nativeId, entry);
-        }
-        if (!releaseTransferred) await launchProvider.release?.();
-        clearTimeout(entry.timeout);
-        const hold = holdSession(nativeId, context.requestId);
-        let receipt;
-        try {
-          receipt = await entry.process.send(
+        const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
+          ? {
+              ...settings,
+              ...(settings?.model || launchProvider.defaultModel
+                ? { model: settings?.model ?? launchProvider.defaultModel }
+                : {}),
+            }
+          : settings;
+        // Ownership can change while discovering models. Check it once, at the
+        // point just before launching the original session.
+        const access = await accessFor(await readInventory(), session);
+        assertOpen();
+        checkIdle();
+        if (access.mode === 'read-only') throw new PierError('read_only', access.reason, 409);
+        const mcpAccess = mcp?.access(nativeId);
+        const launch = {
+          onQuotaEvent: (raw: unknown, id: string) =>
+            quota.ingest(raw, id, launchProvider.providerId),
+          agent,
+          executable,
+          env: launchProvider.env,
+          permissionMode,
+          extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
+          mcpServers: mcpAccess && mcp!.servers(mcpAccess),
+        };
+        const confirm = (failed: boolean, previous?: Set<string>) =>
+          confirmInput(
+            nativeId,
+            session.cwd,
+            context?.requestId,
             text,
-            images ?? [],
-            context.requestId,
-            context.onStream,
-            confirm,
+            images?.length ?? 0,
+            failed,
+            previous,
           );
+        if (context?.requestId) {
+          const identity = JSON.stringify([
+            session.cwd,
+            effectiveSettings?.model,
+            effectiveSettings?.effort,
+            effectiveSettings?.permissionMode,
+            mcpAccess,
+            launchProvider.fingerprint,
+          ]);
+          let entry = retained.get(nativeId);
+          if (entry && !entry.process.ready) {
+            throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
+          }
+          if (entry && entry.identity !== identity) {
+            await entry.process.close();
+            const fresh = await accessFor(await readInventory(), session);
+            assertOpen();
+            checkIdle();
+            if (fresh.mode === 'read-only') throw new PierError('read_only', fresh.reason, 409);
+            entry = undefined;
+          }
+          if (!entry) {
+            const releaseOnClose = launchProvider.release;
+            releaseTransferred = true;
+            const process = openNativeContinuation(launch, session, effectiveSettings, async () => {
+              clearTimeout(retained.get(nativeId)?.timeout);
+              retained.delete(nativeId);
+              await releaseOnClose?.();
+            });
+            entry = { identity, process };
+            retained.set(nativeId, entry);
+          }
+          if (!releaseTransferred) await launchProvider.release?.();
+          releaseTransferred = true;
+          clearTimeout(entry.timeout);
+          entry.timeout = undefined;
+          const hold = holdSession(nativeId, context.requestId);
+          let receipt;
+          try {
+            receipt = await entry.process.send(
+              text,
+              images ?? [],
+              context.requestId,
+              context.onStream,
+              confirm,
+            );
+          } finally {
+            hold.release();
+          }
+          const observedScope = quota.sessionScope(nativeId);
+          if (!launchProvider.isProxy && observedScope)
+            await providers?.remember(nativeId, launchProvider.providerId, observedScope);
+          if (effectiveSettings?.permissionMode) {
+            rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
+          }
+          if (entry.process.ready) {
+            const owner = entry.process;
+            const registration = owner.pid ? await readRegistration(profile, owner.pid) : undefined;
+            // A result proves this turn ran. Only the native process registry can
+            // prove this writer can be kept for a later turn on the original ID.
+            if (
+              registration?.sessionId !== nativeId ||
+              !owner.ready ||
+              retained.get(nativeId) !== entry
+            ) {
+              await owner.close();
+              return receipt;
+            }
+            entry.timeout = setTimeout(() => void owner.close(), 30_000);
+            entry.timeout.unref();
+            // Keep the most recently used idle writers. Active turns never
+            // consume this budget or get evicted by another session.
+            retained.delete(nativeId);
+            retained.set(nativeId, entry);
+            const idle = [...retained.values()].filter((item) => item.process.ready);
+            if (idle.length > 4) void idle[0].process.close();
+          }
+          return receipt;
+        }
+        if (retained.has(nativeId))
+          throw new PierError('send_in_progress', '原会话仍由当前发送进程持有。', 409);
+        const hold = holdSession(nativeId);
+        try {
+          // Without a client UUID only a single new prompt can identify this submission.
+          const previous = new Set((await history.read(nativeId)).turns.map(({ id }) => id));
+          const receipt = await resumeClaude(
+            launch,
+            session,
+            text,
+            images,
+            effectiveSettings,
+            false,
+            undefined,
+            context?.requestId,
+            context?.onStream,
+            (failed) => confirm(failed, previous),
+          );
+          const observedScope = quota.sessionScope(nativeId);
+          if (!launchProvider.isProxy && observedScope)
+            await providers?.remember(nativeId, launchProvider.providerId, observedScope);
+          if (effectiveSettings?.permissionMode) {
+            rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
+          }
+          return receipt;
         } finally {
           hold.release();
         }
-        const observedScope = quota.sessionScope(nativeId);
-        if (!launchProvider.isProxy && observedScope)
-          await providers?.remember(nativeId, launchProvider.providerId, observedScope);
-        if (effectiveSettings?.permissionMode) {
-          rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
-        }
-        if (entry.process.ready) {
-          const owner = entry.process;
-          const registration = owner.pid ? await readRegistration(profile, owner.pid) : undefined;
-          // A result proves this turn ran. Only the native process registry can
-          // prove this writer can be kept for a later turn on the original ID.
-          if (
-            registration?.sessionId !== nativeId ||
-            !owner.ready ||
-            retained.get(nativeId) !== entry
-          ) {
-            await owner.close();
-            return receipt;
-          }
-          entry.timeout = setTimeout(() => void owner.close(), 30_000);
-          entry.timeout.unref();
-          // Keep the most recently used idle writers. Active turns never
-          // consume this budget or get evicted by another session.
-          retained.delete(nativeId);
-          retained.set(nativeId, entry);
-          const idle = [...retained.values()].filter((item) => item.process.ready);
-          if (idle.length > 4) void idle[0].process.close();
-        }
-        return receipt;
-      }
-      if (retained.has(nativeId)) {
-        await launchProvider.release?.();
-        throw new PierError('send_in_progress', '原会话仍由当前发送进程持有。', 409);
-      }
-      const hold = holdSession(nativeId);
-      try {
-        // Without a client UUID only a single new prompt can identify this submission.
-        const previous = new Set((await history.read(nativeId)).turns.map(({ id }) => id));
-        const receipt = await resumeClaude(
-          launch,
-          session,
-          text,
-          images,
-          effectiveSettings,
-          false,
-          undefined,
-          context?.requestId,
-          context?.onStream,
-          (failed) => confirm(failed, previous),
-        );
-        const observedScope = quota.sessionScope(nativeId);
-        if (!launchProvider.isProxy && observedScope)
-          await providers?.remember(nativeId, launchProvider.providerId, observedScope);
-        if (effectiveSettings?.permissionMode) {
-          rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
-        }
-        return receipt;
       } finally {
-        hold.release();
-        await launchProvider.release?.();
+        if (!releaseTransferred) await launchProvider.release?.();
       }
     },
   };

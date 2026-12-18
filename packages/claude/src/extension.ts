@@ -10,6 +10,7 @@ import { createClaudeAdapter } from './index.ts';
 
 export default {
   protocolVersion: runtimeProtocolVersion,
+  hosting: 'broker' as const,
   id: 'claude',
   label: 'Claude Code',
   create({ env, options: input, sessionMcp, providers, quotaScope }) {

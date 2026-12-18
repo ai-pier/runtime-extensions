@@ -1,10 +1,11 @@
 import { strict as assert } from 'node:assert';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { PierError } from '@ai-pier/core';
 import { PierService } from '@ai-pier/core/service';
+import { liveApproval, observeApprovals } from '../src/approvals.ts';
 import { createCodexAdapter } from '../src/index.ts';
 import type { CodexRpc } from '../src/index.ts';
 import { paginatedFixture } from './pagination-fixture.ts';
@@ -559,6 +560,187 @@ test('fresh observers present a replayed native approval, and route only the mat
   assert.deepEqual(await create().inspectApprovals!('one'), []);
   assert.equal(sent.length, 1);
   assert.ok(reads >= 5);
+});
+
+test('stdio reviews answer the original app-server without spawning or resuming another owner', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-approval-'));
+  const executable = join(home, 'codex.mjs');
+  const thread = {
+    ...base,
+    historyMode: undefined,
+    status: { type: 'active', activeFlags: ['waitingOnApproval'] },
+    turns: [{ id: 't', status: 'inProgress', items: [] }],
+  };
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const log = (entry) => appendFileSync(process.env.CODEX_HOME + '/calls', JSON.stringify(entry) + '\\n');
+const send = (frame) => console.log(JSON.stringify(frame));
+log('spawn');
+let first = true;
+for await (const line of createInterface({ input: process.stdin })) {
+  const { method, id, result } = JSON.parse(line);
+  if (method === 'initialize') send({ id, result: { codexHome: process.env.CODEX_HOME } });
+  else if (method === 'thread/read') {
+    if (first) send({ id: 12, method: 'item/commandExecution/requestApproval',
+      params: { threadId: 'one', turnId: 't', itemId: 'cmd', startedAtMs: 1, command: 'pwd' } });
+    first = false;
+    send({ id, result: { thread: ${JSON.stringify(thread)} } });
+  } else if (method === 'thread/loaded/list') send({ id, result: { data: ['one'] } });
+  else if (!method) log({ id, result });
+  else if (method !== 'initialized') throw new Error(method);
+}
+`,
+    { mode: 0o700 },
+  );
+  const adapter = createCodexAdapter({ home, executable, endpoint: 'stdio://' });
+  t.after(async () => {
+    await adapter.close?.();
+    await rm(home, { recursive: true, force: true });
+  });
+  await adapter.lookup!('one');
+  const [card] = await adapter.inspectApprovals!('one');
+  assert.match(card.description, /pwd/);
+  await adapter.decideApproval!('one', card.key, 'accept');
+  assert.deepEqual(await adapter.inspectApprovals!('one'), []);
+  const calls = await readFile(join(home, 'calls'), 'utf8');
+  assert.deepEqual(
+    calls
+      .trim()
+      .split('\n')
+      .map((row) => JSON.parse(row)),
+    ['spawn', { id: 12, result: { decision: 'accept' } }],
+  );
+});
+
+test('stdio approvals expire only on matching resolution, turn end, thread close or disconnect', async () => {
+  let emit!: (frame: unknown) => void;
+  const rpc: CodexRpc = {
+    observe(listener) {
+      assert.equal(emit, undefined);
+      emit = listener;
+      return () => {};
+    },
+    async request(method) {
+      assert.fail(method);
+    },
+    async respond() {
+      assert.fail('stale approval');
+    },
+  };
+  observeApprovals(rpc);
+  observeApprovals(rpc);
+  const thread = { ...base, historyMode: undefined, turns: [] };
+  for (const end of [
+    { method: 'serverRequest/resolved', params: { threadId: 'one', requestId: 'file' } },
+    { method: 'turn/completed', params: { threadId: 'one', turn: { id: 't' } } },
+    { method: 'thread/closed', params: { threadId: 'one' } },
+    null,
+  ]) {
+    emit({
+      id: 'file',
+      method: 'item/fileChange/requestApproval',
+      params: { threadId: 'one', turnId: 't', itemId: 'f', startedAtMs: 1, grantRoot: '/tmp' },
+    });
+    emit({ method: 'turn/failed', params: { threadId: 'one', turnId: 'other' } });
+    emit({ method: 'thread/closed', params: { threadId: 'other' } });
+    const [card] = await liveApproval(rpc, thread);
+    emit(end);
+    await assert.rejects(liveApproval(rpc, thread, { key: card.key, choice: 'accept' }), {
+      code: 'approval_stale',
+    });
+  }
+});
+
+test('list and lookup merge live waiting-approval activity from pooled proxy stdio owners', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-proxy-status-'));
+  const executable = join(home, 'codex-proxy.mjs');
+  const proxyThread = {
+    ...base,
+    id: 'proxy-1',
+    cwd: home,
+    historyMode: undefined,
+    status: { type: 'active', activeFlags: ['waitingOnApproval'] },
+    turns: [
+      {
+        id: 't1',
+        status: 'inProgress',
+        itemsView: 'full',
+        items: [{ id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'hi' }] }],
+      },
+    ],
+  };
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+const send = (frame) => console.log(JSON.stringify(frame));
+const isProxy = process.argv.some((arg) => arg.includes('proxy-gw'));
+const thread = ${JSON.stringify(proxyThread)};
+const ephemeralThread = { ...thread, id: 'ephemeral-1', ephemeral: true };
+const stale = { ...thread, status: { type: 'notLoaded' } };
+for await (const line of createInterface({ input: process.stdin })) {
+  const { method, id, params } = JSON.parse(line);
+  if (method === 'initialize') send({ id, result: { codexHome: process.env.CODEX_HOME } });
+  else if (method === 'thread/start') send({ id, result: { thread } });
+  else if (method === 'turn/start') {
+    send({ id, result: { turn: { id: 't1' } } });
+    send({ method: 'item/completed', params: { threadId: 'proxy-1', turnId: 't1', item: { id: 'u1', type: 'userMessage' } } });
+  } else if (method === 'thread/list') send({ id, result: { data: [isProxy ? thread : stale], nextCursor: null } });
+  else if (method === 'thread/loaded/list') send({ id, result: { data: isProxy ? ['proxy-1', 'ephemeral-1'] : [], nextCursor: null } });
+  else if (method === 'thread/read') send({ id, result: { thread: params?.threadId === 'ephemeral-1' ? ephemeralThread : (isProxy ? thread : stale) } });
+  else if (method !== 'initialized') send({ id, result: {} });
+}
+`,
+    { mode: 0o700 },
+  );
+  const assigned = new Map<string, string>();
+  const adapter = createCodexAdapter({
+    home,
+    executable,
+    endpoint: 'stdio://',
+    providers: {
+      list: () => [
+        {
+          id: 'proxy-gw',
+          label: 'Proxy GW',
+          mode: 'proxy',
+          wireApi: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:19999/v1',
+          hasCredentials: true,
+        },
+      ],
+      assigned: (id) => assigned.get(id),
+      remember: (id, p) => {
+        assigned.set(id, p);
+      },
+      resolve: async () => ({
+        profile: {
+          id: 'proxy-gw',
+          label: 'Proxy GW',
+          mode: 'proxy',
+          wireApi: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:19999/v1',
+          hasCredentials: true,
+        },
+        apiKey: 'test-key',
+      }),
+    },
+  });
+  t.after(async () => {
+    await adapter.close?.();
+    await rm(home, { recursive: true, force: true });
+  });
+  await adapter.create!(home, 'hi', [], { provider: 'proxy-gw' });
+  const listed = await adapter.list(undefined, 'indexed');
+  assert.equal(listed.find((s) => s.nativeId === 'proxy-1')?.activity?.state, 'waiting-approval');
+  assert.equal(
+    listed.some((s) => s.nativeId === 'ephemeral-1'),
+    false,
+  );
+  assert.equal((await adapter.lookup!('proxy-1')).activity?.state, 'waiting-approval');
 });
 
 test('metadata lookup requests no transcript, does not subscribe or change the native session', async () => {

@@ -10,6 +10,7 @@ import { createAgyAdapter } from './index.ts';
 
 export default {
   protocolVersion: runtimeProtocolVersion,
+  hosting: 'broker' as const,
   id: 'agy',
   label: 'Agy CLI',
   create({ env, options: input, sessionMcp, quotaScope, providers }) {

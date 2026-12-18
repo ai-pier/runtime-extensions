@@ -22,8 +22,46 @@ interface Result {
   subtype?: string;
   session_id?: string;
   uuid?: string;
+  user_message_uuid?: string;
+  user_message_uuids?: string[];
   is_error?: boolean;
 }
+function resultMatchesRequest(row: Result, requestId: string): boolean | undefined {
+  const hasArray = Array.isArray(row.user_message_uuids);
+  const hasSingle = typeof row.user_message_uuid === 'string';
+  if (!hasArray && !hasSingle) return undefined;
+  if (hasArray && row.user_message_uuids!.includes(requestId)) return true;
+  if (hasSingle && row.user_message_uuid === requestId) return true;
+  return false;
+}
+
+export interface ChildHandle {
+  close(): Promise<void>;
+}
+
+function createChildHandle(
+  child: ReturnType<typeof spawn>,
+  isClosed: () => boolean,
+  exited: Promise<void>,
+): ChildHandle {
+  return {
+    async close() {
+      if (isClosed()) return exited;
+      child.stdin?.end();
+      child.kill('SIGTERM');
+      const kill = setTimeout(() => {
+        if (!isClosed()) child.kill('SIGKILL');
+      }, 2_000);
+      kill.unref();
+      try {
+        await exited;
+      } finally {
+        clearTimeout(kill);
+      }
+    },
+  };
+}
+
 export interface NativeLaunch {
   onQuotaEvent?: (raw: unknown, nativeId: string) => void;
   agent: Agent;
@@ -32,6 +70,8 @@ export interface NativeLaunch {
   executable: string;
   env: NodeJS.ProcessEnv;
   mcpServers?: Record<string, StdioMcpServer>;
+  isClosed?(): boolean;
+  onSpawn?(handle?: ChildHandle): void;
 }
 
 function mcpArgs(mcpServers: NativeLaunch['mcpServers']) {
@@ -39,14 +79,14 @@ function mcpArgs(mcpServers: NativeLaunch['mcpServers']) {
 }
 
 function resumeProcess(
-  { agent, executable, env, mcpServers, permissionMode, extraArgs, onQuotaEvent }: NativeLaunch,
+  { executable, env, mcpServers, permissionMode, extraArgs, onSpawn }: NativeLaunch,
   session: NativeSession,
   settings: ReplySettings | undefined,
   streamInput: boolean,
   streamOutput: boolean,
   acknowledgeInput = false,
 ) {
-  return spawn(
+  const child = spawn(
     executable,
     [
       '--print',
@@ -67,6 +107,8 @@ function resumeProcess(
     ],
     { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] },
   );
+  onSpawn?.();
+  return child;
 }
 
 function userFrame(
@@ -113,7 +155,7 @@ function textProgress(nativeId: string, onStream: (event: NativeStreamUpdate) =>
 }
 
 async function startClaude(
-  { agent, executable, env, mcpServers, permissionMode, extraArgs, onQuotaEvent }: NativeLaunch,
+  launch: NativeLaunch,
   session: NativeSession,
   text: string,
   images: readonly ReplyImage[],
@@ -123,44 +165,56 @@ async function startClaude(
   onStream?: (event: NativeStreamUpdate) => void,
   onClose?: () => void | Promise<void>,
 ): Promise<Receipt> {
+  const { agent, executable, env, mcpServers, permissionMode, extraArgs, onQuotaEvent } = launch;
   const profile = env.CLAUDE_CONFIG_DIR;
   if (!profile) throw new Error('The native profile is required to observe the new session');
   let watcher: ReturnType<typeof watch> | undefined;
   let closeNotified = false;
+  let closed = false;
+  let resolveExit!: () => void;
+  const exited = new Promise<void>((resolve) => {
+    resolveExit = resolve;
+  });
   const notifyClose = () => {
-    if (closeNotified) return;
+    if (closeNotified) return exited;
     closeNotified = true;
-    return onClose?.();
+    closed = true;
+    return Promise.resolve(onClose?.()).then(
+      () => resolveExit(),
+      () => resolveExit(),
+    );
   };
   let onChange = () => {};
   const setup = async () => {
     try {
       await mkdir(profile, { recursive: true, mode: 0o700 });
+      if (launch.isClosed?.()) {
+        throw new PierError('runtime_unavailable', `${agentName(agent)} 适配器已关闭。`, 503);
+      }
       watcher = watch(profile, { recursive: true }, () => onChange());
-      return {
-        activeWatcher: watcher,
-        child: spawn(
-          executable,
-          [
-            '--print',
-            '--session-id',
-            session.nativeId,
-            ...(settings?.model ? ['--model', settings.model] : []),
-            ...(settings?.effort ? ['--effort', settings.effort] : []),
-            '--input-format',
-            'stream-json',
-            '--output-format',
-            'stream-json',
-            '--verbose',
-            ...(onStream ? ['--include-partial-messages'] : []),
-            '--permission-mode',
-            settings?.permissionMode ?? permissionMode,
-            ...(extraArgs ?? []),
-            ...mcpArgs(mcpServers),
-          ],
-          { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'ignore'] },
-        ),
-      };
+      const spawned = spawn(
+        executable,
+        [
+          '--print',
+          '--session-id',
+          session.nativeId,
+          ...(settings?.model ? ['--model', settings.model] : []),
+          ...(settings?.effort ? ['--effort', settings.effort] : []),
+          '--input-format',
+          'stream-json',
+          '--output-format',
+          'stream-json',
+          '--verbose',
+          ...(onStream ? ['--include-partial-messages'] : []),
+          '--permission-mode',
+          settings?.permissionMode ?? permissionMode,
+          ...(extraArgs ?? []),
+          ...mcpArgs(mcpServers),
+        ],
+        { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'ignore'] },
+      );
+      launch.onSpawn?.(createChildHandle(spawned, () => closed, exited));
+      return { activeWatcher: watcher, child: spawned };
     } catch (error) {
       watcher?.close();
       await notifyClose();
@@ -247,11 +301,14 @@ async function startClaude(
       let row: Result;
       try {
         row = JSON.parse(line);
+        onQuotaEvent?.(row, session.nativeId);
       } catch {
         return;
       }
       progress?.ingest(row);
-      if (row.type === 'result') result = row;
+      if (row.type === 'result' && !result) {
+        result = row;
+      }
       if (
         !acknowledged &&
         row.type === 'system' &&
@@ -269,7 +326,7 @@ async function startClaude(
 }
 
 export async function forkClaude(
-  { agent, executable, env, mcpServers, permissionMode, extraArgs, onQuotaEvent }: NativeLaunch,
+  launch: NativeLaunch,
   sourceSession: NativeSession,
   forkedNativeId: string,
   text: string,
@@ -283,48 +340,60 @@ export async function forkClaude(
     onClose?(): void | Promise<void>;
   } = {},
 ): Promise<Receipt> {
+  const { agent, executable, env, mcpServers, permissionMode, extraArgs, onQuotaEvent } = launch;
   const { settings, requestId, onForkedId, onStream, onClose } = options;
   const profile = env.CLAUDE_CONFIG_DIR;
   if (!profile) throw new Error('The native profile is required to observe the forked session');
   let watcher: ReturnType<typeof watch> | undefined;
   let closeNotified = false;
+  let closed = false;
+  let resolveExit!: () => void;
+  const exited = new Promise<void>((resolve) => {
+    resolveExit = resolve;
+  });
   const notifyClose = () => {
-    if (closeNotified) return;
+    if (closeNotified) return exited;
     closeNotified = true;
-    return onClose?.();
+    closed = true;
+    return Promise.resolve(onClose?.()).then(
+      () => resolveExit(),
+      () => resolveExit(),
+    );
   };
   let onChange = () => {};
   const setup = async () => {
     try {
       await mkdir(profile, { recursive: true, mode: 0o700 });
+      if (launch.isClosed?.()) {
+        throw new PierError('runtime_unavailable', `${agentName(agent)} 适配器已关闭。`, 503);
+      }
       watcher = watch(profile, { recursive: true }, () => onChange());
-      return {
-        activeWatcher: watcher,
-        child: spawn(
-          executable,
-          [
-            '--print',
-            '--resume',
-            sourceSession.nativeId,
-            '--fork-session',
-            '--session-id',
-            forkedNativeId,
-            ...(settings?.model ? ['--model', settings.model] : []),
-            ...(settings?.effort ? ['--effort', settings.effort] : []),
-            '--input-format',
-            'stream-json',
-            '--output-format',
-            'stream-json',
-            '--verbose',
-            ...(onStream ? ['--include-partial-messages'] : []),
-            '--permission-mode',
-            settings?.permissionMode ?? permissionMode,
-            ...(extraArgs ?? []),
-            ...mcpArgs(mcpServers),
-          ],
-          { cwd: sourceSession.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] },
-        ),
-      };
+      const spawned = spawn(
+        executable,
+        [
+          '--print',
+          '--resume',
+          sourceSession.nativeId,
+          '--fork-session',
+          '--session-id',
+          forkedNativeId,
+          ...(settings?.model ? ['--model', settings.model] : []),
+          ...(settings?.effort ? ['--effort', settings.effort] : []),
+          '--input-format',
+          'stream-json',
+          '--output-format',
+          'stream-json',
+          '--verbose',
+          ...(onStream ? ['--include-partial-messages'] : []),
+          '--permission-mode',
+          settings?.permissionMode ?? permissionMode,
+          ...(extraArgs ?? []),
+          ...mcpArgs(mcpServers),
+        ],
+        { cwd: sourceSession.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] },
+      );
+      launch.onSpawn?.(createChildHandle(spawned, () => closed, exited));
+      return { activeWatcher: watcher, child: spawned };
     } catch (error) {
       watcher?.close();
       await notifyClose();
@@ -477,7 +546,9 @@ export async function forkClaude(
         void check();
       }
       ensureProgress(actualNativeId)?.ingest(row);
-      if (row.type === 'result') result = row;
+      if (row.type === 'result' && !result) {
+        result = row;
+      }
     });
   });
   child.stdin.on('error', () => {});
@@ -486,7 +557,7 @@ export async function forkClaude(
 }
 
 export async function resumeClaude(
-  { agent, executable, env, mcpServers, permissionMode, extraArgs, onQuotaEvent }: NativeLaunch,
+  launch: NativeLaunch,
   session: NativeSession,
   text: string,
   images: readonly ReplyImage[] = [],
@@ -498,10 +569,11 @@ export async function resumeClaude(
   confirmDelivery?: (failed: boolean) => Promise<TurnSummary | undefined>,
   onClose?: () => void | Promise<void>,
 ): Promise<Receipt> {
+  const { agent, onQuotaEvent } = launch;
   if (create) {
     if (!confirm) throw new Error('The native session confirmation is required');
     return startClaude(
-      { agent, executable, env, mcpServers, permissionMode, extraArgs },
+      launch,
       session,
       text,
       images,
@@ -515,19 +587,27 @@ export async function resumeClaude(
   // The installed binary owns both inventory and resume, including auth and project settings.
   // No shell, fork, replacement session or alternate transport on failure.
   const command = resumeProcess(
-    { agent, executable, env, mcpServers, permissionMode, extraArgs },
+    launch,
     session,
     settings,
     !!(images.length || requestId),
     !!onStream,
   );
+  let closed = false;
+  const finishClose = () => {
+    if (closed) return;
+    closed = true;
+    void onClose?.();
+  };
+  command.once('close', finishClose);
   let stderr = '';
   let spawnCode: string | undefined;
   command.stderr.on('data', (chunk: Buffer) => {
     stderr = (stderr + chunk.toString()).slice(-8192);
   });
-  command.once('error', (error) => {
+  command.on('error', (error) => {
     spawnCode = 'code' in error ? String(error.code) : error.name;
+    finishClose();
   });
   command.stdin.on('error', () => {});
   const input =
@@ -670,7 +750,7 @@ export function openNativeContinuation(
   launch: NativeLaunch,
   session: NativeSession,
   settings: ReplySettings | undefined,
-  onClose: () => void,
+  onClose: () => void | Promise<void>,
 ) {
   const { nativeId } = session;
   const child = resumeProcess(launch, session, settings, true, true, true);
@@ -686,20 +766,24 @@ export function openNativeContinuation(
   let closing = false;
   let initialized = false;
   let stderr = '';
+  let settledClose = false;
   const closed = new Promise<void>((resolve) => {
-    child.once('close', () => {
+    const onExit = () => {
+      if (settledClose) return;
+      settledClose = true;
       closing = true;
       active?.resolve(undefined);
       active = undefined;
-      onClose();
-      resolve();
-    });
+      void Promise.resolve(onClose()).then(
+        () => resolve(),
+        () => resolve(),
+      );
+    };
+    child.once('close', onExit);
+    child.on('error', onExit);
   });
   child.stderr.on('data', (chunk: Buffer) => {
     stderr = (stderr + chunk.toString()).slice(-8192);
-  });
-  child.on('error', () => {
-    closing = true;
   });
   child.stdin.on('error', () => {
     closing = true;
@@ -723,13 +807,21 @@ export function openNativeContinuation(
         child.kill();
         return;
       }
+      stderr = '';
     }
-    if (row.type === 'user' && row.session_id === nativeId && row.uuid === active.requestId)
+    if (
+      initialized &&
+      row.type === 'user' &&
+      row.session_id === nativeId &&
+      row.uuid === active.requestId
+    )
       active.accepted = true;
     active.ingest?.(row);
     if (row.type === 'result') {
+      const matched = resultMatchesRequest(row, active.requestId);
+      if (matched === false) return;
       const success = row.subtype === 'success' && !row.is_error;
-      active.resolve(success && !active.accepted ? undefined : row);
+      active.resolve(success && !active.accepted && matched !== true ? undefined : row);
     }
   });
   async function close() {
@@ -768,12 +860,14 @@ export function openNativeContinuation(
           active = { requestId, accepted: false, resolve, ingest: progress?.ingest };
           child.stdin.write(userFrame(nativeId, text, images, requestId));
         });
-        if (!result && !initialized && /not logged in|authentication|unauthorized/i.test(stderr))
+        if (!result && !initialized && /not logged in|authentication|unauthorized/i.test(stderr)) {
+          publish({ type: 'interrupted' });
           throw new PierError(
             launch.agent + '_auth_required',
             agentName(launch.agent) + ' 未登录或认证配置不可用。',
             422,
           );
+        }
         // A failed native turn can report its result before flushing the
         // transcript. Release the writer before checking durable delivery.
         if (!initialized || result?.subtype !== 'success' || result.is_error) await close();
