@@ -214,3 +214,41 @@ test('without claimant, all Codex history stays readable but unsafe send/control
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test('custom resolveRoute hook allows protocol-compatible adapters to enforce their own provider check', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-custom-route-'));
+  const native = { ...base, cwd: home, modelProvider: 'compatible-provider' };
+  const observedProviders: Array<string | undefined> = [];
+  const rpc: CodexRpc = {
+    async request(method, params) {
+      if (method === 'thread/read') return { thread: native };
+      if (method === 'thread/turns/list' || method === 'thread/items/list')
+        return paginatedFixture(method, params, native);
+      if (method === 'thread/loaded/list') return { data: [native.id], nextCursor: null };
+      if (method === 'model/list') return { data: [], nextCursor: null };
+      throw new Error('Unexpected native RPC: ' + method);
+    },
+  };
+  const adapter = createCodexAdapter({
+    home,
+    rpc,
+    resolveRoute(_rpc, current) {
+      observedProviders.push(current.modelProvider);
+      return current.modelProvider === 'compatible-provider'
+        ? { mode: 'available' }
+        : {
+            mode: 'read-only',
+            reason: 'incompatible',
+            reasonCode: 'native_context_unavailable',
+          };
+    },
+  });
+  try {
+    const detail = await adapter.read(native.id);
+    assert.equal(detail.access.mode, 'reply');
+    assert.deepEqual(observedProviders, ['compatible-provider']);
+  } finally {
+    await adapter.close?.();
+    await rm(home, { recursive: true, force: true });
+  }
+});

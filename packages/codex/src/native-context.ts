@@ -9,12 +9,13 @@ import type { Thread } from './protocol.ts';
 const metadataLimit = 64 * 1024;
 /** The same client identity is used for native initialization and metadata interpretation. */
 export const codexClientName = 'ai_pier';
-const unavailable = {
+export const unavailableNativeRoute = {
   mode: 'read-only',
   reason: '当前原生实例无法满足这段会话的模型供应商或外部执行上下文，请在原客户端继续。',
   reasonCode: 'native_context_unavailable',
 } as const;
-export type NativeRoute = { mode: 'available' } | typeof unavailable;
+const unavailable = unavailableNativeRoute;
+export type NativeRoute = { mode: 'available' } | typeof unavailableNativeRoute;
 export interface NativeContextOptions {
   home?: string;
   /** A provider resolved, credential-checked and launched by the supported host path. */

@@ -40,15 +40,22 @@ import { LegacyHistory } from './legacy.ts';
 import { history, readToolBody } from './messages.ts';
 import { reconcileListedThreads } from './threads.ts';
 import { ActivityReader } from './activity.ts';
-import { resolveNativeRoute } from './native-context.ts';
+import {
+  resolveNativeRoute,
+  unavailableNativeRoute,
+  type NativeContextOptions,
+  type NativeRoute,
+} from './native-context.ts';
 import { connectCodex } from './transport.ts';
 import type { CodexRpc } from './transport.ts';
 import { decode, fullThread, item, nativeModel, summary, thread, turn } from './protocol.ts';
-import type { FullThread } from './protocol.ts';
+import type { FullThread, Thread as CodexThreadHeader } from './protocol.ts';
 import { liveApproval, waitingForApproval } from './approvals.ts';
 import { answerAsync, asyncCards, liveQuestions, observeInputs } from './questions.ts';
 
 export type { CodexRpc } from './transport.ts';
+export type { CodexThreadHeader, NativeContextOptions, NativeRoute };
+export { resolveNativeRoute, unavailableNativeRoute };
 export interface CodexOptions {
   quotaScope?: (accountIdentity?: string) => import('@ai-pier/core').LocalQuotaScope;
   home?: string;
@@ -58,6 +65,12 @@ export interface CodexOptions {
   proxyRpc?(resolved: ResolvedProvider): Promise<CodexRpc> | CodexRpc;
   mcp?: SessionMcpProvider;
   providers?: SessionProviderResolver;
+  /** Optional route resolver for protocol-compatible adapters with custom native provider semantics. */
+  resolveRoute?(
+    rpc: CodexRpc,
+    thread: CodexThreadHeader,
+    options: NativeContextOptions,
+  ): Promise<NativeRoute> | NativeRoute;
 }
 
 const codexPermissionModes: PermissionMode[] = [
@@ -628,14 +641,17 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     return changed ? { ...t, turns } : t;
   }
   const canonicalHome = existsSync(config.home) ? realpathSync(config.home) : config.home;
-  async function nativeRoute(rpc: CodexRpc, t: ThreadHeader) {
+  async function nativeRoute(rpc: CodexRpc, t: ThreadHeader): Promise<NativeRoute> {
     const assigned = providers?.assigned(t.id);
     const pooled = assigned && proxyPool.get(assigned);
     const managed = pooled && (await pooled.rpc) === rpc ? assigned : undefined;
-    return resolveNativeRoute(rpc, t, {
+    const contextOptions: NativeContextOptions = {
       home: canonicalHome,
       ...(managed && { managedProvider: managed }),
-    });
+    };
+    return options.resolveRoute
+      ? options.resolveRoute(rpc, t, contextOptions)
+      : resolveNativeRoute(rpc, t, contextOptions);
   }
   async function requireContext(rpc: CodexRpc, t: ThreadHeader) {
     const route = await nativeRoute(rpc, t);
