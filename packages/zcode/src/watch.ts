@@ -23,7 +23,7 @@ export async function observeZCodeStore(
   publish: (change: NativeChange) => void,
 ): Promise<() => void> {
   const store = createZCodeStore(dbPath);
-  // Revision first, fingerprints second: any write after the stat makes the
+  // Revision first, fingerprints second: a write after the stat makes the
   // debounced pass re-query instead of trusting a stale baseline.
   let revision: string | undefined;
   try {
