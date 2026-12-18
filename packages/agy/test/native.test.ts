@@ -314,16 +314,15 @@ test(
   'native Agy CLI isolated profile: a running steer owns the final response and completion',
   { skip: process.env.PIER_NATIVE_AGY !== '1' },
   async (t) => {
-    const { tmp, profile, work } = await isolatedProfile(t);
-    // Resolve the installed binary before isolating HOME. The agy launcher may use $HOME.
+    const { profile, work } = await isolatedProfile(t);
     const binary = join(homedir(), '.local', 'opt', 'antigravity-cli', 'agy');
+    const executable = process.env.PIER_AGY_EXECUTABLE || (existsSync(binary) ? binary : 'agy');
     const trace: string[] = [];
     let promptCount = 0;
     const adapter = createAgyAdapter({
       profile,
-      executable: existsSync(binary) ? binary : 'agy',
+      executable,
       watchFiles: false,
-      env: { ...process.env, HOME: tmp },
       async connectRpc(options, onClose) {
         const rpc = await connectAgy(options, onClose);
         const request = rpc.request.bind(rpc);
@@ -352,16 +351,27 @@ test(
       }),
     );
 
+    const models = await adapter.createModels!(work);
+    const chosenModel = models.models.find((m) => m.id === 'gemini-4-hydrogen') ?? models.models[0];
+    const chosenEffort =
+      chosenModel.efforts.find((e) => e.id === 'low')?.id ?? chosenModel.efforts[0]?.id;
+
     const { nativeId } = await adapter.create!(
       work,
-      'Without using tools, write a detailed numbered list of 100 different birds and their habitats.',
+      'Run the shell command `sleep 3 && echo STEP1` using run_command, wait for it to finish, then say STEP1_DONE.',
+      [],
+      {
+        model: chosenModel.id,
+        ...(chosenEffort && { effort: chosenEffort }),
+        permissionMode: 'full-access',
+      },
     );
     const { steerableTurnId: turnId } = await adapter.read(nativeId);
     assert.ok(turnId);
     const requestId = randomUUID();
     const receipt = await adapter.send(
       nativeId,
-      'Stop the list now. Without using tools, reply with only AGY_STEER_OK.',
+      'After the command finishes, reply with only AGY_STEER_OK.',
       [],
       undefined,
       { requestId, delivery: { mode: 'steer', turnId } },
