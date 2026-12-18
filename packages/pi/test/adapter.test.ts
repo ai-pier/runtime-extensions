@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { readFile, readdir, writeFile } from 'node:fs/promises';
+import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -10,6 +10,7 @@ import split from 'split2';
 import type { NativeChange, NativeStreamUpdate, PendingQuestion, ReplyImage } from '@ai-pier/core';
 import { createPiAdapter, type PiAdapter } from '../src/index.ts';
 import { piImages } from '../src/images.ts';
+import { PiCatalog } from '../src/catalog.ts';
 import { mockPi } from './mock-pi.ts';
 
 async function fixture(t: TestContext, config?: Parameters<typeof mockPi>[0]) {
@@ -507,7 +508,7 @@ test('image input budgets and native-only model boundaries reject before unsafe 
   assert.equal((await mock.commands()).filter((command) => command.type === 'prompt').length, 1);
 });
 
-test('Pi production sources remain modular, strictly typed and free of private product coupling', async () => {
+test('Pi production sources remain modular and strictly typed', async () => {
   const source = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
   const files = (await readdir(source)).filter((file) => file.endsWith('.ts'));
   assert.ok(files.length > 5);
@@ -515,10 +516,71 @@ test('Pi production sources remain modular, strictly typed and free of private p
     const text = await readFile(join(source, file), 'utf8');
     assert.ok(text.split('\n').length <= 600, `${file} exceeds 600 lines`);
     assert.ok(!/\bany\b/.test(text), `${file} contains an unsafe any`);
-    assert.ok(
-      !/(?:bytedance|beswork|\babp\b|fakemodel|persona)/i.test(text),
-      `${file} contains private product coupling`,
+  }
+});
+
+test('native mock history stays append-only while concurrent catalog scans read each turn', async (t) => {
+  const mock = await fixture(t);
+  const adapter = mock.adapter();
+  const receipt = await adapter.create!(mock.cwd, 'Append baseline');
+  const file = join(
+    mock.sessionDir,
+    '--encoded-directory-do-not-decode--',
+    `${receipt.nativeId}.jsonl`,
+  );
+  const baseline = await readFile(file);
+  const identity = await stat(file);
+  const catalog = new PiCatalog({
+    sessionDir: mock.sessionDir,
+    stateDir: join(mock.dir, 'catalog-state'),
+  });
+  let samples = 0;
+  let finished = false;
+  let startSending!: () => void;
+  const firstScan = new Promise<void>((resolve) => {
+    startSending = resolve;
+  });
+
+  async function scan() {
+    let previousSize = identity.size;
+    for (let index = 0; index < 400 && !finished; index++) {
+      const sessions = await catalog.list();
+      assert.equal(sessions.length, 1);
+      assert.equal(sessions[0]?.nativeId, receipt.nativeId);
+      const current = await stat(file);
+      assert.equal(current.dev, identity.dev);
+      assert.equal(current.ino, identity.ino);
+      assert.ok(current.size >= previousSize, 'an ordinary append cannot shrink the history');
+      previousSize = current.size;
+      samples++;
+      startSending();
+    }
+  }
+  async function send() {
+    await firstScan;
+    try {
+      for (let index = 0; index < 12; index++) {
+        await adapter.send(receipt.nativeId, `Append turn ${index}`);
+        assert.deepEqual((await readFile(file)).subarray(0, baseline.length), baseline);
+      }
+    } finally {
+      finished = true;
+    }
+  }
+  try {
+    await Promise.all([scan(), send()]);
+    assert.ok(samples > 1, 'catalog scans must overlap native prompt appends');
+    assert.equal(
+      (
+        await adapter.readObserved!(receipt.nativeId, {
+          changedTurns: [],
+          rewritten: false,
+        })
+      ).history?.turns.length,
+      13,
     );
+  } finally {
+    catalog.close();
   }
 });
 

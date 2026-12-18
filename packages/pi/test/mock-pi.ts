@@ -68,7 +68,7 @@ export async function mockPi(config: { sessionId?: string; cancelClone?: boolean
 
 const script = String.raw`#!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import split from 'split2';
 
@@ -81,7 +81,9 @@ const fixtureConfig = JSON.parse(readFileSync(__MOCK_CONFIG__, 'utf8'));
 function log(record) {
   const records = JSON.parse(readFileSync(logFile, 'utf8'));
   records.push(record);
-  writeFileSync(logFile, JSON.stringify(records));
+  const nextLog = logFile + '.' + process.pid + '.' + randomUUID();
+  writeFileSync(nextLog, JSON.stringify(records), { flag: 'wx' });
+  renameSync(nextLog, logFile);
 }
 const args = process.argv.slice(2);
 const option = (key) => args[args.indexOf(key) + 1];
@@ -112,16 +114,20 @@ function newSession(parentSession) {
   file = join(root, '--encoded-directory-do-not-decode--', id + '.jsonl');
   entries = []; entryCount = 0;
 }
-function persist() {
+function persistNewSession() {
   if (ephemeral) return;
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, [header, ...entries].map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+  // Pi defers the first file until an assistant exists, then creates it exclusively.
+  // Ordinary messages must never truncate or replace an existing native history.
+  writeFileSync(file, [header, ...entries].map((entry) => JSON.stringify(entry)).join('\n') + '\n',
+    { flag: 'wx' });
 }
 function append(message) {
   const entry = { type: 'message', id: 'entry-' + (++entryCount),
     parentId: entries.at(-1)?.id ?? null, timestamp: new Date().toISOString(), message };
   entries.push(entry);
-  if (message.role === 'assistant' || existsSync(file)) persist();
+  if (!ephemeral && existsSync(file)) appendFileSync(file, JSON.stringify(entry) + '\n');
+  else if (message.role === 'assistant') persistNewSession();
   return entry;
 }
 function response(command, data = {}) {
@@ -248,7 +254,7 @@ parser.on('data', (command) => {
         newSession(sourceFile);
         entries = command.type === 'fork' ? sourceEntries.slice(0, anchor) : sourceEntries;
         entryCount = entries.length;
-        persist();
+        persistNewSession();
         return response(command, { cancelled: false,
           ...(command.type === 'fork' ? { text: sourceEntries[anchor]?.message?.content?.[0]?.text ?? '' } : {}) });
       }

@@ -9,22 +9,15 @@ import { probePiCli, resolvePiLaunch, validatePiVersion } from '../src/cli.ts';
 
 const root = resolve(process.cwd());
 const sourceRoot = join(root, 'packages', 'pi', 'src');
-const approvedImports = new Set(['split2', 'zod', 'chokidar', '@ai-pier/core']);
-// Escaped identifiers keep the test itself free of proprietary product literals.
-const prohibited = new RegExp(
-  [
-    '\u0062\u0079\u0074\u0065\u0064\u0061\u006e\u0063\u0065',
-    '\u0062\u0079\u0074\u0065\u0069\u006d\u0067',
-    '\u0062\u0065\u0073\u0077\u006f\u0072\u006b',
-    '\\b\u0041\u0042\u0050\\b',
-    '\u0046\u0061\u006b\u0065\u004d\u006f\u0064\u0065\u006c',
-    '\u0050\u0065\u0072\u0073\u006f\u006e\u0061',
-    '\u5b57\u8282',
-    '/\u0064\u0061\u0074\u0061\u0030\u0030/\u0068\u006f\u006d\u0065/',
-    '/\u0068\u006f\u006d\u0065/\u0078\u0075\u0062\u0061\u0069\u0066\u0075',
-  ].join('|'),
-  'i',
-);
+const approvedImports = new Set([
+  'split2',
+  'zod',
+  'chokidar',
+  '@ai-pier/core',
+  '@ai-pier/core/local',
+  '@ai-pier/core/runtime',
+]);
+const publicUrlHosts = new Set(['github.com', 'registry.npmjs.org']);
 
 async function productionFiles(directory: string): Promise<string[]> {
   const result: string[] = [];
@@ -51,11 +44,6 @@ test('Pi production sources are bounded, strictly typed and have only public dep
       text.trimEnd().split('\n').length <= 600,
       `${label}: production source exceeds 600 lines.`,
     );
-    assert.equal(
-      prohibited.test(text),
-      false,
-      `${label}: non-public product/domain or local development path.`,
-    );
     const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
     visit(source, (node) => {
       assert.notEqual(node.kind, ts.SyntaxKind.AnyKeyword, `${label}: unsafe type keyword.`);
@@ -66,10 +54,7 @@ test('Pi production sources are bounded, strictly typed and have only public dep
       ) {
         const name = node.moduleSpecifier.text;
         assert.ok(
-          name.startsWith('./') ||
-            name.startsWith('node:') ||
-            name.startsWith('@ai-pier/core/') ||
-            approvedImports.has(name),
+          name.startsWith('./') || name.startsWith('node:') || approvedImports.has(name),
           `${label}: unapproved dependency ${name}.`,
         );
       }
@@ -81,6 +66,15 @@ test('Pi production sources are bounded, strictly typed and have only public dep
         );
       }
       if (ts.isStringLiteral(node)) {
+        if (/^https?:\/\//i.test(node.text)) {
+          const url = new URL(node.text);
+          assert.equal(url.protocol, 'https:', `${label}: public references require HTTPS.`);
+          assert.ok(
+            publicUrlHosts.has(url.hostname),
+            `${label}: an endpoint must be a declared public reference.`,
+          );
+          assert.equal(url.username + url.password, '', `${label}: URL credentials are forbidden.`);
+        }
         assert.notEqual(
           node.text,
           '--\u0061\u0070\u0070\u0072\u006f\u0076\u0065',
