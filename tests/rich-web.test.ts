@@ -260,10 +260,10 @@ test(
       });
       await page.goto(address + '/#token=' + journal.token, { waitUntil: 'domcontentloaded' });
       await page.getByTestId('session-row').filter({ hasText: session.title }).click();
-      const connectionNote = page.locator('.connection-note');
-      await connectionNote.waitFor();
+      const connectionBanner = page.getByTestId('connection-banner');
+      await connectionBanner.waitFor();
       releaseUpstream();
-      await connectionNote.waitFor({ state: 'hidden' });
+      await connectionBanner.waitFor({ state: 'hidden' });
       assert.ok(streamAttempts >= 2);
       const transcript = page.getByTestId('transcript');
       await transcript.getByRole('heading', { name: '项目报告' }).waitFor();
