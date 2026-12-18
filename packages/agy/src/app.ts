@@ -38,6 +38,7 @@ import {
   childWaitItems,
   formatPromptWithImagePaths,
   listActiveChildSummaries,
+  listChildSummaryState,
   listStoredSessions,
   lookupStoredSession,
   readStoredImage,
@@ -46,7 +47,7 @@ import {
   type ActiveChildSummary,
   type StoredSession,
 } from './store.ts';
-import { mergeWaitItems, readTranscriptWaitItems } from './wait-tracker.ts';
+import { readTranscriptWaitItems, reconcileWaitItems } from './wait-tracker.ts';
 import { projectAgySnapshot } from './progress.ts';
 import { observeAgyFiles } from './watch.ts';
 
@@ -64,6 +65,11 @@ const diagnostics = channel('ai-pier.agy-app.observation');
 const readOnlyReason = '该会话由 Antigravity App 原生管理，启用 Pier Sidecar 后可支持续聊。';
 const readOnlyAccess: Access = { mode: 'read-only', reason: readOnlyReason };
 const pendingTurnTtlMs = 15_000;
+
+function diagnosticCode(error: unknown): string {
+  return error instanceof Error && 'code' in error ? String(error.code) : 'unavailable';
+}
+
 export interface AgyAppOptions {
   profile?: string;
   env?: NodeJS.ProcessEnv;
@@ -140,35 +146,26 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     try {
       return groupChildrenByParent(await listActiveChildSummaries(profile));
     } catch (error) {
-      diagnostics.publish({
-        stage: 'wait-children',
-        code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
-      });
+      diagnostics.publish({ stage: 'wait-children', code: diagnosticCode(error) });
       return new Map();
     }
   }
 
-  /** DB child rows plus transcript receipts (tasks/timers); detail paths merge both. */
+  /** DB child authority plus transcript receipts (tasks/timers); detail paths merge both. */
   async function waitingFor(nativeId: string, deep: boolean): Promise<ActivityWaitItem[]> {
-    const children = await listActiveChildSummaries(profile, nativeId).catch((error: unknown) => {
-      diagnostics.publish({
-        stage: 'wait-children',
-        code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
-      });
-      return [];
+    const authority = await listChildSummaryState(profile, nativeId).catch((error: unknown) => {
+      diagnostics.publish({ stage: 'wait-children', code: diagnosticCode(error) });
+      return undefined;
     });
-    const childItems = childWaitItems(children);
+    const childItems = childWaitItems(authority?.active ?? []);
     if (!deep) return childItems;
     const transcriptItems = await readTranscriptWaitItems(profile, nativeId).catch(
       (error: unknown) => {
-        diagnostics.publish({
-          stage: 'wait-transcript',
-          code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
-        });
+        diagnostics.publish({ stage: 'wait-transcript', code: diagnosticCode(error) });
         return [] as ActivityWaitItem[];
       },
     );
-    return mergeWaitItems(childItems, transcriptItems);
+    return reconcileWaitItems(authority, transcriptItems);
   }
 
   function recordSummarySnapshot(
@@ -265,10 +262,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
       }
       return mergeAppModels(cliCatalog, fallbackSlug);
     } catch (error) {
-      diagnostics.publish({
-        stage: 'models',
-        code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
-      });
+      diagnostics.publish({ stage: 'models', code: diagnosticCode(error) });
       return mergeAppModels(undefined, fallbackSlug);
     }
   }
@@ -486,10 +480,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
             },
           });
         } catch (error) {
-          diagnostics.publish({
-            stage: 'watch',
-            code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
-          });
+          diagnostics.publish({ stage: 'watch', code: diagnosticCode(error) });
         }
       }
       return () => {

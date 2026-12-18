@@ -32,6 +32,7 @@ import {
   childWaitItems,
   buildSnapshotFromAcpUpdates,
   listActiveChildSummaries,
+  listChildSummaryState,
   listStoredSessions,
   lookupStoredSession,
   mergeSnapshots,
@@ -41,10 +42,11 @@ import {
   resolveStoredToolBody,
   slicePrefixSnapshot,
   type ActiveChildSummary,
+  type ChildSummaryState,
   type StoredSession,
   type TranscriptSnapshot,
 } from './store.ts';
-import { mergeWaitItems, readTranscriptWaitItems } from './wait-tracker.ts';
+import { readTranscriptWaitItems, reconcileWaitItems } from './wait-tracker.ts';
 import { agyExecutablePresent } from './cli-presence.ts';
 import { type AgyRpc } from './transport.ts';
 
@@ -192,21 +194,15 @@ export function createHistory({
     return { state: 'idle' };
   }
 
-  async function childWaits(nativeId: string): Promise<ActivityWaitItem[]> {
-    try {
-      return childWaitItems(await listActiveChildSummaries(profile, nativeId));
-    } catch (error) {
-      diagnostics.publish({
-        stage: 'wait-children',
-        code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
-      });
-      return [];
-    }
-  }
-
   async function deepWaitingFor(nativeId: string): Promise<ActivityWaitItem[]> {
-    const [children, transcript] = await Promise.all([
-      childWaits(nativeId),
+    const [authority, transcript] = await Promise.all([
+      listChildSummaryState(profile, nativeId).catch((error: unknown) => {
+        diagnostics.publish({
+          stage: 'wait-children',
+          code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+        });
+        return undefined as ChildSummaryState | undefined;
+      }),
       readTranscriptWaitItems(profile, nativeId).catch((error: unknown) => {
         diagnostics.publish({
           stage: 'wait-transcript',
@@ -215,7 +211,7 @@ export function createHistory({
         return [] as ActivityWaitItem[];
       }),
     ]);
-    return mergeWaitItems(children, transcript);
+    return reconcileWaitItems(authority, transcript);
   }
 
   function groupChildrenByParent(

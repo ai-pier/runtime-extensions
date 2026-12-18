@@ -647,3 +647,106 @@ test('agy-app reports no session permission tier from local state or Sidecar alo
   const detail = await adapter.read(sid);
   assert.equal(detail.replySelection?.permissionMode, undefined);
 });
+
+test('agy-app lookup never revives DB-idle children or source/cross-session task text as waits', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-ghost-waits-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  await mkdir(profile, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const sid = randomUUID();
+  const activeChild = randomUUID();
+  const idleChild = randomUUID();
+  const foreign = randomUUID();
+  seedAppDb(profile, [
+    {
+      id: sid,
+      cwd: work,
+      title: 'Long Session',
+      updatedAt: '2026-12-18 09:59:00+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 1,
+    },
+    {
+      id: activeChild,
+      cwd: work,
+      title: 'Active Researcher',
+      updatedAt: '2026-12-18 09:59:30+00:00',
+      status: 'CASCADE_RUN_STATUS_RUNNING',
+      notFullyIdle: 1,
+      parentId: sid,
+    },
+    {
+      id: idleChild,
+      cwd: work,
+      title: 'Two Day Old Ghost',
+      updatedAt: '2026-12-16 09:00:00+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      parentId: sid,
+    },
+  ]);
+
+  const logsDir = join(profile, 'brain', sid, '.system_generated', 'logs');
+  await mkdir(logsDir, { recursive: true });
+  await writeFile(
+    join(logsDir, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-18T09:59:10Z',
+        tool_calls: [
+          { name: 'invoke_subagent', args: { Role: 'Code Reviewer' } },
+          { name: 'invoke_subagent', args: { Role: 'Old Ghost Role' } },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-18T09:59:12Z',
+        content: `Created the following subagent: {"conversationId":"${activeChild}"}`,
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-16T09:00:05Z',
+        content: `Created the following subagent: {"conversationId":"${idleChild}"}`,
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: '2026-12-18T09:59:20Z',
+        content: `Tool is running as a background task with task id: ${sid}/task-1\nTask Description: verify build`,
+      }),
+      JSON.stringify({
+        step_index: 5,
+        type: 'VIEW_FILE',
+        status: 'DONE',
+        created_at: '2026-12-18T09:59:40Z',
+        content: [
+          '// Tool is running as a background task with task id: <brain>/task-<n>',
+          `// log from another session: Tool is running as a background task with task id: ${foreign}/task-7`,
+        ].join('\n'),
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const adapter = createAgyAppAdapter({ profile, watchFiles: false });
+  t.after(() => adapter.close?.());
+
+  const lookup = await adapter.lookup(sid);
+  const waiting = lookup.activity?.waiting ?? [];
+  const ids = waiting.map((item) => item.id);
+  assert.ok(ids.includes(activeChild));
+  assert.ok(ids.includes(`${sid}/task-1`));
+  assert.ok(!ids.includes(idleChild), 'DB-idle subagent must not be resurrected');
+  assert.ok(!ids.includes(`${foreign}/task-7`), 'cross-session task must not leak');
+  assert.ok(!ids.some((id) => id?.includes('<brain>')), 'source-comment id must not leak');
+  assert.equal(waiting.find((item) => item.id === activeChild)?.label, 'Code Reviewer');
+});
