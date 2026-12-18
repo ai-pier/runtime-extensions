@@ -571,6 +571,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     agent: 'claude',
     profile,
     executable,
+    permissionMode: 'dontAsk',
     env: process.env,
     inventory: async () => ({ sessions: new Map(), reportsStatus: true }),
     providers: {
@@ -643,6 +644,7 @@ test('Claude releases proxy resources and active state when spawn fails with ENO
     agent: 'claude',
     profile,
     executable: missingExecutable,
+    permissionMode: 'dontAsk',
     env: process.env,
     inventory: async () => ({ sessions: new Map(), reportsStatus: true }),
     providers: {
