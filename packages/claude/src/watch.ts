@@ -1,4 +1,6 @@
 import { once } from 'node:events';
+import type { BigIntStats } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { relative, sep } from 'node:path';
 import { watch } from 'chokidar';
 import { PierError, type NativeChange } from '@ai-pier/core';
@@ -40,6 +42,8 @@ export async function observeClaude(
   });
   // Record byte boundaries without reading every transcript at startup.
   const baseline = new Map<string, number>();
+  // Last successfully scanned bigint stat revision per transcript.
+  const signatures = new Map<string, string>();
   const emitted = new Set<string>();
   let ready = false;
   let closed = false;
@@ -59,15 +63,39 @@ export async function observeClaude(
     if (!closed) publish({ nativeId, scope });
   };
   const queued = new Set<string>();
-  function scan(id: string) {
+  function scan(id: string, file: string) {
     if (queued.has(id)) return;
     queued.add(id);
     updates = updates
       .then(async () => {
         queued.delete(id);
         if (closed) return;
-        for (const turn of await terminals(id, baseline.get(id) ?? 0))
+        let info: BigIntStats;
+        try {
+          info = await stat(file, { bigint: true });
+        } catch (error) {
+          // Files can disappear between the event and the scan.
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+          throw error;
+        }
+        if (!info.isFile()) return;
+        const sig = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`;
+        // Burst events can arrive after the last successful scan with no new
+        // bytes; skip the cross-process terminal RPC in that case.
+        if (signatures.get(id) === sig) return;
+        const size = Number(info.size);
+        const storedBaseline = baseline.get(id) ?? 0;
+        // Transcripts are append-only. A smaller size means a rewrite: drop
+        // the high-water mark so low-offset turns in the new file are evaluated.
+        const effectiveBaseline = size < storedBaseline ? 0 : storedBaseline;
+        for (const turn of await terminals(id, effectiveBaseline))
           terminal(id, turn.id, turn.status);
+        // Advance to the boundary observed before the RPC: every complete
+        // record at or below this size was evaluated. An append racing the read
+        // sits above it and is re-evaluated by the next invalidation; emitted
+        // dedupes any terminal returned twice.
+        baseline.set(id, size);
+        signatures.set(id, sig);
       })
       .catch((error) => {
         // Closing the reader rejects pending scans. Files can also disappear before a read.
@@ -105,7 +133,7 @@ export async function observeClaude(
     if (!ready || event !== 'change' || !info || typeof info !== 'object') return;
     if ('watchedPath' in info && typeof info.watchedPath === 'string') {
       const id = transcriptId(info.watchedPath);
-      if (id) scan(id);
+      if (id) scan(id, info.watchedPath);
     }
   });
   watcher.on('all', (event, path, stats) => {
@@ -116,7 +144,12 @@ export async function observeClaude(
         return;
       }
       if (id) {
-        if (event !== 'unlink') scan(id);
+        if (event === 'unlink') {
+          baseline.delete(id);
+          signatures.delete(id);
+        } else {
+          scan(id, path);
+        }
         // Also refresh session membership and metadata such as a rename.
         hint(id, event === 'change' ? 'messages' : 'session');
         return;

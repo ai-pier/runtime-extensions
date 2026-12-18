@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { stat } from 'node:fs/promises';
 import chokidar from 'chokidar';
 import { PierError, type NativeChange } from '@ai-pier/core';
 import { type PiCatalog, type PiIssueReporter } from './catalog.ts';
@@ -10,11 +11,25 @@ interface Observation {
   entryCount: number;
   prefixHash: string;
   headerHash: string;
+  /** Bigint stat revision; equal revisions cannot change parsed content. */
+  statSig: string;
+}
+
+// Nanosecond fields keep distinct appends apart even when size is unchanged.
+async function statRevision(file: string): Promise<string | undefined> {
+  try {
+    const info = await stat(file, { bigint: true });
+    if (!info.isFile()) return undefined;
+    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
 }
 function digest(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
-function observation(nativeId: string, snapshot: PiSnapshot): Observation {
+function observation(nativeId: string, snapshot: PiSnapshot): Omit<Observation, 'statSig'> {
   return {
     nativeId,
     fingerprint: snapshot.fingerprint,
@@ -88,9 +103,16 @@ export async function observePiFiles(
     const present = new Set<string>();
     for (const record of records) {
       present.add(record.file);
-      const snapshot = await readPiSnapshot(record.file);
       const previous = known.get(record.file);
-      known.set(record.file, observation(record.nativeId, snapshot));
+      const statSig = await statRevision(record.file);
+      // A single invalidation fans out across every catalog file. Files whose
+      // stat revision is unchanged need neither a bounded read nor a rehash.
+      if (previous && statSig !== undefined && previous.statSig === statSig) continue;
+      const snapshot = await readPiSnapshot(record.file);
+      known.set(record.file, {
+        ...observation(record.nativeId, snapshot),
+        statSig: statSig ?? '',
+      });
       if (publishChanges) {
         const changed =
           !previous ||
