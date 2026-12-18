@@ -51,7 +51,6 @@ const configuration = z.object({
       .optional(),
   }),
 });
-const nativeOriginators = new Set(['codex_cli_rs', 'codex_vscode', 'codex_exec', codexClientName]);
 
 function diagnostic(id: string, operation: string, error: unknown) {
   channel('ai-pier.codex.native-context').publish({
@@ -64,7 +63,7 @@ function diagnostic(id: string, operation: string, error: unknown) {
 
 /** Only inspect the bounded leading metadata record, never walk a transcript. */
 async function context(t: Thread, home?: string) {
-  if (!home || !t.path || (t.originator && t.modelProvider)) return t;
+  if (!home || !t.path || t.modelProvider) return t;
   let file;
   try {
     const [root, path] = await Promise.all([realpath(home), realpath(t.path)]);
@@ -112,8 +111,11 @@ async function context(t: Thread, home?: string) {
 }
 
 /**
- * This is transport safety, not ownership. A marker never declares an owner or hides history.
- * Unknown external execution dependencies are not recreated by a default native server.
+ * This is transport safety, not ownership. Client `originator` labels vary across
+ * Codex CLI/IDE/Desktop/shared app-server frontends and never decide cross-runtime
+ * ownership (the host's durable SessionOwnership ledger does). Transport safety checks
+ * that the thread's model provider matches the connected server and that non-default
+ * providers are either host-managed or self-contained native configuration.
  */
 export async function resolveNativeRoute(
   rpc: CodexRpc,
@@ -122,14 +124,12 @@ export async function resolveNativeRoute(
 ): Promise<NativeRoute> {
   try {
     const t = await context(thread, options.home);
-    const foreign = !!t.originator && !nativeOriginators.has(t.originator);
-    if (!t.modelProvider && !foreign) return { mode: 'available' };
+    if (!t.modelProvider) return { mode: 'available' };
     const { config } = configuration.parse(await rpc.request('config/read', {}));
     const provider = config.model_provider ?? 'openai';
-    if (t.modelProvider && provider !== t.modelProvider) return unavailable;
+    if (provider !== t.modelProvider) return unavailable;
     if (options.managedProvider && options.managedProvider === provider)
       return { mode: 'available' };
-    if (foreign) return unavailable;
     if (provider !== 'openai') {
       const descriptor = config.model_providers?.[provider];
       // Explicit anonymous/local native configuration is self-contained. A named environment

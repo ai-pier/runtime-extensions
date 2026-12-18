@@ -279,17 +279,23 @@ test('agy-app list/lookup project idle-main waits without locking the composer',
   const parent = randomUUID();
   const dbChild = randomUUID();
   const transcriptChild = randomUUID();
+  const now = Date.now();
+  const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+  const sqlTime = (offsetMs: number) =>
+    iso(offsetMs)
+      .replace('T', ' ')
+      .replace(/\.\d+Z$/, '+00:00');
   const db = createDb(profile, true);
   db.prepare(
     `INSERT INTO conversation_summaries
      (conversation_id, title, last_modified_time, workspace_uris, status, parent_conversation_id, not_fully_idle, killed, app_data_dir, agent_name)
-     VALUES (?, 'Parent', '2026-12-18 09:40:00+00:00', ?, 'CASCADE_RUN_STATUS_IDLE', '', 1, 0, 'antigravity', '')`,
-  ).run(parent, JSON.stringify(['file://' + work]));
+     VALUES (?, 'Parent', ?, ?, 'CASCADE_RUN_STATUS_IDLE', '', 1, 0, 'antigravity', '')`,
+  ).run(parent, sqlTime(-600_000), JSON.stringify(['file://' + work]));
   db.prepare(
     `INSERT INTO conversation_summaries
      (conversation_id, title, last_modified_time, workspace_uris, status, parent_conversation_id, not_fully_idle, killed, app_data_dir, agent_name)
-     VALUES (?, 'Researcher', '2026-12-18 09:58:00+00:00', '[]', 'CASCADE_RUN_STATUS_RUNNING', ?, 1, 0, 'antigravity', 'research')`,
-  ).run(dbChild, parent);
+     VALUES (?, 'Researcher', ?, '[]', 'CASCADE_RUN_STATUS_RUNNING', ?, 1, 0, 'antigravity', 'research')`,
+  ).run(dbChild, sqlTime(-60_000), parent);
   db.close();
 
   const logsDir = join(profile, 'brain', parent, '.system_generated', 'logs');
@@ -300,7 +306,7 @@ test('agy-app list/lookup project idle-main waits without locking the composer',
       JSON.stringify({
         step_index: 1,
         type: 'PLANNER_RESPONSE',
-        created_at: '2026-12-18T09:50:00Z',
+        created_at: iso(-300_000),
         tool_calls: [
           { name: 'invoke_subagent', args: { Role: 'Code Reviewer' } },
           { name: 'schedule', args: { DurationSeconds: 3600, Prompt: 'Nightly sweep' } },
@@ -309,13 +315,13 @@ test('agy-app list/lookup project idle-main waits without locking the composer',
       JSON.stringify({
         step_index: 2,
         type: 'GENERIC',
-        created_at: '2026-12-18T09:50:02Z',
+        created_at: iso(-298_000),
         content: `Created the following subagent: {"conversationId":"${transcriptChild}"}`,
       }),
       JSON.stringify({
         step_index: 3,
         type: 'GENERIC',
-        created_at: '2026-12-18T09:51:00Z',
+        created_at: iso(-240_000),
         content:
           'Tool is running as a background task with task id: brain/task-3\nTask Description: run tests',
       }),

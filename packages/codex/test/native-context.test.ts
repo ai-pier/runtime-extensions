@@ -82,9 +82,15 @@ test('matching external context still requires supported explicit host dependenc
   );
 });
 
-test('the current native client identity does not misclassify its own local conversations as foreign', async () => {
-  const native = thread.parse({ ...base, modelProvider: 'openai', originator: codexClientName });
-  assert.equal((await resolveNativeRoute(configRpc({}), native)).mode, 'available');
+test('shared app-server, desktop and legacy client originators stay replyable when provider matches native openai', async () => {
+  for (const originator of [codexClientName, 'Codex Desktop', 'agent_dialogue', 'desktop-ide']) {
+    const native = thread.parse({ ...base, modelProvider: 'openai', originator });
+    assert.equal(
+      (await resolveNativeRoute(configRpc({}), native)).mode,
+      'available',
+      `expected ${originator} with openai provider to stay available`,
+    );
+  }
 });
 
 test('self-contained custom native configuration is allowed; unresolved credentials are not', async () => {
@@ -116,7 +122,7 @@ test('self-contained custom native configuration is allowed; unresolved credenti
   );
 });
 
-test('bounded first rollout metadata detects external origin without scanning later history', async () => {
+test('bounded first rollout metadata detects mismatching provider without scanning later history', async () => {
   const home = await mkdtemp(join(tmpdir(), 'pier-codex-context-'));
   try {
     const path = join(home, 'rollout.jsonl');
@@ -124,7 +130,7 @@ test('bounded first rollout metadata detects external origin without scanning la
       path,
       JSON.stringify({
         type: 'session_meta',
-        payload: { id: base.id, originator: 'external-host', model_provider: 'openai' },
+        payload: { id: base.id, originator: 'external-host', model_provider: 'foreign-provider' },
       }) +
         '\n' +
         'invalid later history'.repeat(100_000),
