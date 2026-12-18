@@ -11,8 +11,8 @@ import {
   type SessionOwnershipState,
   type SessionOwnershipStore,
   type StoredSessionClaim,
-} from '@ai-pier/core';
-import { PierService } from '@ai-pier/core/service';
+} from '../packages/core/src/index.ts';
+import { PierService } from '../packages/core/src/service.ts';
 import { createClaudeAdapter } from '../packages/claude/src/index.ts';
 import { createCodexAdapter } from '../packages/codex/src/index.ts';
 

@@ -1,4 +1,4 @@
-import type { ReplyModels } from '@ai-pier/core';
+import type { ReplyModels } from '../packages/core/src/index.ts';
 
 export const models: ReplyModels = {
   controls: { model: true, effort: true },

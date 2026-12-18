@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 import { createCodexAdapter } from '../packages/codex/src/index.ts';
 import type { FullThread } from '../packages/codex/src/protocol.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
-import { PierService } from '@ai-pier/core/service';
+import { PierService } from '../packages/core/src/service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 

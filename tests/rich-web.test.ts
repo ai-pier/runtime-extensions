@@ -9,9 +9,9 @@ import { buildServer } from '../apps/daemon/src/server.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { history, readToolBody } from '../packages/codex/src/messages.ts';
 import type { FullThread } from '../packages/codex/src/protocol.ts';
-import { PierService } from '@ai-pier/core/service';
-import { selectExchanges } from '@ai-pier/core/timeline';
-import type { Adapter, NativeChange, NativeSession } from '@ai-pier/core';
+import { PierService } from '../packages/core/src/service.ts';
+import { selectExchanges } from '../packages/core/src/timeline.ts';
+import type { Adapter, NativeChange, NativeSession } from '../packages/core/src/index.ts';
 
 const fence = (lang: string, source: unknown) =>
   ['```' + lang, typeof source === 'string' ? source : JSON.stringify(source), '```'].join('\n');

@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { PierService } from '@ai-pier/core/service';
 import { selectExchanges } from '@ai-pier/core/timeline';
-import { createAgyAppBridgeClient } from '../src/app-bridge.ts';
+import { createAgyAppBridgeClient, defaultBridgeSocketPath } from '../src/app-bridge.ts';
 import { startAgyAppSidecar } from '../src/app-sidecar.ts';
 import { createAgyAppAdapter } from '../src/app.ts';
 import { parseModelsFromCli } from '../src/protocol.ts';

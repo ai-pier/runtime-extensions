@@ -218,7 +218,7 @@ test('without claimant, all Codex history stays readable but unsafe send/control
 test('custom resolveRoute hook allows protocol-compatible adapters to enforce their own provider check', async () => {
   const home = await mkdtemp(join(tmpdir(), 'pier-codex-custom-route-'));
   const native = { ...base, cwd: home, modelProvider: 'compatible-provider' };
-  const observedProviders: Array<string | undefined> = [];
+  const observedProviders: Array<string | null | undefined> = [];
   const rpc: CodexRpc = {
     async request(method, params) {
       if (method === 'thread/read') return { thread: native };

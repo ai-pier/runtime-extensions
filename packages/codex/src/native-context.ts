@@ -15,7 +15,13 @@ export const unavailableNativeRoute = {
   reasonCode: 'native_context_unavailable',
 } as const;
 const unavailable = unavailableNativeRoute;
-export type NativeRoute = { mode: 'available' } | typeof unavailableNativeRoute;
+export type NativeRoute =
+  | { readonly mode: 'available' }
+  | {
+      readonly mode: 'read-only';
+      readonly reason: string;
+      readonly reasonCode: 'native_context_unavailable';
+    };
 export interface NativeContextOptions {
   home?: string;
   /** A provider resolved, credential-checked and launched by the supported host path. */
