@@ -337,6 +337,8 @@ for await (const line of rl) {
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {
     console.log(JSON.stringify({ id: msg.id, result: { codexHome: home } }));
+  } else if (msg.method === 'config/read') {
+    console.log(JSON.stringify({ id: msg.id, result: { config: { model_provider: isProxy ? 'local-gateway' : 'openai' } } }));
   } else if (msg.method === 'thread/read') {
     console.log(
       JSON.stringify({

@@ -176,6 +176,42 @@ See the main repository's [Development, Testing & Automated Releases](https://gi
 
 ---
 
+## Native identity and transport safety
+
+Codex and Claude expose an exact native identity scoped to their canonical local
+profile. The host's durable SessionOwnership ledger decides cross-runtime ownership;
+these adapters do not infer an owner from a model name, title, or working directory.
+
+Codex retains provider/source metadata and checks the current native server before
+offering replies, models, interruption, approvals, or question submission. A
+non-matching provider or an unresolved external execution context is **read-only**
+with `native_context_unavailable`. History stays readable. No default-provider
+resume, message resend, or substitute owner is used. An explicit anonymous/local
+native configuration, or the supported credential-resolved managed launch path,
+can satisfy a custom provider.
+
+For isolated cross-repository validation, the helper below only links the two
+designated feature worktrees; it never modifies the core tree:
+
+```sh
+node scripts/link-core.mjs --core ../feat-session-ownership
+npm run typecheck
+node scripts/link-core.mjs --core ../feat-session-ownership --contract ../feat-session-ownership/dist/core
+npm run typecheck:runtime
+npm run build -- --contract ../feat-session-ownership/dist/core
+npm run format:check
+npm test
+```
+
+`--contract <built-core-package>` points both runtime imports and the build at a
+core build artifact within the supplied core worktree. The full source typecheck
+also covers legacy cross-repository integration fixtures; the runtime typecheck
+verifies production adapters and new ownership tests against built declarations.
+Both use strict types. No test is excluded from execution by the separate type
+configs. The test runner resolves explicit selectors and always uses
+`--test-concurrency=1`; native write tests remain opt-in and require isolated
+profiles and a local model endpoint.
+
 ## License
 
 Released under the [MIT License](./LICENSE).

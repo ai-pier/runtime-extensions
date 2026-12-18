@@ -6,6 +6,11 @@ coverage/
 .env.*
 !.env.example
 .npmrc
+apps
+plugins
+packages/core
+packages/sdk
+tests/fixtures
 *.tgz
 *.sqlite
 *.sqlite-shm

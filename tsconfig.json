@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "strict": true,
+    "erasableSyntaxOnly": true,
+    "skipLibCheck": true,
+    "paths": {
+      "@ai-pier/core": ["./packages/core/src/index.ts"],
+      "@ai-pier/core/*": ["./packages/core/src/*.ts"]
+    },
+    "types": ["node"],
+    "lib": ["ES2023", "DOM", "DOM.Iterable"]
+  },
+  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts", "tests/*.ts"],
+  "exclude": ["packages/core", "packages/sdk", "tests/fixtures"]
+}

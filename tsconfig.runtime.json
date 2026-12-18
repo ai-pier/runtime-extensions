@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {}
+  },
+  "include": [
+    "packages/*/src/**/*.ts",
+    "packages/codex/test/native-context.test.ts",
+    "tests/session-ownership.test.ts",
+    "tests/open-source-boundary.test.ts"
+  ],
+  "exclude": ["packages/core", "packages/sdk", "tests/fixtures"]
+}

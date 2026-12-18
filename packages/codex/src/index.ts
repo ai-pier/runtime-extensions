@@ -1,6 +1,7 @@
 import { channel } from 'node:diagnostics_channel';
 import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -37,6 +38,7 @@ import { LegacyHistory } from './legacy.ts';
 import { history, readToolBody } from './messages.ts';
 import { reconcileListedThreads } from './threads.ts';
 import { ActivityReader } from './activity.ts';
+import { resolveNativeRoute } from './native-context.ts';
 import { connectCodex } from './transport.ts';
 import type { CodexRpc } from './transport.ts';
 import { decode, fullThread, item, nativeModel, summary, thread, turn } from './protocol.ts';
@@ -137,7 +139,11 @@ type ReplyRoute =
   | { mode: 'start' }
   | { mode: 'resume'; cwd: string }
   | { mode: 'steer'; turnId: string }
-  | { mode: 'read-only'; reason: string };
+  | {
+      mode: 'read-only';
+      reason: string;
+      reasonCode?: Extract<Access, { mode: 'read-only' }>['reasonCode'];
+    };
 const notAttached = '这段会话尚未连接到当前共享 Codex 实例，只能查看历史。';
 
 async function readPage<T>(
@@ -469,20 +475,7 @@ async function replyRoute(
 }
 
 async function startModels(rpc: CodexRpc, t?: FullThread): Promise<ReplyModels> {
-  // This app-server version lists models for the server's configured provider.
-  if (t?.modelProvider) {
-    const { config } = decode(
-      z.object({ config: z.object({ model_provider: z.string().nullish() }) }),
-      await rpc.request('config/read', {}),
-      'config/read',
-    );
-    if ((config.model_provider ?? 'openai') !== t.modelProvider)
-      throw new PierError(
-        'reply_settings_unavailable',
-        '当前 Codex 实例的模型供应商与原会话不同。',
-        409,
-      );
-  }
+  // Session callers have already passed the unified native-context guard.
   const entries = await pageAll(rpc, 'model/list', { includeHidden: false }, nativeModel);
   const models = new Map<string, ReplyModels['models'][number]>();
   for (const entry of entries) {
@@ -630,6 +623,20 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       return { ...turn, items };
     });
     return changed ? { ...t, turns } : t;
+  }
+  const canonicalHome = existsSync(config.home) ? realpathSync(config.home) : config.home;
+  async function nativeRoute(rpc: CodexRpc, t: ThreadHeader) {
+    const assigned = providers?.assigned(t.id);
+    const pooled = assigned && proxyPool.get(assigned);
+    const managed = pooled && (await pooled.rpc) === rpc ? assigned : undefined;
+    return resolveNativeRoute(rpc, t, {
+      home: canonicalHome,
+      ...(managed && { managedProvider: managed }),
+    });
+  }
+  async function requireContext(rpc: CodexRpc, t: ThreadHeader) {
+    const route = await nativeRoute(rpc, t);
+    if (route.mode === 'read-only') throw new PierError(route.reasonCode, route.reason, 409);
   }
   const publish = (hint: NativeChange) => {
     const event = hint.transition;
@@ -827,6 +834,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     const join = Symbol();
     joined.set(id, join);
     void (async () => {
+      await requireContext(control, metadata);
       if (!peer) {
         const opening = control.openObserver!(() => {
           if (peer !== opening) return;
@@ -900,6 +908,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       }
       const rpc = await pooled.rpc;
       const t = await readTurns(rpc, id, 'approval');
+      await requireContext(rpc, t);
       if (!waitingForApproval(t) || !(await owned(rpc, id))) {
         if (decision)
           throw new PierError('approval_stale', '该会话的原生审批已结束或执行实例已变更。', 409);
@@ -911,6 +920,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     const rpc = options.rpc ?? (await connectCodex({ ...config, experimentalApi: true }, () => {}));
     try {
       const t = await readTurns(rpc, id, 'approval');
+      await requireContext(rpc, t);
       if (!waitingForApproval(t) || !(await owned(rpc, id))) {
         if (decision)
           throw new PierError('approval_stale', '该会话的原生审批已结束或执行实例已变更。', 409);
@@ -991,11 +1001,18 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       await legacy.project(read ? { ...t, turns: t.turns.filter(({ id }) => read.has(id)) } : t),
     );
     const messages = history(projected, toolBodies);
-    const route = await replyRoute(rpc, t, activity, observed.writerHeld);
+    const context = await nativeRoute(rpc, t);
+    const route =
+      context.mode === 'read-only'
+        ? context
+        : await replyRoute(rpc, t, activity, observed.writerHeld);
     const access: Access = route.mode === 'read-only' ? route : { mode: 'reply' };
-    const canReview = waitingForApproval(t) && (await owned(rpc, t.id));
-    const pendingQuestions = await questionsFor(rpc, projected, route);
-    const steerableTurnId = await deliveryTurn(rpc, t, route);
+    const canReview =
+      context.mode === 'available' && waitingForApproval(t) && (await owned(rpc, t.id));
+    const pendingQuestions =
+      context.mode === 'available' ? await questionsFor(rpc, projected, route) : [];
+    const steerableTurnId =
+      context.mode === 'available' ? await deliveryTurn(rpc, t, route) : undefined;
     const queuedMessages = steerableTurnId ? await readQueue(rpc, t.id) : undefined;
     const permissionMode = rememberedPermissions.get(t.id) ?? (await legacy.readPermissionMode(t));
     const replySelection: ReplySettings | undefined =
@@ -1026,6 +1043,9 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   }
   return {
     agent: 'codex',
+    async nativeSessionRef(nativeId) {
+      return { family: 'codex', storage: await realpath(config.home), nativeId };
+    },
     supportsTurnDelivery: true,
     supportsImageInput: true,
     supportedWireApis: ['openai-responses'],
@@ -1136,7 +1156,9 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       }
     },
     async fork(nativeId, forkOptions) {
-      const sourceThread = await readThread(await readRpcFor(nativeId), nativeId, thread, false);
+      const sourceRpc = await readRpcFor(nativeId);
+      const sourceThread = await readThread(sourceRpc, nativeId, thread, false);
+      await requireContext(sourceRpc, sourceThread);
       const cwd = await originalDirectory(sourceThread.cwd);
       if (!cwd)
         throw new PierError('invalid_directory', '原会话的工作目录不可访问，无法 Fork。', 409);
@@ -1245,6 +1267,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     async answerQuestion(nativeId, response, requestId) {
       const rpc = await readRpcFor(nativeId);
       const t = await legacy.project(await readTurns(rpc, nativeId, { turns: 1 }));
+      await requireContext(rpc, t);
       await questionsFor(rpc, t, await replyRoute(rpc, t, activity), { response, requestId });
     },
     async decideApproval(id, key, decision) {
@@ -1338,6 +1361,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const assigned = providers?.assigned(nativeId) ?? nativeProviderId;
       const { rpc } = await openForProvider(assigned);
       const t = await readTurns(rpc, nativeId, 'control');
+      await requireContext(rpc, t);
       const route = await replyRoute(rpc, t, activity);
       if (route.mode !== 'steer' || route.turnId !== turnId)
         throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
@@ -1355,6 +1379,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const assigned = providers?.assigned(nativeId) ?? nativeProviderId;
       const rpc = await readRpcFor(nativeId);
       const t = await readTurns(rpc, nativeId, 'control');
+      await requireContext(rpc, t);
       const route = await replyRoute(rpc, t, activity);
       if (route.mode !== 'start' && route.mode !== 'resume') {
         throw new PierError(
@@ -1414,6 +1439,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         : await openForProvider(assigned);
       const rpc = target.rpc;
       const t = await readTurns(rpc, nativeId, 'control');
+      await requireContext(rpc, t);
       let route = await replyRoute(rpc, t, activity);
       if (delivery) {
         const turnId = await deliveryTurn(rpc, t, route);

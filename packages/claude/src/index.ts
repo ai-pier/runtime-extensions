@@ -1,4 +1,5 @@
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import {
@@ -166,7 +167,8 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   } = options;
   if (!isAbsolute(options.profile))
     throw new Error('The transcript profile must be an absolute path');
-  const profile = resolve(options.profile);
+  const resolvedProfile = resolve(options.profile);
+  const profile = existsSync(resolvedProfile) ? realpathSync(resolvedProfile) : resolvedProfile;
   const env = claudeEnvironment(options.env, profile);
   const history = createProfileReader(profile);
   const observers = new Set<Awaited<ReturnType<typeof observeClaude>>>();
@@ -404,6 +406,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   }
   return {
     agent,
+    async nativeSessionRef(nativeId) {
+      return { family: 'claude', storage: await realpath(profile), nativeId };
+    },
     supportsImageInput: true,
     supportsPierMcp: !!mcp,
     pierMcpAccess: (nativeId) => mcp?.access(nativeId),

@@ -4,6 +4,10 @@ import { buildRuntime } from './build-runtime.mjs';
 
 const root = new URL('../', import.meta.url).pathname;
 const core = resolve(root, process.env.PIER_CORE_DIR ?? '../pier');
+const contractIndex = process.argv.indexOf('--contract');
+if (contractIndex >= 0 && !process.argv[contractIndex + 1])
+  throw new Error('--contract requires an explicit core package directory.');
+const contractDirectory = contractIndex < 0 ? undefined : resolve(process.argv[contractIndex + 1]);
 const pack = process.argv.includes('--pack');
 const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -62,6 +66,7 @@ for (const id of targets) {
   await buildRuntime({
     root,
     core,
+    ...(contractDirectory && { contractDirectory }),
     common: root,
     id,
     entries,

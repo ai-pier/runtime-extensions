@@ -10,7 +10,7 @@ import { chromium } from 'playwright';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { createAgyAdapter, createAgyAppAdapter, type AgyRpc } from '../packages/agy/src/index.ts';
-import { PierService } from '../packages/core/src/service.ts';
+import { PierService } from '@ai-pier/core/service';
 import { PierClient } from '../packages/sdk/src/index.ts';
 
 import { models } from './agy-http-fixture.ts';

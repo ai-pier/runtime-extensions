@@ -7,6 +7,7 @@ import { channel } from 'node:diagnostics_channel';
 import WebSocket from 'ws';
 import { JSONRPCClient } from 'json-rpc-2.0';
 import { PierError } from '@ai-pier/core';
+import { codexClientName } from './native-context.ts';
 
 export interface CodexRpc {
   /** Whether this connection opted in to experimental RPCs. */
@@ -253,7 +254,7 @@ export async function connectCodex(
     const endpoint = await nativeEndpoint(options);
     wire = await openWire(options, endpoint, onFrame, onEnd, () => [...requests.values()]);
     const hello = await rpc.request('initialize', {
-      clientInfo: { name: 'ai_pier', version: '0.1.0' },
+      clientInfo: { name: codexClientName, version: '0.1.0' },
       ...(options.experimentalApi ? { capabilities: { experimentalApi: true } } : {}),
     });
     const actual = (hello as { codexHome?: string })?.codexHome;

@@ -6,12 +6,12 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
-import type { Detail } from '../packages/core/src/index.ts';
+import type { Detail } from '@ai-pier/core';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { createCodexAdapter } from '../packages/codex/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
-import { PierError } from '../packages/core/src/index.ts';
-import { PierService } from '../packages/core/src/service.ts';
+import { PierError } from '@ai-pier/core';
+import { PierService } from '@ai-pier/core/service';
 
 test('interrupt targets the displayed native turn, serializes with other writes and replays exactly once across restarts', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'pier-interrupt-'));
