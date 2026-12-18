@@ -10,7 +10,7 @@ import {
   type ReplySettings,
 } from '@ai-pier/core';
 import { createZCodeStore } from './catalog.ts';
-import { detectZCodeExecutable } from './cli.ts';
+import { detectZCodeExecutable, findZCodeExecutable } from './cli.ts';
 import { resolveZCodeConfig, type ZCodeOptions } from './config.ts';
 import { createZCodeCommands, type ZCodeCommands } from './conversation.ts';
 import { projectApprovals, projectQuestion } from './interactions.ts';
@@ -182,9 +182,21 @@ export function createZCodeAdapter(options: ZCodeOptions = {}): ZCodeAdapter {
         throw new PierError('invalid_native_id', 'Invalid ZCode native session identifier.', 400);
       return { family: 'zcode', storage: config.canonicalStorageRoot, nativeId };
     },
-    async list() {
+    async list(reportIssue?: (error: PierError) => void) {
       assertOpen();
-      return store.list();
+      const sessions = store.list();
+      const executable = await findZCodeExecutable({ executable: config.executable, env });
+      if (!executable) {
+        reportIssue?.(
+          new PierError(
+            'cli_not_installed',
+            '未检测到本机 ZCode CLI，安装后即可使用（或检查 PATH）。',
+            503,
+            'warning',
+          ),
+        );
+      }
+      return sessions;
     },
     async locate(nativeId) {
       assertOpen();

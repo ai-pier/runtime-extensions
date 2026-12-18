@@ -1345,8 +1345,19 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     async decideApproval(id, key, decision) {
       await review(id, { key, choice: decision });
     },
-    async list(_reportIssue, scan) {
-      const rpc = await open();
+    async list(reportIssue, scan) {
+      let rpc: Awaited<ReturnType<typeof open>>;
+      try {
+        rpc = await open();
+      } catch (error) {
+        // Codex list is RPC-only: without the CLI there is no local catalog to
+        // fall back to, so degrade to an empty list and surface a gentle warning.
+        if (error instanceof PierError && error.code === 'cli_not_installed') {
+          reportIssue?.(error);
+          return [];
+        }
+        throw error;
+      }
       const threads = await pageAll(
         rpc,
         'thread/list',

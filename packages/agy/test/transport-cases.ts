@@ -307,12 +307,13 @@ test('connectAgy distinguishes spawn ENOENT and early exit from live disconnect,
   await mkdir(profile, { recursive: true });
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  // 1. Missing binary (ENOENT) must report agy_unavailable, never "ACP 连接已关闭".
+  // 1. Missing binary (ENOENT) is the canonical optional-capability warning.
   await assert.rejects(
     () => connectAgy({ profile, executable: join(dir, 'nonexistent-agy-binary') }),
     (error: unknown) => {
       assert.ok(error instanceof PierError);
-      assert.equal(error.code, 'agy_unavailable');
+      assert.equal(error.code, 'cli_not_installed');
+      assert.equal(error.severity, 'warning');
       assert.doesNotMatch(error.message, /连接已关闭/);
       return true;
     },

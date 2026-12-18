@@ -23,6 +23,7 @@ import {
 } from '@ai-pier/core';
 import {
   activeClaudeInventory,
+  executablePresent,
   readRegistration,
   sessionAccess,
   sessionActivity,
@@ -718,10 +719,21 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     },
     readObserved: readNative,
     async list(reportIssue?: (error: PierError) => void) {
-      const [{ sessions, conflict }, inventory] = await Promise.all([
+      const [{ sessions, conflict }, inventory, cliPresent] = await Promise.all([
         history.list(),
         readInventory(),
+        executablePresent(executable, env),
       ]);
+      if (!cliPresent) {
+        reportIssue?.(
+          new PierError(
+            'cli_not_installed',
+            `未检测到本机 ${agentName(agent)} CLI，安装后即可使用（或检查 PATH）。`,
+            503,
+            'warning',
+          ),
+        );
+      }
       if (conflict) {
         const error = new PierError(conflict.code, conflict.message, conflict.status);
         if (!reportIssue) throw error;

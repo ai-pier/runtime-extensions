@@ -94,7 +94,22 @@ async function openWire(
     child.on('close', onEnd);
     child.stdin.on('error', onEnd);
     createInterface({ input: child.stdout }).on('line', onFrame);
-    await once(child, 'spawn');
+    try {
+      await once(child, 'spawn');
+    } catch (error) {
+      // Only a failed stdio spawn means the executable itself is missing.
+      // ENOENT raised later (missing CODEX_HOME, a missing Unix socket) is a
+      // transport/environment fault and must not be reported as a missing CLI.
+      if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+        throw new PierError(
+          'cli_not_installed',
+          '未检测到本机 Codex CLI，安装后即可使用（或检查 PATH）。',
+          503,
+          'warning',
+        );
+      }
+      throw error;
+    }
     return {
       send: (frame) =>
         new Promise((resolve, reject) => {

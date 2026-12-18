@@ -45,6 +45,7 @@ import {
   type TranscriptSnapshot,
 } from './store.ts';
 import { mergeWaitItems, readTranscriptWaitItems } from './wait-tracker.ts';
+import { agyExecutablePresent } from './cli-presence.ts';
 import { type AgyRpc } from './transport.ts';
 
 import {
@@ -505,6 +506,7 @@ export function createHistory({
     },
     async list(reportIssue?: (error: PierError) => void, scan?: CatalogScan) {
       let stored = await listStoredSessions(profile);
+      let missingCliReported = false;
       if (!stored) {
         if (options.rpc || scan === 'reconcile') {
           try {
@@ -514,12 +516,31 @@ export function createHistory({
               error instanceof PierError
                 ? error
                 : new PierError('agy_unavailable', '无法读取 Agy CLI 会话列表。', 503);
+            if (err.code === 'cli_not_installed') missingCliReported = true;
             if (!reportIssue) throw err;
             reportIssue(err);
             stored = [];
           }
         } else {
           stored = [];
+        }
+      }
+      // The default local-DB path never spawns the CLI, so probe presence to
+      // surface the canonical optional-capability warning (history stays visible).
+      // Injected connectors own availability in tests and alternate deployments.
+      const connectorInjected = Boolean(options.connectRpc || options.rpc);
+      if (!missingCliReported && !connectorInjected) {
+        const executable = options.executable ?? 'agy';
+        const present = await agyExecutablePresent(executable, options.env ?? process.env);
+        if (!present) {
+          reportIssue?.(
+            new PierError(
+              'cli_not_installed',
+              '未检测到本机 Agy CLI，安装后即可使用（或检查 PATH）。',
+              503,
+              'warning',
+            ),
+          );
         }
       }
 

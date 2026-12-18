@@ -163,6 +163,8 @@ export async function connectAcp(
     mapError = mapSessionError,
   } = options.labels ?? {};
   const diagnostics = channel(diagnosticsChannel);
+  // Labels such as "Gemini CLI" already carry the suffix; avoid "CLI CLI".
+  const displayName = /cli$/i.test(name.trim()) ? name : `${name} CLI`;
 
   function mapRpcError(method: string, error: RpcError) {
     const { code, message = '' } = error;
@@ -240,10 +242,13 @@ export async function connectAcp(
       ...(exitInfo && { exitCode: exitInfo.exitCode, signal: exitInfo.signal }),
     });
     if (code === 'ENOENT') {
+      // Canonical optional-capability signal: catalog surfaces render this as a
+      // gentle warning, while create/reply still fail with this clear code.
       throw new PierError(
-        `${errorPrefix}_unavailable`,
-        `未找到 ${name} 可执行文件，请检查安装与 PATH。`,
+        'cli_not_installed',
+        `未检测到本机 ${displayName}，安装后即可使用（或检查 PATH）。`,
         503,
+        'warning',
       );
     }
     throw new PierError(`${errorPrefix}_unavailable`, `无法启动 ${name} ACP 服务。`, 503);
