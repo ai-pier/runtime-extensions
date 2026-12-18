@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { type Activity } from '@ai-pier/core';
+import { normalizeWaiting, type Activity, type ActivityWaitItem } from '@ai-pier/core';
 import {
   assignTurnInputSourceMessageId,
   readTranscriptSnapshot,
@@ -56,15 +56,32 @@ export function createAppOverlay(profile: string) {
     return pending;
   }
 
-  function activityFor(session: StoredSession, writers: ReadonlySet<string>): Activity {
+  function activityFor(
+    session: StoredSession,
+    writers: ReadonlySet<string>,
+    waiting?: readonly ActivityWaitItem[],
+  ): Activity {
+    const waits = normalizeWaiting(waiting);
     const pending = activePendingTurn(session.nativeId);
     if (pending) {
-      return { state: 'running', since: pending.startedAt };
+      return {
+        state: 'running',
+        since: pending.startedAt,
+        ...(waits && { waiting: waits }),
+      };
     }
-    if (writers.has(session.nativeId)) {
-      const running =
-        session.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING' || session.notFullyIdle === true;
-      return { state: running ? 'running' : 'idle' };
+    // Only the main conversation RUNNING row locks the turn. A RUNNING flag
+    // that only reflects children stays idle once concrete child waits exist.
+    const mainRunning = session.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING';
+    if (writers.has(session.nativeId) && mainRunning) {
+      return { state: 'running', ...(waits && { waiting: waits }) };
+    }
+    if (waits) return { state: 'idle', waiting: waits };
+    // Without concrete child/task facts the flag stays ambiguous (an external
+    // writer may still be between intermediate replies); keep the running
+    // projection so the last turn aligns while the writer is alive.
+    if (writers.has(session.nativeId) && session.notFullyIdle === true) {
+      return { state: 'running' };
     }
     return { state: 'idle' };
   }

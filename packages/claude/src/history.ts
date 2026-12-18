@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readdir, stat } from 'node:fs/promises';
+import { open, readdir, stat } from 'node:fs/promises';
 import { transcriptEntries, type TranscriptRecord } from './json-lines.ts';
 import { channel } from 'node:diagnostics_channel';
 import { join } from 'node:path';
@@ -13,6 +13,7 @@ import type {
 import {
   PierError,
   replyImageLimits,
+  type ActivityWaitItem,
   type HistoryObservation,
   type HistoryObservationRequest,
   type HistoryRequest,
@@ -28,6 +29,7 @@ import { classifyMessage } from './synthetic-messages.ts';
 import { convertMessages } from './timeline.ts';
 import { latestOpenTurn, projectTurns, type HistoryRow } from './turns.ts';
 import { object, string } from './tool-step.ts';
+import { scanClaudeWaitTail, scanClaudeWaits } from './wait-tracker.ts';
 
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const diagnostics = channel('ai-pier.claude.history');
@@ -72,6 +74,20 @@ async function fileAt(path: string) {
   }
 }
 type TranscriptFile = NonNullable<Awaited<ReturnType<typeof fileAt>>>;
+
+const WAIT_TAIL_BYTES = 128 * 1024;
+
+async function readWaitTail(owner: TranscriptFile): Promise<ActivityWaitItem[]> {
+  const handle = await open(owner.path, 'r');
+  try {
+    const length = Math.min(WAIT_TAIL_BYTES, Number(owner.size));
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, Number(owner.size) - length);
+    return scanClaudeWaitTail(buffer.subarray(0, bytesRead).toString('utf8'));
+  } finally {
+    await handle.close();
+  }
+}
 
 // The SDK catalog chooses the latest UUID copy; its UUID reader stops at the first project
 // containing that filename. A physical location is not part of SDKSessionInfo. Check the local
@@ -152,6 +168,10 @@ async function completeSummary(info: SDKSessionInfo, path: string): Promise<Nati
   };
 }
 
+export interface ClaudeSessionFacts extends NativeSession {
+  waitItems?: ActivityWaitItem[];
+}
+
 export async function listClaudeSessions(profile: string) {
   const listed = await listSessions();
   const ids = new Set(listed.map((info) => info.sessionId));
@@ -159,7 +179,7 @@ export async function listClaudeSessions(profile: string) {
   // Bound open streams even for profiles with thousands of inline-image prompts.
   const paths = await catalogPaths(profile, ids);
   const owners = new Map<string, TranscriptFile>();
-  const sessions: NativeSession[] = [];
+  const sessions: ClaudeSessionFacts[] = [];
   let ambiguous = false;
   const batchSize = 16;
   for (let i = 0; i < listed.length; i += batchSize) {
@@ -171,8 +191,13 @@ export async function listClaudeSessions(profile: string) {
           return;
         }
         if (!files.length) throw missing();
-        owners.set(info.sessionId, files[0]);
-        return completeSummary(info, files[0].path);
+        const owner = files[0];
+        owners.set(info.sessionId, owner);
+        const [session, waitItems] = await Promise.all([
+          completeSummary(info, owner.path),
+          readWaitTail(owner),
+        ]);
+        return waitItems.length ? { ...session, waitItems } : session;
       }),
     );
     for (const session of batch) if (session) sessions.push(session);
@@ -196,7 +221,10 @@ async function summary(id: string, path: string) {
 }
 
 export const findClaudeSession = (profile: string, id: string) =>
-  readOriginal(profile, id, (path) => summary(id, path));
+  readOriginal(profile, id, async (path, original): Promise<ClaudeSessionFacts> => {
+    const [session, waitItems] = await Promise.all([summary(id, path), readWaitTail(original)]);
+    return waitItems.length ? { ...session, waitItems } : session;
+  });
 
 export const readClaudeOpenTurn = (profile: string, id: string) =>
   readOriginal(profile, id, async (_, original) => {
@@ -363,6 +391,7 @@ async function readSnapshot(id: string, file: TranscriptFile) {
     terminalEnds: projection.terminalEnds,
     lastReplyModel: lastModel(rows),
     openTurn: projection.openTurn,
+    waiting: scanClaudeWaits(rows),
   };
   // An append during the SDK read can change the branch selected by the next read.
   const current = await fileAt(file.path);
@@ -437,7 +466,10 @@ function historyPage(id: string, snapshot: Snapshot, count: number, before?: str
   };
 }
 
-interface HistoryProjection extends Pick<Snapshot, 'messages' | 'openTurn' | 'lastReplyModel'> {
+interface HistoryProjection extends Pick<
+  Snapshot,
+  'messages' | 'openTurn' | 'lastReplyModel' | 'waiting'
+> {
   session: NativeSession;
   turns: TurnSummary[];
   history?: TranscriptPage['history'];
@@ -451,8 +483,8 @@ export const readClaudeHistory = (
 ) =>
   readOriginal(profile, id, async (path, original): Promise<HistoryProjection> => {
     const [session, snapshot] = await Promise.all([summary(id, path), snapshotFor(id, original)]);
-    const { openTurn, lastReplyModel } = snapshot;
-    const state = { session, openTurn, lastReplyModel };
+    const { openTurn, lastReplyModel, waiting } = snapshot;
+    const state = { session, openTurn, lastReplyModel, waiting };
     if (typeof selection === 'number') return { ...state, ...historyPage(id, snapshot, selection) };
     const turns = snapshot.ranges.map(({ summary }) => summary);
     if (!selection) return { ...state, turns, messages: snapshot.messages };

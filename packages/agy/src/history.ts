@@ -3,6 +3,7 @@ import {
   PierError,
   type Access,
   type Activity,
+  type ActivityWaitItem,
   type Adapter,
   type CatalogScan,
   type DetailReadOptions,
@@ -28,7 +29,9 @@ import {
 import { projectAgySnapshot } from './progress.ts';
 import {
   buildHistoryPage,
+  childWaitItems,
   buildSnapshotFromAcpUpdates,
+  listActiveChildSummaries,
   listStoredSessions,
   lookupStoredSession,
   mergeSnapshots,
@@ -37,9 +40,11 @@ import {
   readTranscriptSnapshot,
   resolveStoredToolBody,
   slicePrefixSnapshot,
+  type ActiveChildSummary,
   type StoredSession,
   type TranscriptSnapshot,
 } from './store.ts';
+import { mergeWaitItems, readTranscriptWaitItems } from './wait-tracker.ts';
 import { type AgyRpc } from './transport.ts';
 
 import {
@@ -152,22 +157,88 @@ export function createHistory({
   async function activityFor(
     session: StoredSession,
     writers: ReadonlySet<string>,
+    waiting?: readonly ActivityWaitItem[],
   ): Promise<Activity> {
+    const waits = waiting && waiting.length ? waiting : undefined;
     const entry = managed.get(session.nativeId);
     if (entry?.pendingApprovals.size) {
       const oldest = [...entry.pendingApprovals.values()][0];
-      return { state: 'waiting-approval', since: oldest.createdAt };
+      return {
+        state: 'waiting-approval',
+        since: oldest.createdAt,
+        ...(waits && { waiting: waits }),
+      };
     }
     if (entry?.activeTurn) {
-      if (entry.activeTurn.questions.size) return { state: 'waiting-input' };
-      return { state: 'running', since: entry.activeTurn.startedAt };
+      if (entry.activeTurn.questions.size)
+        return { state: 'waiting-input', ...(waits && { waiting: waits }) };
+      return {
+        state: 'running',
+        since: entry.activeTurn.startedAt,
+        ...(waits && { waiting: waits }),
+      };
     }
-    if (writers.has(session.nativeId)) {
-      const running =
-        session.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING' || session.notFullyIdle === true;
-      return { state: running ? 'running' : 'idle' };
+    const mainRunning = session.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING';
+    if (writers.has(session.nativeId) && mainRunning) {
+      return { state: 'running', ...(waits && { waiting: waits }) };
+    }
+    if (waits) return { state: 'idle', waiting: waits };
+    // Ambiguous flag without concrete wait facts: an external writer may be
+    // between intermediate replies. Preserve the running turn alignment.
+    if (writers.has(session.nativeId) && session.notFullyIdle === true) {
+      return { state: 'running' };
     }
     return { state: 'idle' };
+  }
+
+  async function childWaits(nativeId: string): Promise<ActivityWaitItem[]> {
+    try {
+      return childWaitItems(await listActiveChildSummaries(profile, nativeId));
+    } catch (error) {
+      diagnostics.publish({
+        stage: 'wait-children',
+        code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+      });
+      return [];
+    }
+  }
+
+  async function deepWaitingFor(nativeId: string): Promise<ActivityWaitItem[]> {
+    const [children, transcript] = await Promise.all([
+      childWaits(nativeId),
+      readTranscriptWaitItems(profile, nativeId).catch((error: unknown) => {
+        diagnostics.publish({
+          stage: 'wait-transcript',
+          code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+        });
+        return [] as ActivityWaitItem[];
+      }),
+    ]);
+    return mergeWaitItems(children, transcript);
+  }
+
+  function groupChildrenByParent(
+    children: readonly ActiveChildSummary[],
+  ): Map<string, ActiveChildSummary[]> {
+    const groups = new Map<string, ActiveChildSummary[]>();
+    for (const child of children) {
+      const group = groups.get(child.parentId);
+      if (group) group.push(child);
+      else groups.set(child.parentId, [child]);
+    }
+    return groups;
+  }
+
+  async function allChildGroups(): Promise<Map<string, ActiveChildSummary[]>> {
+    try {
+      return groupChildrenByParent(await listActiveChildSummaries(profile));
+    } catch (error) {
+      diagnostics.publish({
+        stage: 'wait-children',
+        code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+      });
+      return new Map();
+    }
   }
 
   function steerTarget(entry?: ManagedSession) {
@@ -317,12 +388,13 @@ export function createHistory({
     selection?: DetailReadOptions | { observe: HistoryObservationRequest },
   ): Promise<NativeObservation> {
     const session = await resolveStoredOrRpcSession(nativeId);
-    const [snapshot, writers] = await Promise.all([
+    const [snapshot, writers, waiting] = await Promise.all([
       snapshotFor(session),
       checkWriters(profile, [nativeId]),
+      deepWaitingFor(nativeId),
     ]);
     const [activity, access] = await Promise.all([
-      activityFor(session, writers),
+      activityFor(session, writers, waiting),
       accessFor(session, writers),
     ]);
     const entry = managed.get(nativeId);
@@ -469,10 +541,13 @@ export function createHistory({
       }
 
       const all = [...byId.values()];
-      const writers = await checkWriters(
-        profile,
-        all.map((s) => s.nativeId),
-      );
+      const [writers, childrenByParent] = await Promise.all([
+        checkWriters(
+          profile,
+          all.map((s) => s.nativeId),
+        ),
+        allChildGroups(),
+      ]);
       return Promise.all(
         all.map(
           async (session): Promise<NativeSession> => ({
@@ -480,7 +555,11 @@ export function createHistory({
             title: session.title,
             cwd: session.cwd,
             updatedAt: session.updatedAt,
-            activity: await activityFor(session, writers),
+            activity: await activityFor(
+              session,
+              writers,
+              childWaitItems(childrenByParent.get(session.nativeId) ?? []),
+            ),
           }),
         ),
       );
@@ -491,13 +570,16 @@ export function createHistory({
     },
     async lookup(nativeId: string) {
       const session = await resolveStoredOrRpcSession(nativeId);
-      const writers = await checkWriters(profile, [nativeId]);
+      const [writers, waiting] = await Promise.all([
+        checkWriters(profile, [nativeId]),
+        deepWaitingFor(nativeId),
+      ]);
       return {
         nativeId: session.nativeId,
         title: session.title,
         cwd: session.cwd,
         updatedAt: session.updatedAt,
-        activity: await activityFor(session, writers),
+        activity: await activityFor(session, writers, waiting),
       };
     },
     async read(nativeId: string, readOptions?: DetailReadOptions) {

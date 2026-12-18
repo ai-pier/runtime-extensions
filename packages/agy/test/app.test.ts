@@ -279,6 +279,7 @@ test('agy-app recognizes running sessions via live daemon PID without presence f
 
   const runningId = randomUUID();
   const bgWaitId = randomUUID();
+  const bgChildId = randomUUID();
   const idleId = randomUUID();
   seedAppDb(profile, [
     {
@@ -296,6 +297,16 @@ test('agy-app recognizes running sessions via live daemon PID without presence f
       updatedAt: '2026-12-15 12:59:00+00:00',
       status: 'CASCADE_RUN_STATUS_IDLE',
       notFullyIdle: 1,
+    },
+    {
+      id: bgChildId,
+      cwd: work,
+      title: 'Background Researcher',
+      updatedAt: '2026-12-15 12:59:30+00:00',
+      status: 'CASCADE_RUN_STATUS_RUNNING',
+      notFullyIdle: 1,
+      parentId: bgWaitId,
+      agentName: 'research',
     },
     {
       id: idleId,
@@ -317,11 +328,17 @@ test('agy-app recognizes running sessions via live daemon PID without presence f
   assert.equal(whenDead.find((s) => s.nativeId === bgWaitId)?.activity?.state, 'idle');
 
   // Once a live Antigravity App language_server PID exists (no presence/*.lock held!),
-  // both RUNNING and not_fully_idle sessions immediately surface as running while IDLE stays idle.
+  // the main RUNNING row stays running, while an IDLE row with outstanding children
+  // stays idle with a waiting line so the composer is not locked.
   await writeFile(join(daemonDir, 'ls_live.json'), JSON.stringify({ pid: process.pid }));
   const whenAlive = await adapter.list();
   assert.equal(whenAlive.find((s) => s.nativeId === runningId)?.activity?.state, 'running');
-  assert.equal(whenAlive.find((s) => s.nativeId === bgWaitId)?.activity?.state, 'running');
+  const bgWait = whenAlive.find((s) => s.nativeId === bgWaitId);
+  assert.equal(bgWait?.activity?.state, 'idle');
+  assert.deepEqual(
+    bgWait?.activity?.waiting?.map((item) => item.id),
+    [bgChildId],
+  );
   assert.equal(whenAlive.find((s) => s.nativeId === idleId)?.activity?.state, 'idle');
 
   // Observing summary DB status transitions emits targeted session events for only the changed ID.

@@ -7,7 +7,9 @@ import { isAbsolute, join, resolve } from 'node:path';
 import {
   PierError,
   nativeProviderId,
+  normalizeWaiting,
   validateReplySettings,
+  type ActivityWaitItem,
   type Adapter,
   type HistoryObservationRequest,
   type NativeObservation,
@@ -369,12 +371,20 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     session: NativeSession,
     inventory: Inventory,
     readOpenTurn = () => history.openTurn(session.nativeId),
+    waits?: readonly ActivityWaitItem[],
   ): Promise<NativeSession> {
+    const waiting = normalizeWaiting(waits);
     if (inFlight.has(session.nativeId)) {
-      return { ...session, activity: { state: 'running' } };
+      return {
+        ...session,
+        activity: { state: 'running', ...(waiting && { waiting }) },
+      };
     }
     const activity = await sessionActivity(profile, inventory, session.nativeId, readOpenTurn);
-    return { ...session, activity };
+    return {
+      ...session,
+      activity: waiting ? { ...activity, waiting } : activity,
+    };
   }
   async function lookupOriginal(nativeId: string) {
     const [session, inventory] = await Promise.all([history.lookup(nativeId), readInventory()]);
@@ -388,10 +398,10 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       history.read(nativeId, selection),
       readInventory(),
     ]);
-    const { session, messages, lastReplyModel, openTurn, turns } = transcript;
+    const { session, messages, lastReplyModel, openTurn, turns, waiting } = transcript;
     const [access, observed] = await Promise.all([
       accessFor(inventory, session),
-      withActivity(session, inventory, async () => openTurn),
+      withActivity(session, inventory, async () => openTurn, waiting),
     ]);
     const idle = observed.activity?.state === 'idle';
     const currentPermissionMode = rememberedPermissions.get(nativeId) ?? defaultPermissionMode;
@@ -657,11 +667,13 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         if (!reportIssue) throw error;
         reportIssue(error);
       }
-      return Promise.all(sessions.map((session) => withActivity(session, inventory)));
+      return Promise.all(
+        sessions.map((session) => withActivity(session, inventory, undefined, session.waitItems)),
+      );
     },
     async lookup(nativeId) {
       const { session, inventory } = await lookupOriginal(nativeId);
-      return withActivity(session, inventory);
+      return withActivity(session, inventory, undefined, session.waitItems);
     },
     async read(nativeId, options) {
       return (await readNative(nativeId, options?.recentTurns)).detail;

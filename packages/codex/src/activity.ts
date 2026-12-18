@@ -1,8 +1,16 @@
 import { open, realpath, stat } from 'node:fs/promises';
 import { basename, join, relative, sep } from 'node:path';
-import type { Activity } from '@ai-pier/core';
-import { summary, type Thread } from './protocol.ts';
+import { normalizeWaiting, type Activity, type ActivityWaitItem } from '@ai-pier/core';
+import { summary, type FullThread, type Thread } from './protocol.ts';
 import { heldCodexWriters } from './writer-locks.ts';
+import {
+  childThreadWaitItems,
+  collabCallsFromItems,
+  collabCallsFromRolloutRows,
+  mergeThreadWaits,
+  scanCollabWaits,
+  type CollabCall,
+} from './waits.ts';
 
 const TAIL_BYTES = 96 * 1024;
 // Turn-scoped activity becomes stale after twenty minutes.
@@ -28,19 +36,26 @@ export function nativeStatus(t: Thread): Activity | undefined {
   return { state: 'running' };
 }
 
-function tailFact(raw: string): TailFact | undefined {
+interface TailScan {
+  fact?: TailFact;
+  calls: CollabCall[];
+}
+
+function tailScan(raw: string): TailScan {
   // Ignore a partial final record and tool completions attributed to an older turn.
   const rows = raw.slice(0, raw.lastIndexOf('\n') + 1).split('\n');
+  const frames: unknown[] = [];
   let lifecycle: TailFact | undefined;
   let continuation: TailFact | undefined;
   for (const row of rows) {
-    if (!row.includes('"event_msg"')) continue;
     let frame;
     try {
       frame = JSON.parse(row);
     } catch {
       continue;
     }
+    frames.push(frame);
+    if (!row.includes('"event_msg"')) continue;
     if (frame?.type !== 'event_msg') continue;
     const event = frame.payload;
     const at = typeof frame.timestamp === 'string' ? frame.timestamp : undefined;
@@ -66,26 +81,45 @@ function tailFact(raw: string): TailFact | undefined {
         break;
     }
   }
-  return lifecycle ?? continuation;
+  return { fact: lifecycle ?? continuation, calls: collabCallsFromRolloutRows(frames) };
+}
+
+function turnCollabCalls(t: Thread): CollabCall[] {
+  const turns = (t as FullThread).turns;
+  if (!Array.isArray(turns)) return [];
+  return collabCallsFromItems(turns.flatMap((turn) => turn.items ?? []));
+}
+
+function withWaits(activity: Activity, waits: readonly ActivityWaitItem[]): Activity {
+  const normalized = normalizeWaiting(waits);
+  return normalized ? { ...activity, waiting: normalized } : activity;
 }
 
 function observation(
   t: Thread,
-  fact: TailFact | undefined,
+  scan: TailScan | undefined,
   writerHeld: boolean,
+  turnCalls: readonly CollabCall[] = [],
+  catalogWaits: readonly ActivityWaitItem[] = [],
 ): CodexActivityObservation {
+  const fact = scan?.fact;
+  const collabWaits = scanCollabWaits([...turnCalls, ...(scan?.calls ?? [])]);
+  const waits = mergeThreadWaits(collabWaits, catalogWaits);
   const native = nativeStatus(t);
-  if (native) return { activity: native, writerHeld };
+  if (native) return { activity: withWaits(native, waits), writerHeld };
   if (fact && fact.state !== 'open')
-    return { activity: { state: fact.state, since: fact.at }, writerHeld };
+    return { activity: withWaits({ state: fact.state, since: fact.at }, waits), writerHeld };
   if (writerHeld && freshOpenTurn(t, fact)) {
     return {
-      activity: { state: 'running', since: fact.at },
+      activity: withWaits({ state: 'running', since: fact.at }, waits),
       writerHeld,
       activeTurnId: fact.turnId,
     };
   }
-  return { activity: t.status.type === 'idle' ? { state: 'idle' } : unknown, writerHeld };
+  return {
+    activity: withWaits(t.status.type === 'idle' ? { state: 'idle' } : unknown, waits),
+    writerHeld,
+  };
 }
 
 function freshOpenTurn(t: Thread, fact: TailFact | undefined): fact is TailFact {
@@ -111,7 +145,7 @@ export async function rolloutFile(home: string, t: Thread) {
 
 export class ActivityReader {
   private readonly home: string;
-  private readonly cache = new Map<string, { revision: string; fact?: TailFact }>();
+  private readonly cache = new Map<string, { revision: string; scan: TailScan }>();
   constructor(home: string) {
     this.home = home;
   }
@@ -121,54 +155,83 @@ export class ActivityReader {
   }
 
   async observe(t: Thread): Promise<CodexActivityObservation> {
-    const [fact, writerHeld] = await Promise.all([
+    const [scan, writerHeld] = await Promise.all([
       this.readTail(t),
       t.status.type === 'notLoaded' ? this.hasWriter(t.id) : false,
     ]);
-    return observation(t, fact, writerHeld);
+    return observation(t, scan, writerHeld, turnCollabCalls(t));
   }
 
   async sessions(threads: Thread[]) {
-    const records: { thread: Thread; fact?: TailFact }[] = [];
+    const records: { thread: Thread; scan?: TailScan }[] = [];
     // Bounded descriptor usage even when a profile has thousands of native sessions.
     for (let i = 0; i < threads.length; i += 12) {
       records.push(
         ...(await Promise.all(
           threads.slice(i, i + 12).map(async (thread) => ({
             thread,
-            fact: await this.readTail(thread),
+            scan: await this.readTail(thread),
           })),
         )),
       );
     }
-    const candidates = records.filter(({ thread, fact }) => freshOpenTurn(thread, fact));
+    const scanById = new Map(records.map((record) => [record.thread.id, record.scan]));
+    const childrenByParent = new Map<string, Thread[]>();
+    for (const thread of threads) {
+      if (!thread.parentThreadId) continue;
+      const siblings = childrenByParent.get(thread.parentThreadId) ?? [];
+      siblings.push(thread);
+      childrenByParent.set(thread.parentThreadId, siblings);
+    }
+    const candidates = records.filter(({ thread, scan }) => freshOpenTurn(thread, scan?.fact));
     const held = await heldCodexWriters(
       this.home,
       candidates.map(({ thread }) => thread.id),
     );
-    return records.map(({ thread, fact }) => ({
-      ...summary(thread),
-      activity: observation(thread, fact, held.has(thread.id)).activity,
-    }));
+    return records.map(({ thread, scan }) => {
+      const children = childrenByParent.get(thread.id) ?? [];
+      const catalogWaits = childThreadWaitItems(
+        children.map((child) => {
+          const childFact = scanById.get(child.id)?.fact;
+          return {
+            id: child.id,
+            name: child.name,
+            parentThreadId: child.parentThreadId,
+            status: child.status,
+            fresh: freshOpenTurn(child, childFact),
+            ...(childFact?.at && { since: childFact.at }),
+          };
+        }),
+      );
+      return {
+        ...summary(thread),
+        activity: observation(
+          thread,
+          scan,
+          held.has(thread.id),
+          turnCollabCalls(thread),
+          catalogWaits,
+        ).activity,
+      };
+    });
   }
 
-  private async readTail(t: Thread): Promise<TailFact | undefined> {
-    if (t.status.type !== 'notLoaded' && t.status.type !== 'idle') return;
+  private async readTail(t: Thread): Promise<TailScan | undefined> {
     try {
       const file = await rolloutFile(this.home, t);
       if (!file) return;
       const st = await stat(file, { bigint: true });
       const revision = [st.ino, st.size, st.mtimeNs].join('.');
       const cached = this.cache.get(file);
-      if (cached?.revision === revision) return cached.fact;
+      if (cached?.revision === revision) return cached.scan;
       const handle = await open(file, 'r');
       try {
         const length = Math.min(TAIL_BYTES, Number(st.size));
         const buf = Buffer.alloc(length);
         const { bytesRead } = await handle.read(buf, 0, length, Number(st.size) - length);
-        const fact = tailFact(buf.subarray(0, bytesRead).toString('utf8'));
-        this.cache.set(file, { revision, fact });
-        return fact;
+        const scan = tailScan(buf.subarray(0, bytesRead).toString('utf8'));
+        this.cache.set(file, { revision, scan });
+        return scan;
       } finally {
         await handle.close();
       }
