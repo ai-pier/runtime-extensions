@@ -2,7 +2,7 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { PierError, type NativeSession } from '@ai-pier/core';
+import { PierError, type ActivityWaitItem, type NativeSession } from '@ai-pier/core';
 import {
   decodeBase64Image,
   normalizeTimestamp,
@@ -99,11 +99,109 @@ interface SummaryRow {
   not_fully_idle: number;
 }
 
+interface ChildSummaryRow {
+  conversation_id: string;
+  parent_conversation_id: string;
+  title: string;
+  agent_name?: string;
+  status: string;
+  not_fully_idle: number;
+  last_modified_time: string;
+}
+
+export interface ActiveChildSummary {
+  parentId: string;
+  id: string;
+  role?: string;
+  title?: string;
+  status: string;
+  notFullyIdle: boolean;
+  updatedAt?: string;
+}
+
+function tableColumns(db: DatabaseSync, table: string): Set<string> {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+  return new Set(columns.map((col) => col.name ?? ''));
+}
+
 function hasAppDataDirColumn(db: DatabaseSync): boolean {
-  const columns = db.prepare('PRAGMA table_info(conversation_summaries)').all() as Array<{
-    name?: string;
-  }>;
-  return columns.some((col) => col.name === 'app_data_dir');
+  return tableColumns(db, 'conversation_summaries').has('app_data_dir');
+}
+
+/** Project live child rows (subagents) from the App's summary database. */
+export function childWaitItems(children: readonly ActiveChildSummary[]): ActivityWaitItem[] {
+  return children.map((child) => ({
+    kind: 'subagent' as const,
+    id: child.id,
+    label: child.role || child.title || undefined,
+    since: child.updatedAt,
+  }));
+}
+
+/**
+ * Active child conversations across all parents (or one parent). A child is
+ * live when it is not killed and either the parent's `not_fully_idle` flag is
+ * set or its native status still says RUNNING. Missing DB/file yields [].
+ */
+export async function listActiveChildSummaries(
+  profile: string,
+  parentId?: string,
+): Promise<ActiveChildSummary[]> {
+  const dbPath = join(profile, 'conversation_summaries.db');
+  try {
+    const info = await stat(dbPath);
+    if (!info.isFile()) return [];
+  } catch {
+    return [];
+  }
+
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+    const columns = tableColumns(db, 'conversation_summaries');
+    const select = [
+      'conversation_id',
+      'parent_conversation_id',
+      'title',
+      'status',
+      'not_fully_idle',
+      'last_modified_time',
+    ];
+    if (columns.has('agent_name')) select.splice(3, 0, 'agent_name');
+    const filters = [
+      "(parent_conversation_id IS NOT NULL AND parent_conversation_id != '')",
+      'COALESCE(killed, 0) = 0',
+      '(COALESCE(not_fully_idle, 0) = 1 OR status LIKE ?)',
+    ];
+    const params: string[] = ['%RUNNING%'];
+    if (parentId) {
+      filters.push('parent_conversation_id = ?');
+      params.push(parentId);
+    }
+    if (columns.has('app_data_dir')) {
+      filters.push("(app_data_dir = '' OR app_data_dir IS NULL OR app_data_dir = ?)");
+      params.push(basename(profile));
+    }
+    const rows = db
+      .prepare(
+        `SELECT ${select.join(', ')}
+         FROM conversation_summaries
+         WHERE ${filters.join(' AND ')}
+         ORDER BY last_modified_time DESC`,
+      )
+      .all(...params) as unknown as ChildSummaryRow[];
+    return rows.map((row) => ({
+      parentId: row.parent_conversation_id,
+      id: row.conversation_id,
+      role: row.agent_name?.trim() || undefined,
+      title: row.title?.trim() || undefined,
+      status: row.status || '',
+      notFullyIdle: Boolean(row.not_fully_idle),
+      updatedAt: normalizeTimestamp(row.last_modified_time),
+    }));
+  } finally {
+    db?.close();
+  }
 }
 
 export async function listStoredSessions(profile: string): Promise<StoredSession[] | undefined> {

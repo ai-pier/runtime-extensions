@@ -9,6 +9,7 @@ import {
   PierError,
   nativeIdPattern,
   type Access,
+  type ActivityWaitItem,
   type Adapter,
   type DetailReadOptions,
   type HistoryObservationRequest,
@@ -34,14 +35,18 @@ import { heldAgyAppWriters } from './locks.ts';
 import { parseModelsFromCli } from './protocol.ts';
 import {
   buildHistoryPage,
+  childWaitItems,
   formatPromptWithImagePaths,
+  listActiveChildSummaries,
   listStoredSessions,
   lookupStoredSession,
   readStoredImage,
   readTranscriptSnapshot,
   resolveStoredToolBody,
+  type ActiveChildSummary,
   type StoredSession,
 } from './store.ts';
+import { mergeWaitItems, readTranscriptWaitItems } from './wait-tracker.ts';
 import { projectAgySnapshot } from './progress.ts';
 import { observeAgyFiles } from './watch.ts';
 
@@ -97,6 +102,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
   const { getOverlay, activityFor, snapshotFor, clear } = createAppOverlay(profile);
   const createdSessions = new Map<string, StoredSession>();
   const summarySignatures = new Map<string, string>();
+  const waitSignatures = new Map<string, string>();
   let summaryInitialized = false;
   let reconcilingSummary = false;
   let summaryPending = false;
@@ -111,21 +117,82 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     ].join('\0');
   }
 
-  function recordSummarySnapshot(sessions: readonly StoredSession[]): string[] {
+  function groupChildrenByParent(
+    children: readonly ActiveChildSummary[],
+  ): Map<string, ActiveChildSummary[]> {
+    const groups = new Map<string, ActiveChildSummary[]>();
+    for (const child of children) {
+      const group = groups.get(child.parentId);
+      if (group) group.push(child);
+      else groups.set(child.parentId, [child]);
+    }
+    return groups;
+  }
+
+  function waitSignatureFor(children: readonly ActiveChildSummary[]): string {
+    return children
+      .map((child) => `${child.id}:${child.status}:${child.notFullyIdle ? 1 : 0}`)
+      .sort()
+      .join('|');
+  }
+
+  async function loadActiveChildren(): Promise<Map<string, ActiveChildSummary[]>> {
+    try {
+      return groupChildrenByParent(await listActiveChildSummaries(profile));
+    } catch (error) {
+      diagnostics.publish({
+        stage: 'wait-children',
+        code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+      });
+      return new Map();
+    }
+  }
+
+  /** DB child rows plus transcript receipts (tasks/timers); detail paths merge both. */
+  async function waitingFor(nativeId: string, deep: boolean): Promise<ActivityWaitItem[]> {
+    const children = await listActiveChildSummaries(profile, nativeId).catch((error: unknown) => {
+      diagnostics.publish({
+        stage: 'wait-children',
+        code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+      });
+      return [];
+    });
+    const childItems = childWaitItems(children);
+    if (!deep) return childItems;
+    const transcriptItems = await readTranscriptWaitItems(profile, nativeId).catch(
+      (error: unknown) => {
+        diagnostics.publish({
+          stage: 'wait-transcript',
+          code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+        });
+        return [] as ActivityWaitItem[];
+      },
+    );
+    return mergeWaitItems(childItems, transcriptItems);
+  }
+
+  function recordSummarySnapshot(
+    sessions: readonly StoredSession[],
+    waitByParent?: ReadonlyMap<string, string>,
+  ): string[] {
     const changed: string[] = [];
     const seen = new Set<string>();
     for (const session of sessions) {
       seen.add(session.nativeId);
       const next = summarySignature(session);
       const prev = summarySignatures.get(session.nativeId);
-      if (summaryInitialized && prev !== next) {
+      const nextWait = waitByParent?.get(session.nativeId) ?? '';
+      const prevWait = waitSignatures.get(session.nativeId) ?? '';
+      if (summaryInitialized && (prev !== next || (waitByParent && prevWait !== nextWait))) {
         changed.push(session.nativeId);
       }
       summarySignatures.set(session.nativeId, next);
+      waitSignatures.set(session.nativeId, nextWait);
     }
     for (const id of [...summarySignatures.keys()]) {
       if (!seen.has(id)) {
         summarySignatures.delete(id);
+        waitSignatures.delete(id);
         if (summaryInitialized) changed.push(id);
       }
     }
@@ -144,7 +211,11 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
         summaryPending = false;
         const stored = await listStoredSessions(profile);
         if (!stored) continue;
-        for (const nativeId of recordSummarySnapshot(stored)) {
+        const children = await loadActiveChildren();
+        const waitByParent = new Map(
+          [...children].map(([parentId, rows]) => [parentId, waitSignatureFor(rows)]),
+        );
+        for (const nativeId of recordSummarySnapshot(stored, waitByParent)) {
           publish({ nativeId, scope: 'session' });
         }
       } while (summaryPending);
@@ -207,12 +278,13 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     selection?: DetailReadOptions | { observe: HistoryObservationRequest },
   ): Promise<NativeObservation> {
     const session = await requireSession(nativeId);
-    const [snapshot, writers, health] = await Promise.all([
+    const [snapshot, writers, health, waiting] = await Promise.all([
       snapshotFor(nativeId),
       checkWriters(profile, [nativeId]),
       bridge.health(),
+      waitingFor(nativeId, true),
     ]);
-    const activity = activityFor(session, writers);
+    const activity = activityFor(session, writers, waiting);
     const access: Access = health?.canSend ? { mode: 'reply' } : readOnlyAccess;
     const {
       page,
@@ -242,7 +314,11 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     supportsImageInput: true,
     async list() {
       const stored = (await listStoredSessions(profile)) ?? [];
-      recordSummarySnapshot(stored);
+      const childrenByParent = await loadActiveChildren();
+      const waitByParent = new Map(
+        [...childrenByParent].map(([parentId, rows]) => [parentId, waitSignatureFor(rows)]),
+      );
+      recordSummarySnapshot(stored, waitByParent);
       const seen = new Set(stored.map((s) => s.nativeId));
       const merged = [...stored];
       for (const [id, created] of createdSessions) {
@@ -262,7 +338,11 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
           title: session.title,
           cwd: session.cwd,
           updatedAt: session.updatedAt,
-          activity: activityFor(session, writers),
+          activity: activityFor(
+            session,
+            writers,
+            childWaitItems(childrenByParent.get(session.nativeId) ?? []),
+          ),
         }),
       );
     },
@@ -272,13 +352,16 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     },
     async lookup(nativeId: string) {
       const session = await requireSession(nativeId);
-      const writers = await checkWriters(profile, [nativeId]);
+      const [writers, waiting] = await Promise.all([
+        checkWriters(profile, [nativeId]),
+        waitingFor(nativeId, true),
+      ]);
       return {
         nativeId: session.nativeId,
         title: session.title,
         cwd: session.cwd,
         updatedAt: session.updatedAt,
-        activity: activityFor(session, writers),
+        activity: activityFor(session, writers, waiting),
       };
     },
     async read(nativeId: string, readOptions?: DetailReadOptions) {
