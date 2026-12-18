@@ -577,11 +577,29 @@ test('agy-app reports no session permission tier from local state or Sidecar alo
   // only from a live runtime current_mode_update / deterministic bypass flag, which
   // the app Sidecar path does not observe; hence a cold app session stays undefined.
   const root = await mkdtemp(join(tmpdir(), 'agy-app-perm-evidence-'));
-  const profile = join(root, 'antigravity');
+  const home = join(root, 'home');
+  const profile = join(home, '.gemini', 'antigravity');
+  const configDir = join(home, '.gemini', 'config');
   const work = join(root, 'work');
   await mkdir(profile, { recursive: true });
+  await mkdir(configDir, { recursive: true });
   await mkdir(work, { recursive: true });
   t.after(() => rm(root, { recursive: true, force: true }));
+
+  // The only concrete permission key in the App profile is a GLOBAL preset
+  // (config.json userSettings.permissionPreset), not a per-session tier. It is
+  // session-scoped nowhere and its mapping is unstable, so it must never be
+  // promoted to replySelection for a cold session.
+  const previousHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  });
+  await writeFile(
+    join(configDir, 'config.json'),
+    JSON.stringify({ userSettings: { permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO' } }),
+  );
 
   const sid = randomUUID();
   seedAppDb(profile, [
@@ -603,6 +621,7 @@ test('agy-app reports no session permission tier from local state or Sidecar alo
 
   const adapter = createAgyAppAdapter({
     profile,
+    env: { ...process.env, HOME: home },
     watchFiles: false,
     checkWriters: async () => new Set([sid]),
   });
