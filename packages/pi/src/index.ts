@@ -42,9 +42,7 @@ export interface PiOptions {
   authorizeResume?: (ref: { family: 'pi'; storage: string; nativeId: string }) => Promise<boolean>;
 }
 export interface PiAdapter extends Adapter {
-  nativeSessionRef(
-    nativeId: string,
-  ): { family: 'pi'; storage: string; nativeId: string } | undefined;
+  nativeSessionRef(nativeId: string): { family: 'pi'; storage: string; nativeId: string };
   forkAt(nativeId: string, entryId: string, options?: ForkAdapterOptions): Promise<Receipt>;
 }
 const stateSchema = z
@@ -168,7 +166,6 @@ export function createPiAdapter(options: PiOptions): PiAdapter {
     }
     const ref = catalog.nativeSessionRef(nativeId);
     if (
-      !ref ||
       !ownership.canAcquire(nativeId) ||
       !options.authorizeResume ||
       !(await options.authorizeResume(ref))
