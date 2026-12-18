@@ -45,7 +45,7 @@ for (const id of targets) {
 for (const id of targets) {
   const packages =
     id === 'claude'
-      ? ['@anthropic-ai/claude-agent-sdk', 'chokidar', 'lru-cache']
+      ? ['@anthropic-ai/claude-agent-sdk', 'chokidar', 'lru-cache', 'zod']
       : id === 'codex'
         ? ['json-rpc-2.0', 'ws', 'zod']
         : id === 'acp'

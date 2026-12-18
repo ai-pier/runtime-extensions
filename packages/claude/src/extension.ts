@@ -12,7 +12,7 @@ export default {
   protocolVersion: runtimeProtocolVersion,
   id: 'claude',
   label: 'Claude Code',
-  create({ env, options: input, sessionMcp, providers }) {
+  create({ env, options: input, sessionMcp, providers, quotaScope }) {
     const options = runtimeStringOptions(input, ['profile', 'executable']);
     const source = sourcePath(
       String(
@@ -26,6 +26,7 @@ export default {
       source,
       adapter: createClaudeAdapter({
         profile: source,
+        quotaScope: quotaScope ? () => quotaScope(source) : undefined,
         env,
         executable: options.executable,
         mcp: sessionMcp(source),

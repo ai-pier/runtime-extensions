@@ -25,6 +25,7 @@ interface Result {
   is_error?: boolean;
 }
 export interface NativeLaunch {
+  onQuotaEvent?: (raw: unknown, nativeId: string) => void;
   agent: Agent;
   permissionMode: string;
   extraArgs?: readonly string[];
@@ -38,7 +39,7 @@ function mcpArgs(mcpServers: NativeLaunch['mcpServers']) {
 }
 
 function resumeProcess(
-  { agent, executable, env, mcpServers, permissionMode, extraArgs }: NativeLaunch,
+  { agent, executable, env, mcpServers, permissionMode, extraArgs, onQuotaEvent }: NativeLaunch,
   session: NativeSession,
   settings: ReplySettings | undefined,
   streamInput: boolean,
@@ -112,7 +113,7 @@ function textProgress(nativeId: string, onStream: (event: NativeStreamUpdate) =>
 }
 
 async function startClaude(
-  { agent, executable, env, mcpServers, permissionMode, extraArgs }: NativeLaunch,
+  { agent, executable, env, mcpServers, permissionMode, extraArgs, onQuotaEvent }: NativeLaunch,
   session: NativeSession,
   text: string,
   images: readonly ReplyImage[],
@@ -268,7 +269,7 @@ async function startClaude(
 }
 
 export async function forkClaude(
-  { agent, executable, env, mcpServers, permissionMode, extraArgs }: NativeLaunch,
+  { agent, executable, env, mcpServers, permissionMode, extraArgs, onQuotaEvent }: NativeLaunch,
   sourceSession: NativeSession,
   forkedNativeId: string,
   text: string,
@@ -457,6 +458,7 @@ export async function forkClaude(
       let row: Result;
       try {
         row = JSON.parse(line);
+        onQuotaEvent?.(row, actualNativeId);
       } catch {
         return;
       }
@@ -484,7 +486,7 @@ export async function forkClaude(
 }
 
 export async function resumeClaude(
-  { agent, executable, env, mcpServers, permissionMode, extraArgs }: NativeLaunch,
+  { agent, executable, env, mcpServers, permissionMode, extraArgs, onQuotaEvent }: NativeLaunch,
   session: NativeSession,
   text: string,
   images: readonly ReplyImage[] = [],
@@ -546,6 +548,7 @@ export async function resumeClaude(
     if (!line.trim()) return;
     try {
       const row: Result = JSON.parse(line);
+      onQuotaEvent?.(row, session.nativeId);
       progress?.ingest(row);
       if (row.type === 'system' && row.subtype === 'init')
         initialized = row.session_id === session.nativeId;
@@ -712,6 +715,7 @@ export function openNativeContinuation(
       child.kill();
       return;
     }
+    launch.onQuotaEvent?.(row, nativeId);
     if (row.type === 'system' && row.subtype === 'init') {
       initialized = row.session_id === nativeId;
       if (!initialized) {

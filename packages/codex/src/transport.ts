@@ -194,6 +194,12 @@ export async function connectCodex(
       } catch (error) {
         const code = (error as { code?: number }).code;
         const detail = error instanceof Error ? error.message : 'RPC failed';
+        if (method === 'account/rateLimits/read' && code === 429)
+          throw new PierError(
+            'quota_rate_limited',
+            'Codex account quota read is rate limited.',
+            429,
+          );
         // json-rpc-2.0 uses code 0 for local disconnect, timeout and write errors.
         if (
           ['turn/start', 'turn/steer', 'turn/interrupt', 'thread/queue/add'].includes(method) &&

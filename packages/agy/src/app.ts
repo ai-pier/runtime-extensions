@@ -239,6 +239,13 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
 
   const adapter: Adapter = {
     agent: 'agy-app',
+    quotaCapabilities: { active: 'unsupported', passive: false },
+    readQuota: async () => ({ kind: 'unavailable', reason: 'unsupported' }),
+    readQuotaAttribution: async () => ({
+      channel: 'unknown',
+      reason: 'missing-provenance',
+      observedAt: new Date().toISOString(),
+    }),
     supportsImageInput: true,
     async list() {
       const stored = (await listStoredSessions(profile)) ?? [];

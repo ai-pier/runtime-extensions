@@ -25,6 +25,10 @@ import { type AgyRpc, type ConnectAgyOptions } from './transport.ts';
 
 export const diagnostics = channel('ai-pier.agy.observation');
 export interface AgyOptions {
+  providers?: import('@ai-pier/core').SessionProviderResolver;
+  quotaScope?: () => import('@ai-pier/core').LocalQuotaScope;
+  quotaCommand?: import('./cli-quota.ts').AgyQuotaCommand;
+  quotaModelGroups?: Readonly<Record<string, readonly string[]>>;
   profile?: string;
   executable?: string;
   env?: NodeJS.ProcessEnv;

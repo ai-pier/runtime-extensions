@@ -1,3 +1,5 @@
+import { createCodexQuota } from './quota.ts';
+import { codexQuotaAttribution } from './quota-attribution.ts';
 import { channel } from 'node:diagnostics_channel';
 import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
@@ -46,6 +48,7 @@ import { answerAsync, asyncCards, liveQuestions, observeInputs } from './questio
 
 export type { CodexRpc } from './transport.ts';
 export interface CodexOptions {
+  quotaScope?: (accountIdentity?: string) => import('@ai-pier/core').LocalQuotaScope;
   home?: string;
   executable?: string;
   endpoint?: string;
@@ -685,6 +688,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     }
     return rpc;
   };
+  const quota = createCodexQuota(open, options.quotaScope);
   async function openForProvider(providerId?: string): Promise<{
     rpc: CodexRpc;
     providerId: string;
@@ -1026,13 +1030,29 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   }
   return {
     agent: 'codex',
+    quotaCapabilities: quota.capabilities,
+    quotaScope: async () => quota.scope(),
+    readQuota: quota.read,
+    readQuotaAttribution: (nativeId) =>
+      codexQuotaAttribution(nativeId, providers?.assigned(nativeId), open, () => {
+        const launch = providers?.scope?.(nativeId),
+          current = quota.scope();
+        return launch &&
+          current &&
+          launch.quotaScopeId === current.quotaScopeId &&
+          launch.accountGeneration === current.accountGeneration
+          ? launch
+          : undefined;
+      }),
     supportsTurnDelivery: true,
     supportsImageInput: true,
     supportedWireApis: ['openai-responses'],
     forkRequiresPrompt: false,
     sessionProvider: (nativeId) => providers?.assigned(nativeId),
     async locate(nativeId) {
-      const { id, cwd } = await readThread(await readRpcFor(nativeId), nativeId, thread, false);
+      const assigned = providers?.assigned(nativeId);
+      const { rpc } = await openForProvider(assigned);
+      const { id, cwd } = await readThread(rpc, nativeId, thread, false);
       return { nativeId: id, cwd };
     },
     async permissionModes() {
@@ -1072,7 +1092,11 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         throw new PierError('codex_identity', '新会话的工作目录与请求不一致。', 502);
       const nativeId = started.thread.id;
       if (access) mcp!.remember(nativeId, access, { requestId: creation?.requestId });
-      if (target.isProxy) providers!.remember(nativeId, target.providerId);
+      await providers?.remember(
+        nativeId,
+        target.providerId,
+        target.isProxy ? undefined : quota.scope(),
+      );
       if (observedRpc === rpc) controlSubscriptions.add(nativeId);
       const firstInput = observeFirstInput(rpc, nativeId);
       let acceptedTurn: string | undefined;
@@ -1171,7 +1195,11 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         throw new PierError('codex_identity', 'Codex Fork 未生成独立的新会话标识。', 502);
       const forkedId = forked.thread.id;
       if (inheritedMcp) mcp!.remember(forkedId, inheritedMcp, { requestId });
-      if (target.isProxy) providers!.remember(forkedId, target.providerId);
+      await providers?.remember(
+        forkedId,
+        target.providerId,
+        target.isProxy ? undefined : quota.scope(),
+      );
       if (observedRpc === target.rpc) controlSubscriptions.add(forkedId);
 
       if (!text?.trim() && !images.length) {
@@ -1529,6 +1557,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       livePlans.clear();
       await closePeer();
       await Promise.all([...proxyPool.entries()].map(([id, entry]) => closeProxyEntry(id, entry)));
+      quota.close();
       const rpc = options.rpc ?? (connection ? await connection : undefined);
       await rpc?.close?.();
     },
