@@ -74,6 +74,11 @@ interface ActiveStream {
 export interface ActiveTurn {
   turnId: string;
   rpc: AgyRpc;
+  promptOwner: number;
+  handoff?: {
+    done: Promise<void>;
+    finishPrevious?: () => Promise<void>;
+  };
   questions: Map<string | number, AgyQuestion>;
   requestId?: string;
   userText: string;

@@ -70,6 +70,11 @@ export function createEventHandler({
     }
   }
 
+  function closePromptStream(nativeId: string, turn: ActiveTurn) {
+    flushTurnLiveText(nativeId, turn);
+    closeActiveStream(turn);
+  }
+
   async function finishPromptTurn(
     entry: ManagedSession,
     turn: ActiveTurn,
@@ -82,8 +87,8 @@ export function createEventHandler({
     entry.pendingApprovals.clear();
     const admitted = turn.admitted;
     turn.admitted = true;
-    flushTurnLiveText(entry.nativeId, turn);
-    closeActiveStream(turn);
+    closePromptStream(entry.nativeId, turn);
+    if (type !== 'turn.failed') entry.updatedAt = new Date().toISOString();
 
     const span = await resolvePersistedTurnSpan(profile, entry, turn, true);
     if (span) {
@@ -343,11 +348,13 @@ export function createEventHandler({
           // Ignore consumer errors.
         }
       } else if (listeners.size > 0) {
-        const messageId =
+        const rawId =
           explicitMessageId ||
           (turn.liveSegmentIndex === 0
             ? `${turn.turnId}-msg`
             : `${turn.turnId}-msg-${turn.liveSegmentIndex}`);
+        // ACP may reuse the same message ID on both sides of a steer.
+        const messageId = turn.steers.length ? `${turn.steers.length}:${rawId}` : rawId;
         if (update.phase === 'commentary' || update.phase === 'final_answer') {
           turn.livePhases.set(messageId, update.phase);
         }
@@ -412,5 +419,5 @@ export function createEventHandler({
     }
   }
 
-  return { handleRpcFrame, finishPromptTurn };
+  return { handleRpcFrame, closePromptStream, finishPromptTurn };
 }

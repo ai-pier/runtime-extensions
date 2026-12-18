@@ -29,7 +29,7 @@ test('agy CLI scopes streamed assistant alignment per turn (with steer), retires
     }
     if (method === 'session/prompt') {
       promptCalls += 1;
-      if (promptCalls === 2) return { stopReason: 'end_turn' };
+      if (promptCalls === 2) resolveTurn({ stopReason: 'end_turn' });
       return new Promise((r) => {
         resolveTurn = r;
       });
@@ -110,6 +110,7 @@ test('agy CLI scopes streamed assistant alignment per turn (with steer), retires
     requestId: randomUUID(),
     delivery: { mode: 'steer', turnId: steerable },
   });
+  assert.ok(liveRows.get('m-2')?.sourceMessageId, 'steer closes the previous stream');
   emit({
     jsonrpc: '2.0',
     method: 'session/update',

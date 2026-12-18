@@ -19,6 +19,7 @@ import './fork-cases.ts';
 import './stream-cases.ts';
 import './plan-cases.ts';
 import './turn-cases.ts';
+import './steer-cases.ts';
 
 test('RuntimeExtension exports protocol v1 metadata and rejects unknown options', () => {
   assert.equal(extension.protocolVersion, 1);

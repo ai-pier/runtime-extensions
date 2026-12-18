@@ -183,7 +183,6 @@ test('Agy CLI keeps ACP replay boundaries aligned across delayed tool_call_updat
     for (const fn of [...observers]) fn(frame);
   };
   let resolvePrompt!: (value: unknown) => void;
-  let promptSeq = 0;
   const recordedUpdates: Array<Record<string, unknown>> = [];
   let retryPromptSeq = 0;
   let resolveRetryPrompt!: (value: unknown) => void;
@@ -230,14 +229,7 @@ test('Agy CLI keeps ACP replay boundaries aligned across delayed tool_call_updat
             resolveRetryPrompt = r;
           });
         }
-        promptSeq += 1;
-        if (promptSeq === 2) {
-          recordedUpdates.push({
-            sessionUpdate: 'user_message_chunk',
-            content: { type: 'text', text: '继续' },
-          });
-          return { stopReason: 'end_turn' };
-        }
+        resolvePrompt?.({ stopReason: 'end_turn' });
         recordedUpdates.push({
           sessionUpdate: 'user_message_chunk',
           content: { type: 'text', text: '继续' },

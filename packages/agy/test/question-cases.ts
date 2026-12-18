@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { PierError, type NativeChange } from '@ai-pier/core';
+import type { NativeChange } from '@ai-pier/core';
 import { selectExchanges } from '@ai-pier/core/timeline';
 import { createAgyAdapter } from '../src/index.ts';
 import { mockRpc } from './mock-rpc.ts';
@@ -67,13 +67,14 @@ test('ACP forms ask even in full-access mode, preserve native values, and expire
   assert.equal(receipt.turnId, undefined);
   const detail = await adapter.read(sessionId);
   assert.equal(detail.session.activity?.state, 'waiting-input');
-  assert.equal(detail.access.mode, 'reply');
-  assert.ok(detail.steerableTurnId);
+  assert.deepEqual(detail.access, { mode: 'read-only', reason: 'Agy CLI 正在等待回答。' });
+  assert.equal(detail.steerableTurnId, undefined);
+  assert.ok(detail.interruptibleTurnId);
   assert.equal(detail.canReview, false);
   assert.deepEqual(responses, []);
   const pending = detail.pendingQuestions?.[0];
   assert.ok(pending);
-  assert.equal(pending.turnId, detail.steerableTurnId);
+  assert.equal(pending.turnId, detail.interruptibleTurnId);
   assert.equal(pending.blocking, true);
   assert.equal(pending.skip, 'decline');
   assert.deepEqual(pending.questions[0].options?.[0], { value: 'JP', label: 'Japan' });
@@ -109,7 +110,10 @@ test('ACP forms ask even in full-access mode, preserve native values, and expire
       },
     },
   ]);
-  assert.equal((await adapter.read(sessionId)).session.activity?.state, 'running');
+  const resumed = await adapter.read(sessionId);
+  assert.equal(resumed.session.activity?.state, 'running');
+  assert.equal(resumed.access.mode, 'reply');
+  assert.equal(resumed.steerableTurnId, pending.turnId);
   assert.ok(events.some((e) => e.scope === 'session' && e.nativeId === sessionId));
   await assert.rejects(submit({ destination: ['IT'] }), { status: 409 });
   assert.equal(calls.filter((call) => call.method === 'session/prompt').length, 1);
@@ -217,14 +221,15 @@ test('Agy q1 and q1_other share one question, bound to its original ACP connecti
   assert.equal(other.responses.length, 1);
 });
 
-test('explicit ACP steering keeps the owning turn and pending form, including on unknown delivery', async (t) => {
+test('ACP steering is blocked by pending forms and permissions and resumes after skipping', async (t) => {
   const profile = await mkdtemp(join(tmpdir(), 'agy-steer-'));
   t.after(() => rm(profile, { recursive: true, force: true }));
   const sessionId = randomUUID();
   const first = randomUUID();
   let locked = false;
   let prompts = 0;
-  const { rpc, calls, emit, responses } = mockRpc((method, _, send, options) => {
+  let detach!: (value: unknown) => void;
+  const { rpc, calls, emit, responses } = mockRpc((method, _, send) => {
     if (method === 'session/new') return { sessionId };
     if (method !== 'session/prompt') throw new Error('Unexpected ACP call: ' + method);
     if (++prompts === 1) {
@@ -238,12 +243,12 @@ test('explicit ACP steering keeps the owning turn and pending form, including on
           requestedSchema: { type: 'object', properties: { city: { type: 'string' } } },
         },
       });
-      return new Promise(() => {});
+      return new Promise((resolve) => {
+        detach = resolve;
+      });
     }
-    assert.ok(options?.timeoutMs && options.timeoutMs <= 5000);
-    if (prompts === 2 || prompts === 5) return { stopReason: 'end_turn' };
-    if (prompts === 3) throw new PierError('agy_timeout', 'ACP timeout', 504);
-    return {};
+    detach({ stopReason: 'end_turn' });
+    return new Promise(() => {});
   });
   const adapter = createAgyAdapter({
     profile,
@@ -259,14 +264,20 @@ test('explicit ACP steering keeps the owning turn and pending form, including on
   assert.equal(created.clientMessageId, first);
   assert.equal(created.turnId, undefined);
   const detail = await adapter.read(sessionId);
-  const turnId = detail.steerableTurnId!;
+  assert.equal(detail.steerableTurnId, undefined);
+  const turnId = detail.interruptibleTurnId!;
   assert.ok(turnId);
   const key = detail.pendingQuestions![0].key;
   const requestId = randomUUID();
   const delivery = { mode: 'steer' as const, turnId };
   const steer = (id = randomUUID()) =>
     adapter.send(sessionId, 'More context', [], undefined, { requestId: id, delivery });
-  await assert.rejects(adapter.send(sessionId, 'Plain'), { status: 409 });
+  await assert.rejects(adapter.send(sessionId, 'Plain'), { code: 'session_read_only' });
+  await assert.rejects(steer(), { code: 'session_read_only' });
+  assert.equal((await adapter.read(sessionId)).pendingQuestions![0].key, key);
+  await adapter.answerQuestion!(sessionId, { key, action: 'skip' }, randomUUID());
+  assert.deepEqual(responses, [{ id: 'question', result: { action: 'decline' } }]);
+  assert.equal((await adapter.read(sessionId)).steerableTurnId, turnId);
   await assert.rejects(
     adapter.send(sessionId, 'Queue', [], undefined, {
       requestId,
@@ -303,19 +314,13 @@ test('explicit ACP steering keeps the owning turn and pending form, including on
     method: 'session/prompt',
     params: { sessionId, prompt: [{ type: 'text', text: 'More context' }] },
   });
-  await assert.rejects(steer(), { code: 'delivery_unknown' });
-  await assert.rejects(steer(), { code: 'delivery_unknown' });
   const after = await adapter.read(sessionId);
-  assert.equal(after.pendingQuestions![0].key, key);
+  assert.equal(after.steerableTurnId, turnId);
   assert.equal(after.messages[0].sourceMessageId, first);
   assert.equal(after.interruptibleTurnId, turnId);
-  assert.equal(after.session.activity?.state, 'waiting-input');
+  assert.equal(after.session.activity?.state, 'running');
   assert.equal(events.filter((e) => e.transition?.type === 'turn.started').length, 1);
   assert.ok(!events.some((e) => e.transition?.type === 'turn.completed'));
-  await adapter.answerQuestion!(sessionId, { key, action: 'skip' }, randomUUID());
-  assert.deepEqual(responses, [{ id: 'question', result: { action: 'decline' } }]);
-  assert.equal((await adapter.read(sessionId)).steerableTurnId, turnId);
-  assert.equal((await steer()).turnId, turnId);
   emit({
     id: 'permission',
     method: 'session/request_permission',
@@ -329,7 +334,7 @@ test('explicit ACP steering keeps the owning turn and pending form, including on
   await assert.rejects(steer(), { code: 'session_read_only' });
   emit(null);
   await assert.rejects(steer(), { code: 'turn_changed' });
-  assert.equal(prompts, 5);
+  assert.equal(prompts, 2);
 });
 
 test('Agy steered turn emits completion for the final steered turn while preserving original request correlation', async (t) => {
@@ -339,12 +344,9 @@ test('Agy steered turn emits completion for the final steered turn while preserv
   const logsDir = join(profile, 'brain', sid, '.system_generated', 'logs');
   await mkdir(logsDir, { recursive: true });
 
-  let resolveInitial!: (value: unknown) => void;
-  const initialDone = new Promise((resolve) => {
-    resolveInitial = resolve;
-  });
+  let finish!: (value: unknown) => void;
   let promptCalls = 0;
-  const { rpc } = mockRpc((method, _params, send) => {
+  const { rpc, calls, emit } = mockRpc((method, _params, send, options) => {
     if (method === 'session/new') return { sessionId: sid };
     if (method === 'session/prompt') {
       promptCalls++;
@@ -363,9 +365,13 @@ test('Agy steered turn emits completion for the final steered turn while preserv
             },
           });
         });
-        return initialDone;
+      } else {
+        finish({ stopReason: 'end_turn' });
+        assert.equal(options?.timeoutMs, undefined);
       }
-      return { stopReason: 'end_turn' };
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
     }
     return {};
   });
@@ -378,13 +384,10 @@ test('Agy steered turn emits completion for the final steered turn while preserv
   });
   t.after(() => adapter.close?.());
 
-  const transitions: NativeChange[] = [];
-  t.after(
-    await adapter.observe!((change) => {
-      if (change.transition) transitions.push(change);
-    }),
-  );
+  const events: NativeChange[] = [];
+  t.after(await adapter.observe!((change) => events.push(change)));
 
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const requestId = randomUUID();
   const receipt = await adapter.create!(profile, 'Initial prompt', [], undefined, { requestId });
   assert.deepEqual(receipt, { nativeId: sid, clientMessageId: requestId });
@@ -392,15 +395,44 @@ test('Agy steered turn emits completion for the final steered turn while preserv
   const running = await adapter.read(sid);
   assert.ok(running.steerableTurnId);
   const steerRequestId = randomUUID();
-  const steerReceipt = await adapter.send(sid, 'Please revise', [], undefined, {
+  const steering = adapter.send(sid, 'Please revise', [], undefined, {
     requestId: steerRequestId,
     delivery: { mode: 'steer', turnId: running.steerableTurnId },
   });
-  assert.deepEqual(steerReceipt, {
+  await t.waitFor(() => assert.equal(promptCalls, 2));
+  t.mock.timers.tick(180);
+  assert.deepEqual(await steering, {
     nativeId: sid,
     turnId: running.steerableTurnId,
     clientMessageId: steerRequestId,
   });
+
+  t.mock.timers.tick(31_000);
+  assert.ok(!calls.some((c) => c.method === 'session/close'));
+  assert.ok(!events.some((c) => c.transition?.type === 'turn.completed'));
+  const active = await adapter.read(sid);
+  assert.equal(active.session.activity?.state, 'running');
+  assert.equal(active.steerableTurnId, running.steerableTurnId);
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'orig-1',
+        content: { type: 'text', text: 'revised' },
+      },
+    },
+  });
+  t.mock.timers.tick(60);
+  t.mock.timers.reset();
+  const live = events.flatMap((c) => (c.liveText ? [c.liveText] : []));
+  assert.deepEqual(
+    live.map((change) => change.text),
+    ['original', 'revised'],
+  );
+  assert.notEqual(live[0].itemId, live[1].itemId);
 
   await writeFile(
     join(logsDir, 'transcript_full.jsonl'),
@@ -444,10 +476,10 @@ test('Agy steered turn emits completion for the final steered turn while preserv
   const midObserved = await adapter.readObserved!(sid, { changedTurns: [], rewritten: false });
   assert.equal(midObserved.detail.turns?.at(-1)?.status, 'running');
 
-  resolveInitial({ stopReason: 'end_turn' });
-  await delay(30);
-
-  const completed = transitions.find((c) => c.transition?.type === 'turn.completed');
+  finish({ stopReason: 'end_turn' });
+  const completions = () => events.filter((c) => c.transition?.type === 'turn.completed');
+  await t.waitFor(() => assert.equal(completions().length, 1));
+  const [completed] = completions();
   assert.equal(completed?.transition?.turnId, 'turn-2');
   assert.equal(completed?.changedTurn, 'turn-2');
 

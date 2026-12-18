@@ -243,7 +243,8 @@ export function createHistory({
 
   function steerTarget(entry?: ManagedSession) {
     if (isClosed() || !entry?.loaded || entry.pendingApprovals.size || !entry.rpc) return;
-    if (entry.activeTurn?.rpc === entry.rpc) return entry.activeTurn;
+    const turn = entry.activeTurn;
+    if (turn?.rpc === entry.rpc && !turn.questions.size) return turn;
   }
 
   async function accessFor(session: StoredSession, writers: ReadonlySet<string>): Promise<Access> {
@@ -261,6 +262,9 @@ export function createHistory({
     const entry = managed.get(session.nativeId);
     if (entry?.pendingApprovals.size) {
       return { mode: 'read-only', reason: 'Agy CLI 正在等待原生审批。' };
+    }
+    if (entry?.activeTurn?.questions.size) {
+      return { mode: 'read-only', reason: 'Agy CLI 正在等待回答。' };
     }
     if (entry?.activeTurn && !steerTarget(entry)) {
       return { mode: 'read-only', reason: '原 Agy CLI 执行端已变更。' };

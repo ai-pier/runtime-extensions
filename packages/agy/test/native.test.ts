@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { NativeTransition } from '@ai-pier/core';
 import { createAgyAdapter } from '../src/index.ts';
 import { heldAgyWriters } from '../src/locks.ts';
 import { connectAgy } from '../src/transport.ts';
@@ -214,30 +216,34 @@ sys.stdin.read()
   assert.equal(after.has(sid), false);
 });
 
+async function isolatedProfile(t: TestContext) {
+  const tmp = await mkdtemp(join(tmpdir(), 'pier-native-agy-'));
+  const profile = join(tmp, 'antigravity-cli');
+  const work = join(tmp, 'work');
+  await mkdir(profile, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+
+  // Copy auth/config files into isolated profile without copying conversations or modifying real profile.
+  const realGemini = join(homedir(), '.gemini');
+  const realCli = join(realGemini, 'antigravity-cli');
+  for (const file of await readdir(realCli)) {
+    if (file.startsWith('conversation_summaries')) continue;
+    const src = join(realCli, file);
+    if ((await stat(src)).isFile()) await cp(src, join(profile, file), { dereference: true });
+  }
+  for (const file of await readdir(realGemini)) {
+    const src = join(realGemini, file);
+    if ((await stat(src)).isFile()) await cp(src, join(tmp, file), { dereference: true });
+  }
+  return { tmp, profile, work };
+}
+
 test(
   'native Agy CLI isolated profile: create, stream, image upload, cold-start read, and cancel',
   { skip: process.env.PIER_NATIVE_AGY !== '1' },
   async (t) => {
-    const tmp = await mkdtemp(join(tmpdir(), 'pier-native-agy-'));
-    const profile = join(tmp, 'antigravity-cli');
-    const work = join(tmp, 'work');
-    await mkdir(profile, { recursive: true });
-    await mkdir(work, { recursive: true });
-    t.after(() => rm(tmp, { recursive: true, force: true }));
-
-    // Copy auth/config files into isolated profile without copying conversations or modifying real profile.
-    const realGemini = join(homedir(), '.gemini');
-    const realCli = join(realGemini, 'antigravity-cli');
-    for (const file of await readdir(realCli)) {
-      if (file.startsWith('conversation_summaries')) continue;
-      const src = join(realCli, file);
-      if ((await stat(src)).isFile()) await cp(src, join(profile, file));
-    }
-    for (const file of await readdir(realGemini)) {
-      const src = join(realGemini, file);
-      if ((await stat(src)).isFile()) await cp(src, join(tmp, file));
-    }
-
+    const { profile, work } = await isolatedProfile(t);
     const adapter = createAgyAdapter({ profile, watchFiles: false });
     t.after(() => adapter.close?.());
 
@@ -304,29 +310,66 @@ test(
 );
 
 test(
+  'native Agy CLI isolated profile: a running steer owns the final response and completion',
+  { skip: process.env.PIER_NATIVE_AGY !== '1' },
+  async (t) => {
+    const { tmp, profile, work } = await isolatedProfile(t);
+    const adapter = createAgyAdapter({
+      profile,
+      watchFiles: false,
+      env: { ...process.env, HOME: tmp },
+    });
+    t.after(() => adapter.close!());
+    const transitions: NativeTransition[] = [];
+    t.after(
+      await adapter.observe!(({ transition }) => {
+        if (transition?.type.startsWith('turn.')) transitions.push(transition);
+      }),
+    );
+
+    const { nativeId } = await adapter.create!(
+      work,
+      'Without using tools, write a detailed numbered list of 100 different birds and their habitats.',
+    );
+    const { steerableTurnId: turnId } = await adapter.read(nativeId);
+    assert.ok(turnId);
+    const requestId = randomUUID();
+    const receipt = await adapter.send(
+      nativeId,
+      'Stop the list now. Without using tools, reply with only AGY_STEER_OK.',
+      [],
+      undefined,
+      { requestId, delivery: { mode: 'steer', turnId } },
+    );
+    assert.deepEqual(receipt, { nativeId, turnId, clientMessageId: requestId });
+    const running = await adapter.read(nativeId);
+    assert.equal(running.session.activity?.state, 'running');
+    assert.equal(running.interruptibleTurnId, turnId);
+    assert.deepEqual(transitions, [{ type: 'turn.started', turnId }]);
+
+    await t.waitFor(() => assert.equal(transitions.length, 2), { timeout: 60_000, interval: 200 });
+    const done = await adapter.read(nativeId);
+    assert.equal(done.session.activity?.state, 'idle');
+    const input = done.messages.find((m) => m.role === 'user' && m.sourceMessageId === requestId);
+    assert.ok(input);
+    assert.notEqual(input.turnId, done.messages.find((m) => m.role === 'user')?.turnId);
+    assert.deepEqual(transitions[1], { type: 'turn.completed', turnId: input.turnId });
+    assert.ok(
+      done.messages.some(
+        (m) =>
+          m.turnId === input.turnId &&
+          m.nativeType === 'agentMessage' &&
+          m.text.includes('AGY_STEER_OK'),
+      ),
+    );
+  },
+);
+
+test(
   'native Agy CLI isolated profile: zero-turn read-only plan fork preserves context, enforces plan mode, and leaves parent untouched',
   { skip: process.env.PIER_NATIVE_AGY !== '1' },
   async (t) => {
-    const tmp = await mkdtemp(join(tmpdir(), 'pier-native-agy-fork-'));
-    const profile = join(tmp, 'antigravity-cli');
-    const work = join(tmp, 'work');
-    await mkdir(profile, { recursive: true });
-    await mkdir(work, { recursive: true });
-    t.after(() => rm(tmp, { recursive: true, force: true }));
-
-    // Copy only auth/config files into isolated profile without touching real conversations.
-    const realGemini = join(homedir(), '.gemini');
-    const realCli = join(realGemini, 'antigravity-cli');
-    for (const file of await readdir(realCli)) {
-      if (file.startsWith('conversation_summaries')) continue;
-      const src = join(realCli, file);
-      if ((await stat(src)).isFile()) await cp(src, join(profile, file));
-    }
-    for (const file of await readdir(realGemini)) {
-      const src = join(realGemini, file);
-      if ((await stat(src)).isFile()) await cp(src, join(tmp, file));
-    }
-
+    const { profile, work } = await isolatedProfile(t);
     const adapter = createAgyAdapter({ profile, watchFiles: false });
     t.after(() => adapter.close?.());
 

@@ -410,17 +410,14 @@ test('a persisted steer starts a new focus clock without replaying the previous 
   await mkdir(logs, { recursive: true });
   const file = join(logs, 'transcript_full.jsonl');
   let finish!: (value: unknown) => void;
-  const prompt = new Promise((resolve) => {
-    finish = resolve;
-  });
-  let started = false;
   const { rpc, emit } = mockRpc((method) => {
     if (method === 'session/new') return { sessionId };
-    if (method === 'session/prompt' && !started) {
-      started = true;
-      return prompt;
+    if (method === 'session/prompt') {
+      finish?.({ stopReason: 'end_turn' });
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
     }
-    if (method === 'session/prompt') return { stopReason: 'end_turn' };
     if (method === 'session/close') return {};
     throw Error(method);
   });

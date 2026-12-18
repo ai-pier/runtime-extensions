@@ -196,7 +196,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
   }
 
   const isClosed = () => closed;
-  const { handleRpcFrame, finishPromptTurn } = createEventHandler({
+  const { handleRpcFrame, closePromptStream, finishPromptTurn } = createEventHandler({
     profile,
     registry,
     observerId,
@@ -240,6 +240,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     openRpc,
     recordAcpModels,
     discoverModels,
+    closePromptStream,
     finishPromptTurn,
   });
   const create = commands.create;

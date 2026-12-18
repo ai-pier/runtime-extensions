@@ -31,7 +31,6 @@ import {
   type SessionRegistry,
   type RecordAcpModels,
   type ChangePublisher,
-  asObject,
   originalDirectory,
   validateModeId,
   clearIdleTimer,
@@ -39,6 +38,25 @@ import {
 import type { AgyHistory } from './history.ts';
 import type { createEventHandler } from './events.ts';
 import { textDigest, resolvePersistedTurnSpan } from './turns.ts';
+
+const admissionMs = 180;
+
+async function requestPrompt(
+  turn: ActiveTurn,
+  nativeId: string,
+  text: string,
+  images: readonly ReplyImage[],
+) {
+  const raw = await turn.rpc.request(
+    'session/prompt',
+    buildAcpPromptParams(nativeId, text, images),
+  );
+  const result = acpPromptResult.safeParse(raw);
+  const stopReason = result.success ? result.data.stopReason : 'end_turn';
+  return stopReason === 'cancelled' || stopReason === 'canceled'
+    ? 'turn.interrupted'
+    : 'turn.completed';
+}
 
 // The active turn and its submission share a single ordered list of confirmed steers.
 function trackSubmission(entry: ManagedSession, turn: ActiveTurn) {
@@ -68,6 +86,7 @@ interface CommandContext {
   openRpc: (skipPermissions?: boolean) => Promise<AgyRpc>;
   recordAcpModels: RecordAcpModels;
   discoverModels: (model?: string) => Promise<ReplyModels>;
+  closePromptStream: ReturnType<typeof createEventHandler>['closePromptStream'];
   finishPromptTurn: ReturnType<typeof createEventHandler>['finishPromptTurn'];
 }
 
@@ -83,6 +102,7 @@ export function createCommands({
   openRpc,
   recordAcpModels,
   discoverModels,
+  closePromptStream,
   finishPromptTurn,
 }: CommandContext): Pick<Adapter, 'create' | 'fork' | 'send'> {
   const { mcp } = options;
@@ -136,6 +156,25 @@ export function createCommands({
     }
   }
 
+  function watchPrompt(
+    entry: ManagedSession,
+    turn: ActiveTurn,
+    prompt: ReturnType<typeof requestPrompt>,
+  ) {
+    const owner = turn.promptOwner;
+    function settle(type: 'turn.completed' | 'turn.interrupted' | 'turn.failed', error?: unknown) {
+      if (entry.activeTurn !== turn || turn.promptOwner !== owner) return;
+      const finish = () => finishPromptTurn(entry, turn, type, error);
+      // Agy detaches the previous prompt before we know whether the steer was admitted.
+      if (turn.handoff) turn.handoff.finishPrevious = finish;
+      else return finish();
+    }
+    prompt.then(
+      (type) => settle(type),
+      (error) => settle('turn.failed', error),
+    );
+  }
+
   async function launchPromptTurn(
     rpc: AgyRpc,
     entry: ManagedSession,
@@ -152,6 +191,7 @@ export function createCommands({
     const turn: ActiveTurn = {
       turnId,
       rpc,
+      promptOwner: 1,
       questions: new Map(),
       requestId,
       userText: text,
@@ -188,26 +228,7 @@ export function createCommands({
       turn.admitReject = rejectAdmit;
     });
 
-    let immediateFailure: unknown;
-    const promptPromise = rpc.request(
-      'session/prompt',
-      buildAcpPromptParams(entry.nativeId, text, images),
-    );
-
-    // Background completion handler — runs until ACP finishes/cancels/errors this turn.
-    promptPromise.then(
-      (raw) => {
-        const result = acpPromptResult.safeParse(raw);
-        const stopReason = result.success ? result.data.stopReason : 'end_turn';
-        const cancelled = stopReason === 'cancelled' || stopReason === 'canceled';
-        entry.updatedAt = new Date().toISOString();
-        return finishPromptTurn(entry, turn, cancelled ? 'turn.interrupted' : 'turn.completed');
-      },
-      (error) => {
-        immediateFailure = error;
-        return finishPromptTurn(entry, turn, 'turn.failed', error);
-      },
-    );
+    watchPrompt(entry, turn, requestPrompt(turn, entry.nativeId, text, images));
 
     // Wait briefly for first ACP event, immediate completion/rejection, or settle window.
     const settleTimer = setTimeout(() => {
@@ -215,12 +236,11 @@ export function createCommands({
         turn.admitted = true;
         turn.admitResolve?.();
       }
-    }, 180);
+    }, admissionMs);
     settleTimer.unref();
 
     try {
       const admittedTurnId = await admission;
-      if (immediateFailure) throw immediateFailure;
       const persistedTurnId =
         admittedTurnId ?? (await resolvePersistedTurnSpan(profile, entry, turn))?.initialTurnId;
       return {
@@ -396,6 +416,7 @@ export function createCommands({
 
       if (context?.delivery?.mode === 'steer') {
         const entry = managed.get(nativeId);
+        while (entry?.activeTurn?.handoff) await entry.activeTurn.handoff.done;
         const turn = steerTarget(entry);
         if (!entry || !turn || turn.turnId !== context.delivery.turnId) {
           throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
@@ -403,41 +424,64 @@ export function createCommands({
         if (settings) {
           throw new PierError('reply_settings_unavailable', '引导当前轮次时不能修改设置。', 409);
         }
-        // A second prompt steers the existing turn. Only its original request owns completion,
-        // streams, questions and the first user message's history identity.
-        // The agent may send progress before it acknowledges the steer.
         const updateOffset = turn.liveUpdates.length;
-        let result: unknown;
+        let release!: () => void;
+        const handoff: NonNullable<ActiveTurn['handoff']> = {
+          done: new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+        };
+        turn.handoff = handoff;
+        const prompt = requestPrompt(turn, nativeId, text, images);
+        let timer!: NodeJS.Timeout;
+        let result;
         try {
-          result = await turn.rpc.request(
-            'session/prompt',
-            buildAcpPromptParams(nativeId, text, images),
-            {
-              timeoutMs: 3_000,
-            },
-          );
+          // Updates still belong to the running session and cannot acknowledge this request.
+          result = await Promise.race([
+            prompt,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, admissionMs).unref();
+            }),
+          ]);
+          if (entry.activeTurn !== turn || turn.rpc.closed || isClosed()) {
+            throw new PierError('agy_disconnected', 'Agy CLI 连接已断开。', 503);
+          }
         } catch (error) {
           if (
-            error instanceof PierError &&
-            !['agy_timeout', 'agy_disconnected'].includes(error.code)
+            turn.rpc.closed ||
+            entry.rpc !== turn.rpc ||
+            (error instanceof PierError && error.code === 'agy_disconnected')
           ) {
-            throw error;
+            await finishPromptTurn(entry, turn, 'turn.failed', error);
+            throw new PierError('delivery_unknown', '未确认引导消息是否送达，请核对原会话。', 502);
           }
-          throw new PierError('delivery_unknown', '未确认引导消息是否送达，请核对原会话。', 502);
+          if (handoff.finishPrevious) await handoff.finishPrevious();
+          throw error;
+        } finally {
+          clearTimeout(timer);
+          turn.handoff = undefined;
+          release();
         }
-        if (asObject(result).stopReason !== 'end_turn') {
-          throw new PierError('delivery_unknown', 'Agy CLI 未确认引导消息，请核对原会话。', 502);
-        }
+
+        // Keep the previous owner until admission so rejection needs no ownership change.
+        turn.promptOwner++;
+        closePromptStream(nativeId, turn);
         const { requestId } = context;
         if (requestId && !turn.submittedTurn) trackSubmission(entry, turn);
         turn.steers.push({ requestId, text, hasImages: images.length > 0, updateOffset });
         publish({ nativeId, scope: 'messages', changedTurn: turn.turnId });
+        if (result) {
+          await finishPromptTurn(entry, turn, result);
+        } else {
+          if (!turn.admitted) {
+            turn.admitted = true;
+            turn.admitResolve?.();
+          }
+          watchPrompt(entry, turn, prompt);
+        }
         return { nativeId, turnId: turn.turnId, ...(requestId && { clientMessageId: requestId }) };
       }
       const entry = getOrCreateManaged(session);
-      if (entry.activeTurn?.questions.size) {
-        throw new PierError('session_read_only', 'Agy CLI 正在等待回答。', 409);
-      }
       if (entry.activeTurn) {
         throw new PierError(
           'send_in_progress',
