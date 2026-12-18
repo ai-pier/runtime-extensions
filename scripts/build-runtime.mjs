@@ -19,6 +19,7 @@ export async function buildRuntime({
   repository,
   homepage,
   bugs,
+  readme,
 }) {
   const contracts = join(core, 'packages/core');
   const contract = JSON.parse(await readFile(join(contracts, 'package.json'), 'utf8'));
@@ -88,6 +89,7 @@ export async function buildRuntime({
   if (existsSync(licensePath)) {
     await copyFile(licensePath, join(outdir, 'LICENSE'));
   }
+  if (readme) await copyFile(resolve(root, readme), join(outdir, 'README.md'));
   if (pack) {
     const destination = join(root, 'dist', 'packages');
     await mkdir(destination, { recursive: true });

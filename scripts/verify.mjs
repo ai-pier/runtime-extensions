@@ -1,13 +1,24 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, globSync } from 'node:fs';
-import { cp, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
+import { basename, delimiter, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const requested = [];
 const selectors = [];
 let help = false;
+let includeCore = false;
 let selectorsOnly = false;
 const args = process.argv.slice(2);
 for (let index = 0; index < args.length; index++) {
@@ -16,6 +27,8 @@ for (let index = 0; index < args.length; index++) {
     selectorsOnly = true;
   } else if (!selectorsOnly && argument === '--help') {
     help = true;
+  } else if (!selectorsOnly && argument === '--include-core') {
+    includeCore = true;
   } else if (!selectorsOnly && argument === '--extension-repo') {
     const path = args[++index];
     if (!path || !isAbsolute(path))
@@ -29,16 +42,24 @@ for (let index = 0; index < args.length; index++) {
 }
 if (help) {
   console.log(
-    'node scripts/verify.mjs [--extension-repo /absolute/path]... [tests/example.test.ts...]',
+    'node scripts/verify.mjs [--include-core] [--extension-repo /absolute/path]... [tests/example.test.ts...]',
   );
-  console.log('Defaults to this repository and its main repository; tests run serially.');
+  console.log(
+    'Defaults to every extension repository test. --include-core also selects Core tests.',
+  );
+  console.log(
+    'All test runners are serial. Staging, caches and temporary files stay in this worktree.',
+  );
   process.exit(0);
 }
 
-const common = fileURLToPath(new URL('../', import.meta.url));
-const core = resolve(common, process.env.PIER_CORE_DIR ?? '../pier');
-const repositories = [await realpath(common)];
-const seen = new Set([await realpath(core), repositories[0]]);
+const common = await realpath(fileURLToPath(new URL('../', import.meta.url)));
+const core = await realpath(resolve(common, process.env.PIER_CORE_DIR ?? '../pier'));
+if (core === common) throw new Error('Core and extension repositories must be distinct.');
+const localPnpm = join(common, 'node_modules', 'pnpm', 'bin', 'pnpm.mjs');
+await readFile(localPnpm);
+const repositories = [common];
+const seen = new Set([core, common]);
 for (const path of requested) {
   if (!(await stat(path)).isDirectory())
     throw new Error('Extension repository path must be a directory: ' + path);
@@ -47,11 +68,17 @@ for (const path of requested) {
   seen.add(canonical);
   repositories.push(canonical);
 }
-const sandbox = await mkdtemp(join(tmpdir(), 'pier-runtime-verification-'));
+const verification = join(common, '.verification');
+const temporary = join(common, '.t');
+await mkdir(verification, { recursive: true });
+await mkdir(temporary, { recursive: true });
+const sandbox = await mkdtemp(join(verification, 'run-'));
 function portable(path) {
   const name = basename(path);
   return (
-    !['.git', 'node_modules', 'dist', 'coverage', '.npmrc', '.env'].includes(name) &&
+    !['.git', '.verification', '.t', 'node_modules', 'dist', 'coverage', '.npmrc', '.env'].includes(
+      name,
+    ) &&
     !name.startsWith('.env.') &&
     !/\.(tgz|sqlite(?:-shm|-wal)?)$/.test(name)
   );
@@ -64,12 +91,33 @@ try {
         recursive: true,
         filter: portable,
       });
+  // Quality tests inspect extension build metadata. Core builds below use direct entrypoints.
+  for (const file of ['build.mjs', 'build-runtime.mjs'])
+    await copyFile(join(common, 'scripts', file), join(sandbox, 'scripts', file));
+
   const workspace = join(sandbox, 'pnpm-workspace.yaml');
   const text = await readFile(workspace, 'utf8');
+  for (const key of ['verifyDepsBeforeRun', 'minimumReleaseAgeExclude']) {
+    if (new RegExp('^' + key + '\\s*:', 'm').test(text))
+      throw new Error('Core workspace already defines verification-owned setting: ' + key);
+  }
   await writeFile(
     workspace,
-    text + '\nminimumReleaseAgeExclude:\n  - "@anthropic-ai/claude-agent-sdk*"\n',
+    text +
+      '\nverifyDepsBeforeRun: false\nminimumReleaseAgeExclude:\n  - "@anthropic-ai/claude-agent-sdk*"\n',
   );
+  await writeFile(
+    join(sandbox, '.npmrc'),
+    [
+      ['store-dir', join(verification, 'pnpm-store')],
+      ['cache-dir', join(verification, 'pnpm-cache')],
+      ['state-dir', join(verification, 'pnpm-state')],
+      ['registry', 'https://registry.npmjs.org'],
+    ]
+      .map(([key, value]) => key + '=' + value)
+      .join('\n') + '\n',
+  );
+
   const configuration = join(sandbox, 'runtimes.json');
   const modules = [];
   await readFile(join(common, 'dist/acp/index.js'));
@@ -89,37 +137,101 @@ try {
     }
   }
   await writeFile(configuration, JSON.stringify(modules));
-  const env = { ...process.env };
-  delete env.PIER_RUNTIME_CONFIG;
-  function pnpm(...args) {
-    const result = spawnSync('pnpm', args, { cwd: sandbox, env, stdio: 'inherit' });
-    if (result.error) throw result.error;
-    if (result.status !== 0)
-      throw new Error('pnpm ' + args[0] + ' exited with status ' + result.status);
-  }
-  pnpm('install', '--no-frozen-lockfile');
-  pnpm('build');
-  if (env.PIER_TEST_DISTRIBUTION === '1' || env.PIER_NATIVE_SETUP === '1')
-    pnpm('pack:distribution');
-  // Only extension tests own this manifest. Core tests start isolated daemons
-  // with their own stateDir/runtimes.json, which a process-wide override masks.
-  const files = selectors.length
-    ? selectors
-    : globSync(['tests/*.test.{ts,mjs}', 'packages/*/test/*.test.{ts,mjs}'], {
-        cwd: sandbox,
-      }).sort();
-  if (!files.length) throw new Error('No test files selected');
+
+  const available = globSync(
+    ['tests/*.test.{ts,mjs}', 'packages/*/test/*.test.{ts,mjs}', 'plugins/*/test/*.test.{ts,mjs}'],
+    { cwd: sandbox },
+  ).sort();
+  const owned = (file) => repositories.some((root) => existsSync(join(root, file)));
+  const selected = selectors.length
+    ? selectors.map((file) => relative(sandbox, resolve(sandbox, file)))
+    : available.filter((file) => includeCore || owned(file));
+  if (!selected.length) throw new Error('No test files selected');
   const extensions = [];
   const standalone = [];
-  for (const file of files) {
-    const path = relative(sandbox, resolve(sandbox, file));
-    const owned = repositories.some((root) => existsSync(join(root, path)));
-    (owned ? extensions : standalone).push(file);
+  for (const file of selected) {
+    if (!available.includes(file)) throw new Error('Unknown test file selector: ' + file);
+    if (!owned(file) && !includeCore)
+      throw new Error('Core test selector requires --include-core: ' + file);
+    (owned(file) ? extensions : standalone).push(file);
   }
-  if (standalone.length) pnpm('test', ...standalone);
+  if (new Set(selected).size !== selected.length) throw new Error('Duplicate test file selector');
+  console.log(
+    'Verification selected ' +
+      extensions.length +
+      ' extension and ' +
+      standalone.length +
+      ' Core test files.',
+  );
+
+  const env = {
+    ...process.env,
+    PATH: join(common, 'node_modules', '.bin') + delimiter + (process.env.PATH ?? ''),
+    TMPDIR: temporary,
+    TEMP: temporary,
+    TMP: temporary,
+    PNPM_HOME: join(verification, 'pnpm-home'),
+    npm_config_cache: join(verification, 'npm-cache'),
+  };
+  delete env.PIER_RUNTIME_CONFIG;
+  function node(arguments_, cwd = sandbox) {
+    const result = spawnSync(process.execPath, arguments_, { cwd, env, stdio: 'inherit' });
+    if (result.error) throw result.error;
+    if (result.status !== 0)
+      throw new Error(
+        'node ' +
+          arguments_[0] +
+          ' exited with status ' +
+          result.status +
+          ', signal ' +
+          result.signal,
+      );
+  }
+  // Preserve exact lock versions while routing staged tarballs through the public registry.
+  // This is dependency provenance normalization at the verification boundary, not a runtime fallback.
+  const lockfile = join(sandbox, 'pnpm-lock.yaml');
+  if (existsSync(lockfile)) {
+    const lock = await readFile(lockfile, 'utf8');
+    await writeFile(
+      lockfile,
+      lock.replace(/https:\/\/[^/\s]+\/([^\s,}]+\.tgz)/g, 'https://registry.npmjs.org/$1'),
+    );
+  }
+  // Install is explicit and local. No subsequent package-manager run may implicitly reinstall.
+  node([
+    localPnpm,
+    'install',
+    '--no-frozen-lockfile',
+    '--store-dir',
+    join(verification, 'pnpm-store'),
+    '--config.cache-dir=' + join(verification, 'pnpm-cache'),
+    '--config.state-dir=' + join(verification, 'pnpm-state'),
+    '--registry=https://registry.npmjs.org',
+  ]);
+  node([join(sandbox, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', 'tsconfig.json']);
+  const plugins = await readdir(join(sandbox, 'plugins'), { withFileTypes: true });
+  for (const plugin of plugins
+    .filter((entry) => entry.isDirectory())
+    .sort((a, b) => a.name.localeCompare(b.name))) {
+    const directory = join(sandbox, 'plugins', plugin.name);
+    const manifest = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'));
+    if (manifest.scripts?.build !== 'node build.mjs')
+      throw new Error('Unknown Core plugin build entrypoint: ' + plugin.name);
+    node(['build.mjs'], directory);
+  }
+  const web = join(sandbox, 'apps', 'web');
+  const webManifest = JSON.parse(await readFile(join(web, 'package.json'), 'utf8'));
+  if (webManifest.scripts?.build !== 'node build.mjs')
+    throw new Error('Unknown Core Web build entrypoint');
+  node(['build.mjs'], web);
+  if (env.PIER_TEST_DISTRIBUTION === '1' || env.PIER_NATIVE_SETUP === '1')
+    node(['scripts/build-distributions.mjs']);
+  // Core tests own isolated runtime manifests; extension tests own the built runtime manifest.
+  // The Core selector wrapper starts Node with --test-concurrency=1 and rejects unknown files.
+  if (standalone.length) node(['scripts/test.mjs', ...standalone]);
   if (extensions.length) {
     env.PIER_RUNTIME_CONFIG = configuration;
-    pnpm('test', ...extensions);
+    node(['scripts/test.mjs', ...extensions]);
   }
 } finally {
   await rm(sandbox, { force: true, recursive: true });

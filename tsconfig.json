@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "allowSyntheticDefaultImports": true,
+    "verbatimModuleSyntax": true,
+    "strict": true,
+    "erasableSyntaxOnly": true,
+    "skipLibCheck": true,
+    "types": ["node"],
+    "paths": {
+      "@ai-pier/core": ["../pier/packages/core/src/index.ts"],
+      "@ai-pier/core/*": ["../pier/packages/core/src/*.ts"],
+      "@ai-pier/adapter-claude/compatible": ["./packages/claude/src/index.ts"],
+      "@ai-pier/adapter-acp/core": ["./packages/acp/src/core.ts"],
+      "@ai-pier/codex-runtime/*": ["./packages/codex-runtime/*.d.ts"]
+    },
+    "allowJs": true,
+    "checkJs": false
+  },
+  "include": ["packages/*/src/**/*.ts", "packages/pi/test/**/*.ts"]
+}

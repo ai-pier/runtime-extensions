@@ -1,0 +1,17 @@
+{
+  "name": "@ai-pier/runtime-pi",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/extension.ts",
+    "./cli": "./src/cli.ts"
+  },
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "chokidar": "4.0.3",
+    "split2": "4.2.0",
+    "zod": "4.6.7"
+  }
+}

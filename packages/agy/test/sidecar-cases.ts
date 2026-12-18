@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -22,8 +22,9 @@ import {
 import { seedAppDb } from './app-fixture.ts';
 
 test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and project-scoped create', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-app-sidecar-'));
-  const profile = join(root, 'antigravity');
+  const root = await mkdtemp(join(tmpdir(), 'a'));
+  // Keep the native Unix socket fixture below the platform pathname limit.
+  const profile = root;
   const configDir = join(root, 'config');
   const realWork = join(root, 'real-work');
   const linkWork = join(root, 'link-work');
@@ -61,7 +62,7 @@ test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and p
       title: 'App Chat With Sidecar',
       updatedAt: '2026-12-14 06:00:00+00:00',
       status: 'CASCADE_RUN_STATUS_IDLE',
-      appDataDir: 'antigravity',
+      appDataDir: basename(profile),
     },
   ]);
 
@@ -332,8 +333,9 @@ test('Agy App Sidecar CLI starts cleanly when invoked via a symlinked directory 
 });
 
 test('Agy App persists uploaded images for reply and create, strips attachment block in history, and cleans up on failure', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-app-images-'));
-  const profile = join(root, 'antigravity');
+  const root = await mkdtemp(join(tmpdir(), 'i'));
+  // Keep the native Unix socket fixture below the platform pathname limit.
+  const profile = root;
   const configDir = join(root, 'config');
   const work = join(root, 'work');
   await mkdir(profile, { recursive: true });
@@ -362,7 +364,7 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
       cwd: work,
       title: 'Image Chat',
       updatedAt: '2026-12-14 07:00:00+00:00',
-      appDataDir: 'antigravity',
+      appDataDir: basename(profile),
     },
   ]);
 

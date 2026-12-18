@@ -316,7 +316,17 @@ test(
           .getAttribute('open'),
         '',
       );
-      await past.getByText('整理原生记录', { exact: true }).waitFor();
+      // A settled checklist from a prior exchange is retained as a native fact,
+      // but is neither work history nor the current exchange's active plan dock.
+      assert.ok(
+        history(thread).some(
+          (message) =>
+            message.presentation?.kind === 'plan' &&
+            message.presentation.steps?.some((step) => step.text === '整理原生记录'),
+        ),
+      );
+      assert.equal(await past.getByText('整理原生记录', { exact: true }).count(), 0);
+      assert.equal(await page.getByTestId('plan-dock').count(), 0);
       const actions = past.getByText('运行 3 条命令', { exact: true });
       await past.getByTestId('reasoning').waitFor();
       await actions.click();
@@ -377,6 +387,27 @@ test(
       await edit.getByTestId('diff').getByText('+new title', { exact: true }).waitFor();
       await transcript.getByText('历史条目 0', { exact: true }).waitFor();
       await page.setViewportSize({ width: 390, height: 844 });
+      const themeBackgrounds: string[] = [];
+      for (const theme of ['light', 'dark'] as const) {
+        await page.evaluate(
+          (value) => document.documentElement.setAttribute('data-theme', value),
+          theme,
+        );
+        themeBackgrounds.push(
+          await page.evaluate(() => getComputedStyle(document.body).backgroundColor),
+        );
+        assert.equal(
+          await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+          true,
+        );
+        assert.equal(await transcript.getByText('完整句子', { exact: true }).count(), 1);
+      }
+      assert.notEqual(
+        themeBackgrounds[0],
+        themeBackgrounds[1],
+        'light/dark must apply distinct native page styles',
+      );
+
       assert.equal(
         await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
         true,

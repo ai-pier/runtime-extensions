@@ -9,6 +9,7 @@ on:
       - 'agy-v*'
       - 'agy-app-v*'
       - 'acp-v*'
+      - 'pi-v*'
   workflow_dispatch:
     inputs:
       target:
@@ -23,6 +24,7 @@ on:
           - agy
           - agy-app
           - acp
+          - pi
       version:
         description: 'Semver version to publish (e.g. 0.1.1, without leading v)'
         required: true
@@ -75,6 +77,10 @@ jobs:
           else
             DRY_RUN="false"
             case "$GITHUB_REF_NAME" in
+              pi-v*)
+                TARGET="pi"
+                RAW="${GITHUB_REF_NAME#pi-v}"
+                ;;
               acp-v*)
                 TARGET="acp"
                 RAW="${GITHUB_REF_NAME#acp-v}"
@@ -117,7 +123,7 @@ jobs:
           fi
 
           if [ "$TARGET" = "all" ]; then
-            TARGETS="claude,codex,agy,agy-app,acp"
+            TARGETS="claude,codex,agy,agy-app,acp,pi"
           else
             TARGETS="$TARGET"
           fi
@@ -162,6 +168,7 @@ jobs:
           PIER_CORE_DIR: ../pier
         run: |
           node scripts/verify.mjs \
+            packages/pi/test/*.test.ts \
             packages/acp/test/*.test.ts \
             packages/codex/test/adapter.test.ts \
             packages/codex/test/history.test.ts \
