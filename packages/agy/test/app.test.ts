@@ -566,3 +566,48 @@ test('App publishes planner changes before tool output and recovers the latest c
   const older = await cold.readHistory!(sid, { before: detail.history.before, turns: 1 });
   assert.deepEqual(older.latestPlan, detail.latestPlan);
 });
+
+test('agy-app reports no session permission tier from local state or Sidecar alone', async (t) => {
+  // The Antigravity App conversation DB and transcript persist the last-used
+  // model but never a per-session execution permission tier, and the official
+  // Sidecar bridge create/send payload only carries text/model/title.
+  // A global permissionPreset, if present in app config, is not session-scoped
+  // and may be stale, so it must NOT be reported as replySelection.permissionMode
+  // (cross-runtime inheritance could otherwise escalate). The tier is reported
+  // only from a live runtime current_mode_update / deterministic bypass flag, which
+  // the app Sidecar path does not observe; hence a cold app session stays undefined.
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-perm-evidence-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  await mkdir(profile, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const sid = randomUUID();
+  seedAppDb(profile, [
+    { id: sid, cwd: work, title: 'Cold App Chat', updatedAt: '2026-12-18 06:00:00+00:00' },
+  ]);
+  const logsDir = join(profile, 'brain', sid, '.system_generated', 'logs');
+  await mkdir(logsDir, { recursive: true });
+  await writeFile(
+    join(logsDir, 'transcript_full.jsonl'),
+    JSON.stringify({
+      step_index: 0,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-18T06:00:00Z',
+      model: 'gemini-4-neon-high',
+    }) + '\n',
+  );
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set([sid]),
+  });
+  t.after(() => adapter.close?.());
+
+  const detail = await adapter.read(sid);
+  assert.equal(detail.replySelection?.permissionMode, undefined);
+});
