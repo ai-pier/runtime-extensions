@@ -728,7 +728,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         reportIssue?.(
           new PierError(
             'cli_not_installed',
-            '未检测到本机 Claude Code CLI，安装后即可使用（或检查 PATH）。',
+            `未检测到本机 ${agentName(agent)} CLI，安装后即可使用（或检查 PATH）。`,
             503,
             'warning',
           ),
