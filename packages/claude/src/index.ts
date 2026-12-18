@@ -246,6 +246,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     };
     return { add, release };
   }
+  async function canonicalCwd(value: string): Promise<string> {
+    return realpath(value).catch(() => resolve(value));
+  }
   async function confirmInput(
     nativeId: string,
     cwd: string,
@@ -256,7 +259,8 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     previous?: Set<string>,
   ) {
     const { session, turns, messages } = await history.read(nativeId);
-    if (session.cwd !== cwd) return;
+    if (session.cwd !== cwd && (await canonicalCwd(session.cwd)) !== (await canonicalCwd(cwd)))
+      return;
     // The prompt UUID owns the turn. A result frame has its own, unrelated UUID.
     const candidates = turns.filter(({ id }) =>
       requestId
