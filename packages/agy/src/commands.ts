@@ -90,7 +90,7 @@ export function createCommands({
   openRpc,
   recordAcpModels,
   discoverModels,
-  events: { applySessionUpdate, closePromptStream, finishPromptTurn },
+  events: { replayUpdate, closePromptStream, finishPromptTurn },
 }: CommandContext): Pick<Adapter, 'create' | 'fork' | 'send'> {
   const { mcp } = options;
   const { managed, getOrCreateManaged, scheduleIdleClose, unloadSession } = registry;
@@ -152,13 +152,13 @@ export function createCommands({
     const owner = turn.promptOwner;
     function settle(type: 'turn.completed' | 'turn.interrupted' | 'turn.failed', error?: unknown) {
       if (entry.activeTurn !== turn || turn.promptOwner !== owner) return;
+      if (type === 'turn.failed') onFailure?.(error);
       const finish = () => finishPromptTurn(entry, turn, type, error);
       // Agy detaches the previous prompt before we know whether the steer was admitted.
       if (turn.handoff) {
         turn.handoff.finishPrevious = finish;
         return;
       }
-      if (type === 'turn.failed') onFailure?.(error);
       return finish();
     }
     prompt.then(
@@ -191,7 +191,7 @@ export function createCommands({
     turn.handoff = handoff;
     function replayUpdates() {
       turn.handoff = undefined;
-      for (const update of handoff.bufferedUpdates) applySessionUpdate(entry, update);
+      for (const update of handoff.bufferedUpdates) replayUpdate(entry, turn, update);
     }
 
     let timer: NodeJS.Timeout | undefined;

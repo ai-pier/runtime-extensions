@@ -331,10 +331,12 @@ test(
           if (method !== 'session/prompt') return request(method, params, requestOptions);
           const id = ++promptCount;
           trace.push(`prompt ${id}`);
-          return request(method, params, requestOptions).then((raw) => {
-            trace.push(`${id} ${(raw as { stopReason: string }).stopReason}`);
-            return raw;
-          });
+          const prompt = request(method, params, requestOptions);
+          prompt.then(
+            (raw) => trace.push(`${id} ${(raw as { stopReason: string }).stopReason}`),
+            () => trace.push(`${id} rejected`),
+          );
+          return prompt;
         };
         return rpc;
       },

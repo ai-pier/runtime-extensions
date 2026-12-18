@@ -7,11 +7,13 @@ import test, { type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { PierError, type NativeChange } from '@ai-pier/core';
 import { createAgyAdapter, type AgyOptions } from '../src/index.ts';
+import { diagnostics } from '../src/session.ts';
 import { mockRpc } from './mock-rpc.ts';
 
 async function runningTurn(
   t: TestContext,
   checkWriters: AgyOptions['checkWriters'] = async () => new Set(),
+  admit = true,
 ) {
   const profile = await mkdtemp(join(tmpdir(), 'agy-steer-'));
   t.after(() => rm(profile, { recursive: true, force: true }));
@@ -29,13 +31,17 @@ async function runningTurn(
       update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Working' } },
     },
   };
-  const { rpc, emit, notifications, calls } = mockRpc((method, params, send) => {
-    if (method === 'session/new') return { sessionId };
-    if (method !== 'session/prompt') return {};
-    if (!prompts.length) send(progress);
+  const { rpc, emit, notifications, calls } = mockRpc((method) =>
+    method === 'session/new' ? { sessionId } : {},
+  );
+  // Return the controlled promise directly, as the stdio transport does.
+  const request = rpc.request;
+  rpc.request = (method, params = {}) => {
+    if (method !== 'session/prompt') return request(method, params);
+    if (!prompts.length && admit) emit(progress);
     const [{ text }] = params.prompt as { text: string }[];
     return new Promise((resolve, reject) => prompts.push({ text, resolve, reject }));
-  });
+  };
   const adapter = createAgyAdapter({
     profile,
     rpc,
@@ -45,11 +51,13 @@ async function runningTurn(
   t.after(() => adapter.close!());
   const events: NativeChange[] = [];
   t.after(await adapter.observe!((e) => events.push(e)));
-  await adapter.create!(profile, 'Start', [], undefined, { requestId: randomUUID() });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const initial = adapter.create!(profile, 'Start', [], undefined, { requestId: randomUUID() });
+  if (admit) await initial;
+  else await t.waitFor(() => assert.ok(prompts[0]));
   const read = () => adapter.read(sessionId);
   const turnId = (await read()).steerableTurnId!;
   assert.ok(turnId);
-  t.mock.timers.enable({ apis: ['setTimeout'] });
   const steer = (text: string) =>
     adapter.send(sessionId, text, [], undefined, {
       requestId: randomUUID(),
@@ -63,11 +71,25 @@ async function runningTurn(
     );
     await writeFile(join(logs, 'transcript_full.jsonl'), rows.join('\n') + '\n');
   };
+  const chunk = (text: string) =>
+    emit({
+      method: 'session/update',
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'M',
+          content: { type: 'text', text },
+        },
+      },
+    });
   const terminal = () =>
     events.flatMap((e) =>
       e.transition && e.transition.type !== 'turn.started' ? [e.transition] : [],
     );
   return {
+    initial,
+    chunk,
     adapter,
     sessionId,
     turnId,
@@ -315,19 +337,7 @@ test('unconfirmed steer responses cannot claim completion or a persisted user in
 });
 
 test('a malformed steer replays buffered updates before finishing the previous prompt', async (t) => {
-  const { prompts, steer, events, emit, sessionId, terminal, turnId } = await runningTurn(t);
-  const chunk = (text: string) =>
-    emit({
-      method: 'session/update',
-      params: {
-        sessionId,
-        update: {
-          sessionUpdate: 'agent_message_chunk',
-          messageId: 'M',
-          content: { type: 'text', text },
-        },
-      },
-    });
+  const { prompts, steer, events, chunk, terminal, turnId } = await runningTurn(t);
   const sent = steer('Unknown');
   await t.waitFor(() => assert.ok(prompts[1]));
   chunk('A');
@@ -380,4 +390,82 @@ test('closing a fixed RPC during steer admission never schedules an idle session
     calls.some((call) => call.method === 'session/close'),
     false,
   );
+});
+
+test('same-batch detach and first chunk keep the new reply together across admission', async (t) => {
+  const { prompts, steer, chunk, events } = await runningTurn(t);
+  chunk('A');
+  const sent = steer('Next');
+  await t.waitFor(() => assert.ok(prompts[1]));
+  prompts[0].resolve({ stopReason: 'end_turn' });
+  chunk('B1');
+  await setImmediate();
+  t.mock.timers.tick(180);
+  await sent;
+  chunk('B2');
+  t.mock.timers.tick(60);
+  assert.deepEqual(
+    events.flatMap((e) => (e.liveText ? [e.liveText.text] : [])),
+    ['A', 'B1B2'],
+  );
+  prompts[1].resolve({ stopReason: 'end_turn' });
+});
+
+test('one bad buffered update cannot block the next chunk or prompt completion', async (t) => {
+  const { prompts, steer, chunk, emit, events, sessionId, terminal, turnId } = await runningTurn(t);
+  const sent = steer('Next');
+  await t.waitFor(() => assert.ok(prompts[1]));
+  prompts[0].resolve({ stopReason: 'end_turn' });
+  await setImmediate();
+  const errors: unknown[] = [];
+  const observe = (data: unknown) => errors.push(data);
+  diagnostics.subscribe(observe);
+  t.after(() => {
+    diagnostics.unsubscribe(observe);
+  });
+  const update = (value: object) =>
+    emit({ method: 'session/update', params: { sessionId, update: value } });
+  const before = events.length;
+  update({ sessionUpdate: 'session_info_update', title: 'Updated' });
+  assert.equal(events[before]?.scope, 'session');
+  update({
+    sessionUpdate: 'agent_message_chunk',
+    content: {
+      type: 'text',
+      get text() {
+        throw new TypeError('bad chunk');
+      },
+    },
+  });
+  chunk('OK');
+  await setImmediate();
+  assert.deepEqual(errors, []);
+  prompts[1].resolve({ stopReason: 'end_turn' });
+  await sent;
+  assert.deepEqual(errors, [{ stage: 'observer', method: 'session/update', code: 'TypeError' }]);
+  assert.ok(events.some((e) => e.liveText?.text === 'OK'));
+  assert.deepEqual(terminal(), [{ type: 'turn.completed', turnId }]);
+});
+
+test('unadmitted initial prompt and steer retain both errors around a same-batch update', async (t) => {
+  const { initial, prompts, steer, emit, sessionId, terminal, turnId } = await runningTurn(
+    t,
+    undefined,
+    false,
+  );
+  const sent = steer('Next');
+  await t.waitFor(() => assert.ok(prompts[1]));
+  const first = new PierError('invalid_request', 'Invalid params (-32602)', 400);
+  const second = new PierError('agy_protocol', 'Rejected (-32603)', 502);
+  prompts[0].reject(first);
+  emit({
+    method: 'session/update',
+    params: { sessionId, update: { sessionUpdate: 'usage_update' } },
+  });
+  prompts[1].reject(second);
+  await Promise.all([
+    assert.rejects(initial, (e) => e === first),
+    assert.rejects(sent, (e) => e === second),
+  ]);
+  assert.deepEqual(terminal(), [{ type: 'turn.failed', turnId }]);
 });

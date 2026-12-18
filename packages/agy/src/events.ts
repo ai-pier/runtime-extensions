@@ -19,6 +19,7 @@ import {
   asObject,
   str,
   clearIdleTimer,
+  diagnostics,
 } from './session.ts';
 import { closeActiveStream, resolvePersistedTurnSpan } from './turns.ts';
 
@@ -250,16 +251,6 @@ export function createEventHandler({
 
     const entry = managed.get(sessionId);
     if (!entry) return;
-    const handoff = entry.activeTurn?.handoff;
-    if (handoff?.finishPrevious) {
-      handoff.bufferedUpdates.push(update);
-      return;
-    }
-    applySessionUpdate(entry, update);
-  }
-
-  function applySessionUpdate(entry: ManagedSession, update: AcpSessionUpdate) {
-    const sessionId = entry.nativeId;
     const kind = update.sessionUpdate;
     if (kind === 'session_info_update') {
       const title = str(update.title);
@@ -271,7 +262,8 @@ export function createEventHandler({
       return;
     }
 
-    if (kind === 'config_option_update' && Array.isArray(update.configOptions)) {
+    if (kind === 'config_option_update') {
+      if (!Array.isArray(update.configOptions)) return;
       recordAcpModels(
         { configOptions: update.configOptions as AcpSessionInitResult['configOptions'] },
         entry,
@@ -291,7 +283,32 @@ export function createEventHandler({
 
     const turn = entry.activeTurn;
     if (!turn) return;
+    const handoff = turn.handoff;
+    if (!handoff) return applyTurnUpdate(entry, turn, update);
 
+    // A preceding detach in the same stdout batch settles in a promise microtask.
+    queueMicrotask(() => {
+      if (entry.activeTurn !== turn || entry.rpc !== turn.rpc || turn.rpc.closed) return;
+      if (turn.handoff === handoff && handoff.finishPrevious) handoff.bufferedUpdates.push(update);
+      else replayUpdate(entry, turn, update);
+    });
+  }
+
+  function replayUpdate(entry: ManagedSession, turn: ActiveTurn, update: AcpSessionUpdate) {
+    try {
+      applyTurnUpdate(entry, turn, update);
+    } catch (error) {
+      diagnostics.publish({
+        stage: 'observer',
+        method: 'session/update',
+        code: error instanceof Error ? error.name : 'unknown',
+      });
+    }
+  }
+
+  function applyTurnUpdate(entry: ManagedSession, turn: ActiveTurn, update: AcpSessionUpdate) {
+    const sessionId = entry.nativeId;
+    const kind = update.sessionUpdate;
     if (!turn.admitted) {
       turn.admitted = true;
       turn.admitResolve?.();
@@ -428,5 +445,5 @@ export function createEventHandler({
     }
   }
 
-  return { handleRpcFrame, applySessionUpdate, closePromptStream, finishPromptTurn };
+  return { handleRpcFrame, replayUpdate, closePromptStream, finishPromptTurn };
 }
