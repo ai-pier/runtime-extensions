@@ -250,7 +250,16 @@ export function createEventHandler({
 
     const entry = managed.get(sessionId);
     if (!entry) return;
+    const handoff = entry.activeTurn?.handoff;
+    if (handoff?.finishPrevious) {
+      handoff.bufferedUpdates.push(update);
+      return;
+    }
+    applySessionUpdate(entry, update);
+  }
 
+  function applySessionUpdate(entry: ManagedSession, update: AcpSessionUpdate) {
+    const sessionId = entry.nativeId;
     const kind = update.sessionUpdate;
     if (kind === 'session_info_update') {
       const title = str(update.title);
@@ -419,5 +428,5 @@ export function createEventHandler({
     }
   }
 
-  return { handleRpcFrame, closePromptStream, finishPromptTurn };
+  return { handleRpcFrame, applySessionUpdate, closePromptStream, finishPromptTurn };
 }

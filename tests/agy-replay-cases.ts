@@ -328,14 +328,23 @@ test('Agy CLI keeps ACP replay boundaries aligned across delayed tool_call_updat
   // Same-text steer "继续" followed by reused 256-char explicit messageId!
   const steerableTurnId = (await client.read(replayPublicId)).steerableTurnId!;
   assert.ok(steerableTurnId);
-  await client.send(replayPublicId, '继续', randomUUID(), {
+  const steering = client.send(replayPublicId, '继续', randomUUID(), {
     delivery: { mode: 'steer', turnId: steerableTurnId },
   });
+  await t.waitFor(
+    () =>
+      assert.equal(
+        recordedUpdates.filter((u) => u.sessionUpdate === 'user_message_chunk').length,
+        2,
+      ),
+    { interval: 1 },
+  );
   pushAndEmit({
     sessionUpdate: 'agent_message_chunk',
     messageId: max256Id,
     content: { type: 'text', text: 'B1' },
   });
+  await steering;
   pushAndEmit({
     sessionUpdate: 'agent_message_chunk',
     messageId: max256Id,

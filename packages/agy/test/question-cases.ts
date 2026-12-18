@@ -399,7 +399,21 @@ test('Agy steered turn emits completion for the final steered turn while preserv
     requestId: steerRequestId,
     delivery: { mode: 'steer', turnId: running.steerableTurnId },
   });
+  const chunk = (text: string) =>
+    emit({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'orig-1',
+          content: { type: 'text', text },
+        },
+      },
+    });
   await t.waitFor(() => assert.equal(promptCalls, 2));
+  chunk('rev');
   t.mock.timers.tick(180);
   assert.deepEqual(await steering, {
     nativeId: sid,
@@ -407,32 +421,22 @@ test('Agy steered turn emits completion for the final steered turn while preserv
     clientMessageId: steerRequestId,
   });
 
-  t.mock.timers.tick(31_000);
-  assert.ok(!calls.some((c) => c.method === 'session/close'));
-  assert.ok(!events.some((c) => c.transition?.type === 'turn.completed'));
-  const active = await adapter.read(sid);
-  assert.equal(active.session.activity?.state, 'running');
-  assert.equal(active.steerableTurnId, running.steerableTurnId);
-  emit({
-    jsonrpc: '2.0',
-    method: 'session/update',
-    params: {
-      sessionId: sid,
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        messageId: 'orig-1',
-        content: { type: 'text', text: 'revised' },
-      },
-    },
-  });
+  chunk('ised');
   t.mock.timers.tick(60);
-  t.mock.timers.reset();
   const live = events.flatMap((c) => (c.liveText ? [c.liveText] : []));
   assert.deepEqual(
     live.map((change) => change.text),
     ['original', 'revised'],
   );
   assert.notEqual(live[0].itemId, live[1].itemId);
+
+  t.mock.timers.tick(31_000);
+  assert.ok(!calls.some((c) => c.method === 'session/close'));
+  assert.ok(!events.some((c) => c.transition?.type === 'turn.completed'));
+  const active = await adapter.read(sid);
+  assert.equal(active.session.activity?.state, 'running');
+  assert.equal(active.steerableTurnId, running.steerableTurnId);
+  t.mock.timers.reset();
 
   await writeFile(
     join(logsDir, 'transcript_full.jsonl'),

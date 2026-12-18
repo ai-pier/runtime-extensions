@@ -196,7 +196,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
   }
 
   const isClosed = () => closed;
-  const { handleRpcFrame, closePromptStream, finishPromptTurn } = createEventHandler({
+  const events = createEventHandler({
     profile,
     registry,
     observerId,
@@ -209,12 +209,12 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
   const standardSlot: TransportSlotManager = createTransportSlot({
     fixedRpc: options.rpc,
     connect: (onClose) => connector({ profile, executable, env, skipPermissions: false }, onClose),
-    onFrame: handleRpcFrame,
+    onFrame: events.handleRpcFrame,
   });
   const bypassSlot: TransportSlotManager = createTransportSlot({
     fixedRpc: options.rpc,
     connect: (onClose) => connector({ profile, executable, env, skipPermissions: true }, onClose),
-    onFrame: handleRpcFrame,
+    onFrame: events.handleRpcFrame,
   });
   const history = createHistory({
     options,
@@ -240,8 +240,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     openRpc,
     recordAcpModels,
     discoverModels,
-    closePromptStream,
-    finishPromptTurn,
+    events,
   });
   const create = commands.create;
   const fork = commands.fork;
@@ -377,6 +376,8 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       listeners.clear();
       for (const entry of managed.values()) {
         clearIdleTimer(entry);
+        entry.loaded = false;
+        entry.rpc = undefined;
         if (entry.activeTurn?.liveTimer) {
           clearTimeout(entry.activeTurn.liveTimer);
           entry.activeTurn.liveTimer = undefined;

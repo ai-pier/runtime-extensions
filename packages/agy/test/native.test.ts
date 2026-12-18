@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -314,16 +315,38 @@ test(
   { skip: process.env.PIER_NATIVE_AGY !== '1' },
   async (t) => {
     const { tmp, profile, work } = await isolatedProfile(t);
+    // Resolve the installed binary before isolating HOME. The agy launcher may use $HOME.
+    const binary = join(homedir(), '.local', 'opt', 'antigravity-cli', 'agy');
+    const trace: string[] = [];
+    let promptCount = 0;
     const adapter = createAgyAdapter({
       profile,
+      executable: existsSync(binary) ? binary : 'agy',
       watchFiles: false,
       env: { ...process.env, HOME: tmp },
+      async connectRpc(options, onClose) {
+        const rpc = await connectAgy(options, onClose);
+        const request = rpc.request.bind(rpc);
+        rpc.request = (method, params, requestOptions) => {
+          if (method !== 'session/prompt') return request(method, params, requestOptions);
+          const id = ++promptCount;
+          trace.push(`prompt ${id}`);
+          return request(method, params, requestOptions).then((raw) => {
+            trace.push(`${id} ${(raw as { stopReason: string }).stopReason}`);
+            return raw;
+          });
+        };
+        return rpc;
+      },
     });
     t.after(() => adapter.close!());
     const transitions: NativeTransition[] = [];
     t.after(
       await adapter.observe!(({ transition }) => {
-        if (transition?.type.startsWith('turn.')) transitions.push(transition);
+        if (transition?.type.startsWith('turn.')) {
+          transitions.push(transition);
+          trace.push(transition.type);
+        }
       }),
     );
 
@@ -343,11 +366,19 @@ test(
     );
     assert.deepEqual(receipt, { nativeId, turnId, clientMessageId: requestId });
     const running = await adapter.read(nativeId);
-    assert.equal(running.session.activity?.state, 'running');
-    assert.equal(running.interruptibleTurnId, turnId);
-    assert.deepEqual(transitions, [{ type: 'turn.started', turnId }]);
-
+    if (!trace.includes('2 end_turn')) {
+      assert.equal(running.session.activity?.state, 'running');
+      assert.equal(running.interruptibleTurnId, turnId);
+    }
     await t.waitFor(() => assert.equal(transitions.length, 2), { timeout: 60_000, interval: 200 });
+    assert.deepEqual(trace, [
+      'turn.started',
+      'prompt 1',
+      'prompt 2',
+      '1 end_turn',
+      '2 end_turn',
+      'turn.completed',
+    ]);
     const done = await adapter.read(nativeId);
     assert.equal(done.session.activity?.state, 'idle');
     const input = done.messages.find((m) => m.role === 'user' && m.sourceMessageId === requestId);

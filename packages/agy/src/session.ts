@@ -75,8 +75,9 @@ export interface ActiveTurn {
   turnId: string;
   rpc: AgyRpc;
   promptOwner: number;
+  steerQueue: Promise<void>;
   handoff?: {
-    done: Promise<void>;
+    bufferedUpdates: AcpSessionUpdate[];
     finishPrevious?: () => Promise<void>;
   };
   questions: Map<string | number, AgyQuestion>;

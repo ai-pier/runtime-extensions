@@ -106,11 +106,11 @@ test('agy CLI scopes streamed assistant alignment per turn (with steer), retires
   // Steer the active turn and reuse explicit messageId 'm-1' in two chunks!
   const steerable = (await adapter.read(sid)).steerableTurnId!;
   assert.ok(steerable);
-  await adapter.send(sid, '补充引导', [], undefined, {
+  const steering = adapter.send(sid, '补充引导', [], undefined, {
     requestId: randomUUID(),
     delivery: { mode: 'steer', turnId: steerable },
   });
-  assert.ok(liveRows.get('m-2')?.sourceMessageId, 'steer closes the previous stream');
+  await t.waitFor(() => assert.equal(promptCalls, 2), { interval: 1 });
   emit({
     jsonrpc: '2.0',
     method: 'session/update',
@@ -123,6 +123,8 @@ test('agy CLI scopes streamed assistant alignment per turn (with steer), retires
       },
     },
   });
+  await steering;
+  assert.ok(liveRows.get('m-2')?.sourceMessageId, 'steer closes the previous stream');
   emit({
     jsonrpc: '2.0',
     method: 'session/update',

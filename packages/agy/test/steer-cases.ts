@@ -6,10 +6,13 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { PierError, type NativeChange } from '@ai-pier/core';
-import { createAgyAdapter } from '../src/index.ts';
+import { createAgyAdapter, type AgyOptions } from '../src/index.ts';
 import { mockRpc } from './mock-rpc.ts';
 
-async function runningTurn(t: TestContext) {
+async function runningTurn(
+  t: TestContext,
+  checkWriters: AgyOptions['checkWriters'] = async () => new Set(),
+) {
   const profile = await mkdtemp(join(tmpdir(), 'agy-steer-'));
   t.after(() => rm(profile, { recursive: true, force: true }));
   const sessionId = randomUUID();
@@ -26,7 +29,7 @@ async function runningTurn(t: TestContext) {
       update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Working' } },
     },
   };
-  const { rpc, emit, notifications } = mockRpc((method, params, send) => {
+  const { rpc, emit, notifications, calls } = mockRpc((method, params, send) => {
     if (method === 'session/new') return { sessionId };
     if (method !== 'session/prompt') return {};
     if (!prompts.length) send(progress);
@@ -37,7 +40,7 @@ async function runningTurn(t: TestContext) {
     profile,
     rpc,
     watchFiles: false,
-    checkWriters: async () => new Set(),
+    checkWriters,
   });
   t.after(() => adapter.close!());
   const events: NativeChange[] = [];
@@ -76,6 +79,8 @@ async function runningTurn(t: TestContext) {
     emit,
     progress,
     notifications,
+    calls,
+    events,
   };
 }
 
@@ -139,7 +144,7 @@ test('protocol rejection keeps the previous prompt and its original history boun
   await t.waitFor(() => assert.ok(prompts[1]));
   emit(progress);
   await setImmediate();
-  const error = Object.assign(new Error('Invalid params'), { code: -32602 });
+  const error = new PierError('invalid_request', 'Invalid params (-32602)', 400);
   prompts[1].reject(error);
   await assert.rejects(sent, (e) => e === error);
   assert.equal((await read()).steerableTurnId, turnId);
@@ -160,7 +165,7 @@ for (const type of ['turn.completed', 'turn.failed'] as const) {
     else prompts[0].reject(new Error('Previous prompt failed'));
     await setImmediate();
     assert.equal((await read()).steerableTurnId, turnId);
-    const error = Object.assign(new Error('Waiting for an answer'), { code: -32603 });
+    const error = new PierError('agy_protocol', 'Waiting for an answer (-32603)', 502);
     prompts[1].reject(error);
     await assert.rejects(sent, (e) => e === error);
     assert.deepEqual(terminal(), [{ type, turnId }]);
@@ -196,3 +201,183 @@ for (const stopReason of ['end_turn', 'cancelled']) {
     assert.equal((await read()).messages.at(-1)?.sourceMessageId, receipt.clientMessageId);
   });
 }
+
+test('three concurrent steers acquire writer checks and prompts in call order', async (t) => {
+  let checks = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let block = false;
+  const { prompts, steer } = await runningTurn(t, async () => {
+    if (block && ++checks === 1) await gate;
+    return new Set();
+  });
+  block = true;
+  const pending = ['A', 'B', 'C'].map(steer);
+  await setImmediate();
+  assert.equal(checks, 1);
+  release();
+  for (const [index, sent] of pending.entries()) {
+    await t.waitFor(() => assert.ok(prompts[index + 1]));
+    prompts[index].resolve({ stopReason: 'end_turn' });
+    t.mock.timers.tick(180);
+    await sent;
+  }
+  assert.equal(checks, 3);
+  assert.deepEqual(
+    prompts.map((p) => p.text),
+    ['Start', 'A', 'B', 'C'],
+  );
+  prompts[3].resolve({ stopReason: 'end_turn' });
+});
+
+test('a queued steer observes a new external writer before sending its prompt', async (t) => {
+  let locked = false;
+  const { prompts, steer } = await runningTurn(t, async (_, ids) => new Set(locked ? ids : []));
+  const first = steer('First');
+  await t.waitFor(() => assert.ok(prompts[1]));
+  const queued = steer('Queued');
+  await setImmediate();
+  locked = true;
+  prompts[0].resolve({ stopReason: 'end_turn' });
+  t.mock.timers.tick(180);
+  await first;
+  await assert.rejects(queued, { code: 'session_read_only' });
+  assert.equal(prompts.length, 2);
+  prompts[1].resolve({ stopReason: 'end_turn' });
+});
+
+test('queued steers recheck pending questions and turn completion', async (t) => {
+  const { prompts, steer, emit, sessionId, adapter, read } = await runningTurn(t);
+  const first = steer('First');
+  await t.waitFor(() => assert.ok(prompts[1]));
+  const blocked = steer('While asking');
+  prompts[0].resolve({ stopReason: 'end_turn' });
+  emit({
+    id: 'question',
+    method: 'elicitation/create',
+    params: {
+      sessionId,
+      mode: 'form',
+      message: 'Destination?',
+      requestedSchema: { type: 'object', properties: { city: { type: 'string' } } },
+    },
+  });
+  t.mock.timers.tick(180);
+  await first;
+  await assert.rejects(blocked, { code: 'session_read_only' });
+  const { key } = (await read()).pendingQuestions![0];
+  await adapter.answerQuestion!(sessionId, { key, action: 'skip' }, randomUUID());
+
+  const last = steer('Last');
+  const stale = steer('Too late');
+  await t.waitFor(() => assert.ok(prompts[2]));
+  prompts[1].resolve({ stopReason: 'end_turn' });
+  prompts[2].resolve({ stopReason: 'end_turn' });
+  await last;
+  await assert.rejects(stale, { code: 'turn_changed' });
+  assert.deepEqual(
+    prompts.map((p) => p.text),
+    ['Start', 'First', 'Last'],
+  );
+});
+
+test('a late error from a detached prompt cannot fail its successor', async (t) => {
+  const { prompts, steer, read, turnId, terminal } = await runningTurn(t);
+  const sent = steer('Next');
+  await t.waitFor(() => assert.ok(prompts[1]));
+  t.mock.timers.tick(180);
+  await sent;
+  prompts[0].reject(new PierError('agy_protocol', 'Detached prompt failed', 502));
+  await setImmediate();
+  assert.equal((await read()).steerableTurnId, turnId);
+  prompts[1].resolve({ stopReason: 'end_turn' });
+  await t.waitFor(() => assert.deepEqual(terminal(), [{ type: 'turn.completed', turnId }]));
+});
+
+test('unconfirmed steer responses cannot claim completion or a persisted user input', async (t) => {
+  const { prompts, steer, persist, read, terminal, turnId } = await runningTurn(t);
+  for (const response of [{}, null, undefined, { stopReason: 111 }, { stopReason: '' }]) {
+    const next = prompts.length;
+    const sent = steer('Unknown');
+    await t.waitFor(() => assert.ok(prompts[next]));
+    prompts[next].resolve(response);
+    await assert.rejects(sent, { code: 'delivery_unknown', status: 502 });
+    assert.equal((await read()).steerableTurnId, turnId);
+  }
+  await persist('Unknown');
+  prompts[0].resolve({ stopReason: 'end_turn' });
+  await t.waitFor(() =>
+    assert.deepEqual(terminal(), [{ type: 'turn.completed', turnId: 'turn-0' }]),
+  );
+  assert.equal((await read()).messages.at(-1)?.sourceMessageId, 'step-1');
+});
+
+test('a malformed steer replays buffered updates before finishing the previous prompt', async (t) => {
+  const { prompts, steer, events, emit, sessionId, terminal, turnId } = await runningTurn(t);
+  const chunk = (text: string) =>
+    emit({
+      method: 'session/update',
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'M',
+          content: { type: 'text', text },
+        },
+      },
+    });
+  const sent = steer('Unknown');
+  await t.waitFor(() => assert.ok(prompts[1]));
+  chunk('A');
+  prompts[0].resolve({ stopReason: 'end_turn' });
+  await setImmediate();
+  chunk('B');
+  t.mock.timers.tick(60);
+  const texts = () => events.flatMap((e) => (e.liveText ? [e.liveText.text] : []));
+  assert.deepEqual(texts(), ['A']);
+  prompts[1].resolve({});
+  await assert.rejects(sent, { code: 'delivery_unknown', status: 502 });
+  assert.deepEqual(texts(), ['A', 'AB']);
+  assert.deepEqual(terminal(), [{ type: 'turn.completed', turnId }]);
+});
+
+test('an initial prompt error wins over a usage update in the same input batch', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-batch-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const sessionId = randomUUID();
+  const error = new PierError('invalid_request', 'Invalid params (-32602)', 400);
+  const { rpc, emit } = mockRpc(() => ({}));
+  rpc.request = (method) => {
+    if (method === 'session/new') return Promise.resolve({ sessionId });
+    assert.equal(method, 'session/prompt');
+    return new Promise((_, reject) =>
+      queueMicrotask(() => {
+        reject(error);
+        emit({
+          method: 'session/update',
+          params: { sessionId, update: { sessionUpdate: 'usage_update' } },
+        });
+      }),
+    );
+  };
+  const adapter = createAgyAdapter({ profile, rpc, watchFiles: false });
+  t.after(() => adapter.close!());
+  await assert.rejects(adapter.create!(profile, 'Start'), (e) => e === error);
+});
+
+test('closing a fixed RPC during steer admission never schedules an idle session/close', async (t) => {
+  const { adapter, prompts, steer, calls } = await runningTurn(t);
+  const sent = steer('Closing');
+  await t.waitFor(() => assert.ok(prompts[1]));
+  prompts[0].resolve({ stopReason: 'end_turn' });
+  await adapter.close!();
+  t.mock.timers.tick(180);
+  await assert.rejects(sent, { code: 'delivery_unknown', status: 502 });
+  t.mock.timers.tick(31_000);
+  assert.equal(
+    calls.some((call) => call.method === 'session/close'),
+    false,
+  );
+});
