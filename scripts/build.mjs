@@ -7,14 +7,15 @@ const core = resolve(root, process.env.PIER_CORE_DIR ?? '../pier');
 const pack = process.argv.includes('--pack');
 const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
-const allTargets = ['claude', 'codex', 'agy', 'agy-app', 'acp'];
-const defaultPackTargets = ['claude', 'codex', 'agy', 'agy-app'];
+const allTargets = ['claude', 'codex', 'agy', 'agy-app', 'acp', 'zcode'];
+const defaultPackTargets = ['claude', 'codex', 'agy', 'agy-app', 'zcode'];
 const defaultVersions = {
   claude: '0.1.0',
   codex: '0.1.0',
   agy: '0.2.0',
   'agy-app': '0.3.1',
   acp: '0.1.0',
+  zcode: '0.1.0',
 };
 
 const rawTargets = process.env.PIER_RUNTIME_TARGETS?.trim();
@@ -48,9 +49,11 @@ for (const id of targets) {
       ? ['@anthropic-ai/claude-agent-sdk', 'chokidar', 'lru-cache']
       : id === 'codex'
         ? ['json-rpc-2.0', 'ws', 'zod']
-        : id === 'acp'
-          ? ['zod']
-          : ['chokidar', 'lru-cache', 'zod'];
+        : id === 'zcode'
+          ? ['chokidar', 'split2', 'zod']
+          : id === 'acp'
+            ? ['zod']
+            : ['chokidar', 'lru-cache', 'zod'];
   const entries = {
     index:
       id === 'agy-app'
@@ -58,6 +61,7 @@ for (const id of targets) {
         : 'packages/' + id + '/src/extension.ts',
     ...(id === 'claude' && { 'history-worker': 'packages/claude/src/history-worker.ts' }),
     ...(id === 'agy-app' && { sidecar: 'packages/agy/src/app-sidecar.ts' }),
+    ...(id === 'zcode' && { cli: 'packages/zcode/src/cli.ts' }),
   };
   await buildRuntime({
     root,
@@ -68,6 +72,9 @@ for (const id of targets) {
     version: defaultVersions[id],
     ...(id === 'agy-app' && {
       exports: { '.': './index.js', './sidecar': './sidecar.js' },
+    }),
+    ...(id === 'zcode' && {
+      exports: { '.': './index.js', './cli': './cli.js' },
     }),
     pack,
     dependencies: Object.fromEntries(packages.map((name) => [name, manifest.dependencies[name]])),

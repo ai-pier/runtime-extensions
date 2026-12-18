@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -91,7 +91,12 @@ test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and p
   );
 
   const calls: Array<readonly string[]> = [];
-  const socketPath = defaultBridgeSocketPath(profile);
+  assert.equal(
+    defaultBridgeSocketPath(profile),
+    join(profile, 'sidecar_data', 'ai-pier', 'data', 'bridge.sock'),
+  );
+  // Synthetic profiles inside long worktree paths must still respect AF_UNIX's path limit.
+  const socketPath = join(root, 'bridge.sock');
   const sidecar = await startAgyAppSidecar({
     socketPath,
     configDir,
@@ -134,6 +139,7 @@ test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and p
 
   const adapter = createAgyAppAdapter({
     profile,
+    bridgeSocket: socketPath,
     watchFiles: false,
     checkWriters: async () => new Set([existingId]),
     listModels: async () =>
@@ -376,7 +382,11 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
 
   let failNextSend = false;
   const calls: Array<readonly string[]> = [];
-  const socketPath = defaultBridgeSocketPath(profile);
+  assert.equal(
+    defaultBridgeSocketPath(profile),
+    join(profile, 'sidecar_data', 'ai-pier', 'data', 'bridge.sock'),
+  );
+  const socketPath = join(root, 'bridge.sock');
   const sidecar = await startAgyAppSidecar({
     socketPath,
     configDir,
@@ -409,6 +419,7 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
 
   const adapter = createAgyAppAdapter({
     profile,
+    bridgeSocket: socketPath,
     watchFiles: false,
     checkWriters: async () => new Set(),
     listModels: async () => ({ controls: { model: true, effort: false }, models: [] }),
@@ -516,7 +527,7 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
   assert.equal(selectExchanges(pendingImgOnly.messages).length, 2);
   assert.equal(selectExchanges(pendingImgOnly.messages)[1].prompt.length, 2);
 
-  // 3. Create with image saves into sidecar_data/.../data/uploads and serves image immediately in one exchange.
+  // 3. Create with image saves beside the configured bridge and serves it in one exchange.
   const createReqId = randomUUID();
   const prepCreate = await service.prepareCreate(
     'agy-app',
@@ -530,7 +541,7 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
   const parsedCreate = extractUserInput(createPrompt);
   assert.equal(parsedCreate.text, 'Check new chat image');
   assert.equal(parsedCreate.uploadedImages.length, 1);
-  assert.ok(parsedCreate.uploadedImages[0].includes('/sidecar_data/ai-pier/data/uploads/'));
+  assert.equal(dirname(parsedCreate.uploadedImages[0]), join(dirname(socketPath), 'uploads'));
 
   const createdDetail = await service.read(createdReceipt.sessionId);
   assert.deepEqual(

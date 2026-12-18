@@ -1,7 +1,7 @@
 {
   "name": "ai-pier-extensions",
   "private": true,
-  "description": "Pluggable native Agent runtime adapters (Codex CLI, Claude Code, Agy CLI, Agy App) for AI Pier",
+  "description": "Pluggable native Agent runtime adapters (Codex CLI, Claude Code, Agy CLI, Agy App, ZCode CLI) for AI Pier",
   "license": "MIT",
   "homepage": "https://github.com/ai-pier/runtime-extensions",
   "repository": {

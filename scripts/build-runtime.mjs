@@ -88,6 +88,13 @@ export async function buildRuntime({
   if (existsSync(licensePath)) {
     await copyFile(licensePath, join(outdir, 'LICENSE'));
   }
+  const readmePath = join(root, 'packages', id === 'agy-app' ? 'agy' : id, 'README.md');
+  if (existsSync(readmePath)) await copyFile(readmePath, join(outdir, 'README.md'));
+  const noticePath = join(root, 'packages', id, 'NOTICE');
+  if (existsSync(noticePath)) await copyFile(noticePath, join(outdir, 'NOTICE'));
+  const upstreamLicensePath = join(root, 'packages', id, 'UPSTREAM-LICENSE');
+  if (existsSync(upstreamLicensePath))
+    await copyFile(upstreamLicensePath, join(outdir, 'UPSTREAM-LICENSE'));
   if (pack) {
     const destination = join(root, 'dist', 'packages');
     await mkdir(destination, { recursive: true });

@@ -9,6 +9,7 @@ on:
       - 'agy-v*'
       - 'agy-app-v*'
       - 'acp-v*'
+      - 'zcode-v*'
   workflow_dispatch:
     inputs:
       target:
@@ -23,6 +24,7 @@ on:
           - agy
           - agy-app
           - acp
+          - zcode
       version:
         description: 'Semver version to publish (e.g. 0.1.1, without leading v)'
         required: true
@@ -75,6 +77,10 @@ jobs:
           else
             DRY_RUN="false"
             case "$GITHUB_REF_NAME" in
+              zcode-v*)
+                TARGET="zcode"
+                RAW="${GITHUB_REF_NAME#zcode-v}"
+                ;;
               acp-v*)
                 TARGET="acp"
                 RAW="${GITHUB_REF_NAME#acp-v}"
@@ -117,7 +123,7 @@ jobs:
           fi
 
           if [ "$TARGET" = "all" ]; then
-            TARGETS="claude,codex,agy,agy-app,acp"
+            TARGETS="claude,codex,agy,agy-app,acp,zcode"
           else
             TARGETS="$TARGET"
           fi
@@ -173,6 +179,7 @@ jobs:
             packages/agy/test/adapter.test.ts \
             packages/agy/test/app.test.ts \
             packages/agy/test/store.test.ts \
+            packages/zcode/test/*.test.ts \
             tests/agy-integration.test.ts
 
       - name: Pack target runtime tarball(s)

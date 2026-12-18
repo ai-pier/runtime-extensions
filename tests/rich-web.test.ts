@@ -316,7 +316,11 @@ test(
           .getAttribute('open'),
         '',
       );
-      await past.getByText('整理原生记录', { exact: true }).waitFor();
+      assert.equal(
+        await past.getByText('整理原生记录', { exact: true }).count(),
+        0,
+        'structured checklist snapshots belong to PlanDock, not the work trace',
+      );
       const actions = past.getByText('运行 3 条命令', { exact: true });
       await past.getByTestId('reasoning').waitFor();
       await actions.click();
