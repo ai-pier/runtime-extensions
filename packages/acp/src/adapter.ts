@@ -314,7 +314,18 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
   }
 
   async function list(reportIssue?: (error: PierError) => void) {
-    const rpc = await openRpc('none');
+    let rpc: Awaited<ReturnType<typeof openRpc>>;
+    try {
+      rpc = await openRpc('none');
+    } catch (error) {
+      // Optional CLI missing is P2: keep locally registered sessions and report
+      // a gentle warning instead of failing the whole source.
+      if (error instanceof PierError && error.code === 'cli_not_installed') {
+        reportIssue?.(error);
+        return locators.listBySource(source).map((record) => summary(manage(record)));
+      }
+      throw error;
+    }
     const found = new Map<string, ManagedSession>();
     if (capabilities?.supportsListSessions) {
       const seen = new Set<string>();

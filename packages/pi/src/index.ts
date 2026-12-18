@@ -24,7 +24,8 @@ import { PiEvents } from './events.ts';
 import { PiOwnership } from './ownership.ts';
 import { piImages } from './images.ts';
 import { configurePi, piModels } from './models.ts';
-export { probePiCli, validatePiVersion, resolvePiLaunch } from './cli.ts';
+import { findPiExecutable } from './cli.ts';
+export { probePiCli, validatePiVersion, resolvePiLaunch, findPiExecutable } from './cli.ts';
 export { resolvePiPaths } from './config.ts';
 export type { PiRpc } from './rpc.ts';
 
@@ -278,7 +279,21 @@ export function createPiAdapter(options: PiOptions): PiAdapter {
     nativeSessionRef: (nativeId) => catalog.nativeSessionRef(nativeId),
     async list(reportIssue) {
       ensureOpen();
-      return catalog.list(reportIssue);
+      const [sessions, executable] = await Promise.all([
+        catalog.list(reportIssue),
+        findPiExecutable({ executable: options.executable, env: options.env }),
+      ]);
+      if (!executable) {
+        reportIssue?.(
+          new PierError(
+            'cli_not_installed',
+            '未检测到本机 Pi CLI，安装后即可使用（或检查 PATH）。',
+            503,
+            'warning',
+          ),
+        );
+      }
+      return sessions;
     },
     async locate(nativeId) {
       ensureOpen();

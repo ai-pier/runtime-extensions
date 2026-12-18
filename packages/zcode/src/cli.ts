@@ -55,6 +55,18 @@ function unavailable(): never {
   throw new PierError('executable_unavailable', 'Official ZCode executable is unavailable.', 503);
 }
 
+/** Presence-only PATH/absolute lookup for catalog warnings; no version/doctor probe. */
+export async function findZCodeExecutable(
+  options: { executable?: string; env?: Readonly<NodeJS.ProcessEnv> } = {},
+): Promise<string | undefined> {
+  try {
+    return await candidate(options.executable ?? 'zcode', options.env ?? {});
+  } catch (error) {
+    if (error instanceof PierError && error.code === 'executable_unavailable') return undefined;
+    throw error;
+  }
+}
+
 async function candidate(executable: string, env: Readonly<NodeJS.ProcessEnv>): Promise<string> {
   if (!['zcode', 'zcode.exe', 'zcode.cjs'].includes(basename(executable).toLowerCase()))
     throw new PierError(

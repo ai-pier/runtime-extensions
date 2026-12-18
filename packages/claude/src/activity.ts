@@ -1,11 +1,36 @@
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { open, readdir, stat } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { access, open, readdir, stat } from 'node:fs/promises';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import type { Access, Activity, NativeSession } from '@ai-pier/core';
 
 const exec = promisify(execFile);
+
+/**
+ * Cheap executable presence check (PATH scan / absolute path) without spawning
+ * the CLI. A missing binary is the canonical optional-capability signal.
+ */
+export async function executablePresent(command: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const candidates = isAbsolute(command)
+    ? [command]
+    : (env.PATH ?? '')
+        .split(delimiter)
+        .filter(Boolean)
+        .map((dir) => join(dir, command));
+  for (const path of candidates) {
+    try {
+      const info = await stat(path);
+      if (!info.isFile()) continue;
+      await access(path, constants.X_OK);
+      return true;
+    } catch (error) {
+      const code = error instanceof Error && 'code' in error ? String(error.code) : '';
+      if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(code)) throw error;
+    }
+  }
+  return false;
+}
 export interface Registration {
   sessionId: string;
   pid?: number;

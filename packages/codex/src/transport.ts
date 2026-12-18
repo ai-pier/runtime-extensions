@@ -280,6 +280,14 @@ export async function connectCodex(
     onEnd();
     await wire?.stop();
     if (error instanceof PierError) throw error;
+    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+      throw new PierError(
+        'cli_not_installed',
+        '未检测到本机 Codex CLI，安装后即可使用（或检查 PATH）。',
+        503,
+        'warning',
+      );
+    }
     throw new PierError(
       'codex_unavailable',
       `无法连接本机 Codex：${(error as Error).message}`,

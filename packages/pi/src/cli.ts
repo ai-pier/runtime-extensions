@@ -102,6 +102,16 @@ async function findExecutable(options: PiCliOptions): Promise<string> {
   throw new PierError('pi_not_installed', `Pi executable not found: ${requested}`, 503);
 }
 
+/** Presence-only lookup for catalog warnings; never validates identity or version. */
+export async function findPiExecutable(options: PiCliOptions = {}): Promise<string | undefined> {
+  try {
+    return await findExecutable(options);
+  } catch (error) {
+    if (error instanceof PierError && error.code === 'pi_not_installed') return undefined;
+    throw error;
+  }
+}
+
 async function packageLaunch(entry: string, executable: string): Promise<PiLaunch> {
   const canonicalEntry = await realpath(entry);
   let folder = dirname(canonicalEntry);
