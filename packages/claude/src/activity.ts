@@ -157,3 +157,21 @@ export async function sessionAccess(
   }
   return { mode: 'reply' };
 }
+
+/**
+ * Fork launches a fresh Claude process against the same transcript and directory.
+ * It stays available for live-owner (session_in_use) stalls, but never for a missing
+ * directory, unconfirmable inventory, or an empty transcript.
+ */
+export async function sessionForkable(
+  inventory: Inventory,
+  session: NativeSession,
+  access: Access,
+  hasHistory: boolean,
+): Promise<boolean> {
+  if (!hasHistory || 'reason' in inventory) return false;
+  if (!isAbsolute(session.cwd) || !(await stat(session.cwd).catch(() => undefined))?.isDirectory())
+    return false;
+  if (access.mode === 'reply') return true;
+  return access.reasonCode === 'session_in_use';
+}

@@ -1372,3 +1372,93 @@ test('Codex list() deduplicates pagination overlap, omits vanished duplicates, a
   });
   await assert.rejects(() => brokenAdapter.list(), { code: 'codex_rpc', status: 502 });
 });
+
+test('Codex canFork is explicit for systemError recovery and fail-closed on structural gaps', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-codex-fork-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const systemError = { ...base, cwd: dir, status: { type: 'systemError' } };
+  const readWith = (thread: typeof base | Record<string, unknown>) =>
+    fixture((method) => {
+      if (method === 'thread/read') return { thread };
+      if (method === 'thread/loaded/list') return { data: ['one'] };
+      throw new Error(method);
+    }).adapter;
+
+  const recovered = await readWith(systemError).read('one');
+  assert.equal(recovered.access.mode, 'read-only');
+  assert.equal(recovered.canFork, true);
+
+  const missingCwd = await readWith({ ...systemError, cwd: join(dir, 'missing') }).read('one');
+  assert.equal(missingCwd.canFork, false);
+
+  const emptyHistory = await readWith({ ...systemError, turns: [] }).read('one');
+  assert.equal(emptyHistory.canFork, false);
+
+  const parentManaged = await readWith({ ...base, cwd: dir, parentThreadId: 'parent' }).read('one');
+  assert.equal(parentManaged.access.mode, 'read-only');
+  assert.equal(parentManaged.canFork, false);
+
+  const foreignContext = await readWith({
+    ...systemError,
+    originator: 'some-foreign-client',
+  }).read('one');
+  assert.equal(foreignContext.access.mode, 'read-only');
+  assert.equal(foreignContext.canFork, false);
+
+  const healthy = await readWith({ ...base, cwd: dir }).read('one');
+  assert.deepEqual(healthy.access, { mode: 'reply' });
+  assert.equal(healthy.canFork, true);
+});
+
+test(
+  'Codex canFork stays open for a notLoaded thread held by a live writer',
+  { skip: !['linux', 'darwin'].includes(process.platform), timeout: 15_000 },
+  async (t) => {
+    const { spawn } = await import('node:child_process');
+    const home = await mkdtemp(join(tmpdir(), 'pier-codex-writer-fork-'));
+    const dir = join(home, 'project');
+    const locks = join(home, 'thread-writer-locks');
+    await mkdir(dir, { recursive: true });
+    await mkdir(locks, { recursive: true });
+    const lock = join(locks, 'one.lock');
+    await writeFile(lock, '');
+    const proc =
+      process.platform === 'darwin'
+        ? spawn(
+            '/usr/bin/perl',
+            [
+              '-e',
+              'use Fcntl qw(:flock); open my $f, "<", $ARGV[0] or die $!; flock($f, LOCK_EX) or die $!; $|=1; print "ready"; while (<STDIN>) {}',
+              lock,
+            ],
+            { stdio: ['pipe', 'pipe', 'ignore'] },
+          )
+        : spawn('flock', ['--exclusive', lock, 'sh', '-c', 'printf ready; cat >/dev/null'], {
+            stdio: ['pipe', 'pipe', 'ignore'],
+          });
+    await new Promise<void>((resolve, reject) => {
+      proc.stdout?.once('data', () => resolve());
+      proc.on('error', reject);
+    });
+    t.after(async () => {
+      proc.stdin?.end();
+      proc.kill();
+      await rm(home, { recursive: true, force: true });
+    });
+    const thread = { ...base, cwd: dir, status: { type: 'notLoaded' } };
+    const rpc: CodexRpc = {
+      async request(method, params) {
+        return (
+          paginatedFixture(method, params, thread) ??
+          (method === 'thread/read' ? { thread } : { data: ['one'] })
+        );
+      },
+      observe() {
+        return () => {};
+      },
+    };
+    const detail = await createCodexAdapter({ home, rpc }).read('one');
+    assert.equal(detail.access.mode, 'read-only');
+    assert.equal(detail.canFork, true);
+  },
+);
