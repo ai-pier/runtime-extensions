@@ -490,6 +490,25 @@ async function replyRoute(
     : { mode: 'read-only', reason: '当前执行轮次尚未确认，请稍后查看。' };
 }
 
+/**
+ * Fork spawns a fresh native thread from recorded history, so it requires a reachable
+ * original directory and at least one history record. Read-only sessions only expose it
+ * for stall states that Fork escapes: a reported runtime error or a live writer lock.
+ */
+async function canForkThread(
+  t: FullThread,
+  context: NativeRoute,
+  route: ReplyRoute,
+  writerHeld: boolean,
+): Promise<boolean> {
+  if (context.mode === 'read-only') return false;
+  if (!acceptsDirectInput(t)) return false;
+  if (!(await originalDirectory(t.cwd))) return false;
+  if (!t.path && !t.turns.length) return false;
+  if (route.mode !== 'read-only') return true;
+  return t.status.type === 'systemError' || writerHeld;
+}
+
 async function startModels(rpc: CodexRpc, t?: FullThread): Promise<ReplyModels> {
   // Session callers have already passed the unified native-context guard.
   const entries = await pageAll(rpc, 'model/list', { includeHidden: false }, nativeModel);
@@ -1032,6 +1051,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         ? context
         : await replyRoute(rpc, t, activity, observed.writerHeld);
     const access: Access = route.mode === 'read-only' ? route : { mode: 'reply' };
+    const canFork = await canForkThread(t, context, route, observed.writerHeld);
     const canReview =
       context.mode === 'available' && waitingForApproval(t) && (await owned(rpc, t.id));
     const pendingQuestions =
@@ -1053,6 +1073,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     return {
       session: { ...summary(t), activity: observed.activity },
       access,
+      canFork,
       messages,
       turns: summarizeTurns(t),
       ...(t.history && { history: t.history }),

@@ -224,6 +224,7 @@ test('fresh adapter reads the native SDK branch and guards the exact session bef
   assert.equal(detail.messages[4].at, ts);
   assert.equal(detail.session.activity?.state, 'idle');
   assert.equal(detail.access.mode, 'reply');
+  assert.equal(detail.canFork, true);
   assert.deepEqual(
     (await adapter().list()).map((s) => s.nativeId),
     [nativeId],
@@ -236,6 +237,7 @@ test('fresh adapter reads the native SDK branch and guards the exact session bef
   const open = await adapter().read(nativeId);
   assert.equal(open.access.mode, 'read-only');
   assert.equal(open.access.mode === 'read-only' && open.access.reasonCode, 'session_in_use');
+  assert.equal(open.canFork, true);
   assert.equal(open.lastReplyModel, detail.lastReplyModel);
   assert.equal(open.session.activity?.state, 'unknown');
   const states = join(profile, 'sessions');
@@ -263,9 +265,58 @@ test('fresh adapter reads the native SDK branch and guards the exact session bef
   await assert.rejects(adapter().send(nativeId, '不能发送'), { code: 'read_only' });
   await writeFile(inventoryFile, '{}');
   assert.equal((await adapter().lookup(nativeId)).activity?.state, 'unknown');
-  assert.equal((await adapter().read(nativeId)).access.mode, 'read-only');
+  const unverifiable = await adapter().read(nativeId);
+  assert.equal(unverifiable.access.mode, 'read-only');
+  assert.equal(unverifiable.canFork, false);
   await assert.rejects(adapter().read(randomUUID()), { code: 'session_not_found' });
   assert.equal((await readFile(writes, 'utf8')).trim().split('\n').length, 1);
+});
+
+test('Claude canFork gates on reachable cwd and recorded history', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-claude-fork-capability-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const profile = join(dir, 'profile');
+  const projects = join(profile, 'projects', 'fixture');
+  await mkdir(projects, { recursive: true });
+  const inventoryFile = join(dir, 'inventory.json');
+  await writeFile(inventoryFile, '[]');
+  const executable = join(dir, 'agents-fixture.mjs');
+  await writeFile(
+    executable,
+    [
+      '#!/usr/bin/env node',
+      "import { readFileSync } from 'node:fs';",
+      'if (process.argv[2] === "agents") process.stdout.write(readFileSync(' +
+        JSON.stringify(inventoryFile) +
+        ', "utf8"));',
+    ].join('\n'),
+    { mode: 0o700 },
+  );
+  const writeTranscript = async (nativeId: string, cwd: string) => {
+    const row = {
+      type: 'user',
+      uuid: randomUUID(),
+      parentUuid: null,
+      sessionId: nativeId,
+      cwd,
+      timestamp: new Date().toISOString(),
+      message: { role: 'user', content: 'hi' },
+    };
+    await writeFile(join(projects, nativeId + '.jsonl'), JSON.stringify(row) + '\n');
+  };
+  const adapter = () => createClaudeAdapter({ profile, executable });
+
+  const healthy = randomUUID();
+  await writeTranscript(healthy, dir);
+  const healthyDetail = await adapter().read(healthy);
+  assert.equal(healthyDetail.access.mode, 'reply');
+  assert.equal(healthyDetail.canFork, true);
+
+  const missingCwd = randomUUID();
+  await writeTranscript(missingCwd, join(dir, 'missing-project'));
+  const missingDetail = await adapter().read(missingCwd);
+  assert.equal(missingDetail.access.mode, 'read-only');
+  assert.equal(missingDetail.canFork, false);
 });
 
 test('duplicate UUID copies are reported without mixing their SDK metadata, history or write route', async (t) => {

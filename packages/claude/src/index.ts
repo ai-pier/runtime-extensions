@@ -26,6 +26,7 @@ import {
   readRegistration,
   sessionAccess,
   sessionActivity,
+  sessionForkable,
   type Inventory,
 } from './activity.ts';
 import { createProfileReader } from './profile-reader.ts';
@@ -420,12 +421,19 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     ]);
     const idle = observed.activity?.state === 'idle';
     const currentPermissionMode = rememberedPermissions.get(nativeId) ?? defaultPermissionMode;
+    const canFork = await sessionForkable(
+      inventory,
+      session,
+      access,
+      messages.length > 0 || turns.length > 0,
+    );
     return {
       history: transcript.observation,
       detail: {
         session: observed,
         messages,
         access,
+        canFork,
         turns: turns.map((turn) =>
           withResult(
             nativeId,
