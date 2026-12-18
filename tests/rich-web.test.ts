@@ -325,7 +325,11 @@ test(
             message.presentation.steps?.some((step) => step.text === '整理原生记录'),
         ),
       );
-      assert.equal(await past.getByText('整理原生记录', { exact: true }).count(), 0);
+      assert.equal(
+        await past.getByText('整理原生记录', { exact: true }).count(),
+        0,
+        'structured checklist snapshots belong to PlanDock, not the work trace',
+      );
       assert.equal(await page.getByTestId('plan-dock').count(), 0);
       const actions = past.getByText('运行 3 条命令', { exact: true });
       await past.getByTestId('reasoning').waitFor();

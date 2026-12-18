@@ -1,0 +1,11 @@
+@ai-pier/runtime-zcode
+
+This adapter is independently implemented and MIT licensed.
+
+Protocol and test schema reference:
+ZCode, Copyright its contributors, licensed under Apache License 2.0.
+https://github.com/zai-org/ZCode
+Public reference commit: 29628c9acdb81b703bbd4080c207a0e7ce5e276e (3.14.3).
+https://github.com/zai-org/ZCode/blob/29628c9acdb81b703bbd4080c207a0e7ce5e276e/LICENSE
+
+The native CLI, its execution owner and its providers are not bundled.

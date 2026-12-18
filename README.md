@@ -46,6 +46,10 @@ In **AI Pier**, runtime adapters are decoupled from the core daemon and UI:
 
 Also includes `@ai-pier/codex-runtime` ([packages/codex-runtime/README.md](./packages/codex-runtime/README.md)) for custom launchers that want to prepare Codex `app-server` provider arguments and child-only credentials independently.
 
+**ZCode**: [`@ai-pier/runtime-zcode`](./packages/zcode/README.md) adds read-only native
+SQLite/WAL history, complete todo plans, and official `zcode app-server` V4 commands
+for the public ZCode CLI. It is included in all builds and default runtime packs.
+
 ---
 
 ## Install & Build
@@ -151,8 +155,9 @@ The 6 runtime adapter packages maintain independent semver versions. Push a per-
 | `agy-v<semver>`     | `@ai-pier/runtime-agy`                       |
 | `agy-app-v<semver>` | `@ai-pier/runtime-agy-app`                   |
 | `pi-v<semver>`      | `@ai-pier/runtime-pi`                        |
+| `zcode-v<semver>`   | `@ai-pier/runtime-zcode`                     |
 | `acp-v<semver>`     | `@ai-pier/runtime-acp`                       |
-| `v<semver>`         | All 6 runtime adapter packages at `<semver>` |
+| `v<semver>`         | All 7 runtime adapter packages at `<semver>` |
 
 ```sh
 git checkout main
@@ -176,7 +181,7 @@ gh workflow run release.yml -R ai-pier/runtime-extensions -f target=<all|codex|c
 ### Critical Release Caveats
 
 1. **Cross-repository ordering (release `ai-pier/pier` first)**: Whenever a change updates `@ai-pier/core` contracts or shared protocol types, **merge and release `ai-pier/pier` first**, then trigger the `ai-pier/runtime-extensions` release. Extension CI automatically clones `ai-pier/pier` `main` into `../pier` (`PIER_CORE_DIR=../pier`) for TypeScript compilation and `scripts/verify.mjs` verification.
-2. **GitHub multi-tag push limit (> 3 tags) & concurrency queue**: Pushing **more than 3 tags in a single `git push`** suppresses GitHub Actions workflow triggers. In addition, `release.yml` defines a serial `concurrency` group (`npm-release-runtime-extensions`, `cancel-in-progress: false`), which allows at most **1 running job + 1 pending queued job** — queuing a 3rd run causes GitHub to automatically cancel the intermediate pending run. When releasing multiple independently versioned runtime packages, push or trigger **one at a time or at most 2 per batch**, and wait for the previous batch to complete before triggering the next (or use `v<semver>` / `target=all` if all 5 share one version).
+2. **GitHub multi-tag push limit (> 3 tags) & concurrency queue**: Pushing **more than 3 tags in a single `git push`** suppresses GitHub Actions workflow triggers. In addition, `release.yml` defines a serial `concurrency` group (`npm-release-runtime-extensions`, `cancel-in-progress: false`), which allows at most **1 running job + 1 pending queued job** — queuing a 3rd run causes GitHub to automatically cancel the intermediate pending run. When releasing multiple independently versioned runtime packages, push or trigger **one at a time or at most 2 per batch**, and wait for the previous batch to complete before triggering the next (or use `v<semver>` / `target=all` if all 6 share one version).
 3. **Bootstrapping a brand-new package name (one-time setup)**: Only when introducing a **brand-new package name that has never existed on npmjs before** does an npm organization admin need to publish the initial package once (manually or via a temporary `NPM_TOKEN` repository secret, removed afterward) and add a GitHub Actions Trusted Publisher in npmjs (**Settings → Publishing access / Trusted Publisher**): Organization `ai-pier`, Repository `runtime-extensions`, Workflow filename `release.yml`, Environment left **blank**, with both `Allow npm publish` and `Allow npm dist-tag` checked. Also verify the generated `package.json` (in `scripts/build-runtime.mjs`) contains matching `repository`, `homepage`, and `bugs` fields — otherwise `npm publish --provenance` fails with **HTTP 422**. Once bound, all future releases work permanently via passwordless OIDC for every collaborator with `write` access.
 
 See the main repository's [Development, Testing & Automated Releases](https://github.com/ai-pier/pier/blob/main/docs/development.en.md#automated-oidc-releases-and-collaborator-publishing) guide for the full dual-repository publishing reference.

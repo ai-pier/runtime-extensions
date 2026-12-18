@@ -50,6 +50,10 @@ _按设备按需安装运行时适配器。每台设备保留原生会话历史�
 
 ## 安装与构建
 
+新增 **ZCode**：[`@ai-pier/runtime-zcode`](./packages/zcode/README.md) 面向公开开源
+ZCode CLI，提供原生 SQLite/WAL 只读历史、完整 todo 计划和官方 `zcode app-server`
+V4 写入/控制链，已纳入统一构建与默认 Runtime 打包目标。
+
 ### 快速安装（推荐 · 零 Clone 开箱即用）
 
 如已安装 `@ai-pier/cli`（`pier`），可直接注册使用默认配置的运行时。
@@ -151,8 +155,9 @@ node scripts/verify.mjs --extension-repo /abs/path/to/custom-extension tests/cus
 | `agy-v<semver>`     | `@ai-pier/runtime-agy`                      |
 | `agy-app-v<semver>` | `@ai-pier/runtime-agy-app`                  |
 | `pi-v<semver>`      | `@ai-pier/runtime-pi`                       |
+| `zcode-v<semver>`   | `@ai-pier/runtime-zcode`                    |
 | `acp-v<semver>`     | `@ai-pier/runtime-acp`                      |
-| `v<semver>`         | 同时以 `<semver>` 发布全部 6 个运行时扩展包 |
+| `v<semver>`         | 同时以 `<semver>` 发布全部 7 个运行时扩展包 |
 
 ```sh
 git checkout main
