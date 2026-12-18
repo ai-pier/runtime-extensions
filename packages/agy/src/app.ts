@@ -281,6 +281,10 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
         activity: activityFor(session, writers),
       };
     },
+    // The App DB/transcript and Sidecar bridge expose no per-session execution
+    // permission tier (only model/title/text); do not derive one from a global
+    // permission preset, since that could escalate cross-runtime inheritance.
+    // replySelection.permissionMode therefore stays undefined for cold app sessions.
     async read(nativeId: string, readOptions?: DetailReadOptions) {
       return (await readDetail(nativeId, readOptions)).detail;
     },
