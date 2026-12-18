@@ -1381,6 +1381,7 @@ test('Codex canFork is explicit for systemError recovery and fail-closed on stru
     fixture((method) => {
       if (method === 'thread/read') return { thread };
       if (method === 'thread/loaded/list') return { data: ['one'] };
+      if (method === 'config/read') return { config: { model_provider: 'openai' } };
       throw new Error(method);
     }).adapter;
 
@@ -1400,7 +1401,7 @@ test('Codex canFork is explicit for systemError recovery and fail-closed on stru
 
   const foreignContext = await readWith({
     ...systemError,
-    originator: 'some-foreign-client',
+    modelProvider: 'some-foreign-provider',
   }).read('one');
   assert.equal(foreignContext.access.mode, 'read-only');
   assert.equal(foreignContext.canFork, false);
