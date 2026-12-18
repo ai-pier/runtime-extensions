@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { PierService } from '@ai-pier/core/service';
 import { selectExchanges } from '@ai-pier/core/timeline';
-import { createAgyAppBridgeClient, defaultBridgeSocketPath } from '../src/app-bridge.ts';
+import { createAgyAppBridgeClient } from '../src/app-bridge.ts';
 import { startAgyAppSidecar } from '../src/app-sidecar.ts';
 import { createAgyAppAdapter } from '../src/app.ts';
 import { parseModelsFromCli } from '../src/protocol.ts';
@@ -91,7 +91,9 @@ test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and p
   );
 
   const calls: Array<readonly string[]> = [];
-  const socketPath = defaultBridgeSocketPath(profile);
+  // Keep this real UDS fixture within the platform path limit in deeply nested worktrees.
+  const socketPath = join(root, 'b.sock');
+  assert.ok(Buffer.byteLength(socketPath) < 108);
   const sidecar = await startAgyAppSidecar({
     socketPath,
     configDir,
@@ -134,6 +136,7 @@ test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and p
 
   const adapter = createAgyAppAdapter({
     profile,
+    bridgeSocket: socketPath,
     watchFiles: false,
     checkWriters: async () => new Set([existingId]),
     listModels: async () =>
@@ -376,7 +379,9 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
 
   let failNextSend = false;
   const calls: Array<readonly string[]> = [];
-  const socketPath = defaultBridgeSocketPath(profile);
+  // Keep this real UDS fixture within the platform path limit in deeply nested worktrees.
+  const socketPath = join(root, 'b.sock');
+  assert.ok(Buffer.byteLength(socketPath) < 108);
   const sidecar = await startAgyAppSidecar({
     socketPath,
     configDir,
@@ -409,6 +414,7 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
 
   const adapter = createAgyAppAdapter({
     profile,
+    bridgeSocket: socketPath,
     watchFiles: false,
     checkWriters: async () => new Set(),
     listModels: async () => ({ controls: { model: true, effort: false }, models: [] }),
@@ -530,7 +536,7 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
   const parsedCreate = extractUserInput(createPrompt);
   assert.equal(parsedCreate.text, 'Check new chat image');
   assert.equal(parsedCreate.uploadedImages.length, 1);
-  assert.ok(parsedCreate.uploadedImages[0].includes('/sidecar_data/ai-pier/data/uploads/'));
+  assert.ok(parsedCreate.uploadedImages[0].startsWith(join(root, 'uploads') + '/'));
 
   const createdDetail = await service.read(createdReceipt.sessionId);
   assert.deepEqual(

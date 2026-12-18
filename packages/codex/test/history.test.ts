@@ -1044,7 +1044,7 @@ test('inProgress and completed legacy turns keep 100% consistent image/HTML keys
   assert.equal(await adapter.readHtml!('one', liveHtmlRecent), htmlBody);
 });
 
-test('Codex aligns user text+image sourceMessageId, preserves explicit multi-final_answer phases, and derives fallback phases for legacy unphased turns', async (t) => {
+test('Codex aligns user text+image sourceMessageId, preserves explicit multi-final_answer phases, and leaves legacy unphased turns unphased', async (t) => {
   // 1. User text + 2 images share clientId / sourceMessageId and form ONE exchange.
   const explicitThread: FullThread = {
     ...base,
@@ -1083,9 +1083,9 @@ test('Codex aligns user text+image sourceMessageId, preserves explicit multi-fin
   // User text + 2 images stay unified on explicitExchanges[0].prompt; 2 final_answer replies split into 2 exchanges.
   assert.equal(explicitExchanges.length, 2);
   assert.equal(explicitExchanges[0].prompt.length, 3);
-  assert.equal(explicitExchanges[0].answer[0]?.text, 'Part 1 ready.');
+  assert.equal(explicitExchanges[0].answer.at(-1)?.text, 'Part 1 ready.');
   assert.equal(explicitExchanges[1].prompt.length, 0);
-  assert.equal(explicitExchanges[1].answer[0]?.text, 'Part 2 ready.');
+  assert.equal(explicitExchanges[1].answer.at(-1)?.text, 'Part 2 ready.');
   assert.deepEqual(
     explicitMessages
       .filter((m) => m.role === 'assistant' && !m.presentation)
@@ -1098,8 +1098,8 @@ test('Codex aligns user text+image sourceMessageId, preserves explicit multi-fin
     ],
   );
 
-  // 2. Legacy unphased history: derives commentary before tools and final_answer on completed closing reply;
-  // handles steered turns, tool-ending turns, inProgress turns, and recovers explicit rollout phase when present.
+  // 2. Missing phases remain unknown; recorded phases are recovered without guessing
+  // from tools, the last reply, completion, or steer boundaries.
   const home = await mkdtemp(join(tmpdir(), 'pier-codex-phase-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   const dir = join(home, 'sessions');
@@ -1218,20 +1218,20 @@ test('Codex aligns user text+image sourceMessageId, preserves explicit multi-fin
     .filter((m) => m.role === 'assistant' && !m.presentation)
     .map((m) => [m.turnId, m.text, m.phase]);
   assert.deepEqual(assistantPhases, [
-    ['turn-unphased', 'Reading logs...', 'commentary'],
-    ['turn-unphased', 'Patching file...', 'commentary'],
-    ['turn-unphased', 'Build fixed.', 'final_answer'],
+    ['turn-unphased', 'Reading logs...', undefined],
+    ['turn-unphased', 'Patching file...', undefined],
+    ['turn-unphased', 'Build fixed.', undefined],
     ['turn-rollout-phase', 'Step 1 done.', 'final_answer'],
     ['turn-rollout-phase', 'Running check...', 'commentary'],
     ['turn-rollout-phase', 'Step 2 done.', 'final_answer'],
-    ['turn-steered-and-running', 'Checking A', 'commentary'],
+    ['turn-steered-and-running', 'Checking A', undefined],
     ['turn-steered-and-running', 'Working on B...', undefined],
   ]);
   // turn-unphased (1) + turn-rollout-phase with 2 final_answer replies (2) + steered turn (2) = 5 exchanges.
   const legacyExchanges = selectExchanges(detail.messages);
   assert.equal(legacyExchanges.length, 5);
   assert.equal(legacyExchanges[1].answer[0]?.text, 'Step 1 done.');
-  assert.equal(legacyExchanges[2].answer[0]?.text, 'Step 2 done.');
+  assert.equal(legacyExchanges[2].answer.at(-1)?.text, 'Step 2 done.');
 });
 
 test('Codex update_plan normalizes statuses, allows non-failed states, keeps empty text without explanation, and preserves plan docs', () => {
@@ -1908,7 +1908,7 @@ test('Codex live-plan without local rollout never occludes final_answer, paginat
     ['t-anchor/call-old', 't-anchor/call-new'],
   );
 
-  // 3. Interrupted update_plan stays a tool, and unphased legacy text before update_plan stays commentary.
+  // 3. Interrupted update_plan stays a tool; a plan does not assert a message phase.
   const legacyPhaseMsgs = history({
     ...base,
     historyMode: 'legacy',
@@ -1936,7 +1936,7 @@ test('Codex live-plan without local rollout never occludes final_answer, paginat
       },
     ],
   });
-  assert.equal(legacyPhaseMsgs.find((m) => m.id === 't-phase/a-pre')?.phase, 'commentary');
+  assert.equal(legacyPhaseMsgs.find((m) => m.id === 't-phase/a-pre')?.phase, undefined);
   assert.equal(legacyPhaseMsgs.find((m) => m.id === 't-phase/p-live')?.presentation?.kind, 'plan');
   const cancelledPlan = legacyPhaseMsgs.find((m) => m.id === 't-phase/p-cancelled');
   assert.equal(cancelledPlan?.presentation?.kind, 'tool');

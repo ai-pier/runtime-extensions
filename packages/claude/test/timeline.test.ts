@@ -29,14 +29,17 @@ test('an unfinished native tool call does not promote progress text to a final a
   const exchange = selectExchanges(convertMessages(rows, id), {
     turns: [{ id: 'question', status: 'incomplete' }],
   })[0];
-  assert.deepEqual(exchange.answer, []);
-  assert.ok(exchange.steps.some((message) => message.text === 'I will inspect it.'));
+  assert.deepEqual(
+    exchange.answer.map((message) => [message.text, message.phase]),
+    [['I will inspect it.', 'commentary']],
+  );
+  assert.ok(!exchange.steps.some((message) => message.text === 'I will inspect it.'));
   assert.equal(exchange.turn?.status, 'incomplete');
   const reply = row('final', 'assistant', [{ type: 'text', text: 'It is a workspace.' }]);
   const final = { ...reply, message: { ...reply.message, stop_reason: 'end_turn' } };
   assert.deepEqual(unfinishedTurns([...rows, final]), []);
   assert.equal(
-    selectExchanges(convertMessages([...rows, final], id))[0].answer[0].text,
+    selectExchanges(convertMessages([...rows, final], id))[0].answer.at(-1)?.text,
     'It is a workspace.',
   );
 });
@@ -441,7 +444,7 @@ test('derives commentary vs final_answer phase from Claude tool calls, stop_reas
   // User text + 2 images stay unified on exchanges[0].prompt; 2 final_answer replies split into 2 exchanges.
   assert.equal(exchanges.length, 2);
   assert.equal(exchanges[0].prompt.length, 3);
-  assert.equal(exchanges[0].answer[0]?.id, 'a-final-1:0');
+  assert.equal(exchanges[0].answer.at(-1)?.id, 'a-final-1:0');
   assert.equal(exchanges[1].prompt.length, 0);
   assert.equal(exchanges[1].answer[0]?.id, 'a-final-2:0');
 
