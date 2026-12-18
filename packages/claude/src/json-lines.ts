@@ -11,13 +11,25 @@ export function jsonLines(input: Readable) {
   return input.pipe(split(/\r?\n/));
 }
 
-export async function* transcriptEntries(path: string, maxBytes?: number) {
+export interface TranscriptRecord {
+  entry: SessionStoreEntry;
+  endByte: number;
+}
+
+export async function* transcriptEntries(
+  path: string,
+  maxBytes?: number,
+): AsyncGenerator<TranscriptRecord> {
   const input = createReadStream(path, { end: maxBytes === undefined ? undefined : maxBytes - 1 });
-  const lines = jsonLines(input);
+  // Count CR in the next line's offset, but exclude delimiters from the JSON end.
+  const lines = input.pipe(split('\n'));
   input.on('error', (error) => lines.destroy(error));
   let partial = false;
+  let offset = 0;
   try {
     for await (const line of lines as AsyncIterable<string>) {
+      const end = offset + Buffer.byteLength(line);
+      offset = end + 1;
       if (!line.trim()) continue;
       if (partial) throw new PierError('source_unavailable', '原生会话包含无法解析的记录。', 502);
       let row;
@@ -29,7 +41,10 @@ export async function* transcriptEntries(path: string, maxBytes?: number) {
         partial = true;
         continue;
       }
-      if (typeof row.type === 'string') yield row as SessionStoreEntry;
+      if (typeof row.type === 'string') {
+        const endByte = end - (line.length - line.trimEnd().length);
+        yield { entry: row as SessionStoreEntry, endByte };
+      }
     }
   } finally {
     input.destroy();

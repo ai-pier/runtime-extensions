@@ -147,6 +147,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install @ai-pier/core and Playwright dependencies in ../pier
+        run: |
+          pnpm --dir ../pier install --frozen-lockfile
+          pnpm --dir ../pier exec playwright install --with-deps chromium
+
       - name: Build all runtimes for verification
         env:
           PIER_CORE_DIR: ../pier
@@ -167,7 +172,8 @@ jobs:
             packages/claude/test/synthetic-messages.test.ts \
             packages/agy/test/adapter.test.ts \
             packages/agy/test/app.test.ts \
-            packages/agy/test/store.test.ts
+            packages/agy/test/store.test.ts \
+            tests/agy-integration.test.ts
 
       - name: Pack target runtime tarball(s)
         env:

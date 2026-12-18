@@ -11,6 +11,7 @@ import {
   type Agent,
   type NativeSession,
   type Receipt,
+  type TurnSummary,
   type ReplyImage,
   type ReplySettings,
   type StdioMcpServer,
@@ -25,8 +26,6 @@ interface Result {
   user_message_uuids?: string[];
   is_error?: boolean;
 }
-export type TurnOutcome = { ok: true } | { ok: false; interrupted: boolean };
-
 function resultMatchesRequest(row: Result, requestId: string): boolean | undefined {
   const hasArray = Array.isArray(row.user_message_uuids);
   const hasSingle = typeof row.user_message_uuid === 'string';
@@ -63,13 +62,6 @@ function createChildHandle(
   };
 }
 
-function turnOutcome(result: Result | undefined, nativeId: string): TurnOutcome {
-  if (!result || result.session_id !== nativeId) return { ok: false, interrupted: true };
-  return result.subtype === 'success' && !result.is_error
-    ? { ok: true }
-    : { ok: false, interrupted: false };
-}
-
 export interface NativeLaunch {
   agent: Agent;
   permissionMode: string;
@@ -79,7 +71,6 @@ export interface NativeLaunch {
   mcpServers?: Record<string, StdioMcpServer>;
   isClosed?(): boolean;
   onSpawn?(handle?: ChildHandle): void;
-  onTurnEnd?(nativeId: string, outcome: TurnOutcome): void;
 }
 
 function mcpArgs(mcpServers: NativeLaunch['mcpServers']) {
@@ -162,29 +153,12 @@ function textProgress(nativeId: string, onStream: (event: NativeStreamUpdate) =>
   return { publish, ingest: nativeTextStream(nativeId, publish) };
 }
 
-function endInitialTurn(
-  launch: NativeLaunch,
-  nativeId: string,
-  requestId: string | undefined,
-  result: Result | undefined,
-  progress: ReturnType<typeof textProgress> | undefined,
-) {
-  const outcome = turnOutcome(result, nativeId);
-  if (!outcome.ok)
-    progress?.publish(
-      !outcome.interrupted && requestId
-        ? { type: 'turnFailed', turnId: requestId }
-        : { type: 'interrupted' },
-    );
-  launch.onTurnEnd?.(nativeId, outcome);
-}
-
 async function startClaude(
   launch: NativeLaunch,
   session: NativeSession,
   text: string,
   images: readonly ReplyImage[],
-  confirm: () => Promise<boolean>,
+  confirm: (failed?: boolean) => Promise<TurnSummary | undefined>,
   settings?: ReplySettings,
   requestId?: string,
   onStream?: (event: NativeStreamUpdate) => void,
@@ -193,61 +167,83 @@ async function startClaude(
   const { agent, executable, env, mcpServers, permissionMode, extraArgs } = launch;
   const profile = env.CLAUDE_CONFIG_DIR;
   if (!profile) throw new Error('The native profile is required to observe the new session');
-  await mkdir(profile, { recursive: true, mode: 0o700 });
-  if (launch.isClosed?.()) {
-    throw new PierError('runtime_unavailable', `${agentName(agent)} 适配器已关闭。`, 503);
-  }
-  let onChange = () => {};
-  const watcher = watch(profile, { recursive: true }, () => onChange());
-  const child = spawn(
-    executable,
-    [
-      '--print',
-      '--session-id',
-      session.nativeId,
-      ...(settings?.model ? ['--model', settings.model] : []),
-      ...(settings?.effort ? ['--effort', settings.effort] : []),
-      '--input-format',
-      'stream-json',
-      '--output-format',
-      'stream-json',
-      '--verbose',
-      ...(onStream ? ['--include-partial-messages'] : []),
-      '--permission-mode',
-      settings?.permissionMode ?? permissionMode,
-      ...(extraArgs ?? []),
-      ...mcpArgs(mcpServers),
-    ],
-    { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'ignore'] },
-  );
+  let watcher: ReturnType<typeof watch> | undefined;
+  let closeNotified = false;
   let closed = false;
   let resolveExit!: () => void;
   const exited = new Promise<void>((resolve) => {
     resolveExit = resolve;
   });
-  launch.onSpawn?.(createChildHandle(child, () => closed, exited));
+  const notifyClose = () => {
+    if (closeNotified) return exited;
+    closeNotified = true;
+    closed = true;
+    return Promise.resolve(onClose?.()).then(
+      () => resolveExit(),
+      () => resolveExit(),
+    );
+  };
+  let onChange = () => {};
+  const setup = async () => {
+    try {
+      await mkdir(profile, { recursive: true, mode: 0o700 });
+      if (launch.isClosed?.()) {
+        throw new PierError('runtime_unavailable', `${agentName(agent)} 适配器已关闭。`, 503);
+      }
+      watcher = watch(profile, { recursive: true }, () => onChange());
+      const spawned = spawn(
+        executable,
+        [
+          '--print',
+          '--session-id',
+          session.nativeId,
+          ...(settings?.model ? ['--model', settings.model] : []),
+          ...(settings?.effort ? ['--effort', settings.effort] : []),
+          '--input-format',
+          'stream-json',
+          '--output-format',
+          'stream-json',
+          '--verbose',
+          ...(onStream ? ['--include-partial-messages'] : []),
+          '--permission-mode',
+          settings?.permissionMode ?? permissionMode,
+          ...(extraArgs ?? []),
+          ...mcpArgs(mcpServers),
+        ],
+        { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'ignore'] },
+      );
+      launch.onSpawn?.(createChildHandle(spawned, () => closed, exited));
+      return { activeWatcher: watcher, child: spawned };
+    } catch (error) {
+      watcher?.close();
+      await notifyClose();
+      throw error;
+    }
+  };
+  const { activeWatcher, child } = await setup();
   const progress = onStream && textProgress(session.nativeId, onStream);
   const accepted = new Promise<Receipt>((resolve, reject) => {
     let acknowledged = false;
     let initialized = false;
     let checking = false;
     let changed = false;
-    const check = async () => {
-      if (!initialized || acknowledged) return;
-      if (checking) {
+    const check = async (failed?: boolean) => {
+      if (!initialized || (acknowledged && failed === undefined)) return;
+      if (checking && failed === undefined) {
         changed = true;
         return;
       }
       checking = true;
       try {
-        if (await confirm()) {
+        const turn = await confirm(failed);
+        if (turn) {
           acknowledged = true;
-          watcher.close();
-          resolve({ nativeId: session.nativeId });
+          activeWatcher.close();
+          resolve(turnReceipt(session.nativeId, turn));
         }
       } catch (error) {
         if (!(error instanceof PierError && error.code === 'session_not_found')) {
-          watcher.close();
+          activeWatcher.close();
           reject(error);
         }
       } finally {
@@ -261,13 +257,13 @@ async function startClaude(
     onChange = () => {
       void check();
     };
-    watcher.on('error', (error) => {
-      watcher.close();
+    activeWatcher.on('error', (error) => {
+      activeWatcher.close();
       reject(error);
     });
     const fail = () => {
       if (!acknowledged) {
-        watcher.close();
+        activeWatcher.close();
         reject(
           new PierError(
             'delivery_unknown',
@@ -278,18 +274,27 @@ async function startClaude(
       }
     };
     let result: Result | undefined;
-    const onExit = () => {
-      if (closed) return;
-      closed = true;
-      void Promise.resolve(onClose?.()).then(
-        () => resolveExit(),
-        () => resolveExit(),
-      );
+    child.once('error', () => {
+      void notifyClose();
       fail();
-      if (!result) endInitialTurn(launch, session.nativeId, requestId, undefined, progress);
-    };
-    child.on('error', onExit);
-    child.once('close', onExit);
+    });
+    child.once('close', async () => {
+      try {
+        // A fast CLI may exit while the first confirmation is still reading the input.
+        if (result?.session_id === session.nativeId)
+          await check(result.subtype !== 'success' || result.is_error === true);
+        fail();
+        if (
+          !result ||
+          result.session_id !== session.nativeId ||
+          result.subtype !== 'success' ||
+          result.is_error
+        )
+          progress?.publish({ type: 'interrupted' });
+      } finally {
+        void notifyClose();
+      }
+    });
     const lines = jsonLines(child.stdout);
     lines.on('data', (line: string) => {
       let row: Result;
@@ -301,7 +306,6 @@ async function startClaude(
       progress?.ingest(row);
       if (row.type === 'result' && !result) {
         result = row;
-        endInitialTurn(launch, session.nativeId, requestId, row, progress);
       }
       if (
         !acknowledged &&
@@ -325,7 +329,7 @@ export async function forkClaude(
   forkedNativeId: string,
   text: string,
   images: readonly ReplyImage[],
-  confirm: (actualNativeId: string) => Promise<boolean>,
+  confirm: (actualNativeId: string, failed?: boolean) => Promise<TurnSummary | undefined>,
   options: {
     settings?: ReplySettings;
     requestId?: string;
@@ -338,42 +342,63 @@ export async function forkClaude(
   const { settings, requestId, onForkedId, onStream, onClose } = options;
   const profile = env.CLAUDE_CONFIG_DIR;
   if (!profile) throw new Error('The native profile is required to observe the forked session');
-  await mkdir(profile, { recursive: true, mode: 0o700 });
-  if (launch.isClosed?.()) {
-    throw new PierError('runtime_unavailable', `${agentName(agent)} 适配器已关闭。`, 503);
-  }
-  let onChange = () => {};
-  const watcher = watch(profile, { recursive: true }, () => onChange());
-  const child = spawn(
-    executable,
-    [
-      '--print',
-      '--resume',
-      sourceSession.nativeId,
-      '--fork-session',
-      '--session-id',
-      forkedNativeId,
-      ...(settings?.model ? ['--model', settings.model] : []),
-      ...(settings?.effort ? ['--effort', settings.effort] : []),
-      '--input-format',
-      'stream-json',
-      '--output-format',
-      'stream-json',
-      '--verbose',
-      ...(onStream ? ['--include-partial-messages'] : []),
-      '--permission-mode',
-      settings?.permissionMode ?? permissionMode,
-      ...(extraArgs ?? []),
-      ...mcpArgs(mcpServers),
-    ],
-    { cwd: sourceSession.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] },
-  );
+  let watcher: ReturnType<typeof watch> | undefined;
+  let closeNotified = false;
   let closed = false;
   let resolveExit!: () => void;
   const exited = new Promise<void>((resolve) => {
     resolveExit = resolve;
   });
-  launch.onSpawn?.(createChildHandle(child, () => closed, exited));
+  const notifyClose = () => {
+    if (closeNotified) return exited;
+    closeNotified = true;
+    closed = true;
+    return Promise.resolve(onClose?.()).then(
+      () => resolveExit(),
+      () => resolveExit(),
+    );
+  };
+  let onChange = () => {};
+  const setup = async () => {
+    try {
+      await mkdir(profile, { recursive: true, mode: 0o700 });
+      if (launch.isClosed?.()) {
+        throw new PierError('runtime_unavailable', `${agentName(agent)} 适配器已关闭。`, 503);
+      }
+      watcher = watch(profile, { recursive: true }, () => onChange());
+      const spawned = spawn(
+        executable,
+        [
+          '--print',
+          '--resume',
+          sourceSession.nativeId,
+          '--fork-session',
+          '--session-id',
+          forkedNativeId,
+          ...(settings?.model ? ['--model', settings.model] : []),
+          ...(settings?.effort ? ['--effort', settings.effort] : []),
+          '--input-format',
+          'stream-json',
+          '--output-format',
+          'stream-json',
+          '--verbose',
+          ...(onStream ? ['--include-partial-messages'] : []),
+          '--permission-mode',
+          settings?.permissionMode ?? permissionMode,
+          ...(extraArgs ?? []),
+          ...mcpArgs(mcpServers),
+        ],
+        { cwd: sourceSession.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] },
+      );
+      launch.onSpawn?.(createChildHandle(spawned, () => closed, exited));
+      return { activeWatcher: watcher, child: spawned };
+    } catch (error) {
+      watcher?.close();
+      await notifyClose();
+      throw error;
+    }
+  };
+  const { activeWatcher, child } = await setup();
   let stderr = '';
   child.stderr.on('data', (chunk: Buffer) => {
     stderr = (stderr + chunk.toString()).slice(-8192);
@@ -393,25 +418,26 @@ export async function forkClaude(
     let checking = false;
     let changed = false;
     let reportedId = false;
-    const check = async () => {
-      if (!initialized || acknowledged) return;
-      if (checking) {
+    const check = async (failed?: boolean) => {
+      if (!initialized || (acknowledged && failed === undefined)) return;
+      if (checking && failed === undefined) {
         changed = true;
         return;
       }
       checking = true;
       try {
-        if (await confirm(actualNativeId)) {
+        const turn = await confirm(actualNativeId, failed);
+        if (turn) {
           acknowledged = true;
-          watcher.close();
+          activeWatcher.close();
           resolve({
-            nativeId: actualNativeId,
+            ...turnReceipt(actualNativeId, turn),
             ...(requestId && { clientMessageId: requestId }),
           });
         }
       } catch (error) {
         if (!(error instanceof PierError && error.code === 'session_not_found')) {
-          watcher.close();
+          activeWatcher.close();
           reject(error);
         }
       } finally {
@@ -425,13 +451,13 @@ export async function forkClaude(
     onChange = () => {
       void check();
     };
-    watcher.on('error', (error) => {
-      watcher.close();
+    activeWatcher.on('error', (error) => {
+      activeWatcher.close();
       reject(error);
     });
     const fail = () => {
       if (!acknowledged) {
-        watcher.close();
+        activeWatcher.close();
         if (/not logged in|authentication|unauthorized/i.test(stderr)) {
           reject(
             new PierError(
@@ -452,42 +478,48 @@ export async function forkClaude(
       }
     };
     let result: Result | undefined;
-    const onExit = () => {
-      if (closed) return;
-      closed = true;
-      void Promise.resolve(onClose?.()).then(
-        () => resolveExit(),
-        () => resolveExit(),
-      );
-      if (
-        !acknowledged &&
-        result &&
-        result.type === 'result' &&
-        result.subtype === 'success' &&
-        !result.is_error &&
-        result.session_id &&
-        result.session_id !== sourceSession.nativeId
-      ) {
-        actualNativeId = result.session_id;
-        if (!reportedId) {
-          reportedId = true;
-          onForkedId?.(actualNativeId);
-          endInitialTurn(launch, actualNativeId, requestId, result, progress);
-        }
-        acknowledged = true;
-        watcher.close();
-        resolve({
-          nativeId: actualNativeId,
-          ...(requestId && { clientMessageId: requestId }),
-        });
-        return;
-      }
+    child.once('error', () => {
+      void notifyClose();
       fail();
-      if (!result || !reportedId)
-        endInitialTurn(launch, actualNativeId, requestId, result, progress);
-    };
-    child.on('error', onExit);
-    child.once('close', onExit);
+    });
+    child.once('close', async () => {
+      try {
+        if (result?.session_id === actualNativeId)
+          await check(result.subtype !== 'success' || result.is_error === true);
+        if (
+          !acknowledged &&
+          result &&
+          result.type === 'result' &&
+          result.subtype === 'success' &&
+          !result.is_error &&
+          result.session_id &&
+          result.session_id !== sourceSession.nativeId
+        ) {
+          actualNativeId = result.session_id;
+          if (!reportedId) {
+            reportedId = true;
+            onForkedId?.(actualNativeId);
+          }
+          acknowledged = true;
+          activeWatcher.close();
+          resolve({
+            nativeId: actualNativeId,
+            ...(requestId && { clientMessageId: requestId }),
+          });
+          return;
+        }
+        fail();
+        if (
+          !result ||
+          result.session_id !== actualNativeId ||
+          result.subtype !== 'success' ||
+          result.is_error
+        )
+          progress?.publish({ type: 'interrupted' });
+      } finally {
+        void notifyClose();
+      }
+    });
     const lines = jsonLines(child.stdout);
     lines.on('data', (line: string) => {
       let row: Result;
@@ -513,7 +545,6 @@ export async function forkClaude(
       ensureProgress(actualNativeId)?.ingest(row);
       if (row.type === 'result' && !result) {
         result = row;
-        if (reportedId) endInitialTurn(launch, actualNativeId, requestId, row, progress);
       }
     });
   });
@@ -529,10 +560,10 @@ export async function resumeClaude(
   images: readonly ReplyImage[] = [],
   settings?: ReplySettings,
   create = false,
-  confirm?: () => Promise<boolean>,
+  confirm?: (failed?: boolean) => Promise<TurnSummary | undefined>,
   requestId?: string,
   onStream?: (event: NativeStreamUpdate) => void,
-  confirmDelivery?: (requestId: string) => Promise<boolean>,
+  confirmDelivery?: (failed: boolean) => Promise<TurnSummary | undefined>,
   onClose?: () => void | Promise<void>,
 ): Promise<Receipt> {
   const { agent } = launch;
@@ -661,13 +692,17 @@ export async function resumeClaude(
   return resultReceipt(result, agent, session.nativeId, publish, requestId, confirmDelivery);
 }
 
+function turnReceipt(nativeId: string, turn: TurnSummary): Receipt {
+  return { nativeId, turnId: turn.id, ...(turn.status === 'failed' && { turnStatus: 'failed' }) };
+}
+
 async function resultReceipt(
   result: Result | undefined,
   agent: NativeLaunch['agent'],
   nativeId: string,
   publish: (update: NativeStreamUpdate) => void,
   requestId?: string,
-  confirmDelivery?: (requestId: string) => Promise<boolean>,
+  confirmDelivery?: (failed: boolean) => Promise<TurnSummary | undefined>,
 ): Promise<Receipt> {
   if (!result || result.type !== 'result' || result.session_id !== nativeId) {
     publish({ type: 'interrupted' });
@@ -677,24 +712,25 @@ async function resultReceipt(
       502,
     );
   }
-  if (result.subtype !== 'success' || result.is_error) {
-    let confirmed = false;
-    if (requestId && confirmDelivery) {
-      try {
-        confirmed = await confirmDelivery(requestId);
-      } catch (error) {
-        channel('ai-pier.claude.native').publish({
-          agent,
-          stage: 'confirm-delivery',
-          requestId,
-          code: error instanceof PierError ? error.code : 'history_unavailable',
-        });
-      }
+  const failed = result.subtype !== 'success' || result.is_error === true;
+  let turn: TurnSummary | undefined;
+  if (confirmDelivery) {
+    try {
+      turn = await confirmDelivery(failed);
+    } catch (error) {
+      channel('ai-pier.claude.native').publish({
+        agent,
+        stage: 'confirm-delivery',
+        requestId,
+        code: error instanceof PierError ? error.code : 'history_unavailable',
+      });
     }
-    if (requestId && confirmed) {
-      publish({ type: 'turnFailed', turnId: requestId });
-      return { nativeId, turnId: requestId, turnStatus: 'failed' };
-    }
+  }
+  if (turn) {
+    if (turn.status === 'failed') publish({ type: 'turnFailed', turnId: turn.id });
+    return turnReceipt(nativeId, turn);
+  }
+  if (failed) {
     publish({ type: 'interrupted' });
     throw new PierError(
       'delivery_unknown',
@@ -711,7 +747,6 @@ export function openNativeContinuation(
   session: NativeSession,
   settings: ReplySettings | undefined,
   onClose: () => void | Promise<void>,
-  hooks?: { onTurnEnd?(outcome: TurnOutcome & { requestId: string }): void | Promise<void> },
 ) {
   const { nativeId } = session;
   const child = resumeProcess(launch, session, settings, true, true, true);
@@ -720,40 +755,25 @@ export function openNativeContinuation(
     | {
         requestId: string;
         accepted: boolean;
-        resolve: (row: Result | 'accepted' | undefined) => void;
-        progress?: ReturnType<typeof textProgress>;
+        resolve: (row: Result | undefined) => void;
+        ingest?: (row: unknown) => void;
       }
     | undefined;
   let closing = false;
   let initialized = false;
   let stderr = '';
-  async function finish(result?: Result) {
-    const turn = active;
-    if (!turn) return;
-    active = undefined;
-    if (!turn.accepted) return turn.resolve(result);
-    const outcome = turnOutcome(result, nativeId);
-    if (!outcome.ok) {
-      turn.progress?.publish(
-        outcome.interrupted
-          ? { type: 'interrupted' }
-          : { type: 'turnFailed', turnId: turn.requestId },
-      );
-      await close();
-    }
-    await hooks?.onTurnEnd?.({ ...outcome, requestId: turn.requestId });
-  }
   let settledClose = false;
   const closed = new Promise<void>((resolve) => {
     const onExit = () => {
       if (settledClose) return;
       settledClose = true;
       closing = true;
+      active?.resolve(undefined);
+      active = undefined;
       void Promise.resolve(onClose()).then(
         () => resolve(),
         () => resolve(),
       );
-      void finish();
     };
     child.once('close', onExit);
     child.on('error', onExit);
@@ -789,14 +809,14 @@ export function openNativeContinuation(
       row.type === 'user' &&
       row.session_id === nativeId &&
       row.uuid === active.requestId
-    ) {
+    )
       active.accepted = true;
-      active.resolve('accepted');
-    }
-    active.progress?.ingest(row);
+    active.ingest?.(row);
     if (row.type === 'result') {
-      if (resultMatchesRequest(row, active.requestId) === false) return;
-      void finish(row);
+      const matched = resultMatchesRequest(row, active.requestId);
+      if (matched === false) return;
+      const success = row.subtype === 'success' && !row.is_error;
+      active.resolve(success && !active.accepted && matched !== true ? undefined : row);
     }
   });
   async function close() {
@@ -824,18 +844,17 @@ export function openNativeContinuation(
       images: readonly ReplyImage[],
       requestId: string,
       onStream: ((event: NativeStreamUpdate) => void) | undefined,
-      confirmDelivery: (id: string) => Promise<boolean>,
+      confirmDelivery: (failed: boolean) => Promise<TurnSummary | undefined>,
     ) {
       if (active || closing)
         throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
       const progress = onStream && textProgress(nativeId, onStream);
       const publish = (event: NativeStreamUpdate) => progress?.publish(event);
       try {
-        const result = await new Promise<Result | 'accepted' | undefined>((resolve) => {
-          active = { requestId, accepted: false, resolve, progress };
+        const result = await new Promise<Result | undefined>((resolve) => {
+          active = { requestId, accepted: false, resolve, ingest: progress?.ingest };
           child.stdin.write(userFrame(nativeId, text, images, requestId));
         });
-        if (result === 'accepted') return { nativeId, clientMessageId: requestId };
         if (!result && !initialized && /not logged in|authentication|unauthorized/i.test(stderr)) {
           publish({ type: 'interrupted' });
           throw new PierError(
@@ -844,33 +863,10 @@ export function openNativeContinuation(
             422,
           );
         }
-        // A failed or un-replayed native turn can report its result before flushing
-        // the transcript. Release the writer before verifying durable delivery.
-        const outcome = turnOutcome(result, nativeId);
-        const explicitlyMatched = result ? resultMatchesRequest(result, requestId) : undefined;
-        if (!initialized || !outcome.ok || explicitlyMatched !== true) await close();
-        if (outcome.ok && explicitlyMatched !== true) {
-          let confirmed = false;
-          try {
-            confirmed = await confirmDelivery(requestId);
-          } catch (error) {
-            channel('ai-pier.claude.native').publish({
-              agent: launch.agent,
-              stage: 'confirm-delivery',
-              requestId,
-              code: error instanceof PierError ? error.code : 'history_unavailable',
-            });
-          }
-          if (!confirmed) {
-            publish({ type: 'interrupted' });
-            throw new PierError(
-              'delivery_unknown',
-              `${agentName(launch.agent)} 未确认消息送达，请核对原会话`,
-              502,
-            );
-          }
-        }
-        const receipt = await resultReceipt(
+        // A failed native turn can report its result before flushing the
+        // transcript. Release the writer before checking durable delivery.
+        if (!initialized || result?.subtype !== 'success' || result.is_error) await close();
+        return await resultReceipt(
           result,
           launch.agent,
           nativeId,
@@ -878,11 +874,11 @@ export function openNativeContinuation(
           requestId,
           confirmDelivery,
         );
-        await hooks?.onTurnEnd?.({ ...outcome, requestId });
-        return receipt;
       } catch (error) {
         await close();
         throw error;
+      } finally {
+        active = undefined;
       }
     },
   };

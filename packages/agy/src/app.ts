@@ -1,22 +1,18 @@
 import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { existsSync } from 'node:fs';
-import { mkdir, realpath, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import {
   PierError,
   nativeIdPattern,
-  validateReplySettings,
   type Access,
-  type Activity,
   type Adapter,
   type DetailReadOptions,
   type HistoryObservationRequest,
   type HistoryRequest,
-  type Message,
   type NativeChange,
   type NativeDetail,
   type NativeHistoryPage,
@@ -25,7 +21,6 @@ import {
   type NativeToolBody,
   type Receipt,
   type ReplyImage,
-  type ReplyModel,
   type ReplyModels,
   type ReplySettings,
   type ToolBodyRef,
@@ -36,62 +31,34 @@ import {
   type AgyAppBridge,
 } from './app-bridge.ts';
 import { heldAgyAppWriters } from './locks.ts';
-import { currentSelection, parseModelsFromCli, resolveAcpSelection } from './protocol.ts';
+import { parseModelsFromCli } from './protocol.ts';
 import {
-  applyToolBodyMode,
-  assignTurnInputSourceMessageId,
   buildHistoryPage,
   formatPromptWithImagePaths,
   listStoredSessions,
   lookupStoredSession,
-  observeSnapshot,
-  paginateSnapshot,
   readStoredImage,
   readTranscriptSnapshot,
   resolveStoredToolBody,
   type StoredSession,
-  type TranscriptSnapshot,
 } from './store.ts';
+import { projectAgySnapshot } from './progress.ts';
 import { observeAgyFiles } from './watch.ts';
 
+import { mergeAppModels, resolveAppModelSlug } from './app-models.ts';
+import {
+  saveUploadedImages,
+  canonicalPath,
+  cleanupSavedUploads,
+  type SavedUpload,
+} from './app-input.ts';
+import { createAppOverlay, emptySnapshot } from './app-overlay.ts';
+export { resolveAppModelSlug } from './app-models.ts';
 const execFileAsync = promisify(execFile);
 const diagnostics = channel('ai-pier.agy-app.observation');
 const readOnlyReason = '该会话由 Antigravity App 原生管理，启用 Pier Sidecar 后可支持续聊。';
 const readOnlyAccess: Access = { mode: 'read-only', reason: readOnlyReason };
 const pendingTurnTtlMs = 15_000;
-const maxUploadImageBytes = 24 * 1024 * 1024;
-
-const uploadExtensions: Readonly<Record<string, string>> = {
-  'image/png': '.png',
-  'image/jpeg': '.jpg',
-  'image/webp': '.webp',
-  'image/gif': '.gif',
-};
-
-const agentApiTierModels: readonly ReplyModel[] = [
-  {
-    id: 'pro',
-    name: 'Pro (Tier)',
-    description: 'Antigravity App Pro 档位（由 App 选择默认 Pro 模型）',
-    efforts: [],
-    acceptsImages: true,
-  },
-  {
-    id: 'flash',
-    name: 'Flash (Tier)',
-    description: 'Antigravity App Flash 档位（均衡速度与能力）',
-    efforts: [],
-    acceptsImages: true,
-  },
-  {
-    id: 'flash_lite',
-    name: 'Flash Lite (Tier)',
-    description: 'Antigravity App Flash Lite 档位（最快响应）',
-    efforts: [],
-    acceptsImages: true,
-  },
-];
-
 export interface AgyAppOptions {
   profile?: string;
   env?: NodeJS.ProcessEnv;
@@ -103,147 +70,6 @@ export interface AgyAppOptions {
   listModels?: () => Promise<ReplyModels>;
   checkWriters?: (profile: string, nativeIds: readonly string[]) => Promise<Set<string>>;
   watchFiles?: boolean;
-}
-
-interface SavedUpload {
-  path: string;
-  name: string;
-  mediaType: string;
-}
-
-interface PendingTurn {
-  baseTurnCount: number;
-  turnId: string;
-  requestId?: string;
-  text: string;
-  uploadedImages: SavedUpload[];
-  startedAt: string;
-  expiresAt: number;
-}
-
-interface SessionOverlay {
-  submittedRequests: Map<number, string>;
-  pendingTurn?: PendingTurn;
-}
-
-function emptySnapshot(): TranscriptSnapshot {
-  return {
-    revision: 'empty',
-    bytes: 0,
-    messages: [],
-    ranges: [],
-    toolBodies: new Map(),
-    images: new Map(),
-  };
-}
-
-async function canonicalPath(dir: string): Promise<string> {
-  try {
-    return await realpath(dir);
-  } catch {
-    return resolve(dir);
-  }
-}
-
-async function saveUploadedImages(
-  targetDir: string,
-  images: readonly ReplyImage[],
-): Promise<SavedUpload[]> {
-  if (!images.length) return [];
-  const decoded: Array<{ bytes: Buffer; mediaType: string; ext: string }> = [];
-  for (const image of images) {
-    const ext = uploadExtensions[image.mediaType];
-    if (!ext) {
-      throw new PierError('invalid_request', '不支持的图片格式。', 400);
-    }
-    const raw = typeof image.data === 'string' ? image.data.trim() : '';
-    if (!raw || raw.length > Math.ceil(maxUploadImageBytes / 3) * 4 + 4) {
-      throw new PierError('image_too_large', '上传的图片超过大小限制。', 413);
-    }
-    const bytes = Buffer.from(raw, 'base64');
-    if (!bytes.length) {
-      throw new PierError('invalid_request', '图片内容为空或格式无效。', 400);
-    }
-    if (bytes.length > maxUploadImageBytes) {
-      throw new PierError('image_too_large', '上传的图片超过大小限制。', 413);
-    }
-    decoded.push({ bytes, mediaType: image.mediaType, ext });
-  }
-
-  await mkdir(targetDir, { recursive: true, mode: 0o700 });
-  const saved: SavedUpload[] = [];
-  try {
-    const stamp = Date.now();
-    for (let index = 0; index < decoded.length; index++) {
-      const item = decoded[index];
-      const name = `pier-${stamp}-${index}-${randomUUID().slice(0, 8)}${item.ext}`;
-      const path = join(targetDir, name);
-      await writeFile(path, item.bytes, { mode: 0o600 });
-      saved.push({ path, name, mediaType: item.mediaType });
-    }
-    return saved;
-  } catch (error) {
-    await cleanupSavedUploads(saved);
-    throw error;
-  }
-}
-
-async function cleanupSavedUploads(saved: readonly SavedUpload[]) {
-  if (!saved.length) return;
-  await Promise.allSettled(saved.map((item) => unlink(item.path)));
-}
-
-function mergeAppModels(cliCatalog: ReplyModels | undefined, fallbackSlug?: string): ReplyModels {
-  const models: ReplyModel[] = [];
-  const seen = new Set<string>();
-  for (const model of cliCatalog?.models ?? []) {
-    if (seen.has(model.id)) continue;
-    seen.add(model.id);
-    models.push({ ...model, acceptsImages: true });
-  }
-  for (const tier of agentApiTierModels) {
-    if (seen.has(tier.id)) continue;
-    seen.add(tier.id);
-    models.push({ ...tier });
-  }
-  const current = currentSelection(models, fallbackSlug) ?? cliCatalog?.current;
-  return {
-    controls: {
-      model: true,
-      effort: models.some((m) => m.efforts.length > 0),
-    },
-    ...(current && { current }),
-    models,
-  };
-}
-
-export function resolveAppModelSlug(
-  catalog: ReplyModels,
-  settings?: ReplySettings,
-  hasImages = false,
-): string | undefined {
-  if (!settings) return undefined;
-  if (settings.permissionMode) {
-    throw new PierError(
-      'permission_mode_unavailable',
-      'Antigravity App 暂不支持通过桥接切换权限模式。',
-      409,
-    );
-  }
-  if (!settings.model && !settings.effort) return undefined;
-  validateReplySettings(catalog, settings, hasImages);
-  const selected = resolveAcpSelection(catalog, settings);
-  const baseId = selected.model ?? catalog.current?.model;
-  if (!baseId) return undefined;
-  const entry = catalog.models.find((m) => m.id === baseId);
-  if (!entry) return baseId;
-  const effort =
-    selected.effort ?? (settings.model ? entry.defaultEffort : catalog.current?.effort);
-  if (effort) {
-    const variant = `${entry.id}-${effort}`;
-    if (entry.aliases?.includes(variant)) return variant;
-  }
-  return entry.id;
 }
 
 export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
@@ -268,7 +94,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
       existsSync(socketPath));
   const checkWriters = options.checkWriters ?? heldAgyAppWriters;
   const listeners = new Set<(hint: NativeChange) => void>();
-  const overlays = new Map<string, SessionOverlay>();
+  const { getOverlay, activityFor, snapshotFor, clear } = createAppOverlay(profile);
   const createdSessions = new Map<string, StoredSession>();
   const summarySignatures = new Map<string, string>();
   let summaryInitialized = false;
@@ -337,39 +163,6 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     }
   };
 
-  function getOverlay(nativeId: string): SessionOverlay {
-    let overlay = overlays.get(nativeId);
-    if (!overlay) {
-      overlay = { submittedRequests: new Map() };
-      overlays.set(nativeId, overlay);
-    }
-    return overlay;
-  }
-
-  function activePendingTurn(nativeId: string): PendingTurn | undefined {
-    const overlay = overlays.get(nativeId);
-    const pending = overlay?.pendingTurn;
-    if (!pending) return undefined;
-    if (Date.now() >= pending.expiresAt) {
-      overlay.pendingTurn = undefined;
-      return undefined;
-    }
-    return pending;
-  }
-
-  function activityFor(session: StoredSession, writers: ReadonlySet<string>): Activity {
-    const pending = activePendingTurn(session.nativeId);
-    if (pending) {
-      return { state: 'running', since: pending.startedAt };
-    }
-    if (writers.has(session.nativeId)) {
-      const running =
-        session.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING' || session.notFullyIdle === true;
-      return { state: running ? 'running' : 'idle' };
-    }
-    return { state: 'idle' };
-  }
-
   async function requireSession(nativeId: string): Promise<StoredSession> {
     const stored = await lookupStoredSession(profile, nativeId);
     if (stored) {
@@ -379,96 +172,6 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     const created = createdSessions.get(nativeId);
     if (created) return created;
     throw new PierError('session_not_found', '原生来源中没有找到这段会话', 404);
-  }
-
-  function applyOverlay(nativeId: string, snapshot: TranscriptSnapshot): TranscriptSnapshot {
-    const overlay = overlays.get(nativeId);
-    if (!overlay || (!overlay.submittedRequests.size && !overlay.pendingTurn)) {
-      return snapshot;
-    }
-    const messages = [...snapshot.messages];
-    const ranges = snapshot.ranges.map((r) => ({ ...r }));
-    const toolBodies = new Map(snapshot.toolBodies);
-    const images = new Map(snapshot.images);
-
-    const pending = activePendingTurn(nativeId);
-    if (pending) {
-      if (ranges.length > pending.baseTurnCount) {
-        overlay.pendingTurn = undefined;
-      } else {
-        const start = messages.length;
-        const sourceMessageId = pending.requestId ?? `${pending.turnId}-user`;
-        if (pending.text.trim() || !pending.uploadedImages.length) {
-          messages.push({
-            id: `${pending.turnId}/user`,
-            turnId: pending.turnId,
-            sourceMessageId,
-            nativeType: 'userMessage',
-            role: 'user',
-            text: pending.text,
-            at: pending.startedAt,
-          });
-        }
-        pending.uploadedImages.forEach((img, imgIndex) => {
-          const key = createHash('sha256')
-            .update(JSON.stringify([nativeId, pending.turnId, 'input', img.path]))
-            .digest('hex');
-          images.set(key, {
-            key,
-            name: img.name,
-            mediaType: img.mediaType,
-            path: img.path,
-          });
-          messages.push({
-            id: `${pending.turnId}/image-${imgIndex}`,
-            turnId: pending.turnId,
-            sourceMessageId,
-            nativeType: 'userImage',
-            role: 'user',
-            text: img.name,
-            at: pending.startedAt,
-            presentation: {
-              kind: 'attachment',
-              mediaType: img.mediaType,
-              name: img.name,
-              imageKey: key,
-              imageSource: 'input',
-            },
-          });
-        });
-        const prevRev = ranges.length ? ranges[ranges.length - 1].revision : '';
-        ranges.push({
-          id: pending.turnId,
-          start,
-          end: messages.length,
-          status: 'running',
-          startedAt: pending.startedAt,
-          revision: `pending:${pending.turnId}:${messages.length}`,
-          previousRevision: prevRev,
-        });
-      }
-    }
-
-    if (overlay.submittedRequests.size) {
-      for (const [turnIdx, reqId] of overlay.submittedRequests) {
-        const range = ranges[turnIdx];
-        if (!range) continue;
-        assignTurnInputSourceMessageId(messages, range, reqId);
-      }
-    }
-
-    return {
-      ...snapshot,
-      messages,
-      ranges,
-      toolBodies,
-      images,
-    };
-  }
-
-  async function snapshotFor(nativeId: string): Promise<TranscriptSnapshot> {
-    const base = (await readTranscriptSnapshot(profile, nativeId)) ?? emptySnapshot();
-    return applyOverlay(nativeId, base);
   }
 
   async function discoverModels(fallbackSlug?: string): Promise<ReplyModels> {
@@ -511,40 +214,11 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     ]);
     const activity = activityFor(session, writers);
     const access: Access = health?.canSend ? { mode: 'reply' } : readOnlyAccess;
-    const isObserve = !!selection && 'observe' in selection;
-    const readOpts = isObserve ? undefined : selection;
-
-    let messages: Message[];
-    let turns: NativeDetail['turns'];
-    let historyCursor: NativeDetail['history'];
-    let observation: NativeObservation['history'];
-
-    if (isObserve) {
-      const observed = observeSnapshot(snapshot, selection.observe);
-      messages = observed.messages;
-      turns = observed.turns;
-      observation = observed.observation;
-    } else if (readOpts?.recentTurns !== undefined) {
-      const page = paginateSnapshot(
-        nativeId,
-        snapshot,
-        readOpts.recentTurns,
-        undefined,
-        readOpts.toolBodies,
-      );
-      messages = page.messages;
-      turns = page.turns;
-      historyCursor = page.history;
-    } else {
-      messages = applyToolBodyMode(snapshot.messages, snapshot.toolBodies, readOpts?.toolBodies);
-      turns = snapshot.ranges.map((range) => ({
-        id: range.id,
-        status: range.status,
-        previousRevision: range.previousRevision,
-        ...(range.startedAt && { startedAt: range.startedAt }),
-        ...(range.completedAt && { completedAt: range.completedAt }),
-      }));
-    }
+    const {
+      page,
+      observation,
+      activity: currentActivity,
+    } = projectAgySnapshot(nativeId, snapshot, activity, selection);
 
     const detail: NativeDetail = {
       session: {
@@ -552,13 +226,11 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
         title: session.title,
         cwd: session.cwd,
         updatedAt: session.updatedAt,
-        activity,
+        activity: currentActivity,
       },
       access,
       ...(access.mode === 'reply' && { canConfigureReply: true }),
-      messages,
-      turns,
-      ...(historyCursor && { history: historyCursor }),
+      ...page,
       ...(snapshot.lastReplyModel && { lastReplyModel: snapshot.lastReplyModel }),
     };
 
@@ -733,7 +405,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     },
     async close() {
       listeners.clear();
-      overlays.clear();
+      clear();
       createdSessions.clear();
     },
   };

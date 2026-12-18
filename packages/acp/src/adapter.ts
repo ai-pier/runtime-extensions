@@ -2,53 +2,49 @@ import { randomUUID } from 'node:crypto';
 import { resolve as resolvePath } from 'node:path';
 import {
   PierError,
-  validateReplySettings,
   type Adapter,
+  type DetailReadOptions,
+  type HistoryObservationRequest,
+  type NativeObservation,
   type NativeChange,
-  type NativeDetail,
-  type NativeSession,
-  type NativeStreamUpdate,
   type PermissionMode,
   type PierMcpAccess,
-  type Receipt,
   type ReplyImage,
   type ReplyModels,
-  type ReplySettings,
   type SessionMcpProvider,
   type SessionMcpScope,
 } from '@ai-pier/core';
 import {
-  acpPromptResult,
   acpSessionInitResult,
   acpSessionListResult,
-  acpSessionUpdateNotice,
-  assignTurnInputSourceMessageId,
-  buildAcpPromptParams,
   buildHistoryPage,
-  buildPendingApproval,
   buildSnapshotFromAcpUpdates,
-  buildTurnRanges,
   connectAcp,
   decodeAcp,
   decodeBase64Image,
   extractAdditionalDirectories,
-  mergeSnapshots,
   normalizeTimestamp,
-  observeSnapshot,
-  paginateSnapshot,
   parseModelsFromAcp,
   parsePermissionModesFromAcp,
-  resolveAcpSelection,
   resolveStoredToolBody,
   toAcpMcpServers,
   type AcpRpc,
   type AcpSessionInitResult,
   type AcpSessionUpdate,
   type NegotiatedAcpCapabilities,
-  type PendingAcpApproval,
-  type TranscriptSnapshot,
 } from './core.ts';
 import { AcpLocatorStore, type AcpLocatorRecord } from './locator.ts';
+
+import {
+  type ManagedSession,
+  cancelled,
+  summary,
+  identity,
+  snapshotFor,
+  settingsUnavailable,
+} from './session.ts';
+import { createPromptHandler } from './prompt.ts';
+import { projectSnapshot } from './snapshot.ts';
 
 export interface AcpAdapterOptions {
   id: string;
@@ -64,113 +60,6 @@ export interface AcpAdapterOptions {
 }
 
 type McpTier = 'none' | 'read' | 'read-write';
-
-interface Turn {
-  id: string;
-  startedAt: string;
-  requestId?: string;
-  cancelling: boolean;
-  admitted: boolean;
-  admitResolve?: () => void;
-  admitReject?: (error: unknown) => void;
-  approvals: Map<string, PendingAcpApproval>;
-  updates: AcpSessionUpdate[];
-  onStream?: (update: NativeStreamUpdate) => void;
-  stream?: { id: string; text: string; phase?: 'commentary' | 'final_answer' };
-}
-
-interface ManagedSession {
-  rawSessionId: string;
-  info: NativeSession;
-  additionalDirectories: string[];
-  config: AcpSessionInitResult;
-  snapshot: TranscriptSnapshot;
-  historyComplete: boolean;
-  rpc?: AcpRpc;
-  loading?: Promise<void>;
-  replay?: AcpSessionUpdate[];
-  configuring?: boolean;
-  turn?: Turn;
-}
-
-const cancelled = { outcome: { outcome: 'cancelled' } };
-
-function summary({ info, turn }: ManagedSession): NativeSession {
-  const first = turn?.approvals.values().next().value;
-  return {
-    ...info,
-    activity: first
-      ? { state: 'waiting-approval', since: first.createdAt }
-      : turn
-        ? { state: 'running', since: turn.startedAt }
-        : { state: 'idle' },
-  };
-}
-
-function identity({ info: { nativeId, cwd } }: ManagedSession) {
-  return { nativeId, cwd };
-}
-
-function snapshotFor(
-  entry: ManagedSession,
-  status: 'running' | 'failed' | 'interrupted' | 'completed' = 'running',
-) {
-  const { snapshot, turn, info } = entry;
-  if (!turn) return snapshot;
-  const openStreamId = status === 'running' && turn.onStream ? turn.stream?.id : undefined;
-  const updates = openStreamId
-    ? turn.updates.filter(
-        (update) =>
-          !(update.sessionUpdate === 'agent_message_chunk' && update.messageId === openStreamId),
-      )
-    : turn.updates;
-  const live = buildSnapshotFromAcpUpdates(info.nativeId, updates, snapshot.ranges.length, turn.id);
-  const firstRange = live.ranges[0];
-  if (firstRange) {
-    for (let idx = firstRange.start; idx < firstRange.end; idx++) {
-      const msg = live.messages[idx];
-      if (msg.role !== 'user') break;
-      msg.at = turn.startedAt;
-    }
-    if (turn.requestId) {
-      assignTurnInputSourceMessageId(live.messages, firstRange, turn.requestId);
-    }
-  }
-  live.ranges = buildTurnRanges(
-    live.messages,
-    new Map([
-      [
-        turn.id,
-        {
-          status,
-          startedAt: turn.startedAt,
-          ...(status !== 'running' && { completedAt: info.updatedAt }),
-        },
-      ],
-    ]),
-  );
-  return mergeSnapshots(snapshot, live);
-}
-
-function settingsUnavailable(): never {
-  throw new PierError('reply_settings_unavailable', 'ACP Agent 未提供此模型或思考深度设置。', 409);
-}
-
-function emitStream(onStream: Turn['onStream'], update: NativeStreamUpdate) {
-  if (!onStream) return;
-  try {
-    onStream(update);
-  } catch {
-    // Ignore stream consumer errors.
-  }
-}
-
-function closeStream(turn: Turn) {
-  if (!turn.stream) return;
-  const messageId = turn.stream.id;
-  turn.stream = undefined;
-  emitStream(turn.onStream, { type: 'complete', messageId, sourceMessageId: messageId });
-}
 
 export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
   const { mcp, source, label } = options;
@@ -236,6 +125,17 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     }
     if (config.models || config.configOptions) models = catalog(config);
   }
+
+  const { handleFrame, prompt } = createPromptHandler({
+    label,
+    source,
+    observerId,
+    locators,
+    managed,
+    publish,
+    catalog,
+    recordConfig,
+  });
 
   async function openRpc(tier: McpTier = 'none'): Promise<AcpRpc> {
     if (closed) throw new PierError('acp_disconnected', 'ACP 适配器已关闭。', 503);
@@ -322,25 +222,6 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
           ? toAcpMcpServers(mcp.servers(access, scope))
           : [],
     };
-  }
-
-  function admitTurn(entry: ManagedSession, turn: Turn) {
-    if (turn.admitted) return;
-    turn.admitted = true;
-    if (turn.requestId && entry.historyComplete) {
-      try {
-        locators.recordTurnRequest(source, entry.info.nativeId, turn.id, turn.requestId);
-      } catch {
-        // Best-effort replay hint: live turn is already admitted and holds requestId in memory.
-      }
-    }
-    publish({
-      nativeId: entry.info.nativeId,
-      scope: 'messages',
-      changedTurn: turn.id,
-      transition: { type: 'turn.started', turnId: turn.id },
-    });
-    turn.admitResolve?.();
   }
 
   async function restore(entry: ManagedSession, rpc: AcpRpc, forSend: boolean) {
@@ -506,324 +387,9 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     return Array.from(found.values(), summary);
   }
 
-  function handleFrame(rpc: AcpRpc, frame: Record<string, unknown>) {
-    const { id, method } = frame;
-    if (typeof id === 'number' || typeof id === 'string') {
-      if (method !== 'session/request_permission') {
-        rpc.respondError!(id, -32601, 'Method not found');
-        return;
-      }
-      const rawId = (frame.params as { sessionId?: string } | undefined)?.sessionId;
-      const entry = rawId ? managed.get(rawId) : undefined;
-      const turn = entry?.turn;
-      const pending = buildPendingApproval(frame, entry?.info.cwd, label);
-      if (!turn || turn.cancelling || !pending || entry?.rpc !== rpc) {
-        rpc.respond!(id, cancelled);
-        return;
-      }
-      admitTurn(entry, turn);
-      turn.approvals.set(pending.card.key, pending);
-      publish({ nativeId: entry.info.nativeId, scope: 'session' });
-      return;
-    }
-
-    const parsed = acpSessionUpdateNotice.safeParse(frame);
-    if (!parsed.success) return;
-    const { sessionId, update } = parsed.data.params;
-    const entry = managed.get(sessionId);
-    if (!entry) return;
-    if (entry.rpc && entry.rpc !== rpc && !entry.replay) return;
-    const { info, turn } = entry;
-    const { nativeId } = info;
-    const kind = update.sessionUpdate;
-    if (kind === 'session_info_update') {
-      if (typeof update.title === 'string') info.title = update.title;
-      if (typeof update.updatedAt === 'string')
-        info.updatedAt = normalizeTimestamp(update.updatedAt);
-    } else if (kind === 'config_option_update') {
-      const result = decodeAcp(acpSessionInitResult, update, kind);
-      recordConfig(result, entry);
-    } else if (kind === 'current_mode_update' && typeof update.currentModeId === 'string') {
-      setCurrentMode(entry, update.currentModeId);
-    } else if (
-      kind === 'user_message_chunk' ||
-      kind === 'agent_message_chunk' ||
-      kind === 'agent_thought_chunk' ||
-      kind === 'tool_call' ||
-      kind === 'tool_call_update' ||
-      kind === 'plan'
-    ) {
-      if (entry.replay) {
-        entry.replay.push(update);
-        return;
-      }
-      if (turn) admitTurn(entry, turn);
-      if (!turn || kind === 'user_message_chunk') return;
-      info.updatedAt = new Date().toISOString();
-      const turnId = turn.id;
-      if (kind === 'agent_message_chunk') {
-        const content = update.content as { type?: string; text?: string } | undefined;
-        const chunk =
-          content?.type === 'text' && typeof content.text === 'string' ? content.text : '';
-        const messageId =
-          typeof update.messageId === 'string' && update.messageId
-            ? update.messageId
-            : (turn.stream?.id ?? `${turnId}-msg-${turn.updates.length}`);
-        const explicitPhase =
-          update.phase === 'commentary' || update.phase === 'final_answer'
-            ? update.phase
-            : undefined;
-        turn.updates.push({ ...update, messageId });
-        if (!chunk) return;
-        if (turn.stream?.id !== messageId) {
-          closeStream(turn);
-          turn.stream = { id: messageId, text: '', ...(explicitPhase && { phase: explicitPhase }) };
-          emitStream(turn.onStream, { type: 'start', messageId });
-        } else if (explicitPhase) {
-          turn.stream.phase = explicitPhase;
-        }
-        turn.stream.text += chunk;
-        if (turn.onStream) emitStream(turn.onStream, { type: 'delta', messageId, text: chunk });
-        else
-          publish({
-            nativeId,
-            scope: 'messages',
-            liveText: {
-              turnId,
-              itemId: messageId,
-              observerId,
-              fromStart: true,
-              text: turn.stream.text,
-              ...(turn.stream.phase && { phase: turn.stream.phase }),
-            },
-          });
-        return;
-      }
-      closeStream(turn);
-      turn.updates.push(update);
-      const change: NativeChange = { nativeId, scope: 'messages', changedTurn: turnId };
-      if (kind === 'tool_call' || kind === 'tool_call_update') {
-        change.transition = {
-          type: ['completed', 'failed', 'cancelled'].includes(String(update.status))
-            ? 'item.completed'
-            : 'item.started',
-          turnId,
-          itemId: String(update.toolCallId),
-          nativeType: 'toolCall',
-        };
-      }
-      publish(change);
-      return;
-    } else {
-      // Ignore non-content metadata updates (e.g. available_commands_update, usage_update)
-      // so they neither pollute history replay nor split live assistant text streams.
-      return;
-    }
-    if (!entry.replay) publish({ nativeId, scope: 'session' });
-  }
-
-  function setCurrentMode(entry: ManagedSession, currentModeId: string) {
-    const hasModeOption = entry.config.configOptions?.some(
-      (item) => item.id === 'mode' || item.category === 'mode',
-    );
-    if (hasModeOption) {
-      recordConfig(
-        {
-          configOptions: entry.config.configOptions?.map((item) =>
-            item.id === 'mode' || item.category === 'mode'
-              ? { ...item, currentValue: currentModeId }
-              : item,
-          ),
-        },
-        entry,
-      );
-      return;
-    }
-    const availableModes = entry.config.modes?.availableModes ?? [];
-    recordConfig({ modes: { currentModeId, availableModes } }, entry);
-  }
-
-  async function applySessionSettings(
-    entry: ManagedSession,
-    settings: ReplySettings,
-    hasImages: boolean,
-  ) {
-    const { rawSessionId: sessionId, config } = entry;
-    const current = catalog(config);
-    if ((settings.model || settings.effort) && !current.models.length) settingsUnavailable();
-    validateReplySettings(current, settings, hasImages);
-    const { model, effort, permissionMode } = resolveAcpSelection(current, settings);
-    const option = (id: string) =>
-      entry.config.configOptions?.find((item) => item.id === id || item.category === id);
-    const request = (method: string, params: Record<string, unknown>) =>
-      entry.rpc!.request(method, { sessionId, ...params }, { timeoutMs: 10_000 });
-    async function setOption(configId: string, value: string) {
-      const raw = await request('session/set_config_option', { configId, value });
-      const result = decodeAcp(acpSessionInitResult, raw, 'session/set_config_option');
-      recordConfig(
-        {
-          configOptions:
-            result.configOptions ??
-            entry.config.configOptions?.map((item) =>
-              item.id === configId ? { ...item, currentValue: value } : item,
-            ),
-        },
-        entry,
-      );
-    }
-    if (permissionMode && permissionMode !== current.current?.permissionMode) {
-      if (!parsePermissionModesFromAcp(config).some((mode) => mode.id === permissionMode))
-        throw new PierError('permission_mode_unavailable', 'ACP Agent 不支持此权限模式。', 409);
-      const modeOption = option('mode');
-      if (modeOption) await setOption(modeOption.id, permissionMode);
-      else {
-        await request('session/set_mode', { modeId: permissionMode });
-        setCurrentMode(entry, permissionMode);
-      }
-    }
-    const modelOption = option('model');
-    if (modelOption) {
-      if (model && model !== current.current?.model) await setOption(modelOption.id, model);
-    } else if (model || effort) {
-      const selected = current.models.find((item) => item.id === (model ?? current.current?.model));
-      if (!selected || !config.models) settingsUnavailable();
-      const level =
-        effort ??
-        (selected.id === current.current?.model ? current.current.effort : undefined) ??
-        selected.defaultEffort;
-      const modelId = level ? `${selected.id}-${level}` : selected.id;
-      if (!config.models.availableModels.some((item) => item.modelId === modelId))
-        settingsUnavailable();
-      if (modelId !== config.models.currentModelId) {
-        await request('session/set_model', { modelId });
-        recordConfig({ models: { ...config.models, currentModelId: modelId } }, entry);
-      }
-    }
-    const afterModel = catalog(entry.config);
-    if (effort && modelOption && effort !== afterModel.current?.effort) {
-      const effortOption = option('thought_level');
-      if (!effortOption) settingsUnavailable();
-      await setOption(effortOption.id, effort);
-    }
-  }
-
   function checkImages(images: readonly ReplyImage[]) {
     if (images.length && !capabilities?.supportsImageInput)
       throw new PierError('image_input_unavailable', 'ACP Agent 不支持图片输入。', 409);
-  }
-
-  async function prompt(
-    entry: ManagedSession,
-    text: string,
-    images: readonly ReplyImage[],
-    settings?: ReplySettings,
-    requestId?: string,
-    onStream?: Turn['onStream'],
-  ): Promise<Receipt> {
-    if (entry.turn || entry.configuring)
-      throw new PierError('send_in_progress', '这段会话已有轮次正在执行。', 409);
-    if (settings) {
-      entry.configuring = true;
-      try {
-        await applySessionSettings(entry, settings, images.length > 0);
-      } finally {
-        entry.configuring = false;
-      }
-    }
-    const { info, rawSessionId, rpc } = entry;
-    if (!rpc) throw new PierError('acp_disconnected', 'ACP 连接已关闭。', 503);
-    const { nativeId } = info;
-    const turnId = entry.historyComplete
-      ? `turn-${entry.snapshot.ranges.length}`
-      : `turn-${entry.snapshot.ranges.length}-${randomUUID().slice(0, 8)}`;
-    const params = buildAcpPromptParams(rawSessionId, text, images);
-    const startedAt = new Date().toISOString();
-    info.updatedAt = startedAt;
-
-    const turn: Turn = {
-      id: turnId,
-      startedAt,
-      requestId,
-      onStream,
-      cancelling: false,
-      admitted: false,
-      approvals: new Map(),
-      updates: (params.prompt.length ? params.prompt : [{ type: 'text', text }]).map((content) => ({
-        sessionUpdate: 'user_message_chunk',
-        content,
-      })),
-    };
-    entry.turn = turn;
-
-    const admission = new Promise<void>((resolveAdmit, rejectAdmit) => {
-      turn.admitResolve = resolveAdmit;
-      turn.admitReject = rejectAdmit;
-    });
-
-    let immediateError: unknown;
-    const pending = rpc.request('session/prompt', params);
-
-    function finish(status: 'failed' | 'interrupted' | 'completed', recordSnapshot = true) {
-      info.updatedAt = new Date().toISOString();
-      if (recordSnapshot) entry.snapshot = snapshotFor(entry, status);
-      turn.approvals.clear();
-      entry.turn = undefined;
-      closeStream(turn);
-      if (!recordSnapshot) {
-        publish({ nativeId, scope: 'session' });
-        return;
-      }
-      if (status === 'interrupted') emitStream(onStream, { type: 'interrupted' });
-      else if (status === 'failed') emitStream(onStream, { type: 'turnFailed', turnId });
-      publish({
-        nativeId,
-        scope: 'messages',
-        changedTurn: turnId,
-        transition: { type: `turn.${status}`, turnId },
-      });
-      publish({ nativeId, scope: 'session' });
-    }
-
-    pending.then(
-      (raw) => {
-        try {
-          const { stopReason } = decodeAcp(acpPromptResult, raw, 'session/prompt');
-          admitTurn(entry, turn);
-          finish(
-            stopReason === 'cancelled' || stopReason === 'canceled' ? 'interrupted' : 'completed',
-          );
-        } catch (error) {
-          const wasAdmitted = turn.admitted;
-          immediateError = error;
-          if (!turn.admitted) {
-            turn.admitted = true;
-            turn.admitReject?.(error);
-          }
-          finish('failed', wasAdmitted);
-        }
-      },
-      (error) => {
-        const wasAdmitted = turn.admitted;
-        immediateError = error;
-        if (!turn.admitted) {
-          turn.admitted = true;
-          turn.admitReject?.(error);
-        }
-        finish('failed', wasAdmitted);
-      },
-    );
-
-    // Wait briefly for the first ACP event, immediate completion/rejection, or settle window
-    // so early protocol rejections (e.g. -32602) never return a false completed delivery receipt.
-    const settleTimer = setTimeout(() => admitTurn(entry, turn), 180);
-    settleTimer.unref();
-    try {
-      await admission;
-    } finally {
-      clearTimeout(settleTimer);
-    }
-    if (immediateError) throw immediateError;
-    return { nativeId, turnId, ...(requestId && { clientMessageId: requestId }) };
   }
 
   const create: NonNullable<Adapter['create']> = async (
@@ -868,25 +434,39 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     );
   };
 
-  function detail(
+  function readDetail(
     entry: ManagedSession,
-    page: Pick<NativeDetail, 'messages' | 'turns' | 'history'>,
-  ): NativeDetail {
+    selection?: DetailReadOptions | { observe: HistoryObservationRequest },
+  ): NativeObservation {
+    const session = summary(entry);
+    const snapshot = snapshotFor(entry);
+    const { page, activity, observation } = projectSnapshot(
+      session.nativeId,
+      snapshot,
+      session.activity,
+      selection && 'observe' in selection
+        ? selection
+        : { ...selection, recentTurns: selection?.recentTurns ?? snapshot.ranges.length },
+    );
     const { turn } = entry;
     const available = catalog(entry.config);
     return {
-      session: summary(entry),
-      access: turn?.approvals.size
-        ? { mode: 'read-only', reason: `${label} 正在等待原生审批。` }
-        : turn
-          ? { mode: 'read-only', reason: `${label} 正在执行当前轮次。` }
-          : { mode: 'reply' },
-      ...page,
-      canReview: !!turn?.approvals.size,
-      canConfigureReply:
-        !turn && (!!available.models.length || !!parsePermissionModesFromAcp(entry.config).length),
-      ...(available.current && { replySelection: available.current }),
-      ...(turn && { interruptibleTurnId: turn.id }),
+      ...(observation && { history: observation }),
+      detail: {
+        session: { ...session, activity },
+        access: turn?.approvals.size
+          ? { mode: 'read-only', reason: `${label} 正在等待原生审批。` }
+          : turn
+            ? { mode: 'read-only', reason: `${label} 正在执行当前轮次。` }
+            : { mode: 'reply' },
+        ...page,
+        canReview: !!turn?.approvals.size,
+        canConfigureReply:
+          !turn &&
+          (!!available.models.length || !!parsePermissionModesFromAcp(entry.config).length),
+        ...(available.current && { replySelection: available.current }),
+        ...(turn && { interruptibleTurnId: turn.id }),
+      },
     };
   }
 
@@ -927,23 +507,10 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       return summary(await load(nativeId));
     },
     async read(nativeId, readOptions) {
-      const entry = await load(nativeId);
-      const snapshot = snapshotFor(entry);
-      return detail(
-        entry,
-        paginateSnapshot(
-          nativeId,
-          snapshot,
-          readOptions?.recentTurns ?? snapshot.ranges.length,
-          undefined,
-          readOptions?.toolBodies,
-        ),
-      );
+      return readDetail(await load(nativeId), readOptions).detail;
     },
     async readObserved(nativeId, request) {
-      const entry = await load(nativeId);
-      const { observation, ...page } = observeSnapshot(snapshotFor(entry), request);
-      return { detail: detail(entry, page), history: observation };
+      return readDetail(await load(nativeId), { observe: request });
     },
     async readHistory(nativeId, request) {
       const entry = await load(nativeId);

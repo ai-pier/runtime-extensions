@@ -170,6 +170,28 @@ for await (const line of createInterface({ input: process.stdin })) {
         if (text === 'approve') {
           permission('first', 'always');
           permission('second', 'once', { name: null, title: null, kind: null, locations: null });
+        } else if (text === 'progress-hold') {
+          emit(
+            {
+              sessionUpdate: 'plan',
+              entries: [{ content: 'Build', status: 'in_progress', priority: 'high' }],
+            },
+            activeSessionId,
+          );
+          emit(
+            {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'phase',
+              title: 'update_focus',
+              status: 'in_progress',
+              rawInput: { focus: 'Building assets' },
+            },
+            activeSessionId,
+          );
+          emit(
+            { sessionUpdate: 'tool_call_update', toolCallId: 'phase', status: 'completed' },
+            activeSessionId,
+          );
         } else if (text === 'silent') {
           // Wait silently until session/cancel arrives without emitting any output first.
         } else if (text === 'stream-hold') {
@@ -264,7 +286,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       const lastUser = getSession(activeSessionId)
         .updates.filter((u) => u.sessionUpdate === 'user_message_chunk')
         .at(-1)?.content?.text;
-      if (lastUser === 'silent' || lastUser === 'stream-hold') {
+      if (['silent', 'stream-hold', 'progress-hold'].includes(lastUser)) {
         finish();
         continue;
       }
