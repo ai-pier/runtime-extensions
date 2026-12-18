@@ -276,8 +276,8 @@ test(
       assert.equal(await indicator.evaluate((el) => getComputedStyle(el).animationName), 'none');
 
       const prior = transcript.locator('[data-turn="prior"]');
-      assert.equal(await prior.locator('.entry-assistant').count(), 1);
-      assert.equal(await prior.getByText('正在运行第一批命令。', { exact: true }).count(), 0);
+      assert.equal(await prior.locator('.entry-assistant').count(), 3);
+      assert.equal(await prior.getByText('正在运行第一批命令。', { exact: true }).count(), 1);
       const userBubble = prior.getByTestId('message').filter({ hasText: '最后一行。' }).first();
       await userBubble.getByRole('button', { name: '展开' }).click();
       await userBubble.getByRole('button', { name: '收起' }).click();
@@ -304,13 +304,17 @@ test(
       await chart.getByText('图表数据', { exact: true }).click();
       await chart.getByRole('cell', { name: '4', exact: true }).waitFor();
       assert.deepEqual(external, []);
-      const past = prior.getByTestId('work-group');
-      const toggle = past.getByRole('button', { name: '已工作 17m 14s', exact: true });
+      const groups = prior.getByTestId('work-group');
+      assert.equal(await groups.count(), 2);
+      const past = groups.first();
+      const edits = groups.last();
+      const toggle = past.locator('.flow-work-toggle');
       assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
       await toggle.click();
-      await past.getByText('正在运行第一批命令。', { exact: true }).waitFor();
+      assert.equal(await past.getByText('正在运行第一批命令。', { exact: true }).count(), 0);
+      await edits.locator('.flow-work-toggle').click();
       assert.equal(
-        await past
+        await edits
           .locator('details')
           .filter({ has: page.getByText('编辑 1 个文件 · 运行 1 条命令', { exact: true }) })
           .first()
@@ -330,7 +334,7 @@ test(
         (exchange) => exchange.nativeTurnId === 'prior',
       );
       assert.deepEqual(priorExchange?.latestStepsPlan?.steps, expectedSteps);
-      assert.equal(await past.getByText('整理原生记录', { exact: true }).count(), 0);
+      assert.equal(await prior.getByText('整理原生记录', { exact: true }).count(), 0);
       assert.equal(await page.getByTestId('plan-dock').count(), 0);
       const actions = past.getByText('运行 3 条命令', { exact: true });
       await past.getByTestId('reasoning').waitFor();
@@ -345,7 +349,7 @@ test(
       await thought.click();
       assert.match(await thought.innerText(), /只展示公开的步骤说明/);
       await past.getByText('read-b', { exact: true }).waitFor();
-      const edit = past.getByTestId('tool-step').filter({ hasText: '修改文件' });
+      const edit = edits.getByTestId('tool-step').filter({ hasText: '修改文件' });
       assert.equal(
         toolReads,
         0,
@@ -381,7 +385,7 @@ test(
         .locator('[data-turn="current"] > .entry-assistant')
         .getByText('半句', { exact: true })
         .waitFor();
-      await live.getByText('半句', { exact: true }).waitFor();
+      assert.equal(await live.getByText('半句', { exact: true }).count(), 0);
       turn.items[3].text = '新的 **完整句子**。';
       turn.status = 'completed';
       session.activity = { state: 'idle' };

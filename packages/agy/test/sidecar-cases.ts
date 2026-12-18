@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { PierService } from '@ai-pier/core/service';
 import { selectExchanges } from '@ai-pier/core/timeline';
-import { createAgyAppBridgeClient, defaultBridgeSocketPath } from '../src/app-bridge.ts';
+import { createAgyAppBridgeClient } from '../src/app-bridge.ts';
 import { startAgyAppSidecar } from '../src/app-sidecar.ts';
 import { createAgyAppAdapter } from '../src/app.ts';
 import { parseModelsFromCli } from '../src/protocol.ts';
@@ -96,8 +96,9 @@ test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and p
     defaultBridgeSocketPath(profile),
     join(profile, 'sidecar_data', 'ai-pier', 'data', 'bridge.sock'),
   );
-  // Synthetic profiles inside long worktree paths must still respect AF_UNIX's path limit.
-  const socketPath = join(root, 'bridge.sock');
+  // Keep this real UDS fixture within the platform path limit in deeply nested worktrees.
+  const socketPath = join(root, 'b.sock');
+  assert.ok(Buffer.byteLength(socketPath) < 108);
   const sidecar = await startAgyAppSidecar({
     socketPath,
     configDir,
@@ -388,7 +389,9 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
     defaultBridgeSocketPath(profile),
     join(profile, 'sidecar_data', 'ai-pier', 'data', 'bridge.sock'),
   );
-  const socketPath = join(root, 'bridge.sock');
+  // Keep this real UDS fixture within the platform path limit in deeply nested worktrees.
+  const socketPath = join(root, 'b.sock');
+  assert.ok(Buffer.byteLength(socketPath) < 108);
   const sidecar = await startAgyAppSidecar({
     socketPath,
     configDir,

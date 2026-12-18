@@ -312,7 +312,8 @@ for (const status of ['completed', 'failed', 'interrupted'] as const) {
       assert.equal(view.turns?.find((turn) => turn.id === turnId)?.status, status);
       const messages = view.messages.filter((message) => message.turnId === turnId);
       assert.equal(messages[0].sourceMessageId, requestId);
-      const [final] = visibleAnswer(messages);
+      const final = visibleAnswer(messages).findLast((message) => message.phase === 'final_answer');
+      assert.ok(final);
       assert.equal(final.role, 'assistant');
       assert.ok(!final.presentation && !final.provisional && final.phase !== 'commentary');
       assert.equal(final.text, answer);

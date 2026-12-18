@@ -12,6 +12,7 @@ import {
 import { visualizationParts } from './visualization.ts';
 import { imagesOf } from './images.ts';
 import { isRolloutTool } from './legacy.ts';
+import { isCustomExec } from './legacy-tools.ts';
 import { isUpdatePlanTool, planExplanation, planSteps } from './plan.ts';
 import { asyncQuestions, questionReplies } from './questions.ts';
 import type { FullThread } from './protocol.ts';
@@ -143,12 +144,17 @@ function display(p: Item, turn: Turn, threadId: string): Message[] {
       kind: 'tool',
       name,
       callId: p.id,
-      ...(execution?.kind === 'command' && {
-        actionKind: 'command' as const,
-        command: {
-          text: commandTitle(p.command),
-        },
-      }),
+      ...(isCustomExec(p)
+        ? {
+            actionKind: 'command' as const,
+            command: { text: str(p.arguments) },
+          }
+        : execution?.kind === 'command'
+          ? {
+              actionKind: 'command' as const,
+              command: { text: commandTitle(p.command) },
+            }
+          : {}),
       status: execution?.status ?? status(p.status, p.success),
       input: publicValue(input),
       output: publicValue(output),
@@ -403,77 +409,6 @@ export function readToolBody(item: Item, ref: ToolBodyRef, threadId: string): To
   return body;
 }
 
-function hasAssistantWords(message: Message): boolean {
-  return (
-    message.role === 'assistant' &&
-    (message.presentation?.kind === 'visualization' ||
-      (!message.presentation && !!message.text.trim()))
-  );
-}
-
-/**
- * Legacy Codex rollouts predating explicit message phases omit `phase` on `agentMessage`.
- * Never override an explicit phase; for unphased items within an exchange segment, mark
- * messages followed by tools or later assistant replies as `commentary` and the closing
- * assistant reply of a completed turn as `final_answer`.
- */
-function assignFallbackPhases(
-  entries: readonly { item: Item; messages: Message[] }[],
-  turnStatus: string,
-): void {
-  let segStart = 0;
-  while (segStart < entries.length) {
-    let segEnd = segStart + 1;
-    while (segEnd < entries.length && entries[segEnd].item.type !== 'userMessage') {
-      segEnd++;
-    }
-    let lastToolIdx = -1;
-    let lastWordsIdx = -1;
-    let hasExplicitFinal = false;
-    let hasUnphasedWords = false;
-    for (let i = segStart; i < segEnd; i++) {
-      const { item, messages } = entries[i];
-      if (
-        messages.some(
-          (m) =>
-            m.presentation?.kind === 'tool' ||
-            (m.presentation?.kind === 'plan' && !!m.presentation.steps?.length),
-        )
-      ) {
-        lastToolIdx = i;
-      }
-      if (item.type === 'agentMessage' && messages.some(hasAssistantWords)) {
-        lastWordsIdx = i;
-        if (item.phase === 'final_answer') {
-          hasExplicitFinal = true;
-        } else if (item.phase !== 'commentary') {
-          hasUnphasedWords = true;
-        }
-      }
-    }
-    if (hasUnphasedWords) {
-      for (let i = segStart; i < segEnd; i++) {
-        const { item, messages } = entries[i];
-        if (item.type !== 'agentMessage') continue;
-        if (item.phase === 'commentary' || item.phase === 'final_answer') continue;
-        if (!messages.some(hasAssistantWords)) continue;
-        let derived: Message['phase'];
-        if ((lastToolIdx >= 0 && i < lastToolIdx) || i < lastWordsIdx) {
-          derived = 'commentary';
-        } else if (turnStatus === 'completed' && !hasExplicitFinal) {
-          derived = 'final_answer';
-        }
-        if (derived) {
-          for (const msg of messages) {
-            if (hasAssistantWords(msg)) msg.phase = derived;
-          }
-        }
-      }
-    }
-    segStart = segEnd;
-  }
-}
-
 export function history(t: FullThread, toolBodies?: 'on-demand'): Message[] {
   return t.turns.flatMap((turn) => {
     const entries = turn.items.map((item) => {
@@ -507,7 +442,6 @@ export function history(t: FullThread, toolBodies?: 'on-demand'): Message[] {
           : items;
       return { item, messages };
     });
-    assignFallbackPhases(entries, turn.status);
     const messages = entries.flatMap((entry) => entry.messages);
     if (turn.status === 'failed' || turn.status === 'interrupted') {
       const title = turn.status === 'failed' ? '本轮执行失败' : '本轮已中断';

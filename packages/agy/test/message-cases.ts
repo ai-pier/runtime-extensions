@@ -212,9 +212,9 @@ test('buildSnapshotFromRows aligns sourceMessageId across user text and uploaded
   // Turn 7 forms exchanges[2] with both uploaded images unified in its prompt.
   assert.equal(exchanges.length, 3);
   assert.equal(exchanges[0].prompt.length, 3);
-  assert.equal(exchanges[0].answer[0]?.text, 'First finding complete.');
+  assert.equal(exchanges[0].answer.at(-1)?.text, 'First finding complete.');
   assert.equal(exchanges[1].prompt.length, 0);
-  assert.equal(exchanges[1].answer[0]?.text, 'Final summary complete.');
+  assert.equal(exchanges[1].answer.at(-1)?.text, 'Final summary complete.');
   assert.equal(exchanges[2].prompt.length, 2);
   assert.equal(exchanges[2].answer[0]?.text, 'Got both images.');
 
@@ -345,8 +345,10 @@ test('buildSnapshotFromAcpUpdates distinguishes pre-tool commentary from final_a
   const exchanges = selectExchanges(snap.messages);
   assert.equal(exchanges.length, 3);
   assert.equal(exchanges[0].prompt.length, 2);
-  assert.equal(exchanges[0].answer.length, 1);
-  assert.equal(exchanges[0].answer[0].text, 'Everything passed.');
+  assert.deepEqual(
+    exchanges[0].answer.map((message) => message.text),
+    ['Checking package.json first.', 'Now running tests.', 'Everything passed.'],
+  );
 
   const assistantPhases = snap.messages
     .filter((m) => m.role === 'assistant' && !m.presentation)
