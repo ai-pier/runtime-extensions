@@ -106,6 +106,7 @@ interface ChildSummaryRow {
   agent_name?: string;
   status: string;
   not_fully_idle: number;
+  killed?: number;
   last_modified_time: string;
 }
 
@@ -117,6 +118,19 @@ export interface ActiveChildSummary {
   status: string;
   notFullyIdle: boolean;
   updatedAt?: string;
+}
+
+/**
+ * Authoritative child state for one parent. When `dbAvailable` is true the
+ * summary DB is the single source of truth for whether a subagent is running:
+ * transcript receipts may only enrich active rows, never revive inactive ones.
+ * `inactiveIds` covers killed rows and terminal/idle rows with no outstanding
+ * `not_fully_idle` flag.
+ */
+export interface ChildSummaryState {
+  dbAvailable: boolean;
+  active: ActiveChildSummary[];
+  inactiveIds: Set<string>;
 }
 
 function tableColumns(db: DatabaseSync, table: string): Set<string> {
@@ -199,6 +213,84 @@ export async function listActiveChildSummaries(
       notFullyIdle: Boolean(row.not_fully_idle),
       updatedAt: normalizeTimestamp(row.last_modified_time),
     }));
+  } finally {
+    db?.close();
+  }
+}
+
+function isLiveChildRow(row: ChildSummaryRow): boolean {
+  if (Number(row.killed ?? 0) !== 0) return false;
+  return Number(row.not_fully_idle ?? 0) === 1 || String(row.status ?? '').includes('RUNNING');
+}
+
+/**
+ * Load every child row of one parent and classify it against the DB. Unlike
+ * {@link listActiveChildSummaries} this also returns terminal ids so transcript
+ * receipts can never resurrect a child the DB already closed. A missing DB is
+ * reported as `dbAvailable: false` and leaves authority to the transcript.
+ */
+export async function listChildSummaryState(
+  profile: string,
+  parentId: string,
+): Promise<ChildSummaryState> {
+  const dbPath = join(profile, 'conversation_summaries.db');
+  try {
+    const info = await stat(dbPath);
+    if (!info.isFile()) return { dbAvailable: false, active: [], inactiveIds: new Set() };
+  } catch {
+    return { dbAvailable: false, active: [], inactiveIds: new Set() };
+  }
+
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+    const columns = tableColumns(db, 'conversation_summaries');
+    const select = [
+      'conversation_id',
+      'parent_conversation_id',
+      'title',
+      'status',
+      'not_fully_idle',
+      'COALESCE(killed, 0) AS killed',
+      'last_modified_time',
+    ];
+    if (columns.has('agent_name')) select.splice(3, 0, 'agent_name');
+    const filters = [
+      "(parent_conversation_id IS NOT NULL AND parent_conversation_id != '')",
+      'parent_conversation_id = ?',
+    ];
+    const params: string[] = [parentId];
+    if (columns.has('app_data_dir')) {
+      filters.push("(app_data_dir = '' OR app_data_dir IS NULL OR app_data_dir = ?)");
+      params.push(basename(profile));
+    }
+    const rows = db
+      .prepare(
+        `SELECT ${select.join(', ')}
+         FROM conversation_summaries
+         WHERE ${filters.join(' AND ')}
+         ORDER BY last_modified_time DESC`,
+      )
+      .all(...params) as unknown as ChildSummaryRow[];
+
+    const active: ActiveChildSummary[] = [];
+    const inactiveIds = new Set<string>();
+    for (const row of rows) {
+      if (isLiveChildRow(row)) {
+        active.push({
+          parentId: row.parent_conversation_id,
+          id: row.conversation_id,
+          role: row.agent_name?.trim() || undefined,
+          title: row.title?.trim() || undefined,
+          status: row.status || '',
+          notFullyIdle: Boolean(row.not_fully_idle),
+          updatedAt: normalizeTimestamp(row.last_modified_time),
+        });
+      } else {
+        inactiveIds.add(row.conversation_id);
+      }
+    }
+    return { dbAvailable: true, active, inactiveIds };
   } finally {
     db?.close();
   }

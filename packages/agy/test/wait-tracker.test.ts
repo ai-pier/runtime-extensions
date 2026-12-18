@@ -6,14 +6,18 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createAgyAppAdapter } from '../src/app.ts';
-import { childWaitItems, listActiveChildSummaries } from '../src/store.ts';
+import { childWaitItems, listActiveChildSummaries, listChildSummaryState } from '../src/store.ts';
 import {
   mergeWaitItems,
+  reconcileWaitItems,
   scanTranscriptWaits,
   type WaitTranscriptRow,
 } from '../src/wait-tracker.ts';
 
 const NOW = Date.parse('2026-12-18T10:00:00Z');
+const SESSION = '11111111-1111-4111-8111-111111111111';
+const OTHER_SESSION = 'aaaaaaaa-2222-4222-8222-222222222222';
+const taskId = (session: string, n: number) => `${session}/task-${n}`;
 
 function subagentRows(conversationId: string): WaitTranscriptRow[] {
   return [
@@ -61,20 +65,21 @@ test('scanTranscriptWaits drops a subagent on the bare-UUID SYSTEM_MESSAGE sende
   assert.deepEqual(scanTranscriptWaits(rows, NOW), []);
 });
 
-test('scanTranscriptWaits tracks background tasks from the running receipt and closes them', () => {
+test('scanTranscriptWaits tracks background tasks only from the RUNNING GENERIC receipt and closes them', () => {
+  const id = taskId(SESSION, 7);
   const open: WaitTranscriptRow[] = [
     {
       step_index: 3,
       type: 'GENERIC',
+      status: 'RUNNING',
       created_at: '2026-12-18T09:51:00Z',
-      content:
-        'Tool is running as a background task with task id: brain/task-7\nTask Description: run typecheck',
+      content: `Created At: 2026-12-18T09:51:00Z\nTool is running as a background task with task id: ${id}\nTask Description: run typecheck`,
     },
   ];
-  const items = scanTranscriptWaits(open, NOW);
+  const items = scanTranscriptWaits(open, NOW, { sessionId: SESSION });
   assert.equal(items.length, 1);
   assert.equal(items[0].kind, 'task');
-  assert.equal(items[0].id, 'brain/task-7');
+  assert.equal(items[0].id, id);
   assert.equal(items[0].label, 'run typecheck');
 
   const finished: WaitTranscriptRow[] = [
@@ -83,20 +88,235 @@ test('scanTranscriptWaits tracks background tasks from the running receipt and c
       step_index: 8,
       type: 'SYSTEM_MESSAGE',
       created_at: '2026-12-18T09:54:00Z',
-      content: 'Task id "brain/task-7" finished with exit code 0',
+      content: `Task id "${id}" finished with exit code 0`,
     },
   ];
-  assert.deepEqual(scanTranscriptWaits(finished, NOW), []);
+  assert.deepEqual(scanTranscriptWaits(finished, NOW, { sessionId: SESSION }), []);
 
   const senderClose: WaitTranscriptRow[] = [
     ...open,
     {
       step_index: 8,
       type: 'SYSTEM_MESSAGE',
-      content: 'sender=brain/task-7 output ready',
+      content: `sender=${id} output ready`,
     },
   ];
-  assert.deepEqual(scanTranscriptWaits(senderClose, NOW), []);
+  assert.deepEqual(scanTranscriptWaits(senderClose, NOW, { sessionId: SESSION }), []);
+});
+
+test('scanTranscriptWaits rejects task ids copied from source comments or other sessions', () => {
+  const commentLeak =
+    '// Tool is running as a background task with task id: <brain>/task-<n>; see docs';
+  const foreign = taskId(OTHER_SESSION, 7);
+  const rows: WaitTranscriptRow[] = [
+    { step_index: 1, type: 'VIEW_FILE', status: 'DONE', content: commentLeak },
+    {
+      step_index: 2,
+      type: 'RUN_COMMAND',
+      status: 'DONE',
+      content: `grep matched: Tool is running as a background task with task id: ${foreign}\nTask Description: old log`,
+    },
+    {
+      step_index: 3,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: `Tool is running as a background task with task id: ${taskId(SESSION, 9)}`,
+    },
+    {
+      step_index: 4,
+      type: 'GENERIC',
+      status: 'RUNNING',
+      content: `Tool is running as a background task with task id: ${foreign}`,
+    },
+    {
+      step_index: 5,
+      type: 'USER_INPUT',
+      status: 'DONE',
+      content: `Tool is running as a background task with task id: ${taskId(SESSION, 10)}`,
+    },
+  ];
+  assert.deepEqual(scanTranscriptWaits(rows, NOW, { sessionId: SESSION }), []);
+
+  // Without a session filter the strict UUID shape still applies, but the
+  // matching session accepts its own id.
+  const own = taskId(SESSION, 11);
+  const ownRows: WaitTranscriptRow[] = [
+    {
+      step_index: 6,
+      type: 'GENERIC',
+      status: 'RUNNING',
+      content: `Tool is running as a background task with task id: ${own}`,
+    },
+  ];
+  const items = scanTranscriptWaits(ownRows, NOW, { sessionId: SESSION });
+  assert.deepEqual(
+    items.map((item) => item.id),
+    [own],
+  );
+});
+
+test('scanTranscriptWaits closes every receipt in a batched SYSTEM_MESSAGE row', () => {
+  const ids = [1, 2, 3, 4].map((n) => taskId(SESSION, n));
+  const rows: WaitTranscriptRow[] = ids.map((id, index) => ({
+    step_index: index + 1,
+    type: 'GENERIC',
+    status: 'RUNNING',
+    content: `Tool is running as a background task with task id: ${id}`,
+  }));
+  rows.push({
+    step_index: 9,
+    type: 'SYSTEM_MESSAGE',
+    content: [
+      `SYSTEM_MESSAGE sender=${ids[0]} status=done`,
+      `sender=${ids[1]} completed`,
+      `Task id "${ids[2]}" finished`,
+      `Task id "${ids[3]}" was canceled`,
+    ].join('\n'),
+  });
+  assert.deepEqual(scanTranscriptWaits(rows, NOW, { sessionId: SESSION }), []);
+});
+
+test('scanTranscriptWaits covers canceled/failed/killed verbs and kill tool calls', () => {
+  const canceled = taskId(SESSION, 2);
+  const killedTask = taskId(SESSION, 3);
+  const failedTask = taskId(SESSION, 4);
+  const subKill = randomUUID();
+  const subKillAll = randomUUID();
+  const rows: WaitTranscriptRow[] = [
+    ...[canceled, killedTask, failedTask, taskId(SESSION, 5)].map((id, index) => ({
+      step_index: index + 1,
+      type: 'GENERIC' as const,
+      status: 'RUNNING' as const,
+      content: `Tool is running as a background task with task id: ${id}`,
+    })),
+    {
+      step_index: 10,
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: killedTask } }],
+    },
+    {
+      step_index: 11,
+      type: 'SYSTEM_MESSAGE',
+      content: `Task id "${canceled}" was cancelled; Task id "${failedTask}" failed; Task id "${taskId(SESSION, 5)}" killed`,
+    },
+    ...subagentRows(subKill),
+    ...subagentRows(subKillAll),
+    {
+      step_index: 20,
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [
+        { name: 'manage_subagents', args: { Action: 'kill', ConversationIds: [subKill] } },
+      ],
+    },
+    {
+      step_index: 21,
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'manage_subagents', args: { Action: 'kill_all' } }],
+    },
+  ];
+  const items = scanTranscriptWaits(rows, NOW, { sessionId: SESSION });
+  assert.deepEqual(items.map((item) => `${item.kind}:${item.id}`).sort(), []);
+});
+
+test('scanTranscriptWaits applies the manage_task list snapshot as an authoritative cleanup', () => {
+  const t1 = taskId(SESSION, 1);
+  const t2 = taskId(SESSION, 2);
+  const t3 = taskId(SESSION, 3);
+  const start = (id: string, step: number): WaitTranscriptRow => ({
+    step_index: step,
+    type: 'GENERIC',
+    status: 'RUNNING',
+    content: `Tool is running as a background task with task id: ${id}`,
+  });
+
+  const emptyRows: WaitTranscriptRow[] = [
+    start(t1, 1),
+    start(t2, 2),
+    {
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'manage_task', args: { Action: 'list' } }],
+    },
+    { step_index: 4, type: 'GENERIC', status: 'DONE', content: 'No background tasks' },
+  ];
+  assert.deepEqual(scanTranscriptWaits(emptyRows, NOW, { sessionId: SESSION }), []);
+
+  const snapshotRows: WaitTranscriptRow[] = [
+    start(t1, 1),
+    start(t2, 2),
+    start(t3, 3),
+    {
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'manage_task', args: { Action: 'list' } }],
+    },
+    {
+      step_index: 5,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: JSON.stringify([{ taskId: t2, status: 'RUNNING' }]),
+    },
+  ];
+  assert.deepEqual(
+    scanTranscriptWaits(snapshotRows, NOW, { sessionId: SESSION }).map((item) => item.id),
+    [t2],
+  );
+});
+
+test('scanTranscriptWaits closes context-summary subagents flagged running false', () => {
+  const id = randomUUID();
+  const rows: WaitTranscriptRow[] = [
+    ...subagentRows(id),
+    {
+      step_index: 9,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: `<CONTEXT_SUMMARY>{"subagents":[{"conversationId":"${id}","running":false}]}</CONTEXT_SUMMARY>`,
+    },
+  ];
+  assert.deepEqual(scanTranscriptWaits(rows, NOW), []);
+});
+
+test('scanTranscriptWaits closes the backing task when a scheduled timer expires or fires', () => {
+  const startedAt = Date.parse('2026-12-18T09:59:00Z');
+  const backing = taskId(SESSION, 9);
+  const rows: WaitTranscriptRow[] = [
+    {
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-18T09:59:00Z',
+      tool_calls: [
+        {
+          name: 'schedule',
+          args: { DurationSeconds: 600, Prompt: 'Timer: nightly sweep' },
+        },
+      ],
+    },
+    {
+      step_index: 5,
+      type: 'GENERIC',
+      status: 'RUNNING',
+      created_at: '2026-12-18T09:59:05Z',
+      content: `Tool is running as a background task with task id: ${backing}\nTask Description: Timer: nightly sweep`,
+    },
+  ];
+
+  const live = scanTranscriptWaits(rows, startedAt + 30_000, { sessionId: SESSION });
+  assert.deepEqual(live.map((item) => item.kind).sort(), ['task', 'timer']);
+
+  const expired = scanTranscriptWaits(rows, startedAt + 601_000, { sessionId: SESSION });
+  assert.deepEqual(expired, []);
+
+  const fired: WaitTranscriptRow[] = [
+    ...rows,
+    {
+      step_index: 20,
+      type: 'SYSTEM_MESSAGE',
+      created_at: '2026-12-18T10:09:10Z',
+      content: 'Scheduled prompt fired: Timer: nightly sweep',
+    },
+  ];
+  assert.deepEqual(scanTranscriptWaits(fired, startedAt + 610_000, { sessionId: SESSION }), []);
 });
 
 test('scanTranscriptWaits expires duration-based timers and closes them on prompt echo', () => {
@@ -146,6 +366,54 @@ test('mergeWaitItems de-duplicates the same native identity without double count
   assert.equal(sub?.count, 1);
   assert.equal(sub?.label, 'Research');
   assert.equal(sub?.since, '2026-12-18T09:50:00Z');
+});
+
+test('reconcileWaitItems treats the DB as authority and only uses transcript Role for active children', () => {
+  const dbRoleChild = randomUUID();
+  const dbTitleChild = randomUUID();
+  const idleGhost = randomUUID();
+  const killedGhost = randomUUID();
+  const recentUnknown = randomUUID();
+  const oldUnknown = randomUUID();
+  const now = Date.parse('2026-12-18T10:00:00Z');
+  const authority = {
+    dbAvailable: true,
+    active: [
+      { id: dbRoleChild, role: 'DB Agent', updatedAt: '2026-12-18T09:58:00Z' },
+      { id: dbTitleChild, title: 'Researcher', updatedAt: '2026-12-18T09:57:00Z' },
+    ],
+    inactiveIds: new Set([idleGhost, killedGhost]),
+  };
+  const transcript = [
+    { kind: 'subagent' as const, id: dbRoleChild, label: 'Transcript Role' },
+    { kind: 'subagent' as const, id: dbTitleChild, label: 'Code Reviewer' },
+    { kind: 'subagent' as const, id: idleGhost, label: 'Ghost Idle' },
+    { kind: 'subagent' as const, id: killedGhost, label: 'Ghost Killed' },
+    { kind: 'subagent' as const, id: recentUnknown, since: '2026-12-18T09:59:55Z' },
+    { kind: 'subagent' as const, id: oldUnknown, since: '2026-12-18T08:00:00Z' },
+    { kind: 'task' as const, id: `${SESSION}/task-1`, label: 'build' },
+  ];
+  const out = reconcileWaitItems(authority, transcript, now);
+  const byId = new Map(out.map((item) => [item.id, item]));
+  assert.deepEqual(
+    [...byId.keys()].sort(),
+    [dbRoleChild, dbTitleChild, recentUnknown, `${SESSION}/task-1`].sort(),
+  );
+  // DB role wins; transcript Role only fills when the DB has no role/title.
+  assert.equal(byId.get(dbRoleChild)?.label, 'DB Agent');
+  assert.equal(byId.get(dbTitleChild)?.label, 'Code Reviewer');
+  assert.equal(byId.get(recentUnknown)?.kind, 'subagent');
+
+  // DB unavailable: transcript is the best available fact and nothing is blocked.
+  const fallback = reconcileWaitItems(undefined, transcript, now);
+  assert.ok(fallback.some((item) => item.id === idleGhost));
+  assert.ok(fallback.some((item) => item.id === oldUnknown));
+  const noDb = reconcileWaitItems(
+    { dbAvailable: false, active: [], inactiveIds: new Set() },
+    transcript,
+    now,
+  );
+  assert.ok(noDb.some((item) => item.id === killedGhost));
 });
 
 function createDb(profile: string, withAgentName: boolean): DatabaseSync {
@@ -268,7 +536,42 @@ test('listActiveChildSummaries works on schemas without agent_name and returns [
   assert.deepEqual(await listActiveChildSummaries(missing), []);
 });
 
-test('agy-app list/lookup project idle-main waits without locking the composer', async (t) => {
+test('listChildSummaryState separates active children from idle/killed ids and reports db availability', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-agy-child-state-'));
+  const profile = join(root, 'antigravity');
+  await mkdir(profile, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const parent = randomUUID();
+  const live = randomUUID();
+  const idle = randomUUID();
+  const killed = randomUUID();
+  const notFullyIdle = randomUUID();
+  const db = createDb(profile, true);
+  const insert = db.prepare(
+    `INSERT INTO conversation_summaries
+     (conversation_id, title, last_modified_time, workspace_uris, status, parent_conversation_id, not_fully_idle, killed, agent_name)
+     VALUES (?, ?, '2026-12-18 09:58:00+00:00', '[]', ?, ?, ?, ?, ?)`,
+  );
+  insert.run(live, 'Live', 'CASCADE_RUN_STATUS_RUNNING', parent, 0, 0, 'research');
+  insert.run(idle, 'Idle', 'CASCADE_RUN_STATUS_IDLE', parent, 0, 0, 'self');
+  insert.run(killed, 'Killed', 'CASCADE_RUN_STATUS_RUNNING', parent, 1, 1, 'research');
+  insert.run(notFullyIdle, 'Not Fully Idle', 'CASCADE_RUN_STATUS_IDLE', parent, 1, 0, 'research');
+  db.close();
+
+  const state = await listChildSummaryState(profile, parent);
+  assert.equal(state.dbAvailable, true);
+  assert.deepEqual(state.active.map((c) => c.id).sort(), [live, notFullyIdle].sort());
+  assert.ok(state.inactiveIds.has(idle));
+  assert.ok(state.inactiveIds.has(killed));
+  assert.equal(state.inactiveIds.has(live), false);
+
+  const missing = await listChildSummaryState(join(root, 'no-db'), parent);
+  assert.equal(missing.dbAvailable, false);
+  assert.equal(missing.active.length, 0);
+});
+
+test('agy-app list/lookup uses the DB as subagent authority while enriching active roles and filtering ghosts', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pier-agy-wait-app-'));
   const profile = join(root, 'antigravity');
   const work = join(root, 'work');
@@ -277,8 +580,11 @@ test('agy-app list/lookup project idle-main waits without locking the composer',
   t.after(() => rm(root, { recursive: true, force: true }));
 
   const parent = randomUUID();
-  const dbChild = randomUUID();
-  const transcriptChild = randomUUID();
+  const dbRoleChild = randomUUID();
+  const roleOnlyChild = randomUUID();
+  const idleGhost = randomUUID();
+  const killedGhost = randomUUID();
+  const recentUnknown = randomUUID();
   const now = Date.now();
   const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
   const sqlTime = (offsetMs: number) =>
@@ -286,20 +592,68 @@ test('agy-app list/lookup project idle-main waits without locking the composer',
       .replace('T', ' ')
       .replace(/\.\d+Z$/, '+00:00');
   const db = createDb(profile, true);
+  const insert = db.prepare(
+    `INSERT INTO conversation_summaries
+     (conversation_id, title, last_modified_time, workspace_uris, status, parent_conversation_id, not_fully_idle, killed, app_data_dir, agent_name)
+     VALUES (?, ?, ?, '[]', ?, ?, ?, ?, 'antigravity', ?)`,
+  );
   db.prepare(
     `INSERT INTO conversation_summaries
      (conversation_id, title, last_modified_time, workspace_uris, status, parent_conversation_id, not_fully_idle, killed, app_data_dir, agent_name)
      VALUES (?, 'Parent', ?, ?, 'CASCADE_RUN_STATUS_IDLE', '', 1, 0, 'antigravity', '')`,
   ).run(parent, sqlTime(-600_000), JSON.stringify(['file://' + work]));
-  db.prepare(
-    `INSERT INTO conversation_summaries
-     (conversation_id, title, last_modified_time, workspace_uris, status, parent_conversation_id, not_fully_idle, killed, app_data_dir, agent_name)
-     VALUES (?, 'Researcher', ?, '[]', 'CASCADE_RUN_STATUS_RUNNING', ?, 1, 0, 'antigravity', 'research')`,
-  ).run(dbChild, sqlTime(-60_000), parent);
+  insert.run(
+    dbRoleChild,
+    'Researcher',
+    sqlTime(-60_000),
+    'CASCADE_RUN_STATUS_RUNNING',
+    parent,
+    1,
+    0,
+    'research',
+  );
+  insert.run(
+    roleOnlyChild,
+    'Chat',
+    sqlTime(-20_000),
+    'CASCADE_RUN_STATUS_RUNNING',
+    parent,
+    1,
+    0,
+    '',
+  );
+  insert.run(
+    idleGhost,
+    'Old Idle',
+    sqlTime(-2 * 86_400_000),
+    'CASCADE_RUN_STATUS_IDLE',
+    parent,
+    0,
+    0,
+    'self',
+  );
+  insert.run(
+    killedGhost,
+    'Killed Ghost',
+    sqlTime(-86_400_000),
+    'CASCADE_RUN_STATUS_RUNNING',
+    parent,
+    1,
+    1,
+    'research',
+  );
   db.close();
 
   const logsDir = join(profile, 'brain', parent, '.system_generated', 'logs');
   await mkdir(logsDir, { recursive: true });
+  const created = (id: string, step: number, at: number) =>
+    JSON.stringify({
+      step_index: step,
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: iso(at),
+      content: `Created the following subagent: {"conversationId":"${id}"}`,
+    });
   await writeFile(
     join(logsDir, 'transcript_full.jsonl'),
     [
@@ -308,22 +662,39 @@ test('agy-app list/lookup project idle-main waits without locking the composer',
         type: 'PLANNER_RESPONSE',
         created_at: iso(-300_000),
         tool_calls: [
-          { name: 'invoke_subagent', args: { Role: 'Code Reviewer' } },
           { name: 'schedule', args: { DurationSeconds: 3600, Prompt: 'Nightly sweep' } },
         ],
       }),
       JSON.stringify({
         step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(-10_000),
+        tool_calls: [
+          { name: 'invoke_subagent', args: { Role: 'Code Reviewer' } },
+          { name: 'invoke_subagent', args: { Role: 'Idle Ghost Role' } },
+          { name: 'invoke_subagent', args: { Role: 'Killed Ghost Role' } },
+          { name: 'invoke_subagent', args: { Role: 'Fresh Spawn' } },
+        ],
+      }),
+      created(roleOnlyChild, 3, -9_000),
+      created(idleGhost, 4, -9_000),
+      created(killedGhost, 5, -9_000),
+      created(recentUnknown, 6, -9_000),
+      JSON.stringify({
+        step_index: 7,
         type: 'GENERIC',
-        created_at: iso(-298_000),
-        content: `Created the following subagent: {"conversationId":"${transcriptChild}"}`,
+        status: 'RUNNING',
+        created_at: iso(-240_000),
+        content: `Tool is running as a background task with task id: ${parent}/task-3\nTask Description: run tests`,
       }),
       JSON.stringify({
-        step_index: 3,
-        type: 'GENERIC',
-        created_at: iso(-240_000),
+        step_index: 8,
+        type: 'VIEW_FILE',
+        status: 'DONE',
+        created_at: iso(-200_000),
         content:
-          'Tool is running as a background task with task id: brain/task-3\nTask Description: run tests',
+          '// Tool is running as a background task with task id: <brain>/task-<n>; // cross: ' +
+          `Tool is running as a background task with task id: ${OTHER_SESSION}/task-7`,
       }),
     ].join('\n') + '\n',
   );
@@ -337,21 +708,28 @@ test('agy-app list/lookup project idle-main waits without locking the composer',
 
   const listed = await adapter.list();
   const row = listed.find((s) => s.nativeId === parent);
-  assert.ok(row);
-  assert.ok(row.activity);
-  const rowActivity = row.activity;
-  assert.equal(rowActivity.state, 'idle');
-  assert.deepEqual(rowActivity.waiting?.map((item) => item.id).sort(), [dbChild]);
+  assert.ok(row?.activity);
+  assert.equal(row.activity.state, 'idle');
+  assert.deepEqual(
+    row.activity.waiting?.map((item) => item.id).sort(),
+    [dbRoleChild, roleOnlyChild].sort(),
+  );
 
   const detail = await adapter.lookup(parent);
   assert.ok(detail.activity);
-  const detailActivity = detail.activity;
-  assert.equal(detailActivity.state, 'idle');
-  const ids = (detailActivity.waiting ?? []).map((item) => item.id);
-  assert.ok(ids.includes(dbChild));
-  assert.ok(ids.includes(transcriptChild));
-  assert.ok(ids.includes('brain/task-3'));
+  assert.equal(detail.activity.state, 'idle');
+  const waiting = detail.activity.waiting ?? [];
+  const ids = waiting.map((item) => item.id);
+  assert.ok(ids.includes(dbRoleChild));
+  assert.ok(ids.includes(roleOnlyChild));
+  assert.ok(ids.includes(recentUnknown));
+  assert.ok(ids.includes(`${parent}/task-3`));
   assert.ok(ids.some((id) => typeof id === 'string' && id.startsWith('schedule:')));
-  const reviewer = detailActivity.waiting?.find((item) => item.id === transcriptChild);
-  assert.equal(reviewer?.label, 'Code Reviewer');
+  assert.ok(!ids.includes(idleGhost), 'DB-idle child must not be revived by transcript');
+  assert.ok(!ids.includes(killedGhost), 'DB-killed child must not be revived by transcript');
+  assert.ok(!ids.includes(`${OTHER_SESSION}/task-7`), 'cross-session task must be rejected');
+  assert.ok(!ids.some((id) => typeof id === 'string' && id.includes('<brain>')));
+
+  assert.equal(waiting.find((item) => item.id === dbRoleChild)?.label, 'research');
+  assert.equal(waiting.find((item) => item.id === roleOnlyChild)?.label, 'Code Reviewer');
 });

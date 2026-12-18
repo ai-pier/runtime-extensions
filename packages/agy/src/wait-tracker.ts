@@ -11,10 +11,15 @@ import type { ActivityWaitItem } from '@ai-pier/core';
  *   GENERIC result contains `Created the following subagent: { conversationId }`;
  *   a later SYSTEM_MESSAGE with `sender=<conversationId>` is its completion.
  * - A GENERIC RUNNING row announces
- *   `Tool is running as a background task with task id: <brain>/task-<n>`;
- *   a SYSTEM_MESSAGE `sender=<.../task-n>` (or `Task id "..." finished`) closes it.
+ *   `Tool is running as a background task with task id: <session-uuid>/task-<n>`;
+ *   a SYSTEM_MESSAGE `sender=<.../task-n>` or `Task id "..." <terminal verb>`
+ *   closes it. The task id must carry the current session prefix so text read
+ *   from other sessions or source files can never create a wait.
  * - `schedule` tool calls carry `DurationSeconds`/`Prompt`; they expire by
- *   duration or close when the scheduled prompt is echoed back.
+ *   duration or close when the scheduled prompt is echoed back. The timer's
+ *   backing background task is closed together with the timer.
+ * - `manage_task`/`manage_subagents` tool calls and the `CONTEXT_SUMMARY`
+ *   snapshot provide authoritative cancellation/close receipts.
  */
 export interface WaitTranscriptRow {
   step_index?: number;
@@ -24,6 +29,36 @@ export interface WaitTranscriptRow {
   content?: string;
   tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }>;
 }
+
+export interface ScanTranscriptOptions {
+  /**
+   * Native conversation id. When provided, background task ids must start with
+   * `${sessionId}/`; ids copied from other transcripts are rejected.
+   */
+  sessionId?: string;
+}
+
+/**
+ * DB authority projection consumed by {@link reconcileWaitItems}. The summary
+ * DB is the single source of truth for live subagents when `dbAvailable`.
+ */
+export interface ChildWaitAuthority {
+  dbAvailable: boolean;
+  active: ReadonlyArray<{
+    id: string;
+    role?: string;
+    title?: string;
+    updatedAt?: string;
+  }>;
+  inactiveIds: ReadonlySet<string>;
+}
+
+/**
+ * A transcript-only subagent id absent from the DB is tolerated only while it
+ * could plausibly be a freshly spawned row not yet flushed. Older unknown ids
+ * are ghosts and must stay hidden.
+ */
+export const SUBAGENT_DB_GRACE_MS = 2 * 60_000;
 
 interface OpenSubagent {
   id?: string;
@@ -44,15 +79,31 @@ interface OpenTimer {
   durationSeconds?: number;
   since?: string;
   sinceMs: number;
+  backingTaskId?: string;
 }
 
-const SUBAGENT_ID_RE =
-  /Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"/;
-const TASK_ID_RE = /Tool is running as a background task with task id:\s*(\S+)/;
+const UUID_SOURCE = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
+const UUID_RE = new RegExp(`^${UUID_SOURCE}$`);
+
+// Anchored at a line start (a preceding `Created At: ...` line is covered by
+// the leading newline). The strict UUID/task-n shape rejects prose such as
+// `<brain>/task-<n>` from source comments.
+const TASK_START_RE = new RegExp(
+  `(?:^|\\n)Tool is running as a background task with task id:\\s*(${UUID_SOURCE}/task-\\d+)(?=\\s|$)`,
+  'g',
+);
+const SUBAGENT_CREATED_RE =
+  /(?:^|\n)Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"/g;
 const TASK_DESC_RE = /Task Description:\s*([^\r\n]+)/;
-const SENDER_RE = /sender=([^\s]+)/;
-const TASK_FINISHED_RE = /Task id\s+"?([^"\s]+?)"?\s+finished/;
-const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const SENDER_RE = /sender=([^\s,;)\]}]+)/g;
+const TASK_TERMINAL_RE =
+  /Task id\s+["']?([0-9A-Za-z][0-9A-Za-z._\-/]*?)["']?\s+(?:was\s+)?(?:finished|canceled|cancelled|failed|killed)\b/gi;
+const CONTEXT_FALSE_ID_RES = [
+  /"(?:conversationId|conversation_id|subagentId|id)"\s*:\s*"([0-9a-fA-F-]{36})"[\s\S]{0,500}?"running"\s*:\s*false/g,
+  /"running"\s*:\s*false[\s\S]{0,500}?"(?:conversationId|conversation_id|subagentId|id)"\s*:\s*"([0-9a-fA-F-]{36})"/g,
+];
+const TASK_LIST_EMPTY_RE = /no background tasks|you have 0 background tasks?/i;
+const TASK_LIST_ID_RE = /["']?(?:taskId|task_id)["']?\s*[:=]\s*["']([^"'\s]+)["']/gi;
 
 function text(value: unknown): string {
   return typeof value === 'string' ? value : '';
@@ -70,6 +121,35 @@ function isoSince(raw: string | undefined): string | undefined {
   return normalized || undefined;
 }
 
+function argString(args: Record<string, unknown>, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = args[key];
+    if (typeof value === 'string' && value.trim()) return value;
+  }
+  return undefined;
+}
+
+function argStringArray(args: Record<string, unknown>, ...keys: string[]): string[] {
+  for (const key of keys) {
+    const value = args[key];
+    if (Array.isArray(value)) {
+      return value.filter(
+        (entry): entry is string => typeof entry === 'string' && entry.length > 0,
+      );
+    }
+    if (typeof value === 'string' && value.trim()) return [value];
+  }
+  return [];
+}
+
+/** Parse an `manage_task(action=list)` result snapshot. */
+function parseTaskListSnapshot(content: string): { empty: boolean; ids: string[] } | undefined {
+  if (TASK_LIST_EMPTY_RE.test(content)) return { empty: true, ids: [] };
+  const ids = [...content.matchAll(TASK_LIST_ID_RE)].map((match) => match[1]);
+  if (ids.length) return { empty: false, ids };
+  return undefined;
+}
+
 /**
  * Reduce a transcript's rows to the waits still outstanding.
  * `nowMs` lets duration-based schedule waits expire for live activity; tests
@@ -78,14 +158,29 @@ function isoSince(raw: string | undefined): string | undefined {
 export function scanTranscriptWaits(
   rows: readonly WaitTranscriptRow[],
   nowMs: number = Date.now(),
+  options: ScanTranscriptOptions = {},
 ): ActivityWaitItem[] {
+  const sessionId = options.sessionId;
   const pendingInvokes: OpenSubagent[] = [];
   const subagents = new Map<string, OpenSubagent>();
   const tasks = new Map<string, OpenTask>();
   const timers: OpenTimer[] = [];
   const closedTimers = new Set<string>();
+  let scheduleSeq = 0;
+  let taskListCallOrdinal: number | undefined;
+  let lastScheduleOrdinal: number | undefined;
+  let lastScheduleTimer: OpenTimer | undefined;
 
-  for (const row of rows) {
+  const closeTask = (id: string | undefined): void => {
+    if (!id) return;
+    if (tasks.delete(id)) {
+      for (const timer of timers) {
+        if (timer.backingTaskId === id) closedTimers.add(timer.key);
+      }
+    }
+  };
+
+  rows.forEach((row, ordinal) => {
     const content = text(row.content);
     const since = isoSince(row.created_at);
     const sinceMs = row.created_at ? Date.parse(row.created_at) : Number.NaN;
@@ -102,53 +197,148 @@ export function scanTranscriptWaits(
       } else if (name === 'schedule') {
         const prompt = clipLabel(text(args.Prompt), 200) ?? 'Scheduled task';
         const duration = Number(args.DurationSeconds);
-        const key = `schedule:${row.step_index ?? timers.length}`;
-        timers.push({
-          key,
+        const timer: OpenTimer = {
+          key: `schedule:${row.step_index ?? 'na'}-${scheduleSeq++}`,
           prompt,
           durationSeconds: Number.isFinite(duration) && duration > 0 ? duration : undefined,
           since,
           sinceMs: Number.isFinite(sinceMs) ? sinceMs : nowMs,
+        };
+        timers.push(timer);
+        lastScheduleOrdinal = ordinal;
+        lastScheduleTimer = timer;
+      } else if (name === 'manage_task') {
+        const action = argString(args, 'Action', 'action')?.toLowerCase();
+        if (action === 'kill') {
+          closeTask(argString(args, 'TaskId', 'TaskID', 'taskId', 'task_id'));
+        } else if (action === 'list') {
+          taskListCallOrdinal = ordinal;
+        }
+      } else if (name === 'manage_subagents') {
+        const action = argString(args, 'Action', 'action')?.toLowerCase();
+        if (action === 'kill_all' || action === 'killall') {
+          subagents.clear();
+        } else if (action === 'kill') {
+          for (const id of argStringArray(
+            args,
+            'ConversationIds',
+            'conversationIds',
+            'ConversationId',
+            'conversationId',
+          )) {
+            subagents.delete(id);
+          }
+        }
+      }
+    }
+
+    // An `manage_task list` result is an authoritative snapshot, but only the
+    // rows immediately following the call are trusted as its response.
+    if (taskListCallOrdinal !== undefined) {
+      const distance = ordinal - taskListCallOrdinal;
+      if (distance > 0 && distance <= 3) {
+        const snapshot = parseTaskListSnapshot(content);
+        if (snapshot) {
+          if (snapshot.empty) {
+            tasks.clear();
+          } else {
+            const live = new Set(snapshot.ids);
+            for (const id of [...tasks.keys()]) {
+              if (!live.has(id)) closeTask(id);
+            }
+          }
+          taskListCallOrdinal = undefined;
+        }
+      } else if (distance > 3) {
+        taskListCallOrdinal = undefined;
+      }
+    }
+
+    // Subagent creation is only accepted on a real GENERIC result paired with
+    // a preceding invoke_subagent call; never from USER_INPUT/VIEW_FILE prose.
+    if (row.type === 'GENERIC' && pendingInvokes.length > 0) {
+      for (const match of content.matchAll(SUBAGENT_CREATED_RE)) {
+        const id = match[1];
+        const pending = pendingInvokes.shift();
+        subagents.set(id, {
+          id,
+          role: pending?.role,
+          typeName: pending?.typeName,
+          since: pending?.since ?? since,
         });
       }
     }
 
-    const created = SUBAGENT_ID_RE.exec(content);
-    if (created) {
-      const id = created[1];
-      const pending = pendingInvokes.shift();
-      subagents.set(id, {
-        id,
-        role: pending?.role,
-        typeName: pending?.typeName,
-        since: pending?.since ?? since,
-      });
-    }
+    // Background task starts require the RUNNING GENERIC receipt and, when a
+    // session is known, an id owned by that exact session.
+    if (row.type === 'GENERIC' && row.status === 'RUNNING') {
+      for (const match of content.matchAll(TASK_START_RE)) {
+        const id = match[1];
+        if (sessionId && !id.startsWith(sessionId + '/')) continue;
+        const desc = TASK_DESC_RE.exec(content);
+        const label = desc ? clipLabel(desc[1]) : undefined;
+        tasks.set(id, { id, label, since });
 
-    const background = TASK_ID_RE.exec(content);
-    if (background) {
-      const id = background[1];
-      const desc = TASK_DESC_RE.exec(content);
-      tasks.set(id, { id, label: desc ? clipLabel(desc[1]) : undefined, since });
+        const unlinked = timers.filter(
+          (timer) => !timer.backingTaskId && !closedTimers.has(timer.key),
+        );
+        let backing: OpenTimer | undefined;
+        if (/timer/i.test(label ?? '') || /Timer:\s/.test(content)) {
+          const needle = timers.find((timer) => {
+            const candidate = timer.prompt.slice(0, 24).toLowerCase();
+            return candidate.length > 0 && content.toLowerCase().includes(candidate);
+          });
+          backing = needle && !needle.backingTaskId ? needle : unlinked[unlinked.length - 1];
+        } else if (
+          lastScheduleTimer &&
+          !lastScheduleTimer.backingTaskId &&
+          lastScheduleOrdinal !== undefined &&
+          ordinal - lastScheduleOrdinal <= 2
+        ) {
+          backing = lastScheduleTimer;
+        }
+        if (backing) backing.backingTaskId = id;
+      }
     }
 
     if (row.type === 'SYSTEM_MESSAGE' || content.includes('<SYSTEM_MESSAGE>')) {
-      const sender = SENDER_RE.exec(content)?.[1];
-      const finishedTask = TASK_FINISHED_RE.exec(content)?.[1];
-      const taskId = finishedTask ?? (sender && sender.includes('/task-') ? sender : undefined);
-      if (taskId) tasks.delete(taskId);
-
-      if (sender && !sender.includes('/task-') && UUID_RE.test(sender)) {
-        if (subagents.has(sender)) subagents.delete(sender);
+      // Batch notifications can carry several receipts in one row; match all.
+      for (const match of content.matchAll(SENDER_RE)) {
+        const sender = match[1];
+        if (sender.includes('/task-')) closeTask(sender);
+        else if (UUID_RE.test(sender)) subagents.delete(sender);
+      }
+      for (const match of content.matchAll(TASK_TERMINAL_RE)) {
+        closeTask(match[1]);
       }
 
-      // A scheduled prompt is echoed back when its timer fires; close matching timers.
+      // A scheduled prompt is echoed back when its timer fires; close matching
+      // timers together with their backing background task.
       for (const timer of timers) {
         if (closedTimers.has(timer.key)) continue;
         const needle = timer.prompt.slice(0, 24);
-        if (needle && content.includes(needle)) closedTimers.add(timer.key);
+        if (needle && content.includes(needle)) {
+          closedTimers.add(timer.key);
+          if (timer.backingTaskId) closeTask(timer.backingTaskId);
+        }
       }
     }
+
+    // Context summaries carry explicit per-subagent running flags.
+    if (content.includes('CONTEXT_SUMMARY')) {
+      for (const pattern of CONTEXT_FALSE_ID_RES) {
+        for (const match of content.matchAll(pattern)) {
+          subagents.delete(match[1]);
+        }
+      }
+    }
+  });
+
+  // Expired/fired timers must remove their backing background task too.
+  for (const timer of timers) {
+    if (closedTimers.has(timer.key) || timer.durationSeconds === undefined) continue;
+    const deadline = timer.sinceMs + timer.durationSeconds * 1000;
+    if (nowMs >= deadline && timer.backingTaskId) tasks.delete(timer.backingTaskId);
   }
 
   const items: ActivityWaitItem[] = [];
@@ -199,10 +389,86 @@ export function mergeWaitItems(...groups: Array<readonly ActivityWaitItem[]>): A
   return order.map((key) => byKey.get(key)!);
 }
 
+function withinSubagentGrace(since: string | undefined, nowMs: number): boolean {
+  if (!since) return false;
+  const parsed = Date.parse(since);
+  if (!Number.isFinite(parsed)) return false;
+  return nowMs - parsed <= SUBAGENT_DB_GRACE_MS;
+}
+
+/**
+ * Apply the summary DB as the authority for subagent liveness. When the DB is
+ * available, inactive ids are hard-blocked and unknown ids survive only inside
+ * the spawn grace window. Transcript Role labels supplement active DB rows
+ * (they take precedence over a title-only fallback); tasks/timers are
+ * transcript-only and pass through untouched.
+ */
+export function reconcileWaitItems(
+  authority: ChildWaitAuthority | undefined,
+  transcript: readonly ActivityWaitItem[],
+  nowMs: number = Date.now(),
+): ActivityWaitItem[] {
+  const byKey = new Map<string, ActivityWaitItem>();
+  const order: string[] = [];
+  const activeKeys = new Set<string>();
+  const titleFallbackKeys = new Set<string>();
+
+  const put = (item: ActivityWaitItem): string => {
+    const key = item.id ? `${item.kind}:${item.id}` : `${item.kind}:${item.label ?? ''}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, { ...item });
+      order.push(key);
+    }
+    return key;
+  };
+
+  if (authority) {
+    for (const child of authority.active) {
+      const key = put({
+        kind: 'subagent',
+        id: child.id,
+        label: child.role || child.title || undefined,
+        since: child.updatedAt,
+      });
+      activeKeys.add(child.id);
+      if (!child.role && child.title) titleFallbackKeys.add(key);
+    }
+  }
+
+  for (const item of transcript) {
+    if (item.kind === 'subagent' && item.id && authority?.dbAvailable) {
+      if (authority.inactiveIds.has(item.id)) continue;
+      if (!activeKeys.has(item.id) && !withinSubagentGrace(item.since, nowMs)) continue;
+    }
+
+    const key = put(item);
+    const existing = byKey.get(key);
+    if (existing && existing !== item) {
+      // A transcript Role is more specific than a DB title fallback.
+      if (
+        item.kind === 'subagent' &&
+        item.label &&
+        titleFallbackKeys.has(key) &&
+        !authority?.active.some((child) => child.id === item.id && child.role)
+      ) {
+        existing.label = item.label;
+        titleFallbackKeys.delete(key);
+      } else if (!existing.label && item.label) {
+        existing.label = item.label;
+      }
+      if (!existing.since && item.since) existing.since = item.since;
+      existing.count = Math.max(existing.count ?? 1, item.count ?? 1);
+    }
+  }
+
+  return order.map((key) => byKey.get(key)!);
+}
+
 export async function readTranscriptWaitItems(
   profile: string,
   nativeId: string,
   nowMs: number = Date.now(),
+  options: ScanTranscriptOptions = {},
 ): Promise<ActivityWaitItem[]> {
   const filePath = join(
     profile,
@@ -230,5 +496,5 @@ export async function readTranscriptWaitItems(
       // A partially flushed final line is ignored; the next read picks it up.
     }
   }
-  return scanTranscriptWaits(rows, nowMs);
+  return scanTranscriptWaits(rows, nowMs, { sessionId: nativeId, ...options });
 }
