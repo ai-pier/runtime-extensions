@@ -466,3 +466,35 @@ test('file observer publishes completed append and historyRewritten on truncate 
   await eventually(() => hints.some((hint) => hint.historyRewritten === true));
   assert.equal(issues.length, 0);
 });
+
+test('fan-out refresh only signals sessions whose stat revision changed', async (t) => {
+  const idA = randomUUID();
+  const idB = randomUUID();
+  const f = await fixture(t, [header(idA), message('ua', null, 'user', 'a')], 'a');
+  const fileB = join(f.group, 'b.jsonl');
+  await writeFile(fileB, lines([header(idB), message('ub', null, 'user', 'b')]));
+  const catalog = new PiCatalog(f);
+  t.after(() => catalog.close());
+  const hints: NativeChange[] = [];
+  const issues: PierError[] = [];
+  const stop = await observePiFiles(
+    catalog,
+    (hint) => hints.push(hint),
+    (error) => issues.push(error),
+  );
+  t.after(stop);
+  // Baseline refresh has already read both files; let watcher events settle.
+  await delay(120);
+  await appendFile(f.file, JSON.stringify(message('aa', 'ua', 'assistant', 'done-a')) + '\n');
+  await eventually(() => hints.some((hint) => hint.nativeId === idA));
+  await delay(150);
+  assert.ok(
+    !hints.some((hint) => hint.nativeId === idB),
+    'unchanged sibling session must not emit',
+  );
+  assert.equal(issues.length, 0);
+  // A later change to the sibling must still be observed: the gate is revision based.
+  await appendFile(fileB, JSON.stringify(message('ab', 'ub', 'assistant', 'done-b')) + '\n');
+  await eventually(() => hints.some((hint) => hint.nativeId === idB));
+  assert.equal(issues.length, 0);
+});

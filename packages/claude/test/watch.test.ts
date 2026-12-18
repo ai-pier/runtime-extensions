@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EventEmitter, once } from 'node:events';
-import { appendFile, mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { NativeChange } from '@ai-pier/core';
 import { createClaudeAdapter, createClaudeCompatibleAdapter } from '../src/index.ts';
+import { observeClaude } from '../src/watch.ts';
 
 test(
   'observes main transcript and process changes without replaying old history or subagent files',
@@ -149,5 +150,57 @@ test(
         [nativeId, failed, { type: 'turn.failed', turnId: failed }],
       ],
     );
+  },
+);
+
+test(
+  'advances the terminal baseline after each scan and resets it on rewrite',
+  { timeout: 15_000 },
+  async (t) => {
+    const profile = await mkdtemp(join(tmpdir(), 'pier-claude-baseline-'));
+    const project = join(profile, 'projects', 'project');
+    await mkdir(project, { recursive: true });
+    const nativeId = randomUUID();
+    const file = join(project, nativeId + '.jsonl');
+    const initial = '{"type":"user"}\n';
+    await writeFile(file, initial);
+    const initialSize = (await stat(file)).size;
+    const calls: Array<{ id: string; baseline: number }> = [];
+    const terminals = async (id: string, baseline: number) => {
+      calls.push({ id, baseline });
+      return [];
+    };
+    const observer = await observeClaude(
+      profile,
+      async () => ({ sessions: new Map(), reportsStatus: true }),
+      terminals,
+      () => {},
+    );
+    t.after(async () => {
+      observer.close();
+      await rm(profile, { recursive: true, force: true });
+    });
+    const waitFor = async (predicate: () => boolean, label: string) => {
+      for (let index = 0; index < 250; index++) {
+        if (predicate()) return;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.fail(`timed out waiting for ${label}; calls=${JSON.stringify(calls)}`);
+    };
+    await appendFile(file, '{"type":"assistant"}\n');
+    await waitFor(() => calls.length >= 1, 'first scan');
+    assert.equal(calls[0]!.baseline, initialSize);
+    const afterFirstAppend = (await stat(file)).size;
+
+    await appendFile(file, '{"type":"assistant-two"}\n');
+    await waitFor(
+      () => calls.some((call) => call.baseline === afterFirstAppend),
+      'advanced baseline on second scan',
+    );
+
+    // A rewrite that shrinks the file must not leave the high-water mark above
+    // the new records, otherwise low-offset terminals would be filtered forever.
+    await writeFile(file, initial);
+    await waitFor(() => calls.some((call) => call.baseline === 0), 'baseline reset on rewrite');
   },
 );
