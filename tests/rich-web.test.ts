@@ -10,6 +10,7 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { history, readToolBody } from '../packages/codex/src/messages.ts';
 import type { FullThread } from '../packages/codex/src/protocol.ts';
 import { PierService } from '@ai-pier/core/service';
+import { selectExchanges } from '@ai-pier/core/timeline';
 import type { Adapter, NativeChange, NativeSession } from '@ai-pier/core';
 
 const fence = (lang: string, source: unknown) =>
@@ -316,15 +317,21 @@ test(
           .getAttribute('open'),
         '',
       );
-      // A completed plan from a previous turn is history, not an active checklist or past work item.
+      // Structured checklists belong to the plan projection, never duplicate work traces.
+      const expectedSteps = [{ text: '整理原生记录', status: 'completed' }];
+      const priorPlan = history(thread).find(
+        (message) => message.turnId === 'prior' && message.presentation?.kind === 'plan',
+      );
+      assert.deepEqual(
+        priorPlan?.presentation?.kind === 'plan' ? priorPlan.presentation.steps : undefined,
+        expectedSteps,
+      );
+      const priorExchange = selectExchanges(history(thread)).find(
+        (exchange) => exchange.nativeTurnId === 'prior',
+      );
+      assert.deepEqual(priorExchange?.latestStepsPlan?.steps, expectedSteps);
       assert.equal(await past.getByText('整理原生记录', { exact: true }).count(), 0);
       assert.equal(await page.getByTestId('plan-dock').count(), 0);
-      assert.deepEqual(
-        history(thread).flatMap((message) =>
-          message.presentation?.kind === 'plan' ? message.presentation.steps : [],
-        ),
-        [{ text: '整理原生记录', status: 'completed' }],
-      );
       const actions = past.getByText('运行 3 条命令', { exact: true });
       await past.getByTestId('reasoning').waitFor();
       await actions.click();

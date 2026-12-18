@@ -1,3 +1,5 @@
+import { createAgyCliQuota } from './cli-quota.ts';
+import { agyQuotaAttribution } from './quota-attribution.ts';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -72,6 +74,14 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
   const profile = resolve(
     options.profile ?? env.PIER_AGY_HOME ?? join(homedir(), '.gemini', 'antigravity-cli'),
   );
+  const quota = createAgyCliQuota({
+    profile,
+    executable,
+    env,
+    scope: options.quotaScope,
+    execute: options.quotaCommand,
+    modelGroups: options.quotaModelGroups,
+  });
   const mcp = options.mcp;
   const checkWriters = options.checkWriters ?? heldAgyWriters;
   const watchAgyFiles = options.observeFiles ?? observeAgyFiles;
@@ -232,8 +242,28 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     discoverModels,
     finishPromptTurn,
   });
+  const create = commands.create;
+  const fork = commands.fork;
+  if (!create || !fork) throw new Error('Missing Agy command dependencies');
   return {
     agent: 'agy',
+    quotaCapabilities: quota.capabilities,
+    quotaScope: async () => quota.scope(),
+    readQuota: quota.read,
+    sessionProvider: (nativeId) => options.providers?.assigned(nativeId),
+    readQuotaAttribution: async (nativeId) => {
+      const assigned = options.providers?.assigned(nativeId);
+      return assigned && assigned !== 'native'
+        ? { channel: 'unknown', reason: 'conflict', observedAt: new Date().toISOString() }
+        : agyQuotaAttribution(
+            assigned === 'native' &&
+              options.providers?.scope?.(nativeId)?.quotaScopeId === quota.scope()?.quotaScopeId &&
+              options.providers?.scope?.(nativeId)?.accountGeneration ===
+                quota.scope()?.accountGeneration
+              ? options.providers?.scope?.(nativeId)
+              : undefined,
+          );
+    },
     supportsTurnDelivery: true,
     supportsImageInput: true,
     supportsPierMcp: !!mcp,
@@ -244,6 +274,16 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     },
     ...history.methods,
     ...commands,
+    async create(...args) {
+      const receipt = await create(...args);
+      await options.providers?.remember(receipt.nativeId, 'native', quota.scope());
+      return receipt;
+    },
+    async fork(...args) {
+      const receipt = await fork(...args);
+      await options.providers?.remember(receipt.nativeId, 'native', quota.scope());
+      return receipt;
+    },
     async interrupt(nativeId: string, turnId: string) {
       const entry = managed.get(nativeId);
       if (!entry?.activeTurn || entry.activeTurn.turnId !== turnId) {

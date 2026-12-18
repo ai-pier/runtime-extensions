@@ -12,7 +12,7 @@ export default {
   protocolVersion: runtimeProtocolVersion,
   id: 'codex',
   label: 'Codex',
-  create({ env, options: input, sessionMcp, providers }) {
+  create({ env, options: input, sessionMcp, providers, quotaScope }) {
     const options = runtimeStringOptions(input, ['profile', 'executable', 'endpoint']);
     const source = sourcePath(
       String(options.profile ?? env.CODEX_HOME ?? join(homedir(), '.codex')),
@@ -22,6 +22,7 @@ export default {
       source,
       adapter: createCodexAdapter({
         home: source,
+        quotaScope: quotaScope ? (identity) => quotaScope(source, identity) : undefined,
         endpoint,
         executable: options.executable,
         mcp: sessionMcp(source),

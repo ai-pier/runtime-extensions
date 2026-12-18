@@ -1,3 +1,5 @@
+import { createClaudeQuotaEvents } from './quota-events.ts';
+import { createClaudeQuotaAccountReader, claudeQuotaAttribution } from './quota-attribution.ts';
 import { chmod, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -32,6 +34,8 @@ import { randomUUID } from 'node:crypto';
 
 export { readRegistration, type Inventory, type Registration } from './activity.ts';
 export type ClaudeOptions = {
+  quotaScope?: () => import('@ai-pier/core').LocalQuotaScope;
+  quotaAccountInfo?: (cwd?: string) => Promise<unknown>;
   profile?: string;
   executable?: string;
   env?: NodeJS.ProcessEnv;
@@ -43,8 +47,13 @@ export function createClaudeAdapter(options: ClaudeOptions = {}): Adapter {
   const env = options.env ?? process.env;
   const executable = options.executable ?? 'claude';
   const profile = options.profile ?? env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude');
+  const readQuotaAccount = createClaudeQuotaAccountReader(
+    executable,
+    claudeEnvironment(env, profile),
+  );
   return createClaudeCompatibleAdapter({
     ...options,
+    quotaAccountInfo: options.quotaAccountInfo ?? ((cwd) => readQuotaAccount(cwd ?? profile)),
     agent: 'claude',
     profile,
     executable,
@@ -63,6 +72,8 @@ function claudeEnvironment(inherited: NodeJS.ProcessEnv, profile: string) {
 }
 
 interface CompatibleOptions {
+  quotaScope?: () => import('@ai-pier/core').LocalQuotaScope;
+  quotaAccountInfo?: (cwd?: string) => Promise<unknown>;
   agent: string;
   profile: string;
   executable: string;
@@ -156,6 +167,7 @@ async function writeProviderSettingsFile(
 }
 
 export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapter {
+  const quota = createClaudeQuotaEvents(options.quotaScope, options.quotaAccountInfo);
   const {
     agent,
     executable,
@@ -409,6 +421,26 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     async nativeSessionRef(nativeId) {
       return { family: 'claude', storage: await realpath(profile), nativeId };
     },
+    quotaCapabilities: quota.capabilities,
+    quotaScope: async () => quota.scope(),
+    readQuota: quota.read,
+    readQuotaAttribution: async (nativeId) => {
+      const assigned = providers?.assigned(nativeId);
+      if (assigned && assigned !== nativeProviderId)
+        return claudeQuotaAttribution(assigned, undefined, undefined);
+      const session = await history.lookup(nativeId);
+      const account = await quota.account(session.cwd, nativeId);
+      const remembered = providers?.scope?.(nativeId),
+        current = quota.scope();
+      const scope =
+        remembered &&
+        current &&
+        remembered.quotaScopeId === current.quotaScopeId &&
+        remembered.accountGeneration === current.accountGeneration
+          ? remembered
+          : undefined;
+      return claudeQuotaAttribution(assigned, account, scope);
+    },
     supportsImageInput: true,
     supportsPierMcp: !!mcp,
     pierMcpAccess: (nativeId) => mcp?.access(nativeId),
@@ -433,12 +465,17 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
             }
           : settings;
         const nativeId = randomUUID();
+        if (options.quotaScope && !launchProvider.isProxy) await quota.account(cwd, nativeId);
         const access = creation?.pierMcp;
         if (access && !mcp)
           throw new PierError('pier_mcp_unavailable', '当前来源未配置 Pier MCP。', 409);
         const mcpServers = access && mcp?.servers(access);
         if (access) mcp!.remember(nativeId, access);
-        if (launchProvider.isProxy) providers!.remember(nativeId, launchProvider.providerId);
+        await providers?.remember(
+          nativeId,
+          launchProvider.providerId,
+          launchProvider.isProxy ? undefined : quota.sessionScope(nativeId),
+        );
         releaseTransferred = true;
         const hold = holdSession(nativeId, creation?.requestId);
         const receipt = await resumeClaude(
@@ -446,6 +483,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
             agent,
             executable,
             env: launchProvider.env,
+            onQuotaEvent: (raw, nativeId) => quota.ingest(raw, nativeId, launchProvider.providerId),
             mcpServers,
             permissionMode,
             extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
@@ -464,6 +502,11 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
             hold.release();
             return launchProvider.release?.();
           },
+        );
+        await providers?.remember(
+          receipt.nativeId,
+          launchProvider.providerId,
+          launchProvider.isProxy ? undefined : quota.sessionScope(receipt.nativeId),
         );
         if (effectiveSettings?.permissionMode) {
           rememberedPermissions.set(receipt.nativeId, effectiveSettings.permissionMode);
@@ -518,11 +561,12 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       }
       const mcpServers = inheritedMcp ? mcp!.servers(inheritedMcp) : undefined;
       const candidateId = randomUUID();
+      if (options.quotaScope && !launchProvider.isProxy)
+        await quota.account(sourceSession.cwd, candidateId);
       const hold = holdSession(candidateId, requestId);
       const persistForkBindings = (actualId: string) => {
         hold.add(actualId);
         if (inheritedMcp) mcp!.remember(actualId, inheritedMcp);
-        if (launchProvider.isProxy) providers!.remember(actualId, launchProvider.providerId);
       };
       try {
         const receipt = await forkClaude(
@@ -530,6 +574,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
             agent,
             executable,
             env: launchProvider.env,
+            onQuotaEvent: (raw, nativeId) => quota.ingest(raw, nativeId, launchProvider.providerId),
             mcpServers,
             permissionMode,
             extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
@@ -552,6 +597,11 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
           },
         );
         persistForkBindings(receipt.nativeId);
+        await providers?.remember(
+          receipt.nativeId,
+          launchProvider.providerId,
+          launchProvider.isProxy ? undefined : quota.sessionScope(receipt.nativeId),
+        );
         if (effectiveSettings?.permissionMode) {
           rememberedPermissions.set(receipt.nativeId, effectiveSettings.permissionMode);
         }
@@ -659,6 +709,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       }
       await validatePermissionMode(permissionModes, settings?.permissionMode);
       const launchProvider = await resolveProviderLaunch(assignedProvider, settings?.model);
+      if (options.quotaScope && !launchProvider.isProxy) await quota.account(session.cwd, nativeId);
       if (!launchProvider.isProxy && (settings?.model || settings?.effort)) {
         try {
           validateReplySettings(await modelsFor(session.cwd), settings, !!images?.length);
@@ -684,6 +735,8 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       }
       const mcpAccess = mcp?.access(nativeId);
       const launch = {
+        onQuotaEvent: (raw: unknown, nativeId: string) =>
+          quota.ingest(raw, nativeId, launchProvider.providerId),
         agent,
         executable,
         env: launchProvider.env,
@@ -751,6 +804,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         } finally {
           hold.release();
         }
+        const observedScope = quota.sessionScope(nativeId);
+        if (!launchProvider.isProxy && observedScope)
+          await providers?.remember(nativeId, launchProvider.providerId, observedScope);
         if (effectiveSettings?.permissionMode) {
           rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
         }
@@ -798,6 +854,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
           context?.onStream,
           (failed) => confirm(failed, previous),
         );
+        const observedScope = quota.sessionScope(nativeId);
+        if (!launchProvider.isProxy && observedScope)
+          await providers?.remember(nativeId, launchProvider.providerId, observedScope);
         if (effectiveSettings?.permissionMode) {
           rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
         }

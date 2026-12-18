@@ -12,7 +12,7 @@ export default {
   protocolVersion: runtimeProtocolVersion,
   id: 'agy',
   label: 'Agy CLI',
-  create({ env, options: input, sessionMcp }) {
+  create({ env, options: input, sessionMcp, quotaScope, providers }) {
     const options = runtimeStringOptions(input, ['profile', 'executable']);
     const source = sourcePath(
       String(options.profile ?? env.PIER_AGY_HOME ?? join(homedir(), '.gemini', 'antigravity-cli')),
@@ -21,6 +21,8 @@ export default {
       source,
       adapter: createAgyAdapter({
         profile: source,
+        providers: providers?.(source),
+        quotaScope: quotaScope ? () => quotaScope(source) : undefined,
         executable: options.executable,
         env,
         mcp: sessionMcp(source),
