@@ -7,16 +7,41 @@ import {
 } from '@ai-pier/core';
 import type { HistoryRequest, HistoryRequests, HistoryWorkerMessage } from './history-worker.ts';
 
+/** Native error codes are diagnostic identities; never copy error text, paths or credentials. */
+export function readerFailureCode(error: unknown): string {
+  if (error instanceof Error && 'code' in error) {
+    const code = error.code;
+    if (typeof code === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(code)) return code;
+  }
+  return 'READER_ERROR';
+}
+
 /** The SDK resolves its profile from process.env. Each reader starts with a private environment. */
 export function createProfileReader(profile: string) {
   let worker: Worker | undefined;
   let requestId = 0;
   let stopped = false;
+  let failureCode: string | undefined;
   const pending = new Map<number, { resolve(value: never): void; reject(error: unknown): void }>();
-  const unavailable = () => new PierError('source_unavailable', '原生会话读取进程不可用', 502);
+  const unavailable = () =>
+    new PierError(
+      'source_unavailable',
+      '原生会话读取进程不可用' + (failureCode ? ` (${failureCode})` : ''),
+      502,
+    );
 
-  function fail() {
+  function fail(failure?: { code: string; exitCode?: number }) {
+    if (stopped) return;
     stopped = true;
+    if (failure) {
+      failureCode = failure.code;
+      channel('ai-pier.claude.history').publish({
+        stage: 'reader-failed',
+        operation: 'read-history',
+        outcome: 'unavailable',
+        ...failure,
+      });
+    }
     for (const { reject } of pending.values()) reject(unavailable());
     pending.clear();
   }
@@ -40,8 +65,8 @@ export function createProfileReader(profile: string) {
       if (reply.ok) call.resolve(reply.value as never);
       else call.reject(new PierError(reply.error.code, reply.error.message, reply.error.status));
     });
-    reader.on('error', fail);
-    reader.on('exit', fail);
+    reader.on('error', (error: Error) => fail({ code: readerFailureCode(error) }));
+    reader.on('exit', (exitCode: number) => fail({ code: 'READER_EXIT', exitCode }));
     return reader;
   }
 

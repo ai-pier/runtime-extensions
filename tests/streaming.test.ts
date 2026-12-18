@@ -5,15 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { PierService } from '../packages/core/src/service.ts';
-import type {
-  Adapter,
-  Detail,
-  Message,
-  NativeLiveText,
-  NativeSession,
-} from '../packages/core/src/index.ts';
-import { applyLiveConversation } from '../packages/core/src/live.ts';
+import { PierService } from '@ai-pier/core/service';
+import type { Adapter, Detail, Message, NativeLiveText, NativeSession } from '@ai-pier/core';
+import { applyLiveConversation } from '@ai-pier/core/live';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';

@@ -16,6 +16,8 @@ export const thread = z.object({
   parentThreadId: z.string().nullish(),
   sessionId: z.string().optional(),
   modelProvider: z.string().nullish(),
+  originator: z.string().nullish(),
+  source: z.union([z.string(), z.record(z.string(), z.unknown())]).nullish(),
   model: z.string().nullish(),
   reasoningEffort: z.string().nullish(),
 });

@@ -11,6 +11,7 @@
     "erasableSyntaxOnly": true,
     "skipLibCheck": true,
     "types": ["node"],
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "paths": {
       "@ai-pier/core": ["../pier/packages/core/src/index.ts"],
       "@ai-pier/core/*": ["../pier/packages/core/src/*.ts"],
@@ -21,5 +22,5 @@
     "allowJs": true,
     "checkJs": false
   },
-  "include": ["packages/*/src/**/*.ts", "packages/pi/test/**/*.ts"]
+  "include": ["packages/*/src/**/*.ts", "packages/pi/test/**/*.ts", "packages/zcode/test/**/*.ts"]
 }

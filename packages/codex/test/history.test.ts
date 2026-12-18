@@ -409,10 +409,16 @@ test(
         payload: { type, turn_id: turnId },
       }) + '\n';
     await writeFile(join(dir, 'rollout-old-one.jsonl'), event(new Date(), 'turn_aborted', 'older'));
+    const metadata =
+      JSON.stringify({
+        type: 'session_meta',
+        payload: { id: 'one', originator: 'codex_cli_rs' },
+      }) + '\n';
     const write = (at: Date) =>
       writeFile(
         path,
-        event(new Date(at.getTime() - 1000), 'task_complete', 'older') +
+        metadata +
+          event(new Date(at.getTime() - 1000), 'task_complete', 'older') +
           event(at, 'task_started', 't') +
           event(new Date(at.getTime() + 1000), 'item_completed', 'older'),
       );
@@ -462,7 +468,8 @@ test(
     assert.ok(!earlier.messages.some((m) => m.nativeType === 'turn/interrupted'));
     await writeFile(
       path,
-      event(new Date(), 'task_started', 't') +
+      metadata +
+        event(new Date(), 'task_started', 't') +
         event(new Date(), 'turn_aborted', 't') +
         event(new Date(), 'item_completed', 'older'),
     );

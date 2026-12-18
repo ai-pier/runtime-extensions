@@ -188,6 +188,20 @@ See the main repository's [Development, Testing & Automated Releases](https://gi
 
 ---
 
+## Native identity and transport safety
+
+Codex and Claude expose an exact native identity scoped to their canonical local
+profile. The host's durable SessionOwnership ledger decides cross-runtime ownership;
+these adapters do not infer an owner from a model name, title, or working directory.
+
+Codex retains provider/source metadata and checks the current native server before
+offering replies, models, interruption, approvals, or question submission. A
+non-matching provider or an unresolved external execution context is **read-only**
+with `native_context_unavailable`. History stays readable. No default-provider
+resume, message resend, or substitute owner is used. An explicit anonymous/local
+native configuration, or the supported credential-resolved managed launch path,
+can satisfy a custom provider.
+
 ## License
 
 Released under the [MIT License](./LICENSE).

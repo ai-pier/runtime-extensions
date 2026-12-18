@@ -16,6 +16,7 @@
     "build": "node scripts/build.mjs",
     "pack:runtimes": "node scripts/build.mjs --pack",
     "typecheck": "node scripts/typecheck.mjs",
+    "format": "prettier --write . --ignore-path .gitignore",
     "format:check": "prettier --check . --ignore-path .gitignore",
     "test": "node scripts/verify.mjs"
   },

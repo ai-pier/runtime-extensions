@@ -9,8 +9,8 @@ import { buildServer } from '../apps/daemon/src/server.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { history, readToolBody } from '../packages/codex/src/messages.ts';
 import type { FullThread } from '../packages/codex/src/protocol.ts';
-import { PierService } from '../packages/core/src/service.ts';
-import type { Adapter, NativeChange, NativeSession } from '../packages/core/src/index.ts';
+import { PierService } from '@ai-pier/core/service';
+import type { Adapter, NativeChange, NativeSession } from '@ai-pier/core';
 
 const fence = (lang: string, source: unknown) =>
   ['```' + lang, typeof source === 'string' ? source : JSON.stringify(source), '```'].join('\n');
@@ -316,21 +316,15 @@ test(
           .getAttribute('open'),
         '',
       );
-      // A settled checklist from a prior exchange is retained as a native fact,
-      // but is neither work history nor the current exchange's active plan dock.
-      assert.ok(
-        history(thread).some(
-          (message) =>
-            message.presentation?.kind === 'plan' &&
-            message.presentation.steps?.some((step) => step.text === '整理原生记录'),
-        ),
-      );
-      assert.equal(
-        await past.getByText('整理原生记录', { exact: true }).count(),
-        0,
-        'structured checklist snapshots belong to PlanDock, not the work trace',
-      );
+      // A completed plan from a previous turn is history, not an active checklist or past work item.
+      assert.equal(await past.getByText('整理原生记录', { exact: true }).count(), 0);
       assert.equal(await page.getByTestId('plan-dock').count(), 0);
+      assert.deepEqual(
+        history(thread).flatMap((message) =>
+          message.presentation?.kind === 'plan' ? message.presentation.steps : [],
+        ),
+        [{ text: '整理原生记录', status: 'completed' }],
+      );
       const actions = past.getByText('运行 3 条命令', { exact: true });
       await past.getByTestId('reasoning').waitFor();
       await actions.click();

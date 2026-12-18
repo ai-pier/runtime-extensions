@@ -7,6 +7,7 @@ import { build } from 'esbuild';
 export async function buildRuntime({
   root,
   core,
+  contractDirectory,
   common,
   id,
   entries,
@@ -21,14 +22,16 @@ export async function buildRuntime({
   bugs,
   readme,
 }) {
-  const contracts = join(core, 'packages/core');
+  const contracts = contractDirectory ?? join(core, 'packages/core');
   const contract = JSON.parse(await readFile(join(contracts, 'package.json'), 'utf8'));
   const outdir = join(root, 'dist', id);
   const aliases = Object.fromEntries(
-    Object.entries(contract.exports).map(([key, path]) => [
-      key === '.' ? contract.name : contract.name + key.slice(1),
-      join(contracts, path),
-    ]),
+    Object.entries(contract.exports).map(([key, entry]) => {
+      const path = typeof entry === 'string' ? entry : entry.import;
+      if (typeof path !== 'string')
+        throw new Error('Core contract export has no import entry: ' + key);
+      return [key === '.' ? contract.name : contract.name + key.slice(1), join(contracts, path)];
+    }),
   );
   aliases['@ai-pier/adapter-claude/compatible'] = join(common, 'packages/claude/src/index.ts');
   aliases['@ai-pier/adapter-acp/core'] = join(common, 'packages/acp/src/core.ts');

@@ -672,6 +672,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 const project = ${JSON.stringify(project)};
+appendFileSync(join(project, 'fixture-pids'), process.pid + '\\n');
 const args = process.argv.slice(2);
 const sidIdx = args.indexOf('--session-id');
 const sessionId = sidIdx >= 0 ? args[sidIdx + 1] : randomUUID();
@@ -786,6 +787,23 @@ for await (const line of createInterface({ input: process.stdin })) {
     t.after(async () => {
       close();
       await adapter.close!();
+      // Own only the isolated fake CLI children, including failures before a release gate is written.
+      let pids: string;
+      try {
+        pids = await readFile(join(project, 'fixture-pids'), 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        pids = '';
+      }
+      for (const value of pids.trim().split('\n').filter(Boolean)) {
+        assert.match(value, /^[1-9][0-9]*$/);
+        const pid = Number(value);
+        try {
+          process.kill(pid, 'SIGTERM');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+        }
+      }
       await rm(profile, { recursive: true, force: true });
     });
 

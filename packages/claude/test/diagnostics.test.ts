@@ -4,6 +4,19 @@ import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resumeClaude } from '../src/native.ts';
+import { readerFailureCode } from '../src/profile-reader.ts';
+
+test('profile reader diagnoses fatal dependency codes without publishing error text or credentials', () => {
+  const missing = Object.assign(new Error('private-path and private-credential'), {
+    code: 'ERR_MODULE_NOT_FOUND',
+  });
+  assert.equal(readerFailureCode(missing), 'ERR_MODULE_NOT_FOUND');
+  assert.equal(readerFailureCode(new Error('private-credential')), 'READER_ERROR');
+  assert.equal(
+    readerFailureCode(Object.assign(new Error('private'), { code: 'path/credential' })),
+    'READER_ERROR',
+  );
+});
 
 test('native authentication rejection before initialization is distinguished from an uncertain delivery', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-auth-diagnostic-'));
