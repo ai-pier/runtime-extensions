@@ -1,5 +1,4 @@
 import { execFile } from 'node:child_process';
-import { basename, dirname } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import type {
@@ -84,36 +83,29 @@ export function createAgyCliQuota(options: {
           ? { kind: 'available', snapshot }
           : { kind: 'unavailable', reason: 'not-observed' };
       if (!options.scope) return { kind: 'unavailable', reason: 'scope-unverified' };
+      const scope = options.scope();
+      if (!scope) return { kind: 'unavailable', reason: 'scope-unverified' };
       const signal = input.signal
         ? AbortSignal.any([input.signal, AbortSignal.timeout(10000)])
         : AbortSignal.timeout(10000);
       try {
         signal.throwIfAborted();
         const command = options.execute ?? execute;
-        const { stdout } = await command(
-          options.executable,
-          [
-            'usage',
-            '--json',
-            '--gemini-dir',
-            dirname(options.profile),
-            '--app-data-dir',
-            basename(options.profile),
-          ],
-          { env: options.env, signal, timeout: 10000, maxBuffer: 65536 },
-        );
+        // agy 1.6.x `usage` accepts only `--json/--output-format`; it has no
+        // profile-dir flags and resolves the shared Antigravity login itself.
+        const { stdout } = await command(options.executable, ['usage', '--json'], {
+          env: options.env,
+          signal,
+          timeout: 10000,
+          maxBuffer: 65536,
+        });
         let raw: unknown;
         try {
           raw = JSON.parse(stdout);
         } catch {
           return { kind: 'failed', code: 'protocol-error' };
         }
-        snapshot = normalizeAgyQuota(
-          raw,
-          options.scope(),
-          new Date().toISOString(),
-          options.modelGroups,
-        );
+        snapshot = normalizeAgyQuota(raw, scope, new Date().toISOString(), options.modelGroups);
         return { kind: 'available', snapshot };
       } catch (error) {
         if (input.signal?.aborted) throw input.signal.reason;

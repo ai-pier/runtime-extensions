@@ -79,14 +79,7 @@ test('Agy read uses only official usage --json and explicit CLI profile, respect
     execute: async (executable, args, options) => {
       calls++;
       assert.equal(executable, 'agy-test');
-      assert.deepEqual(args, [
-        'usage',
-        '--json',
-        '--gemini-dir',
-        '/isolated',
-        '--app-data-dir',
-        'cli-profile',
-      ]);
+      assert.deepEqual(args, ['usage', '--json']);
       assert.equal(options.maxBuffer, 65536);
       assert.equal(options.signal.aborted, false);
       return { stdout: JSON.stringify(raw) };
@@ -103,13 +96,44 @@ test('Agy read uses only official usage --json and explicit CLI profile, respect
   await assert.rejects(quota.read({ mode: 'refresh', signal: controller.signal }), /cancelled/);
   assert.equal(calls, 1);
 });
-test('Agy App honestly unsupported and cannot borrow CLI pool', async () => {
-  const app = createAgyAppAdapter({ profile: '/isolated/app-profile' });
-  assert.equal(app.quotaCapabilities?.active, 'unsupported');
-  assert.deepEqual(await app.readQuota?.({ mode: 'refresh' }), {
-    kind: 'unavailable',
-    reason: 'unsupported',
+test('Agy App reuses the official usage pool but keeps its own source scope', async () => {
+  const appScope = { quotaScopeId: 'app-scope', accountGeneration: 'app-generation' };
+  let calls = 0;
+  const app = createAgyAppAdapter({
+    profile: '/isolated/app-profile',
+    executable: 'agy-test',
+    quotaScope: () => appScope,
+    quotaCommand: async (executable, args) => {
+      calls++;
+      assert.equal(executable, 'agy-test');
+      assert.deepEqual(args, ['usage', '--json']);
+      return { stdout: JSON.stringify(raw) };
+    },
   });
+  assert.equal(app.quotaCapabilities?.active, 'supported');
+  assert.deepEqual(await app.readQuota?.({ mode: 'cached' }), {
+    kind: 'unavailable',
+    reason: 'not-observed',
+  });
+  const refreshed = await app.readQuota?.({ mode: 'refresh' });
+  assert.equal(refreshed?.kind, 'available');
+  if (refreshed?.kind !== 'available') throw new Error('expected available app quota');
+  assert.equal(refreshed.snapshot.scope.quotaScopeId, 'app-scope');
+  assert.equal(refreshed.snapshot.scope.accountGeneration, 'app-generation');
+  assert.equal((await app.quotaScope?.())?.quotaScopeId, 'app-scope');
+  assert.equal(calls, 1);
   assert.equal((await app.readQuotaAttribution?.('test'))?.channel, 'unknown');
+  await app.close?.();
+});
+test('Agy App never fabricates a scope when the host has not verified one', async () => {
+  const app = createAgyAppAdapter({
+    profile: '/isolated/app-profile',
+    executable: 'agy-test',
+    quotaCommand: async () => ({ stdout: JSON.stringify(raw) }),
+  });
+  assert.equal(app.quotaCapabilities?.active, 'supported');
+  const result = await app.readQuota?.({ mode: 'refresh' });
+  assert.deepEqual(result, { kind: 'unavailable', reason: 'scope-unverified' });
+  assert.equal(await app.quotaScope?.(), undefined);
   await app.close?.();
 });

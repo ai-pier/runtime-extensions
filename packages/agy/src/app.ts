@@ -59,6 +59,7 @@ import {
   type SavedUpload,
 } from './app-input.ts';
 import { createAppOverlay, emptySnapshot } from './app-overlay.ts';
+import { createAgyAppQuota, type AgyAppQuotaHooks } from './app-quota.ts';
 export { resolveAppModelSlug } from './app-models.ts';
 const execFileAsync = promisify(execFile);
 const diagnostics = channel('ai-pier.agy-app.observation');
@@ -70,7 +71,7 @@ function diagnosticCode(error: unknown): string {
   return error instanceof Error && 'code' in error ? String(error.code) : 'unavailable';
 }
 
-export interface AgyAppOptions {
+export interface AgyAppOptions extends AgyAppQuotaHooks {
   profile?: string;
   env?: NodeJS.ProcessEnv;
   executable?: string;
@@ -104,6 +105,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
       env.PIER_AGY_APP_ALLOW_CREATE === '1' ||
       existsSync(socketPath));
   const checkWriters = options.checkWriters ?? heldAgyAppWriters;
+  const quota = createAgyAppQuota({ ...options, profile, executable, env });
   const listeners = new Set<(hint: NativeChange) => void>();
   const { getOverlay, activityFor, snapshotFor, clear } = createAppOverlay(profile);
   const createdSessions = new Map<string, StoredSession>();
@@ -305,8 +307,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
 
   const adapter: Adapter = {
     agent: 'agy-app',
-    quotaCapabilities: { active: 'unsupported', passive: false },
-    readQuota: async () => ({ kind: 'unavailable', reason: 'unsupported' }),
+    ...quota,
     readQuotaAttribution: async () => ({
       channel: 'unknown',
       reason: 'missing-provenance',
