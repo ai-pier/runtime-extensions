@@ -57,6 +57,15 @@ interface ToolCallFact {
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'stopped', 'killed']);
 const ACTIVE_STATUSES = new Set(['pending', 'running', 'paused']);
 
+/**
+ * Margin after a background Bash call's declared `timeout` before the projected
+ * wait is treated as converged. The native runtime stops the command at the
+ * deadline and flushes a terminal receipt around then; the margin absorbs that
+ * kill→flush window for live tail scans. A transcript that already contains a
+ * terminal receipt is removed during reduction regardless of this deadline.
+ */
+const BASH_TIMEOUT_GRACE_MS = 60_000;
+
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -414,6 +423,19 @@ export function scanClaudeWaits(
 
         if (name === 'bash' && booleanField(input.run_in_background)) {
           const key = `task:tool:${toolUseId}`;
+          // A background Bash `timeout` is a hard native wall-clock bound
+          // ("limits how long the command may run in the background before it
+          // is stopped"). An orphan left without a terminal receipt (e.g. host
+          // reboot) therefore converges at this producer-owned deadline. When
+          // the model omitted `timeout` there is no explicit bound, so the task
+          // stays open and is only closed by a receipt/authoritative set; this
+          // never ages out genuinely long-lived or persistent commands.
+          const timeoutMs = Number(input.timeout);
+          const sinceMs = since ? Date.parse(since) : Number.NaN;
+          const expiresAt =
+            Number.isFinite(timeoutMs) && timeoutMs > 0 && Number.isFinite(sinceMs)
+              ? sinceMs + timeoutMs + BASH_TIMEOUT_GRACE_MS
+              : undefined;
           tasks.set(key, {
             key,
             id: toolUseId,
@@ -421,6 +443,7 @@ export function scanClaudeWaits(
             label: clip(stringField(input.description) ?? stringField(input.command)),
             since,
             background: true,
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
           });
           rememberTool(toolUseId, { key, background: true, kind: 'task' });
         }
@@ -459,8 +482,10 @@ export function scanClaudeWaits(
   }
 
   const items: ActivityWaitItem[] = [];
+  const nowMsValue = nowMs;
   for (const state of tasks.values()) {
     if (!state.id && !state.label) continue;
+    if (state.expiresAt !== undefined && nowMsValue >= state.expiresAt) continue;
     items.push({
       kind: state.kind,
       ...(state.id && { id: state.id }),
@@ -468,7 +493,6 @@ export function scanClaudeWaits(
       ...(state.since && { since: state.since }),
     });
   }
-  const nowMsValue = nowMs;
   for (const state of timers.values()) {
     if (state.expiresAt !== undefined && nowMsValue >= state.expiresAt) continue;
     items.push({

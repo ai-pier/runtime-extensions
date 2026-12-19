@@ -211,6 +211,86 @@ test('ScheduleWakeup timers expire at their duration', () => {
   assert.deepEqual(scanClaudeWaits(rows, Date.parse(at) + 61_000), []);
 });
 
+test('background Bash converges at its declared timeout after an orphan/reboot with no receipt', () => {
+  // Desensitized replay of the observed multi-day orphan: the last transcript
+  // row is a background Bash tool_use carrying an explicit `timeout`; the host
+  // rebooted before any tool_result/task-notification was flushed. The native
+  // runtime treats timeout as a hard background execution bound, so the
+  // projection must converge at that deadline plus the flush grace.
+  const started = '2026-12-18T07:19:10.458Z';
+  const timeoutMs = 1_000_000;
+  const graceMs = 60_000;
+  const rows: ClaudeWaitRow[] = [
+    assistantToolUse(
+      'call_orphan_bg',
+      'Bash',
+      {
+        command: 'python3 -u publish_demo_link.py',
+        description: 'Publish the demo link atomically',
+        run_in_background: true,
+        timeout: timeoutMs,
+      },
+      started,
+    ),
+  ];
+  const startedMs = Date.parse(started);
+
+  assert.deepEqual(scanClaudeWaits(rows, startedMs + 30_000), [
+    {
+      kind: 'task',
+      id: 'call_orphan_bg',
+      label: 'Publish the demo link atomically',
+      since: started,
+    },
+  ]);
+  assert.equal(
+    scanClaudeWaits(rows, startedMs + timeoutMs + graceMs - 1).length,
+    1,
+    'still open just before the timeout-plus-grace deadline',
+  );
+  assert.deepEqual(scanClaudeWaits(rows, startedMs + timeoutMs + graceMs + 1), []);
+  // A replay many days later must stay converged.
+  assert.deepEqual(scanClaudeWaits(rows, Date.parse('2026-12-25T12:00:00Z')), []);
+});
+
+test('background Bash without an explicit timeout is never aged out', () => {
+  // A timeout-less background command may be a genuinely persistent server;
+  // only a terminal receipt or the authoritative replace-set may close it.
+  const rows: ClaudeWaitRow[] = [
+    assistantToolUse('toolu_server', 'Bash', {
+      command: 'node server.js',
+      description: 'Run the local demo server',
+      run_in_background: true,
+    }),
+  ];
+  const items = scanClaudeWaits(rows, Date.parse('2027-01-18T10:00:00Z'));
+  assert.deepEqual(items, [
+    { kind: 'task', id: 'toolu_server', label: 'Run the local demo server', since: at },
+  ]);
+});
+
+test('a terminal notification closes a timeout-bearing background Bash before its deadline', () => {
+  const notification = `<task-notification>
+    <task-id>bg-timeout-1</task-id>
+    <tool-use-id>toolu_bg_timeout</tool-use-id>
+    <status>completed</status>
+  </task-notification>`;
+  const rows: ClaudeWaitRow[] = [
+    assistantToolUse('toolu_bg_timeout', 'Bash', {
+      command: 'npm run demo',
+      description: 'Run the demo',
+      run_in_background: true,
+      timeout: 600_000,
+    }),
+    {
+      type: 'user',
+      timestamp: later,
+      message: { role: 'user', content: [{ type: 'text', text: notification }] },
+    },
+  ];
+  assert.deepEqual(scanClaudeWaits(rows, Date.parse(at) + 10_000), []);
+});
+
 test('tail scanning ignores a partial final JSON line', () => {
   const raw = [
     JSON.stringify({

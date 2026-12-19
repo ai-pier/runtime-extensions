@@ -353,6 +353,115 @@ test('scanTranscriptWaits expires duration-based timers and closes them on promp
   assert.deepEqual(scanTranscriptWaits(echoed, Date.parse('2026-12-18T10:00:31Z')), []);
 });
 
+test('scanTranscriptWaits converges a killed Cron schedule via prompt linkage and the GENERIC cancel receipt', () => {
+  // Desensitized replay of the observed multi-day ghost shape: a recurring
+  // `schedule` (CronExpression/MaxIterations, no DurationSeconds) is announced
+  // by a RUNNING task three ordinals later (two sibling result rows in between),
+  // then killed through manage_task and acknowledged by a bare GENERIC DONE
+  // `Task "<id>" cancelled.` row with no SYSTEM_MESSAGE envelope.
+  const startedAt = '2026-12-15T13:43:18Z';
+  const replayNow = Date.parse('2026-12-25T12:00:00Z');
+  const backing = taskId(SESSION, 2608);
+  const prompt =
+    'Run the periodic readiness sweep and publish a neutral status report for the demo workspace';
+  const rows: WaitTranscriptRow[] = [
+    {
+      step_index: 2605,
+      type: 'PLANNER_RESPONSE',
+      created_at: startedAt,
+      tool_calls: [
+        {
+          name: 'schedule',
+          args: { CronExpression: '*/5 * * * *', MaxIterations: 12, Prompt: prompt },
+        },
+      ],
+    },
+    {
+      step_index: 2606,
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-15T13:43:36Z',
+      content: 'OK',
+    },
+    {
+      step_index: 2607,
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-15T13:43:48Z',
+      content: 'Command exited with code 1.',
+    },
+    {
+      step_index: 2608,
+      type: 'GENERIC',
+      status: 'RUNNING',
+      created_at: '2026-12-15T13:43:50Z',
+      content: `Tool is running as a background task with task id: ${backing}\nTask Description: Cron: */5 * * * *, Prompt: ${prompt}`,
+    },
+  ];
+
+  const open = scanTranscriptWaits(rows, Date.parse(startedAt) + 10_000, { sessionId: SESSION });
+  assert.deepEqual(open.map((item) => item.kind).sort(), ['task', 'timer']);
+  assert.ok(open.some((item) => item.kind === 'task' && item.id === backing));
+
+  // The bare GENERIC cancel receipt alone must converge both actors once the
+  // prompt correlation links the timer to its backing task.
+  const cancelledByReceipt: WaitTranscriptRow[] = [
+    ...rows,
+    {
+      step_index: 2614,
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-15T13:44:21Z',
+      content: `Task "${backing}" cancelled.`,
+    },
+  ];
+  assert.deepEqual(
+    scanTranscriptWaits(cancelledByReceipt, replayNow, { sessionId: SESSION }),
+    [],
+    'GENERIC `Task "<id>" cancelled.` must close the linked cron timer after days',
+  );
+
+  // The manage_task kill call cascades to the linked timer even before the
+  // terminal tool result is replayed.
+  const killedByCall: WaitTranscriptRow[] = [
+    ...rows,
+    {
+      step_index: 2613,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-15T13:44:08Z',
+      tool_calls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: backing } }],
+    },
+  ];
+  assert.deepEqual(
+    scanTranscriptWaits(killedByCall, replayNow, { sessionId: SESSION }),
+    [],
+    'kill must cascade to the prompt-linked cron timer',
+  );
+});
+
+test('scanTranscriptWaits keeps an un-receipted long-lived plain task across a multi-day replay', () => {
+  // Regression guard: age-based eviction must never hide a genuine unbounded
+  // background task (the PPE-hub class). Only native receipts/authority close
+  // transcript-only tasks; the reducer does not invent an age cap.
+  const live = taskId(SESSION, 12420);
+  const rows: WaitTranscriptRow[] = [
+    {
+      step_index: 1,
+      type: 'GENERIC',
+      status: 'RUNNING',
+      created_at: '2026-12-19T17:58:58Z',
+      content: `Tool is running as a background task with task id: ${live}\nTask Description: start long-running demo hub`,
+    },
+  ];
+  const items = scanTranscriptWaits(rows, Date.parse('2026-12-25T12:00:00Z'), {
+    sessionId: SESSION,
+  });
+  assert.deepEqual(
+    items.map((item) => item.id),
+    [live],
+  );
+});
+
 test('mergeWaitItems de-duplicates the same native identity without double counting', () => {
   const id = randomUUID();
   const merged = mergeWaitItems(

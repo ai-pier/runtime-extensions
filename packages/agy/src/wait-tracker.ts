@@ -13,11 +13,15 @@ import type { ActivityWaitItem } from '@ai-pier/core';
  * - A GENERIC RUNNING row announces
  *   `Tool is running as a background task with task id: <session-uuid>/task-<n>`;
  *   a SYSTEM_MESSAGE `sender=<.../task-n>` or `Task id "..." <terminal verb>`
- *   closes it. The task id must carry the current session prefix so text read
- *   from other sessions or source files can never create a wait.
- * - `schedule` tool calls carry `DurationSeconds`/`Prompt`; they expire by
- *   duration or close when the scheduled prompt is echoed back. The timer's
- *   backing background task is closed together with the timer.
+ *   closes it. The same bare terminal sentence is also returned as a GENERIC
+ *   DONE tool result (`Task "<.../task-n>" cancelled.`). The task id must carry
+ *   the current session prefix so text read from other sessions or source
+ *   files can never create a wait.
+ * - `schedule` tool calls carry `DurationSeconds`/`Prompt` (one-shot, expires by
+ *   duration or closes on prompt echo) or `CronExpression`/`MaxIterations`
+ *   (recurring). The RUNNING receipt echoes the schedule prompt in its Task
+ *   Description, which correlates the timer with its backing task so a kill or
+ *   cancellation cascades to the schedule timer.
  * - `manage_task`/`manage_subagents` tool calls and the `CONTEXT_SUMMARY`
  *   snapshot provide authoritative cancellation/close receipts.
  */
@@ -96,8 +100,18 @@ const SUBAGENT_CREATED_RE =
   /(?:^|\n)Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"/g;
 const TASK_DESC_RE = /Task Description:\s*([^\r\n]+)/;
 const SENDER_RE = /sender=([^\s,;)\]}]+)/g;
+// Accepts both native terminal shapes:
+//   `Task id "<id>" finished ...` (SYSTEM_MESSAGE envelope)
+//   `Task "<id>" cancelled.`      (bare GENERIC DONE manage_task result)
 const TASK_TERMINAL_RE =
-  /Task id\s+["']?([0-9A-Za-z][0-9A-Za-z._\-/]*?)["']?\s+(?:was\s+)?(?:finished|canceled|cancelled|failed|killed)\b/gi;
+  /Task(?:\s+id)?\s+["']?([0-9A-Za-z][0-9A-Za-z._\-/]*?)["']?\s+(?:was\s+)?(?:finished|canceled|cancelled|failed|killed)\b/gi;
+// Prefix of the schedule prompt embedded in the RUNNING Task Description. Long
+// enough to distinguish sibling schedules; the stored prompt is already
+// clipped, and the prefix is unaffected by the clip suffix.
+const SCHEDULE_PROMPT_MATCH_PREFIX = 48;
+// A schedule call and its RUNNING receipt can be separated by sibling tool
+// result rows in the same planner step (observed gap up to three ordinals).
+const SCHEDULE_LINK_ORDINAL_WINDOW = 3;
 const CONTEXT_FALSE_ID_RES = [
   /"(?:conversationId|conversation_id|subagentId|id)"\s*:\s*"([0-9a-fA-F-]{36})"[\s\S]{0,500}?"running"\s*:\s*false/g,
   /"running"\s*:\s*false[\s\S]{0,500}?"(?:conversationId|conversation_id|subagentId|id)"\s*:\s*"([0-9a-fA-F-]{36})"/g,
@@ -283,19 +297,36 @@ export function scanTranscriptWaits(
           (timer) => !timer.backingTaskId && !closedTimers.has(timer.key),
         );
         let backing: OpenTimer | undefined;
-        if (/timer/i.test(label ?? '') || /Timer:\s/.test(content)) {
-          const needle = timers.find((timer) => {
-            const candidate = timer.prompt.slice(0, 24).toLowerCase();
-            return candidate.length > 0 && content.toLowerCase().includes(candidate);
-          });
-          backing = needle && !needle.backingTaskId ? needle : unlinked[unlinked.length - 1];
-        } else if (
-          lastScheduleTimer &&
-          !lastScheduleTimer.backingTaskId &&
-          lastScheduleOrdinal !== undefined &&
-          ordinal - lastScheduleOrdinal <= 2
-        ) {
-          backing = lastScheduleTimer;
+        // Identity correlation first: the RUNNING receipt echoes the schedule
+        // prompt in its Task Description (`Cron: <expr>, Prompt: <prompt>` or
+        // `Timer: ...`). Pick the longest contained prefix so sibling schedules
+        // with a shared opening cannot cross-link.
+        const normalizedContent = content.toLowerCase().replace(/\s+/g, ' ');
+        let bestNeedleLength = 0;
+        for (const timer of unlinked) {
+          const needle = timer.prompt
+            .slice(0, SCHEDULE_PROMPT_MATCH_PREFIX)
+            .toLowerCase()
+            .replace(/\s+/g, ' ');
+          if (needle.length < 8) continue;
+          if (normalizedContent.includes(needle) && needle.length > bestNeedleLength) {
+            backing = timer;
+            bestNeedleLength = needle.length;
+          }
+        }
+        if (!backing) {
+          const scheduledReceipt =
+            /\b(?:cron|timer)\b/i.test(label ?? '') || /\b(?:Cron|Timer):\s/.test(content);
+          if (scheduledReceipt) {
+            backing = unlinked[unlinked.length - 1];
+          } else if (
+            lastScheduleTimer &&
+            !lastScheduleTimer.backingTaskId &&
+            lastScheduleOrdinal !== undefined &&
+            ordinal - lastScheduleOrdinal <= SCHEDULE_LINK_ORDINAL_WINDOW
+          ) {
+            backing = lastScheduleTimer;
+          }
         }
         if (backing) backing.backingTaskId = id;
       }
@@ -321,6 +352,16 @@ export function scanTranscriptWaits(
           closedTimers.add(timer.key);
           if (timer.backingTaskId) closeTask(timer.backingTaskId);
         }
+      }
+    }
+
+    // The manage_task result is a plain GENERIC DONE row carrying
+    // `Task "<id>" cancelled.` with no SYSTEM_MESSAGE envelope. Accept the same
+    // strict terminal sentence here; closing an unknown id is a no-op and only
+    // session-owned tasks are stored, so quoted prose cannot create a wait.
+    if (row.type === 'GENERIC') {
+      for (const match of content.matchAll(TASK_TERMINAL_RE)) {
+        closeTask(match[1]);
       }
     }
 
