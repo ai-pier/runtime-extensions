@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { basename, extname, isAbsolute, join, normalize } from 'node:path';
-import { createInterface } from 'node:readline';
 import { LRUCache } from 'lru-cache';
 import { PierError, type Message, type StepStatus, type TurnSummary } from '@ai-pier/core';
 import {
@@ -16,6 +15,7 @@ import {
   type StoredImage,
   type StoredToolBody,
   type TranscriptSnapshot,
+  jsonLines,
 } from '@ai-pier/adapter-acp/core';
 
 const imageMediaTypes: Readonly<Record<string, string>> = {
@@ -404,11 +404,11 @@ export async function readTranscriptSnapshot(
 
 async function readRevision(filePath: string, nativeId: string, revision: string, bytes: number) {
   const rows: RawTranscriptRow[] = [];
-  const stream = createReadStream(filePath, { encoding: 'utf8', end: bytes - 1 });
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  const stream = createReadStream(filePath, { end: bytes - 1 });
+  const lines = jsonLines(stream);
   let partial = false;
   try {
-    for await (const line of lines) {
+    for await (const line of lines as AsyncIterable<string>) {
       if (!line.trim()) continue;
       if (partial) {
         throw new PierError('source_unavailable', 'Agy CLI 会话历史包含无法解析的记录。', 502);
@@ -424,7 +424,7 @@ async function readRevision(filePath: string, nativeId: string, revision: string
       }
     }
   } finally {
-    lines.close();
+    lines.destroy();
     stream.destroy();
   }
 

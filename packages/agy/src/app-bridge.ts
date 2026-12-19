@@ -46,6 +46,21 @@ export function defaultBridgeSocketPath(profile: string, sidecarId = defaultSide
   return join(profile, 'sidecar_data', sidecarId, 'data', 'bridge.sock');
 }
 
+interface WrittenFailure {
+  bridgeWritten?: boolean;
+}
+
+// Annotate transport failures with whether the request bytes were already handed
+// to the UDS. A failure after that point is delivery-uncertain: the journal must
+// not resend the same message and risk a duplicate, so callers map it to
+// delivery_unknown. Failures before the write keep the availability classification.
+function markWritten(error: unknown, written: boolean): unknown {
+  if (written && error && typeof error === 'object') {
+    (error as WrittenFailure).bridgeWritten = true;
+  }
+  return error;
+}
+
 function sendUdsRequest(
   socketPath: string,
   payload: BridgeRequest,
@@ -55,6 +70,7 @@ function sendUdsRequest(
     const socket = createConnection(socketPath);
     let buffer = '';
     let settled = false;
+    let written = false;
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
@@ -62,31 +78,33 @@ function sendUdsRequest(
       socket.destroy();
       fn();
     };
+    const fail = (error: unknown) => finish(() => reject(markWritten(error, written)));
 
     const timer = setTimeout(() => {
-      finish(() =>
-        reject(new PierError('agy_app_bridge_timeout', 'Antigravity App Sidecar 响应超时。', 504)),
-      );
+      fail(new PierError('agy_app_bridge_timeout', 'Antigravity App Sidecar 响应超时。', 504));
     }, timeoutMs);
     timer.unref();
 
     socket.once('error', (error: NodeJS.ErrnoException) => {
-      finish(() => reject(error));
+      fail(error);
     });
 
     socket.once('connect', () => {
-      socket.write(JSON.stringify(payload) + '\n');
+      try {
+        socket.write(JSON.stringify(payload) + '\n');
+        // The frame has been handed to the socket; any later timeout/reset/garbled
+        // reply is delivery-uncertain and must not be retried blindly by the journal.
+        written = true;
+      } catch (error) {
+        fail(error);
+      }
     });
 
     socket.setEncoding('utf8');
     socket.on('data', (chunk: string) => {
       buffer += chunk;
       if (buffer.length > 512 * 1024) {
-        finish(() =>
-          reject(
-            new PierError('agy_app_bridge_error', 'Antigravity App Sidecar 返回体过大。', 502),
-          ),
-        );
+        fail(new PierError('agy_app_bridge_error', 'Antigravity App Sidecar 返回体过大。', 502));
         return;
       }
       const newline = buffer.indexOf('\n');
@@ -96,10 +114,8 @@ function sendUdsRequest(
         const parsed = JSON.parse(line) as BridgeResponse;
         finish(() => resolve(parsed));
       } catch {
-        finish(() =>
-          reject(
-            new PierError('agy_app_bridge_error', 'Antigravity App Sidecar 返回了无效响应。', 502),
-          ),
+        fail(
+          new PierError('agy_app_bridge_error', 'Antigravity App Sidecar 返回了无效响应。', 502),
         );
       }
     });
@@ -108,23 +124,23 @@ function sendUdsRequest(
       if (settled) return;
       const line = buffer.trim();
       if (!line) {
-        finish(() =>
-          reject(new PierError('agy_app_bridge_error', 'Antigravity App Sidecar 提前断开。', 502)),
-        );
+        fail(new PierError('agy_app_bridge_error', 'Antigravity App Sidecar 提前断开。', 502));
         return;
       }
       try {
         const parsed = JSON.parse(line) as BridgeResponse;
         finish(() => resolve(parsed));
       } catch {
-        finish(() =>
-          reject(
-            new PierError('agy_app_bridge_error', 'Antigravity App Sidecar 返回了无效响应。', 502),
-          ),
+        fail(
+          new PierError('agy_app_bridge_error', 'Antigravity App Sidecar 返回了无效响应。', 502),
         );
       }
     });
   });
+}
+
+function wasWritten(error: unknown): boolean {
+  return (error as WrittenFailure | null)?.bridgeWritten === true;
 }
 
 function isUnavailableSocketError(error: unknown) {
@@ -169,6 +185,13 @@ export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
         response = await sendUdsRequest(socketPath, { op: 'send', ...input }, 35_000);
       } catch (error) {
         cachedHealth = undefined;
+        if (wasWritten(error)) {
+          throw new PierError(
+            'delivery_unknown',
+            'Antigravity App 已接收消息但未返回确认，请核对原会话，请勿重复发送。',
+            502,
+          );
+        }
         if (error instanceof PierError) throw error;
         if (isUnavailableSocketError(error)) {
           throw new PierError(
@@ -197,6 +220,13 @@ export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
         response = await sendUdsRequest(socketPath, { op: 'create', ...input }, 35_000);
       } catch (error) {
         cachedHealth = undefined;
+        if (wasWritten(error)) {
+          throw new PierError(
+            'delivery_unknown',
+            'Antigravity App 已收到新建请求但未返回会话标识，请核对会话列表，请勿重复创建。',
+            502,
+          );
+        }
         if (error instanceof PierError) throw error;
         if (isUnavailableSocketError(error)) {
           throw new PierError(

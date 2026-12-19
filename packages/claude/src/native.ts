@@ -35,6 +35,9 @@ function resultMatchesRequest(row: Result, requestId: string): boolean | undefin
   return false;
 }
 
+const START_INIT_TIMEOUT_MS = 30_000;
+const START_KILL_GRACE_MS = 2_000;
+
 export interface ChildHandle {
   close(): Promise<void>;
 }
@@ -72,6 +75,8 @@ export interface NativeLaunch {
   mcpServers?: Record<string, StdioMcpServer>;
   isClosed?(): boolean;
   onSpawn?(handle?: ChildHandle): void;
+  /** Init watchdog override; only regression tests shorten the default. */
+  initTimeoutMs?: number;
 }
 
 function mcpArgs(mcpServers: NativeLaunch['mcpServers']) {
@@ -228,6 +233,16 @@ async function startClaude(
     let initialized = false;
     let checking = false;
     let changed = false;
+    let spawnErrorCode: string | undefined;
+    let initTimer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    let initTimedOut = false;
+    const clearInitTimer = () => {
+      if (initTimer) {
+        clearTimeout(initTimer);
+        initTimer = undefined;
+      }
+    };
     const check = async (failed?: boolean) => {
       if (!initialized || (acknowledged && failed === undefined)) return;
       if (checking && failed === undefined) {
@@ -263,23 +278,57 @@ async function startClaude(
       reject(error);
     });
     const fail = () => {
-      if (!acknowledged) {
-        activeWatcher.close();
+      if (acknowledged) return;
+      clearInitTimer();
+      if (killTimer) clearTimeout(killTimer);
+      activeWatcher.close();
+      // The executable never spawned: canonical missing-CLI signal, not a delivery doubt.
+      if (spawnErrorCode === 'ENOENT') {
         reject(
           new PierError(
-            'delivery_unknown',
-            `${agentName(agent)} 未确认首条消息，请核对原会话。`,
-            502,
+            'cli_not_installed',
+            `未检测到本机 ${agentName(agent)} CLI，安装后即可使用（或检查 PATH）。`,
+            503,
+            'warning',
           ),
         );
+        return;
       }
+      // No init frame means the CLI never became ready; the first frame cannot be
+      // treated as delivered, so this is a start failure rather than delivery_unknown.
+      if (!initialized || initTimedOut) {
+        reject(
+          initTimedOut
+            ? new PierError(
+                'claude_init_timeout',
+                `${agentName(agent)} 启动后长时间未完成初始化，请检查 CLI 状态后重试。`,
+                504,
+              )
+            : new PierError(
+                'claude_start_failed',
+                `${agentName(agent)} 未能完成启动初始化，请检查 CLI 安装与登录状态后重试。`,
+                503,
+              ),
+        );
+        return;
+      }
+      reject(
+        new PierError(
+          'delivery_unknown',
+          `${agentName(agent)} 未确认首条消息，请核对原会话。`,
+          502,
+        ),
+      );
     };
     let result: Result | undefined;
-    child.once('error', () => {
+    child.once('error', (error: NodeJS.ErrnoException) => {
+      spawnErrorCode = error?.code;
       void notifyClose();
       fail();
     });
     child.once('close', async () => {
+      clearInitTimer();
+      if (killTimer) clearTimeout(killTimer);
       try {
         // A fast CLI may exit while the first confirmation is still reading the input.
         if (result?.session_id === session.nativeId)
@@ -316,9 +365,24 @@ async function startClaude(
         row.session_id === session.nativeId
       ) {
         initialized = true;
+        clearInitTimer();
         void check();
       }
     });
+    initTimer = setTimeout(() => {
+      if (initialized || acknowledged) return;
+      initTimedOut = true;
+      channel('ai-pier.claude.native').publish({
+        agent,
+        stage: 'init-timeout',
+        timeoutMs: launch.initTimeoutMs ?? START_INIT_TIMEOUT_MS,
+      });
+      fail();
+      child.kill('SIGTERM');
+      killTimer = setTimeout(() => child.kill('SIGKILL'), START_KILL_GRACE_MS);
+      killTimer.unref();
+    }, launch.initTimeoutMs ?? START_INIT_TIMEOUT_MS);
+    initTimer.unref?.();
   });
   child.stdin.on('error', () => {});
   child.stdin.end(userFrame(session.nativeId, text, images, requestId));

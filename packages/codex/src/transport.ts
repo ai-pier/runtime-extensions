@@ -2,12 +2,12 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { realpath, stat } from 'node:fs/promises';
 import { join, isAbsolute } from 'node:path';
-import { createInterface } from 'node:readline';
 import { channel } from 'node:diagnostics_channel';
 import WebSocket from 'ws';
 import { JSONRPCClient } from 'json-rpc-2.0';
 import { PierError } from '@ai-pier/core';
 import { codexClientName } from './native-context.ts';
+import { jsonLines } from './json-lines.ts';
 
 export interface CodexRpc {
   /** Whether this connection opted in to experimental RPCs. */
@@ -30,6 +30,7 @@ export interface ConnectionOptions {
 }
 
 const TIMEOUT_MS = 30_000;
+const STOP_KILL_MS = 2_000;
 const diagnostics = channel('ai-pier.codex.transport');
 
 async function nativeEndpoint(options: ConnectionOptions) {
@@ -93,7 +94,9 @@ async function openWire(
     child.on('error', onEnd);
     child.on('close', onEnd);
     child.stdin.on('error', onEnd);
-    createInterface({ input: child.stdout }).on('line', onFrame);
+    const lines = jsonLines(child.stdout);
+    lines.on('data', onFrame);
+    lines.on('error', onEnd);
     try {
       await once(child, 'spawn');
     } catch (error) {
@@ -110,14 +113,34 @@ async function openWire(
       }
       throw error;
     }
+    let stopStarted = false;
     return {
       send: (frame) =>
         new Promise((resolve, reject) => {
           child.stdin.write(frame + '\n', (error) => (error ? reject(error) : resolve()));
         }),
       stop: () => {
-        child.stdin.end();
-        child.kill();
+        if (stopStarted) return stopped;
+        stopStarted = true;
+        try {
+          child.stdin.end();
+        } catch {
+          // stdin may already be destroyed after an unexpected exit.
+        }
+        child.kill('SIGTERM');
+        // A native app-server that ignores SIGTERM must not pin close() forever;
+        // escalate to SIGKILL and release the stdio pipes so the transport cannot leak fds.
+        const killTimer = setTimeout(() => {
+          child.kill('SIGKILL');
+          lines.destroy();
+          child.stdout.destroy();
+          child.stdin.destroy();
+        }, STOP_KILL_MS);
+        killTimer.unref();
+        void stopped.then(
+          () => clearTimeout(killTimer),
+          () => clearTimeout(killTimer),
+        );
         return stopped;
       },
     };

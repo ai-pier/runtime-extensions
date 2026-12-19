@@ -190,26 +190,47 @@ export async function listClaudeSessions(profile: string) {
           ambiguous = true;
           return;
         }
-        if (!files.length) throw missing();
+        if (!files.length) return;
         const owner = files[0];
-        owners.set(info.sessionId, owner);
-        const [session, waitItems] = await Promise.all([
-          completeSummary(info, owner.path),
-          readWaitTail(owner),
-        ]);
-        return waitItems.length ? { ...session, waitItems } : session;
+        try {
+          const [session, waitItems] = await Promise.all([
+            completeSummary(info, owner.path),
+            readWaitTail(owner),
+          ]);
+          owners.set(info.sessionId, owner);
+          return waitItems.length ? { ...session, waitItems } : session;
+        } catch (error) {
+          // The transcript can be rotated/deleted between the catalog scan and the
+          // read. A single vanished file must not fail the whole catalog snapshot.
+          if (absent(error)) {
+            diagnostics.publish({
+              stage: 'session-scan',
+              code: 'transcript_vanished',
+              sessionId: info.sessionId,
+            });
+            return;
+          }
+          throw error;
+        }
       }),
     );
     for (const session of batch) if (session) sessions.push(session);
   }
   const after = await catalogPaths(profile, ids);
+  const vanished = new Set<string>();
   for (const [id, owner] of owners) {
     const files = await transcriptFiles(after.get(id) ?? []);
-    if (!files.length) throw missing();
+    if (!files.length) {
+      vanished.add(id);
+      continue;
+    }
     if (files.length > 1) throw conflict();
     checkIdentity(owner, files[0]);
   }
-  return { sessions, conflict: ambiguous ? conflict() : undefined };
+  return {
+    sessions: sessions.filter((session) => !vanished.has(session.nativeId)),
+    conflict: ambiguous ? conflict() : undefined,
+  };
 }
 
 async function summary(id: string, path: string) {

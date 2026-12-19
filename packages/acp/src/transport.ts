@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { channel } from 'node:diagnostics_channel';
-import { createInterface } from 'node:readline';
 import { PierError } from '@ai-pier/core';
+import { jsonLines } from './json-lines.ts';
 import {
   acpInitializeResult,
   acpSessionInitResult,
@@ -263,7 +263,7 @@ export async function connectAcp(
   const pending = new Map<number, PendingCall>();
   const observers = new Set<(frame: Record<string, unknown> | null) => void>();
 
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const lines = jsonLines(child.stdout);
   const isDead = () => closed || exited || child.exitCode !== null || child.signalCode !== null;
 
   const notifyClose = () => {
@@ -274,7 +274,7 @@ export async function connectAcp(
       clearTimeout(exitDrainTimer);
       exitDrainTimer = undefined;
     }
-    lines.close();
+    lines.destroy();
     for (const [id, call] of pending) {
       clearTimeout(call.timer);
       call.cleanupAbort?.();
@@ -326,7 +326,11 @@ export async function connectAcp(
   lines.once('close', () => {
     notifyClose();
   });
-  lines.on('line', (raw) => {
+  lines.on('error', (error) => {
+    diagnostics.publish({ stage: 'stdout-reader', code: errorCodeOf(error, 'reader_error') });
+    notifyClose();
+  });
+  lines.on('data', (raw: string) => {
     const line = raw.trim();
     if (!line) return;
     let frame: unknown;

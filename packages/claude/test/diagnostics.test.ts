@@ -60,6 +60,99 @@ test('native authentication rejection before initialization is distinguished fro
   );
 });
 
+test('fresh create that exits before init is a start failure, not an uncertain delivery', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-start-failed-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const executable = join(dir, 'claude');
+  await writeFile(executable, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o700 });
+  const session = {
+    nativeId: 'fresh-session',
+    cwd: dir,
+    title: '',
+    updatedAt: new Date().toISOString(),
+  };
+  await assert.rejects(
+    resumeClaude(
+      {
+        agent: 'claude',
+        permissionMode: 'manual',
+        executable,
+        env: { ...process.env, CLAUDE_CONFIG_DIR: dir },
+      },
+      session,
+      'hello',
+      [],
+      undefined,
+      true,
+      async () => undefined,
+    ),
+    { code: 'claude_start_failed', status: 503 },
+  );
+});
+
+test('fresh create with a missing executable reports cli_not_installed', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-start-enoent-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const session = {
+    nativeId: 'fresh-session',
+    cwd: dir,
+    title: '',
+    updatedAt: new Date().toISOString(),
+  };
+  await assert.rejects(
+    resumeClaude(
+      {
+        agent: 'claude',
+        permissionMode: 'manual',
+        executable: join(dir, 'missing-claude'),
+        env: { ...process.env, CLAUDE_CONFIG_DIR: dir },
+      },
+      session,
+      'hello',
+      [],
+      undefined,
+      true,
+      async () => undefined,
+    ),
+    { code: 'cli_not_installed', status: 503 },
+  );
+});
+
+test('fresh create that never emits init hits the init timeout and kills the child', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-start-timeout-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const executable = join(dir, 'hangs.mjs');
+  await writeFile(executable, '#!/usr/bin/env node\nsetInterval(() => {}, 1000);\n', {
+    mode: 0o700,
+  });
+  const session = {
+    nativeId: 'fresh-session',
+    cwd: dir,
+    title: '',
+    updatedAt: new Date().toISOString(),
+  };
+  const startedAt = Date.now();
+  await assert.rejects(
+    resumeClaude(
+      {
+        agent: 'claude',
+        permissionMode: 'manual',
+        executable,
+        env: { ...process.env, CLAUDE_CONFIG_DIR: dir },
+        initTimeoutMs: 50,
+      },
+      session,
+      'hello',
+      [],
+      undefined,
+      true,
+      async () => undefined,
+    ),
+    { code: 'claude_init_timeout', status: 504 },
+  );
+  assert.ok(Date.now() - startedAt < 5_000);
+});
+
 test('Relay/Claude stdout preserves JSON string separators and ignores replay, task and subagent frames', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-claude-stdout-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

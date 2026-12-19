@@ -716,7 +716,7 @@ test('Claude releases proxy resources and active state when spawn fails with ENO
   });
   await assert.rejects(
     adapter.create!(dir, 'hi', [], { provider: 'proxy' }, { requestId: randomUUID() }),
-    { code: 'delivery_unknown' },
+    { code: 'cli_not_installed', status: 503 },
   );
   await assert.rejects(adapter.fork!(existingId, { text: 'fork hi', requestId: randomUUID() }), {
     code: 'delivery_unknown',

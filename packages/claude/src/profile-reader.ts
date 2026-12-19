@@ -16,11 +16,25 @@ export function readerFailureCode(error: unknown): string {
   return 'READER_ERROR';
 }
 
+export interface ProfileReaderOptions {
+  /** Override the worker entrypoint; only used by regression tests. */
+  workerEntry?: string | URL;
+  backoffBaseMs?: number;
+  backoffMaxMs?: number;
+}
+
+const DEFAULT_BACKOFF_BASE_MS = 100;
+const DEFAULT_BACKOFF_MAX_MS = 2_000;
+
 /** The SDK resolves its profile from process.env. Each reader starts with a private environment. */
-export function createProfileReader(profile: string) {
+export function createProfileReader(profile: string, options: ProfileReaderOptions = {}) {
+  const backoffBaseMs = options.backoffBaseMs ?? DEFAULT_BACKOFF_BASE_MS;
+  const backoffMaxMs = options.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS;
   let worker: Worker | undefined;
+  let restartTimer: NodeJS.Timeout | undefined;
   let requestId = 0;
-  let stopped = false;
+  let closed = false;
+  let consecutiveFailures = 0;
   let failureCode: string | undefined;
   const pending = new Map<number, { resolve(value: never): void; reject(error: unknown): void }>();
   const unavailable = () =>
@@ -30,9 +44,36 @@ export function createProfileReader(profile: string) {
       502,
     );
 
-  function fail(failure?: { code: string; exitCode?: number }) {
-    if (stopped) return;
-    stopped = true;
+  function clearRestartTimer() {
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = undefined;
+    }
+  }
+
+  function rejectPending() {
+    for (const { reject } of pending.values()) reject(unavailable());
+    pending.clear();
+  }
+
+  function scheduleRestart() {
+    if (closed) return;
+    clearRestartTimer();
+    const delay = Math.min(backoffBaseMs * 2 ** consecutiveFailures, backoffMaxMs);
+    consecutiveFailures += 1;
+    restartTimer = setTimeout(() => {
+      restartTimer = undefined;
+      if (closed) return;
+      start();
+    }, delay);
+    // A crashed reader must not keep the process alive waiting for a restart.
+    restartTimer.unref?.();
+  }
+
+  function handleFailure(reader: Worker, failure?: { code: string; exitCode?: number }) {
+    // Stale events from a worker that was already replaced/closed must not restart again.
+    if (closed || worker !== reader) return;
+    worker = undefined;
     if (failure) {
       failureCode = failure.code;
       channel('ai-pier.claude.history').publish({
@@ -42,22 +83,28 @@ export function createProfileReader(profile: string) {
         ...failure,
       });
     }
-    for (const { reject } of pending.values()) reject(unavailable());
-    pending.clear();
+    // In-flight calls fail fast; subsequent calls are served by the restarted worker.
+    rejectPending();
+    scheduleRestart();
   }
 
   function start() {
-    const entry = import.meta.url.endsWith('.ts') ? './history-worker.ts' : './history-worker.js';
+    clearRestartTimer();
+    const entry =
+      options.workerEntry ??
+      (import.meta.url.endsWith('.ts') ? './history-worker.ts' : './history-worker.js');
     const reader = new Worker(new URL(entry, import.meta.url), {
       env: { ...process.env, CLAUDE_CONFIG_DIR: profile },
       execArgv: [],
       workerData: profile,
     });
+    worker = reader;
     reader.on('message', (reply: HistoryWorkerMessage) => {
       if ('diagnostic' in reply) {
         channel('ai-pier.claude.history').publish(reply.diagnostic);
         return;
       }
+      consecutiveFailures = 0;
       const call = pending.get(reply.requestId);
       if (!call) return;
       pending.delete(reply.requestId);
@@ -65,8 +112,12 @@ export function createProfileReader(profile: string) {
       if (reply.ok) call.resolve(reply.value as never);
       else call.reject(new PierError(reply.error.code, reply.error.message, reply.error.status));
     });
-    reader.on('error', (error: Error) => fail({ code: readerFailureCode(error) }));
-    reader.on('exit', (exitCode: number) => fail({ code: 'READER_EXIT', exitCode }));
+    reader.on('error', (error: Error) => handleFailure(reader, { code: readerFailureCode(error) }));
+    // A non-zero exit is a crash. An unexpected clean exit is equally unsafe because the
+    // resident reader would never answer later requests, so either way restart with backoff.
+    reader.on('exit', (exitCode: number) =>
+      handleFailure(reader, { code: 'READER_EXIT', exitCode }),
+    );
     return reader;
   }
 
@@ -74,8 +125,8 @@ export function createProfileReader(profile: string) {
     method: K,
     ...args: HistoryRequests[K]['args']
   ) {
-    if (stopped) return Promise.reject(unavailable());
-    const reader = (worker ??= start());
+    if (closed) return Promise.reject(unavailable());
+    const reader = worker ?? start();
     const id = ++requestId;
     return new Promise<HistoryRequests[K]['value']>((resolve, reject) => {
       pending.set(id, { resolve, reject });
@@ -94,8 +145,12 @@ export function createProfileReader(profile: string) {
     terminals: (id: string, baselineBytes: number) => request('terminals', id, baselineBytes),
     image: (id: string, key: string) => request('image', id, key),
     async close() {
-      fail();
-      await worker?.terminate();
+      closed = true;
+      clearRestartTimer();
+      rejectPending();
+      const current = worker;
+      worker = undefined;
+      await current?.terminate();
     },
   };
 }
