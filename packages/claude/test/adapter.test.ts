@@ -2,13 +2,23 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { appendFile, mkdir, mkdtemp, readFile, writeFile, rm, utimes } from 'node:fs/promises';
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  writeFile,
+  rm,
+  utimes,
+} from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { NativeChange, NativeStreamUpdate } from '@ai-pier/core';
 import { visibleAnswer } from '@ai-pier/core/timeline';
 import { createClaudeAdapter, createClaudeCompatibleAdapter } from '../src/index.ts';
 import { openNativeContinuation } from '../src/native.ts';
+import { encodeProjectDirName } from '../src/project-watch.ts';
 
 test(
   'Claude receipts and file notifications identify the same persisted turn once',
@@ -1083,7 +1093,7 @@ test(
   { timeout: 15_000 },
   async (t) => {
     const profile = await mkdtemp(join(tmpdir(), 'pier-claude-create-fork-fail-'));
-    const project = join(profile, 'projects', 'project');
+    const project = join(profile, 'projects', encodeProjectDirName(await realpath(profile)));
     await mkdir(project, { recursive: true });
     const sourceId = randomUUID();
     const sourceFile = join(project, sourceId + '.jsonl');

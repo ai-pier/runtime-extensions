@@ -1,6 +1,7 @@
 import { once } from 'node:events';
 import { relative, sep } from 'node:path';
-import { watch } from 'chokidar';
+import { channel } from 'node:diagnostics_channel';
+import { watch as chokidarWatch, type FSWatcher } from 'chokidar';
 import type { NativeChange } from '@ai-pier/core';
 
 const sessionIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/;
@@ -8,66 +9,56 @@ const lockFilePattern = /^([A-Za-z0-9][A-Za-z0-9_-]{0,95})\.lock$/;
 const annotationFilePattern = /^([A-Za-z0-9][A-Za-z0-9_-]{0,95})\.pbtxt$/;
 const dbFilePattern = /^([A-Za-z0-9][A-Za-z0-9_-]{0,95})\.db(?:-wal)?$/;
 
+/** Bounded exponential backoff; the final delay is the permanent ceiling. */
+export const WATCH_RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 60_000] as const;
+
+const watchDiagnostics = channel('ai-pier.agy.watch');
+
+export type AgyWatchFactory = (
+  profile: string,
+  options: Parameters<typeof chokidarWatch>[1],
+) => FSWatcher;
+
 export interface ObserveAgyFilesOptions {
   /** Called (debounced) when `conversation_summaries.db` or its WAL updates. */
   onSummaryChange?: () => void;
+  /** Override the bounded retry schedule; regression tests use tiny delays. */
+  retryDelaysMs?: readonly number[];
+  /** Watcher factory override; regression tests inject synthetic watchers. */
+  watchFactory?: AgyWatchFactory;
+}
+
+function watchErrorCode(error: unknown): string {
+  return error instanceof Error && 'code' in error && typeof error.code === 'string'
+    ? error.code
+    : 'AGY_WATCH';
 }
 
 /**
  * Watch Agy CLI / App local profile for transcript updates, lock transitions, title edits,
  * summary DB status transitions, and new sessions written by external native processes.
+ *
+ * The watcher error listener is attached synchronously at construction: an error before
+ * `ready` must never become an uncaught exception. Fatal errors (for example ENOSPC) tear
+ * down the dead watcher and rebuild it with bounded exponential backoff until `stop()`.
  */
 export async function observeAgyFiles(
   profile: string,
   publish: (change: NativeChange) => void,
   options: ObserveAgyFilesOptions = {},
 ): Promise<() => void> {
-  const watcher = watch(profile, {
-    ignoreInitial: true,
-    followSymlinks: false,
-    depth: 5,
-    ignored(path, stats) {
-      const rel = relative(profile, path);
-      if (!rel || rel === '..' || rel.startsWith('..' + sep)) return false;
-      const parts = rel.split(sep);
-      const [top, second, third, fourth, fifth, extra] = parts;
-      if (
-        !second &&
-        (top === 'conversation_summaries.db' || top === 'conversation_summaries.db-wal')
-      ) {
-        return false;
-      }
-      if (top === 'presence') {
-        if (third) return true;
-        return !!second && !lockFilePattern.test(second);
-      }
-      if (top === 'annotations') {
-        if (third) return true;
-        return !!second && !annotationFilePattern.test(second);
-      }
-      if (top === 'conversations') {
-        if (third) return true;
-        return !!second && !dbFilePattern.test(second);
-      }
-      if (top === 'brain') {
-        if (extra) return true;
-        if (!second) return false;
-        if (!sessionIdPattern.test(second)) return true;
-        if (!third) return !!stats && !stats.isDirectory();
-        if (third !== '.system_generated') return true;
-        if (!fourth) return !!stats && !stats.isDirectory();
-        if (fourth !== 'logs') return true;
-        if (!fifth) return !!stats && !stats.isDirectory();
-        return fifth !== 'transcript_full.jsonl';
-      }
-      return true;
-    },
-  });
-
-  // Also watch the exact transcript_full.jsonl files inside brain/<id>/.system_generated/logs.
-  // Because depth=4 stops at logs/, add a targeted depth=5 rule by checking path directly below.
+  const createWatcher = options.watchFactory ?? chokidarWatch;
+  const retryDelays =
+    options.retryDelaysMs && options.retryDelaysMs.length > 0
+      ? options.retryDelaysMs
+      : WATCH_RETRY_DELAYS_MS;
   let closed = false;
+  let retryTimer: NodeJS.Timeout | undefined;
   let summaryTimer: NodeJS.Timeout | undefined;
+  let current: FSWatcher | undefined;
+  let retryIndex = 0;
+  let generation = 0;
+
   const emit = (nativeId: string, scope: NativeChange['scope']) => {
     if (!closed && sessionIdPattern.test(nativeId)) publish({ nativeId, scope });
   };
@@ -80,15 +71,14 @@ export async function observeAgyFiles(
     summaryTimer.unref();
   };
 
-  function report(error: unknown) {
-    const code =
-      error instanceof Error && 'code' in error && typeof error.code === 'string'
-        ? error.code
-        : 'AGY_WATCH';
-    process.emitWarning('Agy CLI 文件监听异常', { code });
+  function report(error: unknown, attempt: number) {
+    const code = watchErrorCode(error);
+    // Structured diagnostics carry only the error code, never paths or content.
+    watchDiagnostics.publish({ stage: 'error', code, attempt });
+    process.emitWarning('Agy CLI 文件监听异常，将按退避策略重建监听', { code });
   }
 
-  watcher.on('all', (event, filePath) => {
+  function handleEvent(watcher: FSWatcher, event: string, filePath: string) {
     if (event !== 'add' && event !== 'change' && event !== 'unlink') return;
     const rel = relative(profile, filePath);
     if (!rel || rel.startsWith('..')) return;
@@ -125,22 +115,120 @@ export async function observeAgyFiles(
     ) {
       emit(second, event === 'change' ? 'messages' : 'session');
     }
-  });
-
-  try {
-    await once(watcher, 'ready');
-  } catch (error) {
-    await watcher.close();
-    throw error;
   }
-  watcher.on('error', report);
+
+  function scheduleRebuild() {
+    if (closed || retryTimer) return;
+    const delay = retryDelays[Math.min(retryIndex, retryDelays.length - 1)] ?? 60_000;
+    retryIndex += 1;
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      if (closed) return;
+      void startWatch();
+    }, delay);
+    retryTimer.unref?.();
+  }
+
+  async function startWatch(): Promise<void> {
+    if (closed) return;
+    const token = generation;
+    let watcher: FSWatcher;
+    try {
+      watcher = createWatcher(profile, {
+        ignoreInitial: true,
+        followSymlinks: false,
+        depth: 5,
+        ignored(path, stats) {
+          const rel = relative(profile, path);
+          if (!rel || rel === '..' || rel.startsWith('..' + sep)) return false;
+          const parts = rel.split(sep);
+          const [top, second, third, fourth, fifth, extra] = parts;
+          if (
+            !second &&
+            (top === 'conversation_summaries.db' || top === 'conversation_summaries.db-wal')
+          ) {
+            return false;
+          }
+          if (top === 'presence') {
+            if (third) return true;
+            return !!second && !lockFilePattern.test(second);
+          }
+          if (top === 'annotations') {
+            if (third) return true;
+            return !!second && !annotationFilePattern.test(second);
+          }
+          if (top === 'conversations') {
+            if (third) return true;
+            return !!second && !dbFilePattern.test(second);
+          }
+          if (top === 'brain') {
+            if (extra) return true;
+            if (!second) return false;
+            if (!sessionIdPattern.test(second)) return true;
+            if (!third) return !!stats && !stats.isDirectory();
+            if (third !== '.system_generated') return true;
+            if (!fourth) return !!stats && !stats.isDirectory();
+            if (fourth !== 'logs') return true;
+            if (!fifth) return !!stats && !stats.isDirectory();
+            return fifth !== 'transcript_full.jsonl';
+          }
+          return true;
+        },
+      });
+    } catch (error) {
+      if (closed || token !== generation) return;
+      report(error, retryIndex + 1);
+      generation += 1;
+      scheduleRebuild();
+      return;
+    }
+    current = watcher;
+    // Attach before any async readiness work so initialization errors are captured.
+    watcher.on('error', (error: unknown) => {
+      if (closed || token !== generation) return;
+      report(error, retryIndex + 1);
+      generation += 1;
+      void watcher.close().catch(() => undefined);
+      if (current === watcher) current = undefined;
+      scheduleRebuild();
+    });
+    watcher.on('all', (event, filePath) => handleEvent(watcher, event, filePath));
+
+    try {
+      await once(watcher, 'ready');
+    } catch (error) {
+      // The immediate error listener usually handles this first; this guard also
+      // covers a ready rejection without a preceding error event.
+      if (closed || token !== generation) return;
+      report(error, retryIndex + 1);
+      generation += 1;
+      await watcher.close().catch(() => undefined);
+      if (current === watcher) current = undefined;
+      scheduleRebuild();
+      return;
+    }
+    if (closed || token !== generation) {
+      await watcher.close().catch(() => undefined);
+      return;
+    }
+    // A healthy watcher resets the backoff sequence.
+    retryIndex = 0;
+  }
+
+  await startWatch();
 
   return () => {
     closed = true;
+    generation += 1;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+    }
     if (summaryTimer) {
       clearTimeout(summaryTimer);
       summaryTimer = undefined;
     }
-    void watcher.close();
+    void current?.close().catch(() => undefined);
+    current = undefined;
   };
 }

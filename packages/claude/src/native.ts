@@ -1,10 +1,16 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { jsonLines } from './json-lines.ts';
-import { watch } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { once } from 'node:events';
 import { channel } from 'node:diagnostics_channel';
 import { nativeTextStream } from './stream.ts';
+import {
+  createProjectWatcher,
+  resolveProjectDirectory,
+  toWatchFailure,
+  type ProjectWatcher,
+  type ProjectWatchFactory,
+} from './project-watch.ts';
 import {
   PierError,
   agentName,
@@ -77,6 +83,48 @@ export interface NativeLaunch {
   onSpawn?(handle?: ChildHandle): void;
   /** Init watchdog override; only regression tests shorten the default. */
   initTimeoutMs?: number;
+  /** Watcher factory override; only regression tests inject synthetic watchers. */
+  watchFactory?: ProjectWatchFactory;
+}
+
+/**
+ * SIGTERM followed by SIGKILL after the grace window. Every fatal create/fork
+ * settlement must call this so an API rejection can never leave the spawned
+ * native process as an orphan. Safe when spawn never produced a pid or the
+ * process already exited.
+ */
+export function terminateChild(
+  child: ChildProcess | undefined,
+  graceMs: number = START_KILL_GRACE_MS,
+): Promise<void> {
+  if (!child || child.pid === undefined) return Promise.resolve();
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (killTimer) clearTimeout(killTimer);
+      resolve();
+    };
+    child.once('close', finish);
+    child.once('error', finish);
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      finish();
+      return;
+    }
+    killTimer = setTimeout(() => {
+      try {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      } catch {
+        // The close/error listener resolves when the process is gone.
+      }
+    }, graceMs);
+    killTimer.unref?.();
+  });
 }
 
 function mcpArgs(mcpServers: NativeLaunch['mcpServers']) {
@@ -170,10 +218,24 @@ async function startClaude(
   onStream?: (event: NativeStreamUpdate) => void,
   onClose?: () => void | Promise<void>,
 ): Promise<Receipt> {
-  const { agent, executable, env, mcpServers, permissionMode, extraArgs, onQuotaEvent } = launch;
+  const {
+    agent,
+    executable,
+    env,
+    mcpServers,
+    permissionMode,
+    extraArgs,
+    onQuotaEvent,
+    watchFactory,
+  } = launch;
   const profile = env.CLAUDE_CONFIG_DIR;
   if (!profile) throw new Error('The native profile is required to observe the new session');
-  let watcher: ReturnType<typeof watch> | undefined;
+  const createWatcher = watchFactory ?? createProjectWatcher;
+  let watcher: ProjectWatcher | undefined;
+  let spawnedChild: ChildProcess | undefined;
+  let earlyWatchError: unknown;
+  let hasEarlyWatchError = false;
+  let watchErrorHandler: ((error: unknown) => void) | undefined;
   let closeNotified = false;
   let closed = false;
   let resolveExit!: () => void;
@@ -192,11 +254,21 @@ async function startClaude(
   let onChange = () => {};
   const setup = async () => {
     try {
-      await mkdir(profile, { recursive: true, mode: 0o700 });
+      // Transcripts land in exactly one project directory (<profile>/projects/<encoded cwd>).
+      // Watch only that directory, never the whole profile recursively.
+      const projectDir = await resolveProjectDirectory(profile, session.cwd);
+      await mkdir(projectDir, { recursive: true, mode: 0o700 });
       if (launch.isClosed?.()) {
         throw new PierError('runtime_unavailable', `${agentName(agent)} 适配器已关闭。`, 503);
       }
-      watcher = watch(profile, { recursive: true }, () => onChange());
+      watcher = createWatcher(projectDir, () => onChange());
+      watcher.on('error', (error) => {
+        if (watchErrorHandler) watchErrorHandler(error);
+        else {
+          earlyWatchError = error;
+          hasEarlyWatchError = true;
+        }
+      });
       const spawned = spawn(
         executable,
         [
@@ -218,12 +290,14 @@ async function startClaude(
         ],
         { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'ignore'] },
       );
+      spawnedChild = spawned;
       launch.onSpawn?.(createChildHandle(spawned, () => closed, exited));
       return { activeWatcher: watcher, child: spawned };
     } catch (error) {
       watcher?.close();
+      if (spawnedChild) await terminateChild(spawnedChild);
       await notifyClose();
-      throw error;
+      throw toWatchFailure(error);
     }
   };
   const { activeWatcher, child } = await setup();
@@ -233,15 +307,28 @@ async function startClaude(
     let initialized = false;
     let checking = false;
     let changed = false;
+    let settled = false;
     let spawnErrorCode: string | undefined;
     let initTimer: NodeJS.Timeout | undefined;
-    let killTimer: NodeJS.Timeout | undefined;
     let initTimedOut = false;
     const clearInitTimer = () => {
       if (initTimer) {
         clearTimeout(initTimer);
         initTimer = undefined;
       }
+    };
+    // Single fatal settlement: close the watcher, reap the spawned process
+    // (SIGTERM -> SIGKILL), and only then reject. This prevents a rejected
+    // create from leaving an orphan CLI running the model.
+    const settleFatal = (error: unknown) => {
+      if (settled || acknowledged) return;
+      settled = true;
+      clearInitTimer();
+      activeWatcher.close();
+      void terminateChild(child).then(
+        () => reject(error),
+        () => reject(error),
+      );
     };
     const check = async (failed?: boolean) => {
       if (!initialized || (acknowledged && failed === undefined)) return;
@@ -259,8 +346,7 @@ async function startClaude(
         }
       } catch (error) {
         if (!(error instanceof PierError && error.code === 'session_not_found')) {
-          activeWatcher.close();
-          reject(error);
+          settleFatal(error);
         }
       } finally {
         checking = false;
@@ -273,18 +359,14 @@ async function startClaude(
     onChange = () => {
       void check();
     };
-    activeWatcher.on('error', (error) => {
-      activeWatcher.close();
-      reject(error);
-    });
+    watchErrorHandler = (error) => settleFatal(toWatchFailure(error));
+    if (hasEarlyWatchError) watchErrorHandler(earlyWatchError);
     const fail = () => {
-      if (acknowledged) return;
+      if (acknowledged || settled) return;
       clearInitTimer();
-      if (killTimer) clearTimeout(killTimer);
-      activeWatcher.close();
       // The executable never spawned: canonical missing-CLI signal, not a delivery doubt.
       if (spawnErrorCode === 'ENOENT') {
-        reject(
+        settleFatal(
           new PierError(
             'cli_not_installed',
             `未检测到本机 ${agentName(agent)} CLI，安装后即可使用（或检查 PATH）。`,
@@ -297,7 +379,7 @@ async function startClaude(
       // No init frame means the CLI never became ready; the first frame cannot be
       // treated as delivered, so this is a start failure rather than delivery_unknown.
       if (!initialized || initTimedOut) {
-        reject(
+        settleFatal(
           initTimedOut
             ? new PierError(
                 'claude_init_timeout',
@@ -312,7 +394,7 @@ async function startClaude(
         );
         return;
       }
-      reject(
+      settleFatal(
         new PierError(
           'delivery_unknown',
           `${agentName(agent)} 未确认首条消息，请核对原会话。`,
@@ -328,7 +410,6 @@ async function startClaude(
     });
     child.once('close', async () => {
       clearInitTimer();
-      if (killTimer) clearTimeout(killTimer);
       try {
         // A fast CLI may exit while the first confirmation is still reading the input.
         if (result?.session_id === session.nativeId)
@@ -378,9 +459,6 @@ async function startClaude(
         timeoutMs: launch.initTimeoutMs ?? START_INIT_TIMEOUT_MS,
       });
       fail();
-      child.kill('SIGTERM');
-      killTimer = setTimeout(() => child.kill('SIGKILL'), START_KILL_GRACE_MS);
-      killTimer.unref();
     }, launch.initTimeoutMs ?? START_INIT_TIMEOUT_MS);
     initTimer.unref?.();
   });
@@ -404,11 +482,25 @@ export async function forkClaude(
     onClose?(): void | Promise<void>;
   } = {},
 ): Promise<Receipt> {
-  const { agent, executable, env, mcpServers, permissionMode, extraArgs, onQuotaEvent } = launch;
+  const {
+    agent,
+    executable,
+    env,
+    mcpServers,
+    permissionMode,
+    extraArgs,
+    onQuotaEvent,
+    watchFactory,
+  } = launch;
   const { settings, requestId, onForkedId, onStream, onClose } = options;
   const profile = env.CLAUDE_CONFIG_DIR;
   if (!profile) throw new Error('The native profile is required to observe the forked session');
-  let watcher: ReturnType<typeof watch> | undefined;
+  const createWatcher = watchFactory ?? createProjectWatcher;
+  let watcher: ProjectWatcher | undefined;
+  let spawnedChild: ChildProcess | undefined;
+  let earlyWatchError: unknown;
+  let hasEarlyWatchError = false;
+  let watchErrorHandler: ((error: unknown) => void) | undefined;
   let closeNotified = false;
   let closed = false;
   let resolveExit!: () => void;
@@ -427,11 +519,19 @@ export async function forkClaude(
   let onChange = () => {};
   const setup = async () => {
     try {
-      await mkdir(profile, { recursive: true, mode: 0o700 });
+      const projectDir = await resolveProjectDirectory(profile, sourceSession.cwd);
+      await mkdir(projectDir, { recursive: true, mode: 0o700 });
       if (launch.isClosed?.()) {
         throw new PierError('runtime_unavailable', `${agentName(agent)} 适配器已关闭。`, 503);
       }
-      watcher = watch(profile, { recursive: true }, () => onChange());
+      watcher = createWatcher(projectDir, () => onChange());
+      watcher.on('error', (error) => {
+        if (watchErrorHandler) watchErrorHandler(error);
+        else {
+          earlyWatchError = error;
+          hasEarlyWatchError = true;
+        }
+      });
       const spawned = spawn(
         executable,
         [
@@ -456,12 +556,14 @@ export async function forkClaude(
         ],
         { cwd: sourceSession.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] },
       );
+      spawnedChild = spawned;
       launch.onSpawn?.(createChildHandle(spawned, () => closed, exited));
       return { activeWatcher: watcher, child: spawned };
     } catch (error) {
       watcher?.close();
+      if (spawnedChild) await terminateChild(spawnedChild);
       await notifyClose();
-      throw error;
+      throw toWatchFailure(error);
     }
   };
   const { activeWatcher, child } = await setup();
@@ -484,6 +586,16 @@ export async function forkClaude(
     let checking = false;
     let changed = false;
     let reportedId = false;
+    let settled = false;
+    const settleFatal = (error: unknown) => {
+      if (settled || acknowledged) return;
+      settled = true;
+      activeWatcher.close();
+      void terminateChild(child).then(
+        () => reject(error),
+        () => reject(error),
+      );
+    };
     const check = async (failed?: boolean) => {
       if (!initialized || (acknowledged && failed === undefined)) return;
       if (checking && failed === undefined) {
@@ -503,8 +615,7 @@ export async function forkClaude(
         }
       } catch (error) {
         if (!(error instanceof PierError && error.code === 'session_not_found')) {
-          activeWatcher.close();
-          reject(error);
+          settleFatal(error);
         }
       } finally {
         checking = false;
@@ -517,31 +628,27 @@ export async function forkClaude(
     onChange = () => {
       void check();
     };
-    activeWatcher.on('error', (error) => {
-      activeWatcher.close();
-      reject(error);
-    });
+    watchErrorHandler = (error) => settleFatal(toWatchFailure(error));
+    if (hasEarlyWatchError) watchErrorHandler(earlyWatchError);
     const fail = () => {
-      if (!acknowledged) {
-        activeWatcher.close();
-        if (/not logged in|authentication|unauthorized/i.test(stderr)) {
-          reject(
-            new PierError(
-              `${agent}_auth_required`,
-              `${agentName(agent)} 未登录或目标模型通道认证失败，请检查配置后重试。`,
-              422,
-            ),
-          );
-          return;
-        }
-        reject(
+      if (acknowledged || settled) return;
+      if (/not logged in|authentication|unauthorized/i.test(stderr)) {
+        settleFatal(
           new PierError(
-            'delivery_unknown',
-            `${agentName(agent)} 未确认 Fork 会话及首条消息，请核对会话列表。`,
-            502,
+            `${agent}_auth_required`,
+            `${agentName(agent)} 未登录或目标模型通道认证失败，请检查配置后重试。`,
+            422,
           ),
         );
+        return;
       }
+      settleFatal(
+        new PierError(
+          'delivery_unknown',
+          `${agentName(agent)} 未确认 Fork 会话及首条消息，请核对会话列表。`,
+          502,
+        ),
+      );
     };
     let result: Result | undefined;
     child.once('error', () => {
