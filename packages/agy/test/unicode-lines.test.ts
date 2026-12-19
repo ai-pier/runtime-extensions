@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { readTranscriptSnapshot } from '../src/transcript.ts';
+import { readTranscriptSnapshot } from '../src/transcript-reader.ts';
 
 test('transcript_full.jsonl keeps U+2028/U+2029 inside content as one record', async (t) => {
   const profile = await mkdtemp(join(tmpdir(), 'agy-unicode-'));

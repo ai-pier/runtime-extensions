@@ -1,12 +1,8 @@
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { stat } from 'node:fs/promises';
-import { basename, extname, isAbsolute, join, normalize } from 'node:path';
-import { LRUCache } from 'lru-cache';
-import { PierError, type Message, type StepStatus, type TurnSummary } from '@ai-pier/core';
+import { basename, extname, isAbsolute, normalize } from 'node:path';
+import { type Message, type StepStatus, type TurnSummary } from '@ai-pier/core';
 import {
   buildToolPresentation,
-  buildTurnRanges,
   advanceFocus,
   parseProgress,
   type TurnFocus,
@@ -15,7 +11,7 @@ import {
   type StoredImage,
   type StoredToolBody,
   type TranscriptSnapshot,
-  jsonLines,
+  type TurnRange,
 } from '@ai-pier/adapter-acp/core';
 
 const imageMediaTypes: Readonly<Record<string, string>> = {
@@ -27,12 +23,103 @@ const imageMediaTypes: Readonly<Record<string, string>> = {
   '.avif': 'image/avif',
 };
 
-const pendingSnapshots = new Map<string, Promise<TranscriptSnapshot>>();
-const snapshots = new LRUCache<string, TranscriptSnapshot>({
-  max: 32,
-  maxSize: 32 * 1024 * 1024,
-  sizeCalculation: (snapshot) => Math.max(1024, snapshot.bytes),
-});
+/**
+ * Memoization index for DTO construction keyed by stable source positions.
+ * The JSONL is append-only and a row's position is stable, so unchanged rows
+ * keep object identity across revisions; the daemon's digest memo then hashes
+ * each stable snapshot once.
+ */
+export interface SnapshotReuseIndex {
+  messages: Map<string, Message>;
+  bodies: Map<string, StoredToolBody>;
+  ranges?: Map<string, CachedTurnRange>;
+}
+
+/**
+ * Cached per-turn range revision. The revision hash covers the turn's status
+ * and every message; stable (identity-equal) message groups reuse it without
+ * re-serializing the whole history on each append.
+ */
+export interface CachedTurnRange {
+  revision: string;
+  status: TurnSummary['status'];
+  startedAt?: string;
+  completedAt?: string;
+  messages: Message[];
+}
+
+type TurnMetaEntry = {
+  status: TurnSummary['status'];
+  startedAt?: string;
+  completedAt?: string;
+};
+
+/**
+ * Incremental equivalent of the shared `buildTurnRanges` hash chain. The hash
+ * contract (domain prefix, per-line JSON, base64url, prefix chaining) must
+ * stay byte-identical; the transcript equality tests guard against drift.
+ * Only turns whose message identities or metadata changed are re-hashed.
+ */
+function buildTurnRangesCached(
+  messages: readonly Message[],
+  turnMeta: ReadonlyMap<string, TurnMetaEntry>,
+  cache?: Map<string, CachedTurnRange>,
+): TurnRange[] {
+  const ranges: TurnRange[] = [];
+  const prefix = createHash('sha256');
+  let start = 0;
+  while (start < messages.length) {
+    const first = messages[start];
+    const id = first.turnId ?? `prefix:${first.id}`;
+    const meta = turnMeta.get(id);
+    const status = meta?.status ?? 'completed';
+    let end = start;
+    while (end < messages.length && (messages[end].turnId ?? `prefix:${messages[end].id}`) === id) {
+      end++;
+    }
+    const group = messages.slice(start, end);
+    const startedAt = meta?.startedAt;
+    const completedAt = meta?.completedAt;
+    const cached = cache?.get(id);
+    const unchanged =
+      cached !== undefined &&
+      cached.status === status &&
+      cached.startedAt === startedAt &&
+      cached.completedAt === completedAt &&
+      cached.messages.length === group.length &&
+      cached.messages.every((message, index) => message === group[index]);
+
+    let revision: string;
+    if (unchanged && cached) {
+      revision = cached.revision;
+    } else {
+      const hash = createHash('sha256').update(JSON.stringify([id, status]) + '\n');
+      for (const message of group) hash.update(JSON.stringify(message) + '\n');
+      revision = hash.digest('base64url');
+      cache?.set(id, {
+        revision,
+        status,
+        ...(startedAt && { startedAt }),
+        ...(completedAt && { completedAt }),
+        messages: group,
+      });
+    }
+
+    ranges.push({
+      id,
+      start,
+      end,
+      status,
+      ...(startedAt && { startedAt }),
+      ...(completedAt && { completedAt }),
+      revision,
+      previousRevision: prefix.copy().digest('base64url'),
+    });
+    prefix.update(revision);
+    start = end;
+  }
+  return ranges;
+}
 
 function str(value: unknown): string {
   return typeof value === 'string' ? value : '';
@@ -127,7 +214,7 @@ function stepStatusFromTranscript(
   return 'unknown';
 }
 
-interface RawTranscriptRow {
+export interface RawTranscriptRow {
   step_index?: number;
   source?: string;
   type?: string;
@@ -145,6 +232,7 @@ export function buildSnapshotFromRows(
   rows: readonly RawTranscriptRow[],
   revision: string,
   bytes: number,
+  reuse?: SnapshotReuseIndex,
 ): TranscriptSnapshot {
   const messages: Message[] = [];
   const toolBodies = new Map<string, StoredToolBody>();
@@ -177,15 +265,21 @@ export function buildSnapshotFromRows(
       const { text, uploadedImages } = extractUserInput(str(row.content));
       const sourceMessageId = `step-${stepIndex}`;
       if (text || uploadedImages.length === 0) {
-        messages.push({
-          id: `${currentTurnId}/step-${stepIndex}`,
-          turnId: currentTurnId,
-          sourceMessageId,
-          nativeType: 'userMessage',
-          role: 'user',
-          text,
-          ...(at && { at }),
-        });
+        const key = `user:${i}`;
+        const cached = reuse?.messages.get(key);
+        const message: Message =
+          cached ??
+          ({
+            id: `${currentTurnId}/step-${stepIndex}`,
+            turnId: currentTurnId,
+            sourceMessageId,
+            nativeType: 'userMessage',
+            role: 'user',
+            text,
+            ...(at && { at }),
+          } satisfies Message);
+        if (!cached) reuse?.messages.set(key, message);
+        messages.push(message);
       }
       uploadedImages.forEach((imgPath, imgIndex) => {
         const name = basename(imgPath) || '图片';
@@ -194,22 +288,28 @@ export function buildSnapshotFromRows(
           .update(JSON.stringify([nativeId, currentTurnId, 'input', imgPath]))
           .digest('hex');
         images.set(key, { key, name, mediaType, path: imgPath });
-        messages.push({
-          id: `${currentTurnId}/step-${stepIndex}/image-${imgIndex}`,
-          turnId: currentTurnId,
-          sourceMessageId,
-          nativeType: 'userImage',
-          role: 'user',
-          text: name,
-          ...(at && { at }),
-          presentation: {
-            kind: 'attachment',
-            mediaType,
-            name,
-            imageKey: key,
-            imageSource: 'input',
-          },
-        });
+        const reuseKey = `userimg:${i}:${imgIndex}`;
+        const cached = reuse?.messages.get(reuseKey);
+        const message: Message =
+          cached ??
+          ({
+            id: `${currentTurnId}/step-${stepIndex}/image-${imgIndex}`,
+            turnId: currentTurnId,
+            sourceMessageId,
+            nativeType: 'userImage',
+            role: 'user',
+            text: name,
+            ...(at && { at }),
+            presentation: {
+              kind: 'attachment',
+              mediaType,
+              name,
+              imageKey: key,
+              imageSource: 'input',
+            },
+          } satisfies Message);
+        if (!cached) reuse?.messages.set(reuseKey, message);
+        messages.push(message);
       });
       continue;
     }
@@ -227,19 +327,26 @@ export function buildSnapshotFromRows(
       }
 
       if (typeof row.thinking === 'string' && row.thinking.trim()) {
-        messages.push({
-          id: `${currentTurnId}/step-${stepIndex}/reasoning`,
-          turnId: currentTurnId,
-          nativeType: 'thinking',
-          role: 'assistant',
-          text: row.thinking,
-          ...(at && { at }),
-          presentation: { kind: 'reasoning' },
-        });
+        const key = `reasoning:${i}`;
+        const cached = reuse?.messages.get(key);
+        const message: Message =
+          cached ??
+          ({
+            id: `${currentTurnId}/step-${stepIndex}/reasoning`,
+            turnId: currentTurnId,
+            nativeType: 'thinking',
+            role: 'assistant',
+            text: row.thinking,
+            ...(at && { at }),
+            presentation: { kind: 'reasoning' },
+          } satisfies Message);
+        if (!cached) reuse?.messages.set(key, message);
+        messages.push(message);
       }
 
       const calls = Array.isArray(row.tool_calls) ? row.tool_calls : [];
       if (calls.length > 0) {
+        const plannerIndex = i;
         // Gather immediately following GENERIC tool outputs corresponding to this planner step.
         const genericOutputs: RawTranscriptRow[] = [];
         let cursor = i + 1;
@@ -276,16 +383,31 @@ export function buildSnapshotFromRows(
             continue;
           }
           if (progress?.kind === 'plan') {
-            messages.push({
-              id: `${currentTurnId}/${itemId}`,
-              turnId: currentTurnId,
-              nativeType: 'plan',
-              role: 'assistant',
-              text: '',
-              ...(at && { at }),
-              ...(resultAt && { completedAt: resultAt }),
-              presentation: progress,
-            });
+            const key = `plan:${plannerIndex}:${k}:${resultRow ? plannerIndex + 1 + k : 'none'}`;
+            const cached = reuse?.messages.get(key);
+            const message: Message =
+              cached ??
+              ({
+                id: `${currentTurnId}/${itemId}`,
+                turnId: currentTurnId,
+                nativeType: 'plan',
+                role: 'assistant',
+                text: '',
+                ...(at && { at }),
+                ...(resultAt && { completedAt: resultAt }),
+                presentation: progress,
+              } satisfies Message);
+            if (!cached) reuse?.messages.set(key, message);
+            messages.push(message);
+            continue;
+          }
+          const bodyKey = `${currentTurnId}/${itemId}`;
+          const toolKey = `tool:${plannerIndex}:${k}:${resultRow ? plannerIndex + 1 + k : 'none'}`;
+          const cachedMessage = reuse?.messages.get(toolKey);
+          if (cachedMessage) {
+            messages.push(cachedMessage);
+            const cachedBody = reuse?.bodies.get(bodyKey);
+            if (cachedBody) toolBodies.set(bodyKey, cachedBody);
             continue;
           }
           const { presentation, body } = buildToolPresentation(
@@ -297,14 +419,16 @@ export function buildSnapshotFromRows(
             exitCode,
           );
           const rev = createHash('sha256').update(JSON.stringify(body)).digest('hex');
-          toolBodies.set(`${currentTurnId}/${itemId}`, {
+          const bodyEntry: StoredToolBody = {
             turnId: currentTurnId,
             itemId,
             revision: rev,
             body,
-          });
-          messages.push({
-            id: `${currentTurnId}/${itemId}`,
+          };
+          toolBodies.set(bodyKey, bodyEntry);
+          reuse?.bodies.set(bodyKey, bodyEntry);
+          const message: Message = {
+            id: bodyKey,
             turnId: currentTurnId,
             nativeType: 'toolCall',
             role: 'tool',
@@ -312,7 +436,9 @@ export function buildSnapshotFromRows(
             ...(at && { at }),
             ...(resultAt && { completedAt: resultAt }),
             presentation,
-          });
+          };
+          reuse?.messages.set(toolKey, message);
+          messages.push(message);
         }
         if (meta) {
           if (batchHasInterrupted) meta.status = 'interrupted';
@@ -321,16 +447,22 @@ export function buildSnapshotFromRows(
       }
 
       if (typeof row.content === 'string' && row.content.length > 0) {
-        messages.push({
-          id: `${currentTurnId}/step-${stepIndex}`,
-          turnId: currentTurnId,
-          sourceMessageId: `step-${stepIndex}`,
-          nativeType: 'agentMessage',
-          phase: calls.length > 0 ? 'commentary' : 'final_answer',
-          role: 'assistant',
-          text: row.content,
-          ...(at && { at }),
-        });
+        const key = `agent:${i}`;
+        const cached = reuse?.messages.get(key);
+        const message: Message =
+          cached ??
+          ({
+            id: `${currentTurnId}/step-${stepIndex}`,
+            turnId: currentTurnId,
+            sourceMessageId: `step-${stepIndex}`,
+            nativeType: 'agentMessage',
+            phase: calls.length > 0 ? 'commentary' : 'final_answer',
+            role: 'assistant',
+            text: row.content,
+            ...(at && { at }),
+          } satisfies Message);
+        if (!cached) reuse?.messages.set(key, message);
+        messages.push(message);
       }
       continue;
     }
@@ -339,15 +471,21 @@ export function buildSnapshotFromRows(
     if (type === 'GENERIC' && typeof row.content === 'string' && row.content.trim()) {
       const cleaned = cleanGenericOutput(row.content);
       if (cleaned) {
-        messages.push({
-          id: `${currentTurnId}/step-${stepIndex}`,
-          turnId: currentTurnId,
-          nativeType: 'generic',
-          role: 'system',
-          text: cleaned,
-          ...(at && { at }),
-          presentation: { kind: 'notice', title: '工具输出', detail: cleaned },
-        });
+        const key = `generic:${i}`;
+        const cached = reuse?.messages.get(key);
+        const message: Message =
+          cached ??
+          ({
+            id: `${currentTurnId}/step-${stepIndex}`,
+            turnId: currentTurnId,
+            nativeType: 'generic',
+            role: 'system',
+            text: cleaned,
+            ...(at && { at }),
+            presentation: { kind: 'notice', title: '工具输出', detail: cleaned },
+          } satisfies Message);
+        if (!cached) reuse?.messages.set(key, message);
+        messages.push(message);
       }
     }
   }
@@ -357,88 +495,10 @@ export function buildSnapshotFromRows(
     bytes,
     ...(focus && { focus }),
     messages,
-    ranges: buildTurnRanges(messages, turnMeta),
+    ranges: buildTurnRangesCached(messages, turnMeta, reuse?.ranges),
     toolBodies,
     images,
     lastReplyModel,
     ...(firstStepIndex !== undefined && { firstStepIndex }),
   };
-}
-
-export async function readTranscriptSnapshot(
-  profile: string,
-  nativeId: string,
-): Promise<TranscriptSnapshot | undefined> {
-  const filePath = join(
-    profile,
-    'brain',
-    nativeId,
-    '.system_generated',
-    'logs',
-    'transcript_full.jsonl',
-  );
-  let info;
-  try {
-    info = await stat(filePath, { bigint: true });
-    if (!info.isFile() || info.size === 0n) return undefined;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
-    throw error;
-  }
-  const revision = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
-  const cached = snapshots.get(filePath);
-  if (cached?.revision === revision) return cached;
-
-  // A change can wake the observer and several HTTP readers together. Only
-  // coalesce reads for exactly this file revision. A newer append starts its own read.
-  const key = JSON.stringify([filePath, revision]);
-  const pending = pendingSnapshots.get(key);
-  if (pending) return pending;
-  const reading = readRevision(filePath, nativeId, revision, Number(info.size)).finally(() => {
-    pendingSnapshots.delete(key);
-  });
-  pendingSnapshots.set(key, reading);
-  return reading;
-}
-
-async function readRevision(filePath: string, nativeId: string, revision: string, bytes: number) {
-  const rows: RawTranscriptRow[] = [];
-  const stream = createReadStream(filePath, { end: bytes - 1 });
-  const lines = jsonLines(stream);
-  let partial = false;
-  try {
-    for await (const line of lines as AsyncIterable<string>) {
-      if (!line.trim()) continue;
-      if (partial) {
-        throw new PierError('source_unavailable', 'Agy CLI 会话历史包含无法解析的记录。', 502);
-      }
-      try {
-        const parsed: unknown = JSON.parse(line);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          rows.push(parsed as RawTranscriptRow);
-        }
-      } catch {
-        // The owner may still be flushing the final line.
-        partial = true;
-      }
-    }
-  } finally {
-    lines.destroy();
-    stream.destroy();
-  }
-
-  const snapshot = buildSnapshotFromRows(nativeId, rows, revision, bytes);
-  const current = await stat(filePath, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return undefined;
-    throw error;
-  });
-  if (
-    current &&
-    `${current.dev}:${current.ino}:${current.size}:${current.mtimeNs}:${current.ctimeNs}` ===
-      revision
-  ) {
-    snapshots.set(filePath, snapshot);
-  }
-  return snapshot;
 }

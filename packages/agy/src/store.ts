@@ -1,7 +1,9 @@
-import { readFile, realpath, stat } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
+import { statSync, type Stats } from 'node:fs';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { LRUCache } from 'lru-cache';
 import { PierError, type ActivityWaitItem, type NativeSession } from '@ai-pier/core';
 import {
   decodeBase64Image,
@@ -44,8 +46,8 @@ export {
   extractUserInput,
   formatPromptWithImagePaths,
   pierAttachmentHeader,
-  readTranscriptSnapshot,
 } from './transcript.ts';
+export { readTranscriptSnapshot } from './transcript-reader.ts';
 export function parseWorkspaceCwd(raw: unknown): string {
   if (typeof raw !== 'string' || !raw.trim()) return '';
   try {
@@ -86,6 +88,118 @@ async function readAnnotationTitle(profile: string, nativeId: string): Promise<s
     }
   } catch {
     return undefined;
+  }
+}
+
+/** Annotation reads are small but there can be hundreds of sessions; cap concurrent opens to avoid EMFILE. */
+const ANNOTATION_READ_CONCURRENCY = 16;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (next < items.length) {
+        const index = next;
+        next += 1;
+        results[index] = await fn(items[index], index);
+      }
+    }),
+  );
+  return results;
+}
+
+interface SummaryDbEntry {
+  db: DatabaseSync;
+  mtimeMs: number;
+  size: number;
+  ino: number;
+}
+
+/**
+ * The App's `conversation_summaries.db` is queried on every trailing scan by
+ * several readers. Opening and closing a fresh read-only handle per query
+ * produced a steady openat/close storm. Reuse one handle per resolved path and
+ * reopen only when the file is replaced or its metadata changes. A long-lived
+ * WAL reader still observes committed frames on each statement, so data
+ * freshness does not depend on reopening.
+ */
+const SUMMARY_DB_CACHE_MAX = 16;
+const summaryDbs = new LRUCache<string, SummaryDbEntry>({
+  max: SUMMARY_DB_CACHE_MAX,
+  dispose: (entry) => {
+    try {
+      entry.db.close();
+    } catch {
+      // The handle may already be invalid after replacement; eviction is still complete.
+    }
+  },
+});
+
+function evictSummaryDb(dbPath: string): void {
+  summaryDbs.delete(dbPath);
+}
+
+export function closeSummaryDatabases(dbPath?: string): void {
+  if (dbPath) {
+    evictSummaryDb(dbPath);
+    return;
+  }
+  summaryDbs.clear();
+}
+
+function openSummaryDb(dbPath: string): DatabaseSync | undefined {
+  let info: Stats;
+  try {
+    info = statSync(dbPath);
+  } catch {
+    return undefined;
+  }
+  if (!info.isFile()) return undefined;
+  const cached = summaryDbs.get(dbPath);
+  if (
+    cached &&
+    cached.mtimeMs === info.mtimeMs &&
+    cached.size === info.size &&
+    cached.ino === info.ino
+  ) {
+    return cached.db;
+  }
+  evictSummaryDb(dbPath);
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+  } catch {
+    return undefined;
+  }
+  summaryDbs.set(dbPath, { db, mtimeMs: info.mtimeMs, size: info.size, ino: info.ino });
+  return db;
+}
+
+/**
+ * Run a read against the pooled summary DB. On a stale-handle failure (file
+ * replaced, WAL reset, schema change) evict and reopen once before giving up;
+ * callers preserve the historical "unavailable → transcript authority" fallback.
+ */
+function withSummaryDb<T>(dbPath: string, run: (db: DatabaseSync) => T): T | undefined {
+  const db = openSummaryDb(dbPath);
+  if (!db) return undefined;
+  try {
+    return run(db);
+  } catch {
+    evictSummaryDb(dbPath);
+    const reopened = openSummaryDb(dbPath);
+    if (!reopened) return undefined;
+    try {
+      return run(reopened);
+    } catch {
+      return undefined;
+    }
   }
 }
 
@@ -162,16 +276,7 @@ export async function listActiveChildSummaries(
   parentId?: string,
 ): Promise<ActiveChildSummary[]> {
   const dbPath = join(profile, 'conversation_summaries.db');
-  try {
-    const info = await stat(dbPath);
-    if (!info.isFile()) return [];
-  } catch {
-    return [];
-  }
-
-  let db: DatabaseSync | undefined;
-  try {
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+  const rows = withSummaryDb(dbPath, (db) => {
     const columns = tableColumns(db, 'conversation_summaries');
     const select = [
       'conversation_id',
@@ -196,7 +301,7 @@ export async function listActiveChildSummaries(
       filters.push("(app_data_dir = '' OR app_data_dir IS NULL OR app_data_dir = ?)");
       params.push(basename(profile));
     }
-    const rows = db
+    return db
       .prepare(
         `SELECT ${select.join(', ')}
          FROM conversation_summaries
@@ -204,18 +309,17 @@ export async function listActiveChildSummaries(
          ORDER BY last_modified_time DESC`,
       )
       .all(...params) as unknown as ChildSummaryRow[];
-    return rows.map((row) => ({
-      parentId: row.parent_conversation_id,
-      id: row.conversation_id,
-      role: row.agent_name?.trim() || undefined,
-      title: row.title?.trim() || undefined,
-      status: row.status || '',
-      notFullyIdle: Boolean(row.not_fully_idle),
-      updatedAt: normalizeTimestamp(row.last_modified_time),
-    }));
-  } finally {
-    db?.close();
-  }
+  });
+  if (!rows) return [];
+  return rows.map((row) => ({
+    parentId: row.parent_conversation_id,
+    id: row.conversation_id,
+    role: row.agent_name?.trim() || undefined,
+    title: row.title?.trim() || undefined,
+    status: row.status || '',
+    notFullyIdle: Boolean(row.not_fully_idle),
+    updatedAt: normalizeTimestamp(row.last_modified_time),
+  }));
 }
 
 function isLiveChildRow(row: ChildSummaryRow): boolean {
@@ -234,16 +338,7 @@ export async function listChildSummaryState(
   parentId: string,
 ): Promise<ChildSummaryState> {
   const dbPath = join(profile, 'conversation_summaries.db');
-  try {
-    const info = await stat(dbPath);
-    if (!info.isFile()) return { dbAvailable: false, active: [], inactiveIds: new Set() };
-  } catch {
-    return { dbAvailable: false, active: [], inactiveIds: new Set() };
-  }
-
-  let db: DatabaseSync | undefined;
-  try {
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+  const rows = withSummaryDb(dbPath, (db) => {
     const columns = tableColumns(db, 'conversation_summaries');
     const select = [
       'conversation_id',
@@ -264,7 +359,7 @@ export async function listChildSummaryState(
       filters.push("(app_data_dir = '' OR app_data_dir IS NULL OR app_data_dir = ?)");
       params.push(basename(profile));
     }
-    const rows = db
+    return db
       .prepare(
         `SELECT ${select.join(', ')}
          FROM conversation_summaries
@@ -272,45 +367,34 @@ export async function listChildSummaryState(
          ORDER BY last_modified_time DESC`,
       )
       .all(...params) as unknown as ChildSummaryRow[];
+  });
+  if (!rows) return { dbAvailable: false, active: [], inactiveIds: new Set() };
 
-    const active: ActiveChildSummary[] = [];
-    const inactiveIds = new Set<string>();
-    for (const row of rows) {
-      if (isLiveChildRow(row)) {
-        active.push({
-          parentId: row.parent_conversation_id,
-          id: row.conversation_id,
-          role: row.agent_name?.trim() || undefined,
-          title: row.title?.trim() || undefined,
-          status: row.status || '',
-          notFullyIdle: Boolean(row.not_fully_idle),
-          updatedAt: normalizeTimestamp(row.last_modified_time),
-        });
-      } else {
-        inactiveIds.add(row.conversation_id);
-      }
+  const active: ActiveChildSummary[] = [];
+  const inactiveIds = new Set<string>();
+  for (const row of rows) {
+    if (isLiveChildRow(row)) {
+      active.push({
+        parentId: row.parent_conversation_id,
+        id: row.conversation_id,
+        role: row.agent_name?.trim() || undefined,
+        title: row.title?.trim() || undefined,
+        status: row.status || '',
+        notFullyIdle: Boolean(row.not_fully_idle),
+        updatedAt: normalizeTimestamp(row.last_modified_time),
+      });
+    } else {
+      inactiveIds.add(row.conversation_id);
     }
-    return { dbAvailable: true, active, inactiveIds };
-  } finally {
-    db?.close();
   }
+  return { dbAvailable: true, active, inactiveIds };
 }
 
 export async function listStoredSessions(profile: string): Promise<StoredSession[] | undefined> {
   const dbPath = join(profile, 'conversation_summaries.db');
-  try {
-    const info = await stat(dbPath);
-    if (!info.isFile()) return undefined;
-  } catch {
-    return undefined;
-  }
-
-  let rows: SummaryRow[];
-  let db: DatabaseSync | undefined;
-  try {
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+  const rows = withSummaryDb(dbPath, (db) => {
     if (hasAppDataDirColumn(db)) {
-      rows = db
+      return db
         .prepare(
           `SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle
            FROM conversation_summaries
@@ -320,36 +404,30 @@ export async function listStoredSessions(profile: string): Promise<StoredSession
            ORDER BY last_modified_time DESC`,
         )
         .all(basename(profile)) as unknown as SummaryRow[];
-    } else {
-      rows = db
-        .prepare(
-          `SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle
-           FROM conversation_summaries
-           WHERE (parent_conversation_id = '' OR parent_conversation_id IS NULL)
-             AND COALESCE(killed, 0) = 0
-           ORDER BY last_modified_time DESC`,
-        )
-        .all() as unknown as SummaryRow[];
     }
-  } catch {
-    return undefined;
-  } finally {
-    db?.close();
-  }
+    return db
+      .prepare(
+        `SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle
+         FROM conversation_summaries
+         WHERE (parent_conversation_id = '' OR parent_conversation_id IS NULL)
+           AND COALESCE(killed, 0) = 0
+         ORDER BY last_modified_time DESC`,
+      )
+      .all() as unknown as SummaryRow[];
+  });
+  if (!rows) return undefined;
 
-  return Promise.all(
-    rows.map(async (row) => {
-      const annotated = await readAnnotationTitle(profile, row.conversation_id);
-      return {
-        nativeId: row.conversation_id,
-        title: (annotated || row.title || row.preview || '').trim(),
-        cwd: parseWorkspaceCwd(row.workspace_uris),
-        updatedAt: normalizeTimestamp(row.last_modified_time),
-        nativeStatus: row.status || undefined,
-        notFullyIdle: Boolean(row.not_fully_idle),
-      };
-    }),
-  );
+  return mapWithConcurrency(rows, ANNOTATION_READ_CONCURRENCY, async (row) => {
+    const annotated = await readAnnotationTitle(profile, row.conversation_id);
+    return {
+      nativeId: row.conversation_id,
+      title: (annotated || row.title || row.preview || '').trim(),
+      cwd: parseWorkspaceCwd(row.workspace_uris),
+      updatedAt: normalizeTimestamp(row.last_modified_time),
+      nativeStatus: row.status || undefined,
+      notFullyIdle: Boolean(row.not_fully_idle),
+    };
+  });
 }
 
 export async function lookupStoredSession(
@@ -357,19 +435,9 @@ export async function lookupStoredSession(
   nativeId: string,
 ): Promise<StoredSession | undefined> {
   const dbPath = join(profile, 'conversation_summaries.db');
-  try {
-    const info = await stat(dbPath);
-    if (!info.isFile()) return undefined;
-  } catch {
-    return undefined;
-  }
-
-  let row: SummaryRow | undefined;
-  let db: DatabaseSync | undefined;
-  try {
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+  const row = withSummaryDb(dbPath, (db) => {
     if (hasAppDataDirColumn(db)) {
-      row = db
+      return db
         .prepare(
           `SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle
            FROM conversation_summaries
@@ -379,22 +447,17 @@ export async function lookupStoredSession(
              AND (app_data_dir = '' OR app_data_dir IS NULL OR app_data_dir = ?)`,
         )
         .get(nativeId, basename(profile)) as unknown as SummaryRow | undefined;
-    } else {
-      row = db
-        .prepare(
-          `SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle
-           FROM conversation_summaries
-           WHERE conversation_id = ?
-             AND (parent_conversation_id = '' OR parent_conversation_id IS NULL)
-             AND COALESCE(killed, 0) = 0`,
-        )
-        .get(nativeId) as unknown as SummaryRow | undefined;
     }
-  } catch {
-    return undefined;
-  } finally {
-    db?.close();
-  }
+    return db
+      .prepare(
+        `SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle
+         FROM conversation_summaries
+         WHERE conversation_id = ?
+           AND (parent_conversation_id = '' OR parent_conversation_id IS NULL)
+           AND COALESCE(killed, 0) = 0`,
+      )
+      .get(nativeId) as unknown as SummaryRow | undefined;
+  });
 
   if (!row) return undefined;
   const annotated = await readAnnotationTitle(profile, row.conversation_id);
