@@ -9,7 +9,9 @@ import {
   buildHistoryPage,
   buildSnapshotFromAcpUpdates,
   buildSnapshotFromRows,
+  closeSummaryDatabases,
   extractUserInput,
+  listActiveChildSummaries,
   listStoredSessions,
   lookupStoredSession,
   mergeSnapshots,
@@ -160,6 +162,42 @@ test('SQLite summary reader decodes workspace URIs, annotations, timestamps, and
     '2026-12-14T03:51:42.082Z',
   );
   assert.equal(parseWorkspaceCwd('["file:///tmp/hello%20world"]'), '/tmp/hello world');
+});
+
+test('summary SQLite handle cache is bounded and closes evicted profiles', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-summary-lru-'));
+  try {
+    const profiles: string[] = [];
+    for (let index = 0; index < 18; index += 1) {
+      const profile = join(root, `profile-${index}`);
+      profiles.push(profile);
+      await mkdir(profile, { recursive: true });
+      const db = createSummaryDb(profile);
+      db.close();
+    }
+
+    const originalClose = DatabaseSync.prototype.close;
+    let closeCalls = 0;
+    DatabaseSync.prototype.close = function (this: DatabaseSync) {
+      closeCalls += 1;
+      return originalClose.call(this);
+    };
+    try {
+      for (const profile of profiles) {
+        assert.deepEqual(await listActiveChildSummaries(profile), []);
+      }
+      assert.ok(closeCalls >= 2, `expected LRU evictions to close handles, got ${closeCalls}`);
+    } finally {
+      DatabaseSync.prototype.close = originalClose;
+    }
+
+    // An evicted path is still readable; the cache reopens it from disk.
+    assert.deepEqual(await listActiveChildSummaries(profiles[0]!), []);
+    closeSummaryDatabases();
+  } finally {
+    closeSummaryDatabases();
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test('transcript_full.jsonl parses multi-turn history, tools, pagination, on-demand bodies, and confined images', async (t) => {

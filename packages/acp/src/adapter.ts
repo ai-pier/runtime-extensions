@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { resolve as resolvePath } from 'node:path';
+import { LRUCache } from 'lru-cache';
 import {
   PierError,
   type Adapter,
@@ -61,10 +62,13 @@ export interface AcpAdapterOptions {
 
 type McpTier = 'none' | 'read' | 'read-write';
 
+// Idle sessions are evicted oldest-first past this bound; active entries stay.
+const MANAGED_SESSION_LIMIT = 512;
+
 export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
   const { mcp, source, label } = options;
   const locators = new AcpLocatorStore(options.stateDir);
-  const managed = new Map<string, ManagedSession>();
+  const managed = new LRUCache<string, ManagedSession>({ max: 100_000 });
   const listeners = new Set<(change: NativeChange) => void>();
   const observerId = randomUUID();
   const connections = new Map<McpTier, Promise<AcpRpc>>();
@@ -105,9 +109,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     for (const mode of initModes) byId.set(mode.id, mode);
     for (const entry of managed.values()) {
       for (const mode of parsePermissionModesFromAcp(entry.config)) {
-        if (!byId.has(mode.id)) {
-          byId.set(mode.id, { ...mode, isDefault: false });
-        }
+        if (!byId.has(mode.id)) byId.set(mode.id, { ...mode, isDefault: false });
       }
     }
     return [...byId.values()];
@@ -131,7 +133,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     source,
     observerId,
     locators,
-    managed,
+    managed: managed as unknown as ReadonlyMap<string, ManagedSession>,
     publish,
     catalog,
     recordConfig,
@@ -203,6 +205,13 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         config: {},
       };
       managed.set(rawSessionId, entry);
+      if (managed.size > MANAGED_SESSION_LIMIT)
+        for (const key of managed.keys()) {
+          const idle = managed.peek(key);
+          if (idle && !idle.turn && !idle.loading && !idle.replay && !idle.configuring)
+            managed.delete(key);
+          if (managed.size <= MANAGED_SESSION_LIMIT) break;
+        }
     }
     entry.info.cwd = cwd;
     entry.additionalDirectories = [...additionalDirectories];
@@ -298,9 +307,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     const rpc = await openRpc(tierFor(mcp?.access(record.publicNativeId)));
     const entry = manage(record);
     if (!entry.turn && entry.rpc !== rpc) {
-      entry.loading ??= restore(entry, rpc, forSend).finally(() => {
-        entry.loading = undefined;
-      });
+      entry.loading ??= restore(entry, rpc, forSend).finally(() => (entry.loading = undefined));
       await entry.loading;
     }
     if (!forSend && !entry.historyComplete) {
@@ -377,9 +384,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
             if (error instanceof PierError && error.code === 'session_not_found') continue;
             if (
               error instanceof PierError &&
-              (error.code === 'acp_auth_required' ||
-                error.code === 'acp_disconnected' ||
-                error.code === 'acp_unavailable')
+              ['acp_auth_required', 'acp_disconnected', 'acp_unavailable'].includes(error.code)
             ) {
               throw error;
             }
@@ -569,9 +574,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     },
     async observe(listener) {
       listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
+      return () => listeners.delete(listener);
     },
     async close() {
       if (closed) return;
@@ -582,10 +585,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         connections.clear();
         liveRpcs.clear();
         await Promise.allSettled(
-          pending.map(async (p) => {
-            const rpc = await p.catch(() => undefined);
-            await rpc?.close?.();
-          }),
+          pending.map(async (p) => (await p.catch(() => undefined))?.close?.()),
         );
       } finally {
         managed.clear();

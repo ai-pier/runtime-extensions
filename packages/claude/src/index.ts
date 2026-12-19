@@ -36,6 +36,16 @@ import { forkClaude, openNativeContinuation, resumeClaude, type ChildHandle } fr
 import { createReplyModelReader } from './reply-models.ts';
 import { createPermissionReader, validatePermissionMode } from './permissions.ts';
 import { randomUUID } from 'node:crypto';
+import { LRUCache } from 'lru-cache';
+
+/**
+ * Terminal corrections are keyed per native turn and only consulted while a
+ * turn is projected. Bound the registry so a long-lived daemon observing a
+ * high-volume profile cannot accumulate one entry per historical turn forever.
+ */
+const RESULT_STATUS_LIMIT = 16_384;
+/** One remembered permission mode per native session; only cold sessions evict. */
+const REMEMBERED_PERMISSION_LIMIT = 4_096;
 
 export { readRegistration, type Inventory, type Registration } from './activity.ts';
 export type ClaudeOptions = {
@@ -194,7 +204,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     { refs: number; turnIds: Set<string>; pending: Map<string, TurnSummary> }
   >();
   // Some CLI results (e.g. error_max_turns) have no corresponding assistant stop in JSONL.
-  const resultStatuses = new Map<string, 'completed' | 'failed'>();
+  const resultStatuses = new LRUCache<string, 'completed' | 'failed'>({
+    max: RESULT_STATUS_LIMIT,
+  });
   function withResult(nativeId: string, turn: TurnSummary): TurnSummary {
     const active = inFlight.get(nativeId);
     if (active?.turnIds.has(turn.id)) return { ...turn, status: 'running' };
@@ -301,7 +313,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   }
   const modelsFor = createReplyModelReader(executable, env);
   const permissionModes = createPermissionReader(executable, env, permissionMode);
-  const rememberedPermissions = new Map<string, string>();
+  const rememberedPermissions = new LRUCache<string, string>({
+    max: REMEMBERED_PERMISSION_LIMIT,
+  });
   const backgroundChildren = new Set<ChildHandle>();
   let adapterClosed = false;
   function assertOpen() {

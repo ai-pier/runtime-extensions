@@ -25,7 +25,7 @@ import {
   type AcpSessionUpdate,
 } from './protocol.ts';
 import { agyQuestionResult } from './questions.ts';
-import { readTranscriptSnapshot } from './store.ts';
+import { closeSummaryDatabases, readTranscriptSnapshot } from './store.ts';
 import { connectAgy, type AgyRpc } from './transport.ts';
 import { createTransportSlot, type TransportSlotManager } from './transport-slot.ts';
 import { observeAgyFiles } from './watch.ts';
@@ -88,6 +88,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
 
   const observerId = randomUUID();
   const listeners = new Set<(hint: NativeChange) => void>();
+  const fileWatchers = new Set<() => void>();
   const registry = createSessionRegistry();
   const { managed } = registry;
   const replayCaptures = new Map<string, AcpSessionUpdate[]>();
@@ -359,6 +360,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
             }
             publish(change);
           });
+          if (stopFiles) fileWatchers.add(stopFiles);
         } catch (error) {
           diagnostics.publish({
             stage: 'watch',
@@ -368,12 +370,24 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       }
       return () => {
         listeners.delete(listener);
-        stopFiles?.();
+        if (stopFiles) {
+          fileWatchers.delete(stopFiles);
+          stopFiles();
+        }
       };
     },
     async close() {
       closed = true;
       listeners.clear();
+      for (const stop of fileWatchers) {
+        try {
+          stop();
+        } catch {
+          // Watcher teardown is best-effort; ensure the set is always drained.
+        }
+      }
+      fileWatchers.clear();
+      closeSummaryDatabases(join(profile, 'conversation_summaries.db'));
       for (const entry of managed.values()) {
         clearIdleTimer(entry);
         entry.loaded = false;
