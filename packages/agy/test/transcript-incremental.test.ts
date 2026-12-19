@@ -1,9 +1,22 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile, appendFile, rename } from 'node:fs/promises';
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  stat as realStat,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { readTranscriptSnapshot } from '../src/transcript-reader.ts';
+import {
+  readTranscriptSnapshot,
+  type TranscriptReadTail,
+  type TranscriptStat,
+} from '../src/transcript-reader.ts';
 
 const nativeId = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
 
@@ -12,6 +25,14 @@ async function setupProfile(): Promise<{ profile: string; file: string }> {
   const dir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
   await mkdir(dir, { recursive: true });
   return { profile, file: join(dir, 'transcript_full.jsonl') };
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((resolver) => {
+    resolve = resolver;
+  });
+  return { promise, resolve };
 }
 
 function userRow(stepIndex: number, text: string): string {
@@ -164,4 +185,67 @@ test('an unparseable line followed by another line is reported as source unavail
       return (error as { code?: string }).code === 'source_unavailable';
     },
   );
+});
+
+test('concurrent append revisions advance one shared state without duplicate rows', async (t) => {
+  const { profile, file } = await setupProfile();
+  t.after(() => rm(profile, { recursive: true, force: true }));
+
+  const initialText =
+    [userRow(0, 'first question'), plannerRow(1, 'first answer')].join('\n') + '\n';
+  const initialBytes = Buffer.from(initialText, 'utf8');
+  await writeFile(file, initialBytes);
+
+  const firstTailStarted = deferred<void>();
+  const releaseFirstTail = deferred<void>();
+  const secondOuterStat = deferred<void>();
+  let statCalls = 0;
+  let secondTailStarted = false;
+
+  const statImpl: TranscriptStat = async (path, options) => {
+    const info = await realStat(path, options);
+    statCalls += 1;
+    // First outer stat, first queued revision stat, then the second outer stat.
+    if (statCalls === 3) secondOuterStat.resolve();
+    return info;
+  };
+
+  const readTailImpl: TranscriptReadTail = async (path, start, end) => {
+    if (start === 0 && end === initialBytes.length - 1) {
+      firstTailStarted.resolve();
+      await releaseFirstTail.promise;
+      return initialBytes.subarray(start, end + 1);
+    }
+    secondTailStarted = true;
+    const current = await readFile(path);
+    return current.subarray(start, end + 1);
+  };
+
+  const firstSnapshot = readTranscriptSnapshot(profile, nativeId, {
+    stat: statImpl,
+    readTail: readTailImpl,
+  });
+  await firstTailStarted.promise;
+
+  await appendFile(
+    file,
+    [userRow(2, 'second question'), plannerRow(3, 'second answer')].join('\n') + '\n',
+  );
+  const secondSnapshot = readTranscriptSnapshot(profile, nativeId, {
+    stat: statImpl,
+    readTail: readTailImpl,
+  });
+  await secondOuterStat.promise;
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(secondTailStarted, false, 'the newer revision waits for the file queue');
+
+  releaseFirstTail.resolve();
+  const [first, second] = await Promise.all([firstSnapshot, secondSnapshot]);
+  assert.ok(first);
+  assert.ok(second);
+  assert.equal(first.messages.length, 2);
+  assert.equal(second.messages.length, 4);
+  const serialized = second.messages.map((message) => JSON.stringify(message));
+  assert.equal(new Set(serialized).size, serialized.length, 'no message is ingested twice');
 });

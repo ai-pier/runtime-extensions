@@ -1,5 +1,5 @@
 import { createReadStream, type BigIntStats } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { stat as defaultStat } from 'node:fs/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { join } from 'node:path';
 import { LRUCache } from 'lru-cache';
@@ -22,7 +22,31 @@ const snapshots = new LRUCache<string, TranscriptSnapshot>({
   sizeCalculation: (snapshot) => Math.max(1024, snapshot.bytes),
 });
 
-const pendingSnapshots = new Map<string, Promise<TranscriptSnapshot>>();
+const pendingSnapshots = new Map<string, Promise<TranscriptSnapshot | undefined>>();
+const fileReadQueues = new Map<string, Promise<void>>();
+
+export type TranscriptReadTail = (filePath: string, start: number, end: number) => Promise<Buffer>;
+
+export type TranscriptStat = (filePath: string, options: { bigint: true }) => Promise<BigIntStats>;
+
+export interface ReadTranscriptSnapshotOptions {
+  stat?: TranscriptStat;
+  readTail?: TranscriptReadTail;
+}
+
+function enqueueFileRead<T>(filePath: string, task: () => Promise<T>): Promise<T> {
+  const previous = fileReadQueues.get(filePath) ?? Promise.resolve();
+  const result = previous.then(task);
+  const tail: Promise<void> = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  fileReadQueues.set(filePath, tail);
+  void tail.finally(() => {
+    if (fileReadQueues.get(filePath) === tail) fileReadQueues.delete(filePath);
+  });
+  return result;
+}
 
 /**
  * Incremental build state per transcript file. The JSONL is append-only and a
@@ -152,9 +176,29 @@ function readTail(filePath: string, start: number, end: number): Promise<Buffer>
 async function readRevision(
   filePath: string,
   nativeId: string,
-  revision: string,
-  info: BigIntStats,
-): Promise<TranscriptSnapshot> {
+  statImpl: TranscriptStat,
+  readTailImpl: TranscriptReadTail,
+): Promise<TranscriptSnapshot | undefined> {
+  let info: BigIntStats;
+  try {
+    info = await statImpl(filePath, { bigint: true });
+    if (!info.isFile() || info.size === 0n) {
+      buildStates.delete(filePath);
+      return undefined;
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      buildStates.delete(filePath);
+      return undefined;
+    }
+    throw error;
+  }
+
+  const revision = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  const cached = snapshots.get(filePath);
+  if (cached?.revision === revision) return cached;
+
   const bytes = Number(info.size);
   let state = buildStates.get(filePath);
   if (!state || state.dev !== info.dev || state.ino !== info.ino || bytes < state.size) {
@@ -163,10 +207,15 @@ async function readRevision(
   }
 
   if (bytes > state.size) {
-    const buffer = await readTail(filePath, state.size, bytes - 1);
-    const decoded = state.decoder.write(buffer);
-    ingestText(state, decoded);
-    state.size = bytes;
+    try {
+      const buffer = await readTailImpl(filePath, state.size, bytes - 1);
+      const decoded = state.decoder.write(buffer);
+      ingestText(state, decoded);
+      state.size = bytes;
+    } catch (error) {
+      buildStates.delete(filePath);
+      throw error;
+    }
   }
 
   const reuse: SnapshotReuseIndex = {
@@ -176,10 +225,12 @@ async function readRevision(
   };
   const snapshot = buildSnapshotFromRows(nativeId, state.rows, revision, bytes, reuse);
 
-  const current = await stat(filePath, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return undefined;
-    throw error;
-  });
+  const current = await statImpl(filePath, { bigint: true }).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return undefined;
+      throw error;
+    },
+  );
   if (
     current &&
     `${current.dev}:${current.ino}:${current.size}:${current.mtimeNs}:${current.ctimeNs}` ===
@@ -193,7 +244,10 @@ async function readRevision(
 export async function readTranscriptSnapshot(
   profile: string,
   nativeId: string,
+  options: ReadTranscriptSnapshotOptions = {},
 ): Promise<TranscriptSnapshot | undefined> {
+  const statImpl = options.stat ?? defaultStat;
+  const readTailImpl = options.readTail ?? readTail;
   const filePath = join(
     profile,
     'brain',
@@ -204,7 +258,7 @@ export async function readTranscriptSnapshot(
   );
   let info;
   try {
-    info = await stat(filePath, { bigint: true });
+    info = await statImpl(filePath, { bigint: true });
     if (!info.isFile() || info.size === 0n) return undefined;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -216,11 +270,14 @@ export async function readTranscriptSnapshot(
   if (cached?.revision === revision) return cached;
 
   // A change can wake the observer and several HTTP readers together. Only
-  // coalesce reads for exactly this file revision. A newer append starts its own read.
+  // coalesce reads for exactly this file revision. Different revisions still
+  // queue on one file so their shared BuildState advances one revision at a time.
   const key = JSON.stringify([filePath, revision]);
   const pending = pendingSnapshots.get(key);
   if (pending) return pending;
-  const reading = readRevision(filePath, nativeId, revision, info).finally(() => {
+  const reading = enqueueFileRead(filePath, () =>
+    readRevision(filePath, nativeId, statImpl, readTailImpl),
+  ).finally(() => {
     pendingSnapshots.delete(key);
   });
   pendingSnapshots.set(key, reading);
