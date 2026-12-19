@@ -39,16 +39,26 @@ export const rateLimitSnapshotSchema = z.object({
 });
 export const rateLimitsResponseSchema = z.object({
   ordinaryUsageAllowed: z.boolean().nullable(),
-  rateLimits: rateLimitSnapshotSchema,
+  // Custom/API-key providers may legitimately have no subscription bucket; null
+  // is an observable absence, not a malformed frame.
+  rateLimits: rateLimitSnapshotSchema.nullable(),
   rateLimitsByLimitId: z.record(text, rateLimitSnapshotSchema.optional()).nullable(),
   accountId: text.nullable(),
 });
-export const quotaConfigSchema = z.object({ config: z.object({ model_provider: text }) });
+// `config/read` serializes the resolved provider as null when the CLI uses its
+// built-in default (OpenAI/ChatGPT); the wire contract is string | null.
+export const quotaConfigSchema = z.object({
+  config: z.object({ model_provider: text.nullish() }),
+});
 export const quotaAccountSchema = z.object({
   account: z
     .discriminatedUnion('type', [
       z.object({ type: z.literal('chatgpt'), planType: text.optional() }),
       z.object({ type: z.literal('apiKey') }),
+      // Newer Codex account modes are valid non-subscription identities; only
+      // the discriminator is needed because their quota contract is not served here.
+      z.object({ type: z.literal('amazonBedrock') }),
+      z.object({ type: z.literal('gcp') }),
     ])
     .nullable(),
 });

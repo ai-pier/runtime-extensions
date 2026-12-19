@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { z } from 'zod';
+import { PierError } from '@ai-pier/core';
 import type {
   LocalQuotaReadResult,
   LocalQuotaScope,
@@ -110,7 +111,7 @@ export function normalizeCodexQuota(
 ): LocalQuotaSnapshot | undefined {
   const response = rateLimitsResponseSchema.parse(raw);
   const rows = new Map<string, RateLimitSnapshot>();
-  if (meaningful(response.rateLimits))
+  if (response.rateLimits && meaningful(response.rateLimits))
     rows.set(response.rateLimits.limitId ?? 'default', response.rateLimits);
   for (const [id, row] of Object.entries(response.rateLimitsByLimitId ?? {})) {
     if (row && meaningful(row)) rows.set(id, { ...row, limitId: row.limitId ?? id });
@@ -118,7 +119,7 @@ export function normalizeCodexQuota(
   if (!rows.size) return;
   const projected = [...rows.values()].flatMap((row) => windows(row, observedAt, 'active'));
   if (projected.length > 64) throw new Error('Quota window limit exceeded');
-  const plan = response.rateLimits.planType;
+  const plan = response.rateLimits?.planType;
   return {
     version: 1,
     scope,
@@ -236,7 +237,10 @@ export function createCodexQuota(
         const config = quotaConfigSchema.parse(
           await abortable(() => rpc.request('config/read', {}), signal),
         );
-        if (config.config.model_provider !== 'openai') {
+        // Null/absent provider means the CLI built-in default (OpenAI/ChatGPT);
+        // only an explicit third-party provider id leaves the subscription contract.
+        const modelProvider = config.config.model_provider;
+        if (modelProvider != null && modelProvider !== 'openai') {
           verified = undefined;
           baseline = undefined;
           return { kind: 'unavailable', reason: 'not-subscription' };
@@ -278,6 +282,8 @@ export function createCodexQuota(
       } catch (error) {
         if (options.signal?.aborted) throw options.signal.reason;
         if (signal.aborted) return { kind: 'failed', code: 'timeout' };
+        if (error instanceof PierError && error.code === 'quota_unsupported')
+          return { kind: 'unavailable', reason: 'unsupported' };
         if (error instanceof z.ZodError) return { kind: 'failed', code: 'protocol-error' };
         const status = z
           .object({

@@ -33,6 +33,13 @@ const TIMEOUT_MS = 30_000;
 const STOP_KILL_MS = 2_000;
 const diagnostics = channel('ai-pier.codex.transport');
 
+/** JSON-RPC -32601 or a server-side "method not found" means this build/account lacks the quota RPC. */
+export function isUnsupportedMethod(code: unknown, detail: string): boolean {
+  return (
+    code === -32601 || /method not found|unknown method|method .{0,40} not supported/i.test(detail)
+  );
+}
+
 async function nativeEndpoint(options: ConnectionOptions) {
   if (options.forceStdio) return 'stdio://';
   if (options.endpoint) return options.endpoint;
@@ -238,6 +245,12 @@ export async function connectCodex(
             'quota_rate_limited',
             'Codex account quota read is rate limited.',
             429,
+          );
+        if (method === 'account/rateLimits/read' && isUnsupportedMethod(code, detail))
+          throw new PierError(
+            'quota_unsupported',
+            'Codex app-server does not provide account quota reads on this account.',
+            501,
           );
         // json-rpc-2.0 uses code 0 for local disconnect, timeout and write errors.
         if (
