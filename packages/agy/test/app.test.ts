@@ -646,6 +646,17 @@ test('agy-app reports no session permission tier from local state or Sidecar alo
 
   const detail = await adapter.read(sid);
   assert.equal(detail.replySelection?.permissionMode, undefined);
+  // The App bridge exposes no per-session mode protocol: the adapter must not
+  // invent a switcher, and the service boundary must report an empty list and
+  // refuse writes honestly instead of faking a mode change.
+  assert.equal(adapter.permissionModes, undefined);
+  assert.equal(adapter.setPermissionMode, undefined);
+  const service = new PierService([{ source: profile, adapter, label: 'Agy App' }], () => true);
+  const publicId = service.sourceAgents[0].prefix + '.' + sid;
+  assert.deepEqual(await service.sessionPermissionModes(publicId), []);
+  await assert.rejects(service.setSessionPermissionMode(publicId, 'accept-edits'), {
+    code: 'permission_mode_unavailable',
+  });
 });
 
 test('agy-app lookup never revives DB-idle children or source/cross-session task text as waits', async (t) => {

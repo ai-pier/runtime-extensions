@@ -1343,6 +1343,15 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       await questionsFor(rpc, t, await replyRoute(rpc, t, activity), { response, requestId });
     },
     async decideApproval(id, key, decision) {
+      // Codex's review protocol only carries once accept/decline; its cards never
+      // project `always`. Reject it explicitly instead of collapsing it to accept.
+      if (decision === 'always') {
+        throw new PierError(
+          'approval_choice_unsupported',
+          '当前 Codex 来源不支持“始终允许此会话”，请选择“允许这一次”或“拒绝”。',
+          409,
+        );
+      }
       await review(id, { key, choice: decision });
     },
     async list(reportIssue, scan) {

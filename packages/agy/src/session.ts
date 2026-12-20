@@ -106,6 +106,14 @@ export interface ActiveTurn {
   admitReject?: (error: unknown) => void;
 }
 
+export interface ManagedPendingApproval extends PendingAgyApproval {
+  /**
+   * The exact ACP transport that emitted this request. The request id is only
+   * answerable on that connection; a replacement RPC must never answer it.
+   */
+  rpc: AgyRpc;
+}
+
 export interface ManagedSession {
   nativeId: string;
   cwd: string;
@@ -120,10 +128,31 @@ export interface ManagedSession {
   mcpAccess?: PierMcpAccess;
   currentSettings?: ReplySettings;
   activeTurn?: ActiveTurn;
-  pendingApprovals: Map<string, PendingAgyApproval>;
+  pendingApprovals: Map<string, ManagedPendingApproval>;
+  /** Timestamp of the last approval converged away because its transport died. */
+  staleApprovalAt?: string;
   submittedTurns: Map<number, SubmittedTurn>;
   terminalOverrides: Map<string, 'failed' | 'interrupted'>;
   idleTimer?: NodeJS.Timeout;
+}
+
+/**
+ * Drop permission requests whose owning transport can no longer answer them.
+ * Returns the stale marker timestamp when at least one request was converged.
+ */
+export function reconcilePendingApprovals(
+  entry: ManagedSession,
+  now: string = new Date().toISOString(),
+): string | undefined {
+  let pruned = false;
+  for (const [key, pending] of entry.pendingApprovals) {
+    if (pending.rpc.closed === true || typeof pending.rpc.respond !== 'function') {
+      entry.pendingApprovals.delete(key);
+      pruned = true;
+    }
+  }
+  if (pruned) entry.staleApprovalAt = now;
+  return pruned ? entry.staleApprovalAt : undefined;
 }
 
 export async function originalDirectory(cwd: string): Promise<string | undefined> {

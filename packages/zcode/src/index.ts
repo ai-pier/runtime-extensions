@@ -246,6 +246,15 @@ export function createZCodeAdapter(options: ZCodeOptions = {}): ZCodeAdapter {
       return projectApprovals(await client.snapshot(nativeId));
     },
     async decideApproval(nativeId, key, decision) {
+      // ZCode interactions only model once accept/decline; its cards never
+      // project `always`. Reject it explicitly rather than sending an invalid action.
+      if (decision === 'always') {
+        throw new PierError(
+          'approval_choice_unsupported',
+          '当前 ZCode 来源不支持“始终允许此会话”，请选择“允许这一次”或“拒绝”。',
+          409,
+        );
+      }
       const client = await writer(store.lookup(nativeId).cwd);
       const state = await client.snapshot(nativeId);
       if (!projectApprovals(state).some((approval) => approval.key === key))

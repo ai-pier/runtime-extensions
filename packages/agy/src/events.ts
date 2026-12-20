@@ -130,14 +130,23 @@ export function createEventHandler({
     if (frame === null) {
       // Transport disconnected: fail only sessions owned by this transport.
       for (const entry of managed.values()) {
-        if (entry.rpc !== sourceRpc) continue;
+        const ownsTransport = entry.rpc === sourceRpc;
+        let removedApprovals = 0;
+        for (const [key, pending] of entry.pendingApprovals) {
+          if (ownsTransport || pending.rpc === sourceRpc) {
+            entry.pendingApprovals.delete(key);
+            removedApprovals += 1;
+          }
+        }
+        if (removedApprovals > 0) entry.staleApprovalAt = new Date().toISOString();
+        if (!ownsTransport) {
+          if (removedApprovals > 0) publish({ nativeId: entry.nativeId, scope: 'session' });
+          continue;
+        }
         clearIdleTimer(entry);
         entry.loaded = false;
         entry.rpc = undefined;
-        if (entry.pendingApprovals.size > 0) {
-          entry.pendingApprovals.clear();
-          publish({ nativeId: entry.nativeId, scope: 'session' });
-        }
+        if (removedApprovals > 0) publish({ nativeId: entry.nativeId, scope: 'session' });
         const turn = entry.activeTurn;
         if (turn) {
           void finishPromptTurn(
@@ -232,7 +241,8 @@ export function createEventHandler({
         entry.activeTurn.admitted = true;
         entry.activeTurn.admitResolve?.();
       }
-      entry.pendingApprovals.set(pending.card.key, pending);
+      entry.pendingApprovals.set(pending.card.key, { ...pending, rpc: sourceRpc });
+      entry.staleApprovalAt = undefined;
       publish({ nativeId: sessionId, scope: 'session' });
       return;
     }

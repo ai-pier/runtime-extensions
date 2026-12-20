@@ -96,24 +96,54 @@ export function buildPendingApproval(
   frame: unknown,
   cwd?: string,
   label = 'ACP',
-  { allowAlwaysAsAccept = false }: { allowAlwaysAsAccept?: boolean } = {},
+  {
+    allowAlwaysAsAccept = false,
+    includeAlways = false,
+  }: { allowAlwaysAsAccept?: boolean; includeAlways?: boolean } = {},
 ): PendingAcpApproval | undefined {
   const parsed = acpPermissionRequest.safeParse(frame);
   if (!parsed.success) return undefined;
   const req = parsed.data;
   const { sessionId, toolCall, options } = req.params;
-  const acceptId = pickOption(
-    options,
-    allowAlwaysAsAccept ? ['allow_once', 'allow_always'] : ['allow_once'],
-    /allow|accept|approve/i,
-  );
   const declineId = pickOption(options, ['reject_once', 'reject_always'], /deny|reject|decline/i);
   const optionFor: Partial<Record<Decision, string>> = {};
   const choices: Decision[] = [];
-  if (acceptId) {
-    optionFor.accept = acceptId;
-    choices.push('accept');
+
+  if (includeAlways) {
+    // Distinguish "allow once" from "allow always for this session" so the card
+    // round-trips the native option instead of collapsing both into accept.
+    const onceId = pickOption(options, ['allow_once'], /allow|accept|approve/i);
+    const alwaysId = pickOption(
+      options,
+      ['allow_always', 'allow_always_config'],
+      /always/i,
+    );
+    if (onceId) {
+      optionFor.accept = onceId;
+      choices.push('accept');
+    }
+    if (alwaysId && alwaysId !== onceId) {
+      optionFor.always = alwaysId;
+      choices.push('always');
+    }
+    // Some sources only advertise an always-allow grant; expose it as the accept
+    // action rather than dropping the request.
+    if (!onceId && alwaysId) {
+      optionFor.accept = alwaysId;
+      choices.push('accept');
+    }
+  } else {
+    const acceptId = pickOption(
+      options,
+      allowAlwaysAsAccept ? ['allow_once', 'allow_always'] : ['allow_once'],
+      /allow|accept|approve/i,
+    );
+    if (acceptId) {
+      optionFor.accept = acceptId;
+      choices.push('accept');
+    }
   }
+
   if (declineId) {
     optionFor.decline = declineId;
     choices.push('decline');

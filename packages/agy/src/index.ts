@@ -36,6 +36,8 @@ import {
   clearIdleTimer,
   diagnostics,
   createSessionRegistry,
+  validateModeId,
+  reconcilePendingApprovals,
 } from './session.ts';
 import { createEventHandler } from './events.ts';
 import { createHistory } from './history.ts';
@@ -228,6 +230,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     recordAcpModels,
     discoverModels,
     currentModels: () => cachedModels?.catalog,
+    publish,
   });
   const commands = createCommands({
     options,
@@ -320,23 +323,66 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       await history.resolveStoredOrRpcSession(nativeId);
       const entry = managed.get(nativeId);
       if (!entry?.pendingApprovals.size) return [];
+      const staleAt = reconcilePendingApprovals(entry);
+      if (staleAt) publish({ nativeId, scope: 'session' });
       return [...entry.pendingApprovals.values()].map((item) => item.card);
     },
     async decideApproval(nativeId: string, key: string, decision: Decision) {
       const entry = managed.get(nativeId);
       const pending = entry?.pendingApprovals.get(key);
-      if (!entry || !pending || !pending.optionFor[decision]) {
+      const optionId = pending?.optionFor[decision];
+      if (!entry || !pending || !optionId) {
         throw new PierError('approval_stale', '该会话的原生审批已结束或执行实例已变更。', 409);
       }
-      const rpc = entry.rpc ?? (await openRpc(Boolean(entry.skipPermissions)));
-      if (!rpc.respond) {
-        throw new PierError('agy_protocol', '当前 Agy CLI 连接无法提交审批决定。', 503);
+      // The request id is owned by the exact transport that emitted it. A fresh
+      // connection cannot answer it; a dead owner means the request is unanswerable.
+      const ownerRpc = pending.rpc;
+      if (ownerRpc.closed === true || typeof ownerRpc.respond !== 'function') {
+        entry.pendingApprovals.delete(key);
+        entry.staleApprovalAt = new Date().toISOString();
+        publish({ nativeId, scope: 'session' });
+        throw new PierError('approval_stale', '该原生审批所在连接已失效，请重新发送消息。', 409);
       }
       entry.pendingApprovals.delete(key);
-      rpc.respond(pending.requestId, {
-        outcome: { outcome: 'selected', optionId: pending.optionFor[decision] },
+      entry.staleApprovalAt = undefined;
+      ownerRpc.respond(pending.requestId, {
+        outcome: { outcome: 'selected', optionId },
       });
       publish({ nativeId, scope: 'session' });
+    },
+    async setPermissionMode(nativeId: string, mode: string) {
+      validateModeId(mode);
+      const entry = managed.get(nativeId);
+      if (mode === agyFullAccessModeId) {
+        // full-access is selected by the `--dangerously-skip-permissions` transport
+        // flag at process launch; it cannot be applied to a live ACP connection.
+        throw new PierError(
+          'permission_mode_unavailable',
+          '完全访问需要以跳过权限的传输重新建立连接；请先处理当前审批，再在新一轮发送时选择“完全访问”。',
+          409,
+        );
+      }
+      const liveRpc =
+        entry?.rpc && entry.rpc.closed !== true
+          ? entry.rpc
+          : [...(entry?.pendingApprovals.values() ?? [])].find(
+              (pending) => pending.rpc.closed !== true,
+            )?.rpc;
+      if (liveRpc) {
+        await liveRpc.request(
+          'session/set_mode',
+          { sessionId: nativeId, modeId: mode },
+          { timeoutMs: 10_000 },
+        );
+      }
+      // Remembered even without a live connection: the send path applies it via
+      // session/set_mode (or transport migration for full-access) on the next turn.
+      if (entry) {
+        entry.preferredMode = mode;
+        entry.currentSettings = { ...entry.currentSettings, permissionMode: mode };
+      }
+      publish({ nativeId, scope: 'session' });
+      return { permissionMode: mode };
     },
     async observe(listener: (hint: NativeChange) => void) {
       listeners.add(listener);

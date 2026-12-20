@@ -55,8 +55,10 @@ import {
   type AgyOptions,
   type RunReadOnlyRpc,
   type RecordAcpModels,
+  type ChangePublisher,
   originalDirectory,
   diagnostics,
+  reconcilePendingApprovals,
 } from './session.ts';
 import { applySubmittedRequestIds } from './turns.ts';
 
@@ -71,6 +73,7 @@ interface HistoryContext {
   recordAcpModels: RecordAcpModels;
   discoverModels: (model?: string) => Promise<ReplyModels>;
   currentModels: () => ReplyModels | undefined;
+  publish: ChangePublisher;
 }
 
 export function createHistory({
@@ -84,10 +87,19 @@ export function createHistory({
   recordAcpModels,
   discoverModels,
   currentModels,
+  publish,
 }: HistoryContext) {
   const { mcp } = options;
   const replayReads = new Map<string, Promise<TranscriptSnapshot>>();
   const inheritedPrefixes = new LRUCache<string, TranscriptSnapshot>({ max: 32 });
+
+  // Single convergence point for the approval projection: a request whose owning
+  // transport is gone can never be answered, so drop it before any state is derived.
+  function pruneStaleApprovals(entry?: ManagedSession) {
+    if (!entry) return;
+    const staleAt = reconcilePendingApprovals(entry);
+    if (staleAt) publish({ nativeId: entry.nativeId, scope: 'session' });
+  }
   async function listFromRpc(): Promise<StoredSession[]> {
     return runReadOnlyRpc(false, async (rpc) => {
       const sessions: StoredSession[] = [];
@@ -164,6 +176,7 @@ export function createHistory({
   ): Promise<Activity> {
     const waits = waiting && waiting.length ? waiting : undefined;
     const entry = managed.get(session.nativeId);
+    pruneStaleApprovals(entry);
     if (entry?.pendingApprovals.size) {
       const oldest = [...entry.pendingApprovals.values()][0];
       return {
@@ -257,6 +270,7 @@ export function createHistory({
       };
     }
     const entry = managed.get(session.nativeId);
+    pruneStaleApprovals(entry);
     if (entry?.pendingApprovals.size) {
       return { mode: 'read-only', reason: 'Agy CLI 正在等待原生审批。' };
     }
@@ -399,6 +413,10 @@ export function createHistory({
       accessFor(session, writers),
     ]);
     const entry = managed.get(nativeId);
+    pruneStaleApprovals(entry);
+    const approvals = entry
+      ? [...entry.pendingApprovals.values()].map((pending) => pending.card)
+      : [];
 
     const {
       page,
@@ -437,7 +455,9 @@ export function createHistory({
       ...page,
       ...(snapshot.lastReplyModel && { lastReplyModel: snapshot.lastReplyModel }),
       ...(replySelection && { replySelection }),
-      canReview: (entry?.pendingApprovals.size ?? 0) > 0,
+      canReview: approvals.length > 0,
+      ...(approvals.length && { approvals }),
+      ...(entry?.staleApprovalAt && { staleApproval: { at: entry.staleApprovalAt } }),
       ...(entry?.activeTurn?.questions.size && {
         pendingQuestions: [...entry.activeTurn.questions.values()].map((q) => q.card),
       }),

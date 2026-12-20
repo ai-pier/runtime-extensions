@@ -15,6 +15,7 @@ import { sampleModels, seedSummaryDb } from './cli-fixture.ts';
 import './question-cases.ts';
 import './transport-cases.ts';
 import './permission-cases.ts';
+import './approval-bridge-cases.ts';
 import './fork-cases.ts';
 import './stream-cases.ts';
 import './plan-cases.ts';
