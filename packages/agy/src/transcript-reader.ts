@@ -11,6 +11,7 @@ import {
   type RawTranscriptRow,
   type SnapshotReuseIndex,
 } from './transcript.ts';
+import { readNativeErrorSteps, type NativeErrorSet } from './native-errors.ts';
 
 // `bytes` proxies source-file size; cached DTOs share object identity with the
 // BuildState reuse maps, so the retained heap is far smaller than this proxy.
@@ -32,6 +33,7 @@ export type TranscriptStat = (filePath: string, options: { bigint: true }) => Pr
 export interface ReadTranscriptSnapshotOptions {
   stat?: TranscriptStat;
   readTail?: TranscriptReadTail;
+  readErrors?: (profile: string, nativeId: string) => Promise<NativeErrorSet>;
 }
 
 function enqueueFileRead<T>(filePath: string, task: () => Promise<T>): Promise<T> {
@@ -178,6 +180,7 @@ async function readRevision(
   nativeId: string,
   statImpl: TranscriptStat,
   readTailImpl: TranscriptReadTail,
+  errors: NativeErrorSet,
 ): Promise<TranscriptSnapshot | undefined> {
   let info: BigIntStats;
   try {
@@ -195,7 +198,8 @@ async function readRevision(
     throw error;
   }
 
-  const revision = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  const fileRevision = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  const revision = `${fileRevision}#${errors.revision}`;
   const cached = snapshots.get(filePath);
   if (cached?.revision === revision) return cached;
 
@@ -223,7 +227,14 @@ async function readRevision(
     bodies: state.bodies,
     ranges: state.ranges,
   };
-  const snapshot = buildSnapshotFromRows(nativeId, state.rows, revision, bytes, reuse);
+  const snapshot = buildSnapshotFromRows(
+    nativeId,
+    state.rows,
+    revision,
+    bytes,
+    reuse,
+    errors.steps,
+  );
 
   const current = await statImpl(filePath, { bigint: true }).catch(
     (error: NodeJS.ErrnoException) => {
@@ -234,7 +245,7 @@ async function readRevision(
   if (
     current &&
     `${current.dev}:${current.ino}:${current.size}:${current.mtimeNs}:${current.ctimeNs}` ===
-      revision
+      fileRevision
   ) {
     snapshots.set(filePath, snapshot);
   }
@@ -248,6 +259,7 @@ export async function readTranscriptSnapshot(
 ): Promise<TranscriptSnapshot | undefined> {
   const statImpl = options.stat ?? defaultStat;
   const readTailImpl = options.readTail ?? readTail;
+  const readErrors = options.readErrors ?? readNativeErrorSteps;
   const filePath = join(
     profile,
     'brain',
@@ -265,7 +277,8 @@ export async function readTranscriptSnapshot(
     if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
     throw error;
   }
-  const revision = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  const errors = await readErrors(profile, nativeId);
+  const revision = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}#${errors.revision}`;
   const cached = snapshots.get(filePath);
   if (cached?.revision === revision) return cached;
 
@@ -276,7 +289,7 @@ export async function readTranscriptSnapshot(
   const pending = pendingSnapshots.get(key);
   if (pending) return pending;
   const reading = enqueueFileRead(filePath, () =>
-    readRevision(filePath, nativeId, statImpl, readTailImpl),
+    readRevision(filePath, nativeId, statImpl, readTailImpl, errors),
   ).finally(() => {
     pendingSnapshots.delete(key);
   });

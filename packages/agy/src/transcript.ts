@@ -13,6 +13,7 @@ import {
   type TranscriptSnapshot,
   type TurnRange,
 } from '@ai-pier/adapter-acp/core';
+import { nativeErrorMessage, type NativeErrorStep } from './native-errors.ts';
 
 const imageMediaTypes: Readonly<Record<string, string>> = {
   '.png': 'image/png',
@@ -233,6 +234,7 @@ export function buildSnapshotFromRows(
   revision: string,
   bytes: number,
   reuse?: SnapshotReuseIndex,
+  nativeErrors: readonly NativeErrorStep[] = [],
 ): TranscriptSnapshot {
   const messages: Message[] = [];
   const toolBodies = new Map<string, StoredToolBody>();
@@ -245,6 +247,32 @@ export function buildSnapshotFromRows(
   let lastReplyModel: string | undefined;
   let firstStepIndex: number | undefined;
   let focus: TurnFocus | undefined;
+  let errorCursor = 0;
+
+  // Native error steps are absent from the JSONL; merge them by step index into
+  // the turn they terminated. A later planner step in the same turn restores
+  // its own status, so recovered errors stay visible without failing the turn.
+  const emitNativeErrors = (beforeStep: number) => {
+    while (errorCursor < nativeErrors.length) {
+      const step = nativeErrors[errorCursor];
+      if (step.stepIndex >= beforeStep) return;
+      errorCursor++;
+      if (firstStepIndex === undefined || step.stepIndex < firstStepIndex) continue;
+      const key = `nativeError:${step.stepIndex}`;
+      const cached = reuse?.messages.get(key);
+      const message =
+        cached?.turnId === currentTurnId ? cached : nativeErrorMessage(step, currentTurnId);
+      if (message !== cached) reuse?.messages.set(key, message);
+      messages.push(message);
+      const meta = turnMeta.get(currentTurnId);
+      if (meta) {
+        meta.status = 'failed';
+        if (step.at) meta.completedAt = step.at;
+      } else {
+        turnMeta.set(currentTurnId, { status: 'failed', ...(step.at && { completedAt: step.at }) });
+      }
+    }
+  };
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
@@ -252,6 +280,7 @@ export function buildSnapshotFromRows(
       firstStepIndex = row.step_index;
     }
     const stepIndex = typeof row.step_index === 'number' ? row.step_index : i;
+    if (typeof row.step_index === 'number') emitNativeErrors(row.step_index);
     const at = row.created_at ? normalizeTimestamp(row.created_at) : undefined;
     const type = str(row.type);
     const source = str(row.source);
@@ -489,6 +518,7 @@ export function buildSnapshotFromRows(
       }
     }
   }
+  emitNativeErrors(Number.POSITIVE_INFINITY);
 
   return {
     revision,

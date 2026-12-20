@@ -58,7 +58,7 @@ for (const id of targets) {
           ? ['chokidar', 'split2', 'zod']
           : id === 'acp'
             ? ['zod']
-            : ['chokidar', 'lru-cache', 'zod'];
+            : ['@bufbuild/protobuf', 'chokidar', 'lru-cache', 'zod'];
   const entries = {
     index:
       id === 'agy-app'

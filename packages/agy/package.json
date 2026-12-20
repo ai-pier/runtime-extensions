@@ -8,6 +8,7 @@
   "dependencies": {
     "@ai-pier/adapter-acp": "workspace:*",
     "@ai-pier/core": "workspace:*",
+    "@bufbuild/protobuf": "2.17.0",
     "chokidar": "4.0.3",
     "lru-cache": "11.5.4",
     "zod": "^4.1.0"
