@@ -113,11 +113,7 @@ export function buildPendingApproval(
     // Distinguish "allow once" from "allow always for this session" so the card
     // round-trips the native option instead of collapsing both into accept.
     const onceId = pickOption(options, ['allow_once'], /allow|accept|approve/i);
-    const alwaysId = pickOption(
-      options,
-      ['allow_always', 'allow_always_config'],
-      /always/i,
-    );
+    const alwaysId = pickOption(options, ['allow_always', 'allow_always_config'], /always/i);
     if (onceId) {
       optionFor.accept = onceId;
       choices.push('accept');
