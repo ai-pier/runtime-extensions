@@ -454,3 +454,85 @@ test('a modern commentary-only segment does not fabricate phases for missing fin
     ['commentary', undefined, undefined, 'final_answer'],
   );
 });
+
+test('legacy steers use exact client IDs and event times after replay and a cold read', async (t) => {
+  const later = '2026-01-02T03:04:06.000Z';
+  const image = { type: 'image', url: 'data:image/png;base64,QUJD' };
+  const input = (id: string, clientId: string, count: number) => ({
+    ...user(id),
+    clientId,
+    content: [...user(id).content, ...Array.from({ length: count }, () => image)],
+  });
+  const f = await fixture(
+    t,
+    [
+      row('event_msg', { type: 'user_message', client_id: 'first', message: 'Start' }),
+      row(
+        'event_msg',
+        { type: 'user_message', client_id: 'second', message: 'Start', images: ['one', 'two'] },
+        later,
+      ),
+      row(
+        'event_msg',
+        { type: 'agent_message', message: 'Same reply', phase: 'commentary' },
+        finish,
+      ),
+      row(
+        'response_item',
+        {
+          type: 'message',
+          id: 'msg_reply',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: 'Same reply' }],
+        },
+        finish,
+      ),
+    ],
+    [input('item-1', 'first', 0), input('item-2', 'second', 2), agent('item-3')],
+  );
+  f.thread.turns[0].startedAt = Date.parse(start) / 1000;
+  for (const adapter of [f.adapter(), f.adapter()]) {
+    const detail = await adapter.read('sample', { recentTurns: 1 });
+    assert.deepEqual(
+      detail.messages.map((m) => [m.sourceMessageId, m.at]),
+      [
+        ['first', start],
+        ['second', later],
+        ['second', later],
+        ['second', later],
+        ['msg_reply', finish],
+      ],
+    );
+  }
+  const partial = {
+    ...f.thread,
+    turns: [{ ...f.thread.turns[0], items: [input('item-1', 'second', 2), agent('item-2')] }],
+  };
+  const messages = history(await new LegacyHistory(f.home).project(partial));
+  assert.equal(messages[0].at, later);
+  assert.equal(messages.at(-1)?.sourceMessageId, 'item-2');
+  assert.equal(messages.at(-1)?.at, undefined);
+});
+
+test('a pending RPC output cannot move the next input’s recorded tools into the previous exchange', async (t) => {
+  const first = { ...user('u1'), clientId: 'first' };
+  const second = { ...user('u2'), clientId: 'second' };
+  const pending = { ...agent('msg_pending', ''), startedAtMs: Date.parse(start) };
+  const f = await fixture(
+    t,
+    [
+      row('event_msg', { type: 'user_message', client_id: 'first', message: 'Start' }),
+      row('event_msg', { type: 'user_message', client_id: 'second', message: 'Start' }),
+      toolCall('later'),
+      output('later'),
+    ],
+    [first, pending],
+  );
+  const read = async () =>
+    (await new LegacyHistory(f.home).project(f.thread)).turns[0].items.map((i) => i.id);
+  assert.deepEqual(await read(), ['u1', 'msg_pending']);
+  f.thread.turns[0].items.push(second);
+  assert.deepEqual(await read(), ['u1', 'msg_pending', 'u2', 'later']);
+  f.thread.turns[0].items = [first, second];
+  assert.deepEqual(await read(), ['u1', 'u2', 'later']);
+});
