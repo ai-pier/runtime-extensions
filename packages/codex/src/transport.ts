@@ -98,12 +98,20 @@ async function openWire(
     const stopped = new Promise<void>((resolve) => {
       child.once('close', () => resolve());
     });
+    let stopStarted = false;
+    function endStdio() {
+      onEnd();
+      void stop();
+    }
     child.on('error', onEnd);
     child.on('close', onEnd);
-    child.stdin.on('error', onEnd);
+    child.stdin.on('error', endStdio);
+    child.stdout.on('error', endStdio);
     const lines = jsonLines(child.stdout);
     lines.on('data', onFrame);
-    lines.on('error', onEnd);
+    lines.on('error', endStdio);
+    // Drain the final JSONL frame first. EOF ends the RPC channel even if the child still reads stdin.
+    lines.once('end', endStdio);
     try {
       await once(child, 'spawn');
     } catch (error) {
@@ -120,36 +128,28 @@ async function openWire(
       }
       throw error;
     }
-    let stopStarted = false;
+    function stop() {
+      if (stopStarted) return stopped;
+      stopStarted = true;
+      if (child.stdin.writable) child.stdin.end();
+      child.kill('SIGTERM');
+      // A native app-server that ignores SIGTERM must not pin close() forever.
+      const killTimer = setTimeout(() => {
+        child.kill('SIGKILL');
+        lines.destroy();
+        child.stdout.destroy();
+        child.stdin.destroy();
+      }, STOP_KILL_MS);
+      killTimer.unref();
+      void stopped.then(() => clearTimeout(killTimer));
+      return stopped;
+    }
     return {
       send: (frame) =>
         new Promise((resolve, reject) => {
           child.stdin.write(frame + '\n', (error) => (error ? reject(error) : resolve()));
         }),
-      stop: () => {
-        if (stopStarted) return stopped;
-        stopStarted = true;
-        try {
-          child.stdin.end();
-        } catch {
-          // stdin may already be destroyed after an unexpected exit.
-        }
-        child.kill('SIGTERM');
-        // A native app-server that ignores SIGTERM must not pin close() forever;
-        // escalate to SIGKILL and release the stdio pipes so the transport cannot leak fds.
-        const killTimer = setTimeout(() => {
-          child.kill('SIGKILL');
-          lines.destroy();
-          child.stdout.destroy();
-          child.stdin.destroy();
-        }, STOP_KILL_MS);
-        killTimer.unref();
-        void stopped.then(
-          () => clearTimeout(killTimer),
-          () => clearTimeout(killTimer),
-        );
-        return stopped;
-      },
+      stop,
     };
   }
   const socket = new WebSocket(websocketEndpoint(endpoint), { handshakeTimeout: 5_000 });
