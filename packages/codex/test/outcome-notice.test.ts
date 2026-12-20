@@ -71,8 +71,9 @@ test('interrupted outcome keeps the complete interrupted phrase and status', () 
 
 test('the summary phrase is not copied into detail and the projection keeps both contracts', () => {
   const { notice } = outcomeNotice('failed', '示例错误');
-  assert.equal(typeof notice.detail, 'string');
-  assert.ok(!notice.detail.includes('本轮执行失败'));
+  const detail = notice.detail;
+  assert.equal(typeof detail, 'string');
+  assert.ok(typeof detail === 'string' && !detail.includes('本轮执行失败'));
   const messages = history({
     ...base,
     turns: [{ id: 't', status: 'failed', items: [], error: { message: 'boom' } }],
