@@ -79,10 +79,10 @@ test('Agy tri-state permission frame projects one card and round-trips accept, a
   const card = waiting.approvals![0];
   assert.deepEqual(card.choices, ['accept', 'always', 'decline']);
   assert.equal(waiting.canReview, true);
-  assert.equal(waiting.session.activity.state, 'waiting-approval');
+  assert.equal(waiting.session.activity!.state, 'waiting-approval');
   assert.equal(waiting.access.mode, 'read-only');
 
-  await ctx.adapter.decideApproval(ctx.sid, card.key, 'accept');
+  await ctx.adapter.decideApproval!(ctx.sid, card.key, 'accept');
   assert.deepEqual(ctx.mock.responses.at(-1), {
     id: 'perm-once',
     result: { outcome: { outcome: 'selected', optionId: 'allow_once' } },
@@ -90,12 +90,12 @@ test('Agy tri-state permission frame projects one card and round-trips accept, a
 
   const afterAccept = await ctx.adapter.read(ctx.sid);
   assert.equal(afterAccept.approvals?.length ?? 0, 0);
-  assert.notEqual(afterAccept.session.activity.state, 'waiting-approval');
+  assert.notEqual(afterAccept.session.activity!.state, 'waiting-approval');
 
   ctx.mock.emit(permissionFrame('perm-always', ctx.sid));
   await delay(10);
   const alwaysCard = (await ctx.adapter.read(ctx.sid)).approvals![0];
-  await ctx.adapter.decideApproval(ctx.sid, alwaysCard.key, 'always');
+  await ctx.adapter.decideApproval!(ctx.sid, alwaysCard.key, 'always');
   assert.deepEqual(ctx.mock.responses.at(-1), {
     id: 'perm-always',
     result: { outcome: { outcome: 'selected', optionId: 'allow_always' } },
@@ -104,7 +104,7 @@ test('Agy tri-state permission frame projects one card and round-trips accept, a
   ctx.mock.emit(permissionFrame('perm-decline', ctx.sid));
   await delay(10);
   const declineCard = (await ctx.adapter.read(ctx.sid)).approvals![0];
-  await ctx.adapter.decideApproval(ctx.sid, declineCard.key, 'decline');
+  await ctx.adapter.decideApproval!(ctx.sid, declineCard.key, 'decline');
   assert.deepEqual(ctx.mock.responses.at(-1), {
     id: 'perm-decline',
     result: { outcome: { outcome: 'selected', optionId: 'reject_once' } },
@@ -126,10 +126,10 @@ test('disconnecting the owning transport converges the stuck approval to a stale
   const converged = await ctx.adapter.read(ctx.sid);
   assert.equal(converged.approvals?.length ?? 0, 0);
   assert.equal(typeof converged.staleApproval?.at, 'string');
-  assert.notEqual(converged.session.activity.state, 'waiting-approval');
+  assert.notEqual(converged.session.activity!.state, 'waiting-approval');
 
   await assert.rejects(
-    ctx.adapter.decideApproval(ctx.sid, card.key, 'accept'),
+    ctx.adapter.decideApproval!(ctx.sid, card.key, 'accept'),
     (error: unknown) => (error as { code?: string }).code === 'approval_stale',
   );
   assert.equal(ctx.mock.responses.length, 0);
@@ -146,7 +146,7 @@ test('a dead owner RPC still holding a request is pruned on read and refused by 
   Object.assign(ctx.mock.rpc, { closed: true });
 
   await assert.rejects(
-    ctx.adapter.decideApproval(ctx.sid, card.key, 'always'),
+    ctx.adapter.decideApproval!(ctx.sid, card.key, 'always'),
     (error: unknown) => (error as { code?: string }).code === 'approval_stale',
   );
   assert.equal(ctx.mock.responses.length, 0);
