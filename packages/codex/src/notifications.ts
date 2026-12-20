@@ -36,6 +36,7 @@ const notice = z.object({
       .object({
         id: z.string(),
         type: z.string(),
+        clientId: z.string().min(1).max(256).nullish(),
         phase: z.enum(['commentary', 'final_answer']).nullish(),
       })
       .optional(),
@@ -108,6 +109,9 @@ export function changes(
 ) {
   const observerId = randomUUID();
   const items = new Map<string, { nativeId: string; sample: NativeLiveText }>();
+  // Only an ordered item start establishes which input preceded an output.
+  // Deltas can arrive after a steer and must retain their original boundary.
+  const inputs = new Map<string, { turnId: string; clientId: string }>();
   const changed = new Set<string>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   function flush() {
@@ -151,9 +155,15 @@ export function changes(
       }, 60).unref();
       return;
     }
+    if (params.turnId && method === 'item/started' && params.item?.type === 'userMessage') {
+      inputs.delete(id);
+      if (params.item.clientId)
+        inputs.set(id, { turnId: params.turnId, clientId: params.item.clientId });
+    }
     if (params.turnId && params.item?.type === 'agentMessage') {
       const key = itemKey(id, params.turnId, params.item.id);
       if (method === 'item/started' && !items.has(key) && items.size < 256) {
+        const input = inputs.get(id);
         items.set(key, {
           nativeId: id,
           sample: {
@@ -161,6 +171,7 @@ export function changes(
             itemId: params.item.id,
             observerId,
             fromStart: true,
+            ...(input?.turnId === params.turnId && { inputId: input.clientId }),
             text: '',
             phase: params.item.phase ?? undefined,
           },
@@ -187,6 +198,7 @@ export function changes(
       callbacks?.onTurnStarted?.(id, params.turn.id);
     }
     const terminal = codexTurnEnd(method, params);
+    if (terminal && inputs.get(id)?.turnId === terminal.turnId) inputs.delete(id);
     if (terminal || method === 'thread/closed') {
       flush();
       for (const [key, entry] of items) {
@@ -196,6 +208,7 @@ export function changes(
       if (terminal) callbacks?.onTurnEnded?.(id, terminal.turnId);
     }
     if (method === 'thread/closed' || method === 'thread/reverted') {
+      inputs.delete(id);
       callbacks?.onThreadReset?.(id);
     }
     if (method.startsWith('item/') || method.startsWith('turn/') || method === 'thread/reverted') {
@@ -216,5 +229,6 @@ export function changes(
     clearTimeout(timer);
     flush();
     items.clear();
+    inputs.clear();
   };
 }

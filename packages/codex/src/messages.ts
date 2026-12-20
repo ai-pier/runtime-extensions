@@ -113,8 +113,7 @@ function commandTitle(command: unknown) {
   return result;
 }
 function display(p: Item, turn: Turn, threadId: string): Message[] {
-  const timestamp =
-    num(p.startedAtMs) ?? (turn.startedAt == null ? undefined : turn.startedAt * 1000);
+  const timestamp = num(p.startedAtMs);
   const base = {
     id: turn.id + '/' + p.id,
     turnId: turn.id,

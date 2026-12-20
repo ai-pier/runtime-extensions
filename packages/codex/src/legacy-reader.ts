@@ -3,7 +3,13 @@ import { channel } from 'node:diagnostics_channel';
 import type { Readable } from 'node:stream';
 import { PierError } from '@ai-pier/core';
 import { recordPlanCall, recordPlanEvent, applyUpdatePlanOutput } from './legacy-plan.ts';
-import { applyLegacyToolOutput, legacyToolCall, objectValue, validPhase } from './legacy-tools.ts';
+import {
+  applyLegacyToolOutput,
+  legacyToolCall,
+  objectValue,
+  recordedTime,
+  validPhase,
+} from './legacy-tools.ts';
 import type { AssistantRecord, TurnFacts } from './legacy-projection.ts';
 import { isUpdatePlanTool } from './plan.ts';
 
@@ -71,7 +77,7 @@ export async function readLegacyHistory(file: string, nativeId: string, end: num
         chat = 0;
         facts = byTurn.get(turnId) ?? {
           calls: new Map(),
-          assistant: [],
+          chat: [],
           plans: [],
           nextPlanEventSeq: 0,
         };
@@ -81,14 +87,25 @@ export async function readLegacyHistory(file: string, nativeId: string, end: num
     }
     if (!facts) continue;
     if (record.type === 'event_msg') {
-      if (p.type === 'user_message') chat++;
+      if (p.type === 'user_message') {
+        chat++;
+        facts.chat.push({
+          type: 'userMessage',
+          clientId: typeof p.client_id === 'string' && p.client_id ? p.client_id : undefined,
+          at: recordedTime(record.timestamp),
+        });
+      }
       // An async question event is synthesized from a tool call; it has no model message.
       // Its RPC card occupies the call's ordered slot, not a chatOffset of its own.
       if (p.type === 'agent_message' && p.delivery !== 'async') {
         chat++;
         if (typeof p.message === 'string') {
-          emittedAssistant = { text: p.message, phase: validPhase(p.phase) };
-          facts.assistant.push(emittedAssistant);
+          emittedAssistant = {
+            type: 'agentMessage',
+            at: recordedTime(record.timestamp),
+            phase: validPhase(p.phase),
+          };
+          facts.chat.push(emittedAssistant);
         }
       }
       if (p.type === 'plan_update') {
@@ -117,17 +134,9 @@ export async function readLegacyHistory(file: string, nativeId: string, end: num
       Array.isArray(p.content)
     ) {
       // The adjacent event and persisted response are the two native message projections.
-      const text = p.content
-        .map((raw: unknown) => {
-          const part = objectValue(raw);
-          return part?.type === 'output_text' && typeof part.text === 'string' ? part.text : '';
-        })
-        .join('');
-      if (text && text === previousAssistant.text) {
-        if (typeof p.id === 'string' && p.id) previousAssistant.id = p.id;
-        const phase = validPhase(p.phase);
-        if (phase && !previousAssistant.phase) previousAssistant.phase = phase;
-      }
+      if (typeof p.id === 'string' && p.id) previousAssistant.id = p.id;
+      const phase = validPhase(p.phase);
+      if (phase && !previousAssistant.phase) previousAssistant.phase = phase;
     }
     if (typeof p.call_id !== 'string') continue;
     const item = legacyToolCall(p, record.timestamp);
