@@ -79,9 +79,11 @@ test('Agy tri-state permission frame projects one card and round-trips accept, a
   const card = waiting.approvals![0];
   assert.deepEqual(card.choices, ['accept', 'always', 'decline']);
   assert.equal(waiting.canReview, true);
+  assert.ok(waiting.session.activity, 'permission frame must expose session activity');
   assert.equal(waiting.session.activity.state, 'waiting-approval');
   assert.equal(waiting.access.mode, 'read-only');
 
+  assert.ok(ctx.adapter.decideApproval, 'adapter must implement decideApproval');
   await ctx.adapter.decideApproval(ctx.sid, card.key, 'accept');
   assert.deepEqual(ctx.mock.responses.at(-1), {
     id: 'perm-once',
@@ -90,6 +92,7 @@ test('Agy tri-state permission frame projects one card and round-trips accept, a
 
   const afterAccept = await ctx.adapter.read(ctx.sid);
   assert.equal(afterAccept.approvals?.length ?? 0, 0);
+  assert.ok(afterAccept.session.activity, 'accepted approval must still expose activity');
   assert.notEqual(afterAccept.session.activity.state, 'waiting-approval');
 
   ctx.mock.emit(permissionFrame('perm-always', ctx.sid));
@@ -126,8 +129,10 @@ test('disconnecting the owning transport converges the stuck approval to a stale
   const converged = await ctx.adapter.read(ctx.sid);
   assert.equal(converged.approvals?.length ?? 0, 0);
   assert.equal(typeof converged.staleApproval?.at, 'string');
+  assert.ok(converged.session.activity, 'converged approval must expose activity');
   assert.notEqual(converged.session.activity.state, 'waiting-approval');
 
+  assert.ok(ctx.adapter.decideApproval, 'adapter must implement decideApproval');
   await assert.rejects(
     ctx.adapter.decideApproval(ctx.sid, card.key, 'accept'),
     (error: unknown) => (error as { code?: string }).code === 'approval_stale',
@@ -145,6 +150,7 @@ test('a dead owner RPC still holding a request is pruned on read and refused by 
 
   Object.assign(ctx.mock.rpc, { closed: true });
 
+  assert.ok(ctx.adapter.decideApproval, 'adapter must implement decideApproval');
   await assert.rejects(
     ctx.adapter.decideApproval(ctx.sid, card.key, 'always'),
     (error: unknown) => (error as { code?: string }).code === 'approval_stale',
