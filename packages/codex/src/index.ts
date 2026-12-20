@@ -1165,7 +1165,13 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       let acceptedTurn: string | undefined;
       try {
         const result = decode(
-          z.object({ turn: z.object({ id: z.string() }) }),
+          z.object({
+            threadId: z.literal(nativeId).optional(),
+            turn: z.object({
+              id: z.string().regex(/\S/),
+              threadId: z.literal(nativeId).optional(),
+            }),
+          }),
           await rpc.request('turn/start', {
             threadId: nativeId,
             ...permission,
@@ -1182,16 +1188,9 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           'turn/start',
         );
         acceptedTurn = result.turn.id;
-        // Admission is earlier than publishing the first input to native history. Opening the
-        // new chat requires both facts, especially on app-servers with an asynchronous rollout.
-        await firstInput.wait(acceptedTurn);
-        const stored = await readThread(rpc, nativeId, fullThread, true);
-        if (
-          !stored.turns.some(
-            (t) => t.id === acceptedTurn && t.items.some((i) => i.type === 'userMessage'),
-          )
-        )
-          throw new PierError('codex_creation_history', '新会话尚未记录首条输入。', 502);
+        await firstInput.confirm(acceptedTurn, images.length ? undefined : text, () =>
+          readThread(rpc, nativeId, fullThread, true),
+        );
         if (settings?.permissionMode) rememberedPermissions.set(nativeId, settings.permissionMode);
         return { nativeId, turnId: acceptedTurn };
       } catch (error) {

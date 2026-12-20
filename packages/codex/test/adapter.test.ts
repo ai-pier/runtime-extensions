@@ -271,13 +271,17 @@ test('Codex creation and follow-up send the selected approval reviewer and sandb
   ];
   for (const choice of choices) {
     const current = { ...base, cwd: process.cwd() };
-    const { adapter, calls } = fixture((method, _params, publish) => {
+    const { adapter, calls } = fixture((method, params, publish) => {
       if (method === 'thread/start' || method === 'thread/read') return { thread: current };
       if (method === 'thread/loaded/list') return { data: ['one'] };
       if (method === 'turn/start') {
         publish({
           method: 'item/completed',
-          params: { threadId: 'one', turnId: 't', item: { id: 'u', type: 'userMessage' } },
+          params: {
+            threadId: 'one',
+            turnId: 't',
+            item: { id: 'u', type: 'userMessage', content: params.input },
+          },
         });
         return { turn: { id: 't' } };
       }
@@ -1122,7 +1126,7 @@ test('Codex forwards SessionMcpScope across create, fork, and resume', async () 
                 params: {
                   threadId: 'created-1',
                   turnId: 't',
-                  item: { id: 'u', type: 'userMessage' },
+                  item: { id: 'u', type: 'userMessage', content: params.input },
                 },
               });
             }

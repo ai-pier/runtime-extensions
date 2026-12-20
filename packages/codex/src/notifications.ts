@@ -5,6 +5,7 @@ import { PierError } from '@ai-pier/core';
 import type { NativeChange, NativeLiveText, NativeTransition } from '@ai-pier/core';
 import { z } from 'zod';
 import { planExplanation, planSteps, type PlanStep } from './plan.ts';
+import type { FullThread } from './protocol.ts';
 import type { CodexRpc } from './transport.ts';
 
 export interface LivePlanUpdate {
@@ -36,6 +37,7 @@ const notice = z.object({
       .object({
         id: z.string(),
         type: z.string(),
+        content: z.unknown().optional(),
         clientId: z.string().min(1).max(256).nullish(),
         phase: z.enum(['commentary', 'final_answer']).nullish(),
       })
@@ -44,14 +46,19 @@ const notice = z.object({
   }),
 });
 
+const firstText = z.tuple([z.object({ type: z.literal('text'), text: z.string() })]);
+
 /** Install before turn/start so that an early native input event cannot be lost. */
 export function observeFirstInput(rpc: CodexRpc, nativeId: string) {
   if (!rpc.observe) throw new PierError('codex_protocol', 'Codex 连接不提供原生会话事件。', 502);
-  const readableTurns = new Set<string>();
+  // A terminal notice has no item. Keep the first completed user item even if the
+  // turn ends or the transport closes before the turn/start promise resumes.
+  const inputs = new Map<string, z.infer<typeof notice>['params']['item']>();
   const events = new EventEmitter();
   let waitingFor: string | undefined;
   let disconnected = false;
   const stop = rpc.observe((frame) => {
+    if (disconnected) return;
     if (frame === null) {
       disconnected = true;
       events.emit('ready');
@@ -61,20 +68,42 @@ export function observeFirstInput(rpc: CodexRpc, nativeId: string) {
     if (!result.success) return;
     const { method, params } = result.data;
     if (params.threadId !== nativeId) return;
-    const turnId =
-      method === 'item/completed' && params.item?.type === 'userMessage'
-        ? params.turnId
-        : codexTurnEnd(method, params)?.turnId;
-    if (!turnId) return;
-    readableTurns.add(turnId);
+    const input =
+      method === 'item/completed' && params.item?.type === 'userMessage' ? params.item : undefined;
+    const turnId = input ? params.turnId : codexTurnEnd(method, params)?.turnId;
+    if (!turnId || (waitingFor && turnId !== waitingFor)) return;
+    if (!inputs.get(turnId)) inputs.set(turnId, input);
     if (turnId === waitingFor) events.emit('ready');
   });
   return {
-    async wait(turnId: string) {
+    async confirm(
+      turnId: string,
+      expectedText: string | undefined,
+      read: () => Promise<FullThread>,
+    ) {
       waitingFor = turnId;
-      if (!disconnected && !readableTurns.has(turnId))
+      if (!disconnected && !inputs.has(turnId))
         await once(events, 'ready', { signal: AbortSignal.timeout(15_000) });
-      if (disconnected) throw new PierError('codex_disconnected', 'Codex 在确认历史前断开。', 503);
+
+      // A complete native text item proves the input on this admitted turn. History
+      // publication is asynchronous. Never replace conflicting evidence with a read.
+      const observed = inputs.get(turnId);
+      let input = observed;
+      if (expectedText === undefined || observed?.content === undefined) {
+        if (disconnected)
+          throw new PierError('codex_disconnected', 'Codex 在确认历史前断开。', 503);
+        const stored = await read();
+        input = stored.turns
+          .find((t) => t.id === turnId)
+          ?.items.find((i) => i.type === 'userMessage');
+        if (!input || (observed && observed.id !== input.id))
+          throw new PierError('codex_creation_history', '新会话尚未确认首条输入。', 502);
+      }
+      if (expectedText !== undefined) {
+        const content = firstText.safeParse(input?.content);
+        if (!input?.id.trim() || !content.success || content.data[0].text !== expectedText)
+          throw new PierError('codex_creation_input', '新会话的首条输入与请求不一致。', 502);
+      }
     },
     close: stop,
   };
