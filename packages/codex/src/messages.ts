@@ -444,7 +444,9 @@ export function history(t: FullThread, toolBodies?: 'on-demand'): Message[] {
     });
     const messages = entries.flatMap((entry) => entry.messages);
     if (turn.status === 'failed' || turn.status === 'interrupted') {
-      const title = turn.status === 'failed' ? '本轮执行失败' : '本轮已中断';
+      // status owns the terminal state (chip and machine reads); the title names
+      // only the subject so the shared heading never repeats 失败/中断 twice.
+      const title = '本轮执行';
       messages.push({
         id: turn.id + '/outcome',
         turnId: turn.id,
