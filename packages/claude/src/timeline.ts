@@ -291,10 +291,7 @@ function rowHasCall(blocks: readonly Block[]): boolean {
  * Claude Code can persist a single provider response as either one combined row or
  * consecutive per-block rows (e.g. thinking -> text -> tool_use) sharing message.id.
  */
-function assistantPhases(
-  rows: readonly HistoryRow[],
-  failures: ReadonlyMap<string, string>,
-): Array<Message['phase']> {
+function assistantPhases(rows: readonly HistoryRow[]): Array<Message['phase']> {
   const phases: Array<Message['phase']> = new Array(rows.length);
   let i = 0;
   while (i < rows.length) {
@@ -304,7 +301,7 @@ function assistantPhases(
       row.is_meta ||
       row.history_gap ||
       row.isCompactSummary ||
-      failures.has(row.uuid)
+      row.apiFailure
     ) {
       i++;
       continue;
@@ -321,7 +318,7 @@ function assistantPhases(
         next.is_meta ||
         next.history_gap ||
         next.isCompactSummary ||
-        failures.has(next.uuid)
+        next.apiFailure
       ) {
         break;
       }
@@ -353,13 +350,12 @@ function assistantPhases(
 export function convertMessages(
   rows: HistoryRow[],
   id: string,
-  failures: ReadonlyMap<string, string> = new Map(),
   projection = projectTurns(rows),
 ): Message[] {
   const messages: Message[] = [];
   const pending = new Map<string, ToolMessage>();
   const pendingPlans = new Map<string, PendingPlan>();
-  const phases = assistantPhases(rows, failures);
+  const phases = assistantPhases(rows);
   let baseTasks: TrackedTask[] = [];
   const pendingTaskOps: PendingTaskOp[] = [];
   let nextTaskSeq = 1;
@@ -413,7 +409,7 @@ export function convertMessages(
     if (row.session_id !== id)
       throw new PierError('source_identity_mismatch', 'Claude 历史不属于这段会话', 502);
     const turnId = projection.turnIds[rowIndex];
-    const failure = failures.get(row.uuid);
+    const failure = row.apiFailure;
     if (failure) {
       messages.push({
         id: row.uuid + ':0',

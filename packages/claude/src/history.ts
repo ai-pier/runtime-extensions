@@ -265,6 +265,22 @@ function lastModel(rows: readonly SessionMessage[]) {
   }
 }
 
+// Keep only a public label on this SDK-selected row. API payloads can contain private text.
+function nativeFailure(message: unknown, error: unknown) {
+  const { model, content, stop_reason } = object(message);
+  if (model !== '<synthetic>') return;
+  const block = Array.isArray(content) && content.length === 1 ? object(content[0]) : undefined;
+  if (block?.text === 'Request timed out') return '本轮回复超时';
+  if (
+    error === 'invalid_request' &&
+    stop_reason === 'stop_sequence' &&
+    block?.type === 'text' &&
+    block.text === 'Prompt is too long'
+  )
+    return '本轮上下文过长';
+  return '本轮回复失败';
+}
+
 // Restore only facts belonging to rows on the SDK-selected branch. In particular,
 // the SDK flattens visibility flags into is_meta and omits local_command.content.
 function nativeRow(row: SessionMessage, record?: TranscriptRecord): HistoryRow {
@@ -272,12 +288,15 @@ function nativeRow(row: SessionMessage, record?: TranscriptRecord): HistoryRow {
   const raw = record.entry;
   if (row.type === 'system' && raw.subtype === 'local_command' && typeof raw.content === 'string')
     return { ...row, message: { content: raw.content } };
-  if (row.type === 'assistant')
+  if (row.type === 'assistant') {
+    const isApiErrorMessage = raw.isApiErrorMessage === true;
     return {
       ...row,
-      isApiErrorMessage: raw.isApiErrorMessage === true,
+      isApiErrorMessage,
+      apiFailure: isApiErrorMessage ? nativeFailure(row.message, raw.error) : undefined,
       endByte: raw.forkedFrom ? undefined : record.endByte,
     };
+  }
   if (row.type !== 'user') return row;
   return {
     ...row,
@@ -288,18 +307,6 @@ function nativeRow(row: SessionMessage, record?: TranscriptRecord): HistoryRow {
     sourceToolUseID: raw.sourceToolUseID,
     toolUseResult: raw.toolUseResult,
   };
-}
-
-function nativeFailures(rows: readonly HistoryRow[]) {
-  const failures = new Map<string, string>();
-  for (const row of rows) {
-    if (!row.isApiErrorMessage || object(row.message).model !== '<synthetic>') continue;
-    const content = object(row.message).content;
-    const text =
-      Array.isArray(content) && content.length === 1 ? object(content[0]).text : undefined;
-    failures.set(row.uuid, text === 'Request timed out' ? '本轮回复超时' : '本轮回复失败');
-  }
-  return failures;
 }
 
 interface TurnRange extends ObservedTurn {
@@ -402,7 +409,7 @@ async function readSnapshot(id: string, file: TranscriptFile) {
   const start = performance.now();
   const rows = await readConversationRows(id, file.path);
   const projection = projectTurns(rows);
-  const messages = convertMessages(rows, id, nativeFailures(rows), projection);
+  const messages = convertMessages(rows, id, projection);
   const ranges = turnRanges(messages, projection.turns);
   const snapshot = {
     revision: file.revision,
