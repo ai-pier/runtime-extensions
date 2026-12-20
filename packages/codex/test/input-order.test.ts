@@ -58,3 +58,52 @@ test('steering records the exact client input at assistant start, including dela
     ],
   );
 });
+
+test('after restart a delayed fragment does not inherit the new input and requests one ordered read', () => {
+  const hints: string[] = [],
+    rows: NativeLiveText[] = [];
+  let notify!: (frame: unknown) => void;
+  const connect = () =>
+    changes(
+      {
+        async request() {
+          throw new Error('unexpected request');
+        },
+        observe(callback) {
+          notify = callback;
+          return () => {};
+        },
+      },
+      (hint) => {
+        if (hint.liveText) rows.push(hint.liveText);
+        else if (hint.changedTurn) hints.push(hint.changedTurn);
+      },
+    );
+  const boundary = (id: string) =>
+    notify({
+      method: 'item/started',
+      params: {
+        threadId: 'thread',
+        turnId: 't',
+        item: { type: 'userMessage', id, clientId: 'client-' + id },
+      },
+    });
+  const stop = connect();
+  boundary('first');
+  stop();
+  const disconnect = connect();
+  boundary('second');
+  hints.length = 0;
+  for (const delta of ['late', ' fragment']) {
+    notify({
+      method: 'item/agentMessage/delta',
+      params: { threadId: 'thread', turnId: 't', itemId: 'old', delta },
+    });
+  }
+  disconnect();
+  assert.deepEqual(hints, ['t']);
+  assert.deepEqual(
+    rows.map((r) => [r.itemId, r.inputId, r.fromStart, r.text]),
+    [['old', undefined, false, 'late fragment']],
+  );
+});

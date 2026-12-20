@@ -20,6 +20,23 @@ import type { FullThread } from './protocol.ts';
 type Item = FullThread['turns'][number]['items'][number];
 type Turn = FullThread['turns'][number];
 const str = (value: unknown) => (typeof value === 'string' ? value : '');
+function inputSource(item: Item) {
+  return str(item.clientId) || str(item.sourceMessageId) || item.id;
+}
+
+/** Empty in-flight assistant items exist in the ordered active snapshot even
+ * when they produce no history message. Keep their exact input boundary. */
+export function liveInputs(turn: Turn) {
+  const bindings: { itemId: string; inputId: string }[] = [];
+  if (turn.status !== 'inProgress') return bindings;
+  let inputId: string | undefined;
+  for (const item of turn.items) {
+    if (item.type === 'userMessage') inputId = inputSource(item);
+    if (item.type === 'agentMessage' && inputId && !item.text)
+      bindings.push({ itemId: item.id, inputId });
+  }
+  return bindings;
+}
 const num = (value: unknown) => (typeof value === 'number' ? value : undefined);
 function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -119,7 +136,7 @@ function display(p: Item, turn: Turn, threadId: string): Message[] {
     turnId: turn.id,
     nativeType: p.type,
     ...(p.type === 'userMessage' && {
-      sourceMessageId: str(p.clientId) || str(p.sourceMessageId) || p.id,
+      sourceMessageId: inputSource(p),
     }),
     ...(p.type === 'agentMessage' && { sourceMessageId: str(p.sourceMessageId) || p.id }),
     ...(p.type === 'agentMessage' &&

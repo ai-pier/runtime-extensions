@@ -37,7 +37,7 @@ import { isUpdatePlanTool, planExplanation, planFingerprint, planSteps } from '.
 import { readVisualization } from './visualization.ts';
 import { readNativeImage } from './images.ts';
 import { LegacyHistory } from './legacy.ts';
-import { history, readToolBody } from './messages.ts';
+import { history, liveInputs, readToolBody } from './messages.ts';
 import { reconcileListedThreads } from './threads.ts';
 import { ActivityReader } from './activity.ts';
 import {
@@ -353,6 +353,7 @@ async function readTurns(
 function summarizeTurns(t: FullThread): TurnSummary[] {
   return t.turns.map((turn) => ({
     id: turn.id,
+    liveInputs: liveInputs(turn),
     status:
       turn.status === 'inProgress'
         ? 'running'

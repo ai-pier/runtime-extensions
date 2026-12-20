@@ -145,6 +145,9 @@ export function changes(
           },
         };
         items.set(key, entry);
+        // A late subscriber did not see this item's start. Invalidate the
+        // ordered turn once, without assigning the latest observed user.
+        publish({ nativeId: id, scope: 'messages', changedTurn: params.turnId });
       }
       if (entry.sample.text.length + params.delta.length > 4_000_000) return;
       entry.sample.text += params.delta;

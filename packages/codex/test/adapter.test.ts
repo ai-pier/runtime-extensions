@@ -1463,3 +1463,39 @@ test(
     assert.equal(detail.canFork, true);
   },
 );
+
+test('a fresh reader binds empty active outputs using exact item order across two steers', async () => {
+  const user = (id: string) => ({
+    type: 'userMessage',
+    id,
+    clientId: 'client-' + id,
+    content: [
+      { type: 'text', text: 'same' },
+      { type: 'image', url: 'data:image/png;base64,eA==' },
+    ],
+  });
+  const agent = (id: string) => ({ type: 'agentMessage', id, text: '' });
+  const thread = {
+    ...base,
+    status: { type: 'active', activeFlags: [] },
+    turns: [
+      {
+        ...base.turns[0],
+        status: 'inProgress',
+        items: [agent('before'), user('u1'), agent('old'), user('u2'), agent('new')],
+      },
+    ],
+  };
+  const { adapter } = fixture((method) =>
+    method === 'thread/loaded/list' ? { data: ['one'], nextCursor: null } : { thread },
+  );
+  const detail = await adapter.read('one');
+  assert.deepEqual(detail.turns?.[0].liveInputs, [
+    { itemId: 'old', inputId: 'client-u1' },
+    { itemId: 'new', inputId: 'client-u2' },
+  ]);
+  assert.deepEqual(
+    detail.messages.filter((m) => m.role === 'user').map((m) => m.sourceMessageId),
+    ['client-u1', 'client-u1', 'client-u2', 'client-u2'],
+  );
+});
