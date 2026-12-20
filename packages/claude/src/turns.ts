@@ -8,6 +8,7 @@ export interface HistoryRow extends SessionMessage, NativeMetadata {
   timestamp?: string;
   history_gap?: boolean;
   isApiErrorMessage?: boolean;
+  apiFailure?: string;
   endByte?: number;
   tool_result_meta?: {
     id: string;
