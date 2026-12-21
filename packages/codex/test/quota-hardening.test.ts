@@ -784,3 +784,387 @@ test('Finding 11: causeCode enforces a strict closed whitelist and maps arbitrar
     channel('ai-pier.codex.quota').unsubscribe(onEvent);
   }
 });
+
+test('R2-1: cold-start workspaceRoutingReady with explicit accountId B rejects stale refresh for A', async () => {
+  const scopeA = { quotaScopeId: 'scope-a', accountGeneration: 'gen-a' };
+  const scopeB = { quotaScopeId: 'scope-b', accountGeneration: 'gen-b' };
+  let listener: (raw: unknown) => void = () => {};
+  const rlStarted = deferred();
+  const rlGate = deferred();
+  const rpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return captureConfig;
+      if (method === 'account/read') return captureAccount;
+      rlStarted.resolve();
+      await rlGate.promise;
+      return makeRateLimits('acct-a', 15);
+    },
+    observe(next) {
+      listener = next;
+      return () => {};
+    },
+  };
+  const quota = createCodexQuota(
+    async () => rpc,
+    (id) => (id === 'acct-b' ? scopeB : scopeA),
+  );
+  const inFlight = quota.read({ mode: 'refresh' });
+  await rlStarted.promise;
+  listener({
+    method: 'account/updated',
+    params: {
+      authMode: 'chatgpt',
+      planType: 'prolite',
+      reason: 'workspaceRoutingReady',
+      accountId: 'acct-b',
+    },
+  });
+  rlGate.resolve();
+  assert.deepEqual(await inFlight, { kind: 'unavailable', reason: 'scope-unverified' });
+  assert.equal(quota.scope(), undefined);
+  assert.deepEqual(await quota.read({ mode: 'cached' }), {
+    kind: 'unavailable',
+    reason: 'not-observed',
+  });
+  quota.close();
+});
+
+test('R2-2: cold-start concurrent A (fast) then newer B (slower) lets B supersede A cleanly', async () => {
+  const scopeA = { quotaScopeId: 'scope-a', accountGeneration: 'gen-a' };
+  const scopeB = { quotaScopeId: 'scope-b', accountGeneration: 'gen-b' };
+  let currentHostScope = scopeA;
+  const resolveScope = (id?: string) =>
+    id === 'acct-a' ? scopeA : id === 'acct-b' ? scopeB : currentHostScope;
+  let calls = 0;
+  const aStarted = deferred();
+  const aGate = deferred();
+  const bStarted = deferred();
+  const bGate = deferred();
+  const rpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return captureConfig;
+      if (method === 'account/read') return captureAccount;
+      const idx = ++calls;
+      if (idx === 1) {
+        aStarted.resolve();
+        await aGate.promise;
+        return makeRateLimits('acct-a', 20);
+      }
+      bStarted.resolve();
+      await bGate.promise;
+      return makeRateLimits('acct-b', 65);
+    },
+    observe: () => () => {},
+  };
+  const quota = createCodexQuota(async () => rpc, resolveScope);
+  const reqA = quota.read({ mode: 'refresh' });
+  await aStarted.promise;
+  const reqB = quota.read({ mode: 'refresh' });
+  await bStarted.promise;
+
+  // Older A completes first on cold start.
+  aGate.resolve();
+  assert.equal((await reqA).kind, 'available');
+  assert.deepEqual(quota.scope(), scopeA);
+
+  // Newer B (started while still cold, higher seq) completes second and supersedes A.
+  currentHostScope = scopeB;
+  bGate.resolve();
+  const resB = await reqB;
+  assert.equal(resB.kind, 'available');
+  assert.deepEqual(quota.scope(), scopeB);
+  const cached = await quota.read({ mode: 'cached' });
+  assert.equal(cached.kind, 'available');
+  if (cached.kind === 'available') {
+    assert.deepEqual(cached.snapshot.scope, scopeB);
+  }
+  quota.close();
+});
+
+test('R2-3: stale refresh with accountId null does not invalidate a newer verified scope B', async () => {
+  const scopeB = { quotaScopeId: 'scope-b', accountGeneration: 'gen-b' };
+  let calls = 0;
+  const staleNullStarted = deferred();
+  const staleNullGate = deferred();
+  const newerBStarted = deferred();
+  const newerBGate = deferred();
+  const rpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return captureConfig;
+      if (method === 'account/read') return captureAccount;
+      const idx = ++calls;
+      if (idx === 1) {
+        staleNullStarted.resolve();
+        await staleNullGate.promise;
+        return makeRateLimits(null, 10);
+      }
+      newerBStarted.resolve();
+      await newerBGate.promise;
+      return makeRateLimits('acct-b', 72);
+    },
+    observe: () => () => {},
+  };
+  const quota = createCodexQuota(
+    async () => rpc,
+    () => scopeB,
+  );
+  const staleNull = quota.read({ mode: 'refresh' });
+  await staleNullStarted.promise;
+  const newerB = quota.read({ mode: 'refresh' });
+  await newerBStarted.promise;
+
+  // Newer B commits first.
+  newerBGate.resolve();
+  assert.equal((await newerB).kind, 'available');
+  assert.deepEqual(quota.scope(), scopeB);
+
+  // Older refresh resolves with accountId: null and must NOT wipe B's verified scope/baseline.
+  staleNullGate.resolve();
+  assert.deepEqual(await staleNull, { kind: 'unavailable', reason: 'scope-unverified' });
+  assert.deepEqual(quota.scope(), scopeB);
+  assert.equal((await quota.read({ mode: 'cached' })).kind, 'available');
+  quota.close();
+});
+
+test('R2-4: structured 429 takes precedence over timeout text in transport and classifier', async (t) => {
+  assert.deepEqual(
+    classifyQuotaFailure(
+      { status: 429, message: '429 rate limit timeout waiting for upstream' },
+      'rateLimits',
+      false,
+    ),
+    { kind: 'failed', code: 'rate-limited' },
+  );
+  assert.deepEqual(
+    classifyQuotaFailure(
+      { code: 429, message: 'request timeout while rate limited' },
+      'rateLimits',
+      false,
+    ),
+    { kind: 'failed', code: 'rate-limited' },
+  );
+  assert.deepEqual(
+    classifyQuotaFailure(
+      { status: 504, message: '504 gateway timeout after 429 ms' },
+      'rateLimits',
+      false,
+    ),
+    { kind: 'failed', code: 'timeout' },
+  );
+
+  const home = await mkdtemp(join(tmpdir(), 'codex-ws-r2-429-'));
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const endpoint = `ws://127.0.0.1:${address.port}`;
+  server.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as { id?: number; method?: string };
+      if (msg.method === 'initialized') return;
+      if (msg.method === 'initialize') {
+        ws.send(JSON.stringify({ id: msg.id, result: { codexHome: home } }));
+        return;
+      }
+      if (msg.method === 'account/rateLimits/read') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            error: { code: 429, message: '429 rate limit timeout' },
+          }),
+        );
+      }
+    });
+  });
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  });
+  const rpc = await connectCodex({ home, executable: 'codex', endpoint }, () => {});
+  try {
+    await assert.rejects(
+      () => rpc.request('account/rateLimits/read', { excludeResetCreditDetails: true }),
+      { code: 'quota_rate_limited', status: 429 },
+    );
+  } finally {
+    await rpc.close?.();
+  }
+});
+
+test('R3-1: cold-start workspaceRoutingReady(B) protects against later-seq in-flight stale A after B commits', async () => {
+  const scopeA = { quotaScopeId: 'scope-a', accountGeneration: 'gen-a' };
+  const scopeB = { quotaScopeId: 'scope-b', accountGeneration: 'gen-b' };
+  let listener: (raw: unknown) => void = () => {};
+  let calls = 0;
+  const firstStarted = deferred();
+  const firstGate = deferred();
+  const secondStarted = deferred();
+  const secondGate = deferred();
+  const rpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return captureConfig;
+      if (method === 'account/read') return captureAccount;
+      const idx = ++calls;
+      if (idx === 1) {
+        firstStarted.resolve();
+        await firstGate.promise;
+        return makeRateLimits('acct-b', 42);
+      }
+      secondStarted.resolve();
+      await secondGate.promise;
+      return makeRateLimits('acct-a', 11);
+    },
+    observe(next) {
+      listener = next;
+      return () => {};
+    },
+  };
+  const quota = createCodexQuota(
+    async () => rpc,
+    (id) => (id === 'acct-a' ? scopeA : scopeB),
+  );
+  const req1 = quota.read({ mode: 'refresh' });
+  await firstStarted.promise;
+  const req2 = quota.read({ mode: 'refresh' });
+  await secondStarted.promise;
+
+  // workspaceRoutingReady(B) arrives while BOTH req1 and req2 are in flight.
+  listener({
+    method: 'account/updated',
+    params: {
+      authMode: 'chatgpt',
+      planType: 'prolite',
+      reason: 'workspaceRoutingReady',
+      accountId: 'acct-b',
+    },
+  });
+
+  // req1 (seq 1) commits B first.
+  firstGate.resolve();
+  assert.equal((await req1).kind, 'available');
+  assert.deepEqual(quota.scope(), scopeB);
+
+  // req2 (seq 2, already in flight when notification arrived) returns stale A and MUST NOT overwrite B.
+  secondGate.resolve();
+  assert.deepEqual(await req2, { kind: 'unavailable', reason: 'scope-unverified' });
+  assert.deepEqual(quota.scope(), scopeB);
+  quota.close();
+});
+
+test('R3-1b: same-account workspaceRoutingReady(B) arriving AFTER B commits still blocks in-flight stale A', async () => {
+  const scopeA = { quotaScopeId: 'scope-a', accountGeneration: 'gen-a' };
+  const scopeB = { quotaScopeId: 'scope-b', accountGeneration: 'gen-b' };
+  let listener: (raw: unknown) => void = () => {};
+  let calls = 0;
+  const firstStarted = deferred();
+  const firstGate = deferred();
+  const secondStarted = deferred();
+  const secondGate = deferred();
+  const rpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return captureConfig;
+      if (method === 'account/read') return captureAccount;
+      const idx = ++calls;
+      if (idx === 1) {
+        firstStarted.resolve();
+        await firstGate.promise;
+        return makeRateLimits('acct-b', 42);
+      }
+      secondStarted.resolve();
+      await secondGate.promise;
+      return makeRateLimits('acct-a', 11);
+    },
+    observe(next) {
+      listener = next;
+      return () => {};
+    },
+  };
+  const quota = createCodexQuota(
+    async () => rpc,
+    (id) => (id === 'acct-a' ? scopeA : scopeB),
+  );
+  const req1 = quota.read({ mode: 'refresh' });
+  await firstStarted.promise;
+  const req2 = quota.read({ mode: 'refresh' });
+  await secondStarted.promise;
+
+  // req1 (seq 1) commits B first while req2 (seq 2) is still in flight.
+  firstGate.resolve();
+  assert.equal((await req1).kind, 'available');
+  assert.deepEqual(quota.scope(), scopeB);
+
+  // Same-account workspaceRoutingReady(B) arrives AFTER B committed -> must pin notifiedAtSeq >= 2.
+  listener({
+    method: 'account/updated',
+    params: {
+      authMode: 'chatgpt',
+      planType: 'prolite',
+      reason: 'workspaceRoutingReady',
+      accountId: 'acct-b',
+    },
+  });
+
+  // req2 returns stale A and must NOT overwrite B.
+  secondGate.resolve();
+  assert.deepEqual(await req2, { kind: 'unavailable', reason: 'scope-unverified' });
+  assert.deepEqual(quota.scope(), scopeB);
+  quota.close();
+});
+
+test('R3-2: stale config/read or account/read non-subscription result never wipes newer committed B', async () => {
+  const scopeB = { quotaScopeId: 'scope-b', accountGeneration: 'gen-b' };
+  let configCalls = 0;
+  const staleConfigStarted = deferred();
+  const staleConfigGate = deferred();
+  const newerBStarted = deferred();
+  const newerBGate = deferred();
+  const rpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') {
+        const idx = ++configCalls;
+        if (idx === 1) {
+          staleConfigStarted.resolve();
+          await staleConfigGate.promise;
+          return { config: { model_provider: 'custom-proxy' } };
+        }
+        return captureConfig;
+      }
+      if (method === 'account/read') return captureAccount;
+      newerBStarted.resolve();
+      await newerBGate.promise;
+      return makeRateLimits('acct-b', 55);
+    },
+    observe: () => () => {},
+  };
+  const quota = createCodexQuota(
+    async () => rpc,
+    () => scopeB,
+  );
+  const staleReq = quota.read({ mode: 'refresh' });
+  await staleConfigStarted.promise;
+  const newerReq = quota.read({ mode: 'refresh' });
+  await newerBStarted.promise;
+
+  newerBGate.resolve();
+  assert.equal((await newerReq).kind, 'available');
+  assert.deepEqual(quota.scope(), scopeB);
+
+  staleConfigGate.resolve();
+  assert.deepEqual(await staleReq, { kind: 'unavailable', reason: 'scope-unverified' });
+  assert.deepEqual(quota.scope(), scopeB);
+  assert.equal((await quota.read({ mode: 'cached' })).kind, 'available');
+  quota.close();
+});
+
+test('R3-3: structured rpcCode 429 in PierError details wins over timeout wording', () => {
+  assert.deepEqual(
+    classifyQuotaFailure(
+      new PierError('codex_rpc', 'upstream timeout on rate limit', 502, undefined, {
+        rpcCode: 429,
+      }),
+      'account',
+      false,
+    ),
+    { kind: 'failed', code: 'rate-limited' },
+  );
+});

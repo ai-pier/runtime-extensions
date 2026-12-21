@@ -292,9 +292,16 @@ export async function connectCodex(
           }
           throw new PierError('codex_disconnected', 'Codex app-server connection was closed.', 503);
         }
+        if (method === 'account/rateLimits/read' && code === 429)
+          throw new PierError(
+            'quota_rate_limited',
+            'Codex account quota read is rate limited.',
+            429,
+          );
         if (
           ((code === 0 || code == null) && /request timeout/i.test(detail)) ||
-          (method === 'account/rateLimits/read' && isTimeoutRpcError(code, detail))
+          (method === 'account/rateLimits/read' &&
+            (code === 408 || code === 504 || isTimeoutRpcError(code, detail)))
         ) {
           throw new PierError(
             'codex_timeout',

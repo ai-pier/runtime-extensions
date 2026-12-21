@@ -135,6 +135,8 @@ export function createCodexQuota(
   let baseline: LocalQuotaSnapshot | undefined;
   let verified: LocalQuotaScope | undefined;
   let accountIdentity: string | undefined;
+  let notifiedAccountId: string | undefined;
+  let notifiedAtSeq = 0;
   let watched: CodexRpc | undefined;
   let stop: (() => void) | undefined;
   let epoch = 0;
@@ -148,19 +150,41 @@ export function createCodexQuota(
     verified = undefined;
     baseline = undefined;
     accountIdentity = undefined;
+    notifiedAccountId = undefined;
+    notifiedAtSeq = 0;
     epoch++;
     eventFailure = false;
   };
   const handleAccountUpdated = (params: unknown) => {
     const updated = accountUpdatedSchema.safeParse(params);
+    if (
+      !updated.success ||
+      updated.data.reason !== 'workspaceRoutingReady' ||
+      updated.data.authMode !== 'chatgpt'
+    ) {
+      invalidate();
+      return;
+    }
+    const incomingId = updated.data.accountId ?? undefined;
     const hasVerifiedIdentity = verified !== undefined || accountIdentity !== undefined;
-    const sameOwnerRoutingReady =
-      updated.success &&
-      updated.data.reason === 'workspaceRoutingReady' &&
-      updated.data.authMode === 'chatgpt' &&
-      (!hasVerifiedIdentity ||
-        (accountIdentity !== undefined && updated.data.accountId === accountIdentity));
-    if (!sameOwnerRoutingReady) invalidate();
+    if (hasVerifiedIdentity) {
+      if (incomingId === undefined || incomingId !== accountIdentity) {
+        invalidate();
+        return;
+      }
+      notifiedAccountId = incomingId;
+      notifiedAtSeq = readSeq;
+      return;
+    }
+    if (incomingId !== undefined) {
+      if (notifiedAccountId !== undefined && notifiedAccountId !== incomingId) {
+        invalidate();
+      }
+      notifiedAccountId = incomingId;
+      notifiedAtSeq = readSeq;
+    } else if (notifiedAccountId !== undefined) {
+      invalidate();
+    }
   };
   function observeDedicated(rpc: CodexRpc, onDisconnect: () => void): (() => void) | undefined {
     return rpc.observe?.((raw) => {
@@ -272,8 +296,8 @@ export function createCodexQuota(
         }
         observe(shared);
         const revision = epoch;
-        const startAccountIdentity = accountIdentity;
         const seq = ++readSeq;
+        const isStale = () => revision !== epoch || seq < latestCommittedSeq;
         let closingDedicated = false;
         let dedicatedInvalidated = false;
         const onDedicatedDisconnect = () => {
@@ -296,6 +320,10 @@ export function createCodexQuota(
           // only an explicit third-party provider id leaves the subscription contract.
           const modelProvider = config.config.model_provider;
           if (modelProvider != null && modelProvider !== 'openai') {
+            if (isStale()) {
+              diagnose('scope-unverified', 'scope', 'account_changed');
+              return { kind: 'unavailable', reason: 'scope-unverified' };
+            }
             invalidate();
             return { kind: 'unavailable', reason: 'not-subscription' };
           }
@@ -304,6 +332,10 @@ export function createCodexQuota(
             await abortable(() => reader.request('account/read', {}), signal),
           ).account;
           if (!account || account.type !== 'chatgpt') {
+            if (isStale()) {
+              diagnose('scope-unverified', 'scope', 'account_changed');
+              return { kind: 'unavailable', reason: 'scope-unverified' };
+            }
             invalidate();
             return { kind: 'unavailable', reason: account ? 'not-subscription' : 'auth-required' };
           }
@@ -318,6 +350,10 @@ export function createCodexQuota(
             diagnose('upstream-error', stage, 'codex_disconnected');
             return { kind: 'failed', code: 'upstream-error' };
           }
+          if (isStale()) {
+            diagnose('scope-unverified', 'scope', 'account_changed');
+            return { kind: 'unavailable', reason: 'scope-unverified' };
+          }
           if (!parsed.accountId || !resolveScope) {
             invalidate();
             diagnose(
@@ -327,15 +363,15 @@ export function createCodexQuota(
             );
             return { kind: 'unavailable', reason: 'scope-unverified' };
           }
-          if (revision !== epoch) {
+          if (
+            notifiedAccountId !== undefined &&
+            seq <= notifiedAtSeq &&
+            notifiedAccountId !== parsed.accountId
+          ) {
             diagnose('scope-unverified', 'scope', 'account_changed');
             return { kind: 'unavailable', reason: 'scope-unverified' };
           }
           if (accountIdentity !== undefined && accountIdentity !== parsed.accountId) {
-            if (accountIdentity !== startAccountIdentity || seq < latestCommittedSeq) {
-              diagnose('scope-unverified', 'scope', 'account_changed');
-              return { kind: 'unavailable', reason: 'scope-unverified' };
-            }
             invalidate();
           }
           const scope = resolveScope(parsed.accountId);
@@ -346,7 +382,7 @@ export function createCodexQuota(
             return { kind: 'failed', code: 'upstream-error' };
           }
           if (!snapshot) {
-            invalidate();
+            if (seq >= latestCommittedSeq) invalidate();
             return { kind: 'unavailable', reason: 'not-observed' };
           }
           if (seq >= latestCommittedSeq) {

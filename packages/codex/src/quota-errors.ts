@@ -130,7 +130,7 @@ export function classifyCauseCode(error: unknown): QuotaCauseCode {
   ) {
     return 'timeout';
   }
-  if (status === 429 || code === 429 || code === 'quota_rate_limited') {
+  if (status === 429 || code === 429 || rpcCode === 429 || code === 'quota_rate_limited') {
     return 'quota_rate_limited';
   }
   if (typeof code === 'string' && ALLOWED_CAUSE_CODES.has(code)) {
@@ -146,7 +146,7 @@ export function isDisconnectedError(error: unknown): boolean {
   return error instanceof PierError && error.code === 'codex_disconnected';
 }
 
-function isTimeoutError(error: unknown): boolean {
+function isStructuredTimeoutError(error: unknown): boolean {
   if (error instanceof PierError && error.code === 'codex_timeout') return true;
   const name = extractErrorName(error);
   if (name === 'TimeoutError' || name === 'AbortError') return true;
@@ -154,8 +154,7 @@ function isTimeoutError(error: unknown): boolean {
   const code = extractErrorCode(error);
   if (status === 408 || status === 504 || code === 408 || code === 504) return true;
   if (code === 'ETIMEDOUT' || code === 'ABORT_ERR' || code === 'codex_timeout') return true;
-  const detail = errorDetail(error);
-  return detail !== undefined && isTimeoutRpcError(extractRpcCode(error) ?? code, detail);
+  return false;
 }
 
 export function classifyQuotaFailure(
@@ -177,20 +176,23 @@ export function classifyQuotaFailure(
     publishQuotaDiagnostic('protocol-error', stage, 'zod_error');
     return { kind: 'failed', code: 'protocol-error' };
   }
-  if (isTimeoutError(error)) {
-    publishQuotaDiagnostic('timeout', stage, classifyCauseCode(error));
-    return { kind: 'failed', code: 'timeout' };
-  }
   const status = extractErrorStatus(error);
   const code = extractErrorCode(error);
   const detail = errorDetail(error);
   const rpcCode = extractRpcCode(error) ?? code;
+  if (status === 429 || code === 429 || rpcCode === 429 || code === 'quota_rate_limited') {
+    publishQuotaDiagnostic('rate-limited', stage, classifyCauseCode(error));
+    const retryAt = extractRetryAt(error);
+    return { kind: 'failed', code: 'rate-limited', ...(retryAt ? { retryAt } : {}) };
+  }
   if (
-    status === 429 ||
-    code === 429 ||
-    code === 'quota_rate_limited' ||
-    (detail !== undefined && isRateLimitedQuotaError(rpcCode, detail))
+    isStructuredTimeoutError(error) ||
+    (detail !== undefined && isTimeoutRpcError(rpcCode, detail))
   ) {
+    publishQuotaDiagnostic('timeout', stage, classifyCauseCode(error));
+    return { kind: 'failed', code: 'timeout' };
+  }
+  if (detail !== undefined && isRateLimitedQuotaError(rpcCode, detail)) {
     publishQuotaDiagnostic('rate-limited', stage, classifyCauseCode(error));
     const retryAt = extractRetryAt(error);
     return { kind: 'failed', code: 'rate-limited', ...(retryAt ? { retryAt } : {}) };
