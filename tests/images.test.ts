@@ -188,7 +188,6 @@ test(
       hasTouch: true,
     });
     await mobile.goto(f.baseUrl + '/#token=' + encodeURIComponent(f.token));
-    await mobile.getByTestId('mobile-sidebar-toggle').tap();
     await mobile.locator(imageSession).tap();
     await mobile.getByRole('button', { name: '查看 view.png' }).tap();
     const mobileDialog = mobile.getByRole('dialog', { name: '图片预览' }),
