@@ -1,15 +1,11 @@
 import { createHash } from 'node:crypto';
 import { open, readdir, stat } from 'node:fs/promises';
-import { transcriptEntries, type TranscriptRecord } from './json-lines.ts';
+import { fileContainsUtf8Token, transcriptEntries } from './json-lines.ts';
 import { channel } from 'node:diagnostics_channel';
 import { join } from 'node:path';
 import { LRUCache } from 'lru-cache';
-import { getSessionInfo, getSessionMessages, listSessions } from '@anthropic-ai/claude-agent-sdk';
-import type {
-  SDKSessionInfo,
-  SessionMessage,
-  SessionStoreEntry,
-} from '@anthropic-ai/claude-agent-sdk';
+import { getSessionInfo, listSessions } from '@anthropic-ai/claude-agent-sdk';
+import type { SDKSessionInfo, SessionMessage } from '@anthropic-ai/claude-agent-sdk';
 import {
   PierError,
   replyImageLimits,
@@ -27,7 +23,8 @@ import {
 import { imageFromRows } from './images.ts';
 import { classifyMessage } from './synthetic-messages.ts';
 import { convertMessages } from './timeline.ts';
-import { latestOpenTurn, projectTurns, type HistoryRow } from './turns.ts';
+import { readConversationRows } from './transcript-cache.ts';
+import { latestOpenTurn, projectTurns } from './turns.ts';
 import { object, string } from './tool-step.ts';
 import { scanClaudeWaitTail, scanClaudeWaits } from './wait-tracker.ts';
 
@@ -244,11 +241,18 @@ async function summary(id: string, path: string) {
 export const findClaudeSession = (profile: string, id: string, newInputId?: string) =>
   readOriginal(profile, id, async (path, original): Promise<ClaudeSessionFacts> => {
     // A fresh writer must not replay an input already recorded on the selected branch.
-    if (
-      newInputId &&
-      (await snapshotFor(id, original)).ranges.some((range) => range.id === newInputId)
-    )
-      throw new PierError('duplicate_request', '消息标识已使用。', 409);
+    // Fast-path: check an already-cached snapshot in O(1); when cold, prove absence via
+    // exact raw byte scan (~70 ms on 150 MiB) and only parse the full transcript if found.
+    if (newInputId) {
+      const cached = cachedSnapshot(original);
+      if (cached) {
+        if (cached.ranges.some((range) => range.id === newInputId))
+          throw new PierError('duplicate_request', '消息标识已使用。', 409);
+      } else if (await fileContainsUtf8Token(path, newInputId)) {
+        if ((await snapshotFor(id, original)).ranges.some((range) => range.id === newInputId))
+          throw new PierError('duplicate_request', '消息标识已使用。', 409);
+      }
+    }
     const [session, waitItems] = await Promise.all([summary(id, path), readWaitTail(original)]);
     return waitItems.length ? { ...session, waitItems } : session;
   });
@@ -256,9 +260,7 @@ export const findClaudeSession = (profile: string, id: string, newInputId?: stri
 export const readClaudeOpenTurn = (profile: string, id: string) =>
   readOriginal(profile, id, async (_, original) => {
     const current = cachedSnapshot(original);
-    return current
-      ? current.openTurn
-      : latestOpenTurn(await readConversationRows(id, original.path));
+    return current ? current.openTurn : latestOpenTurn(await readConversationRows(id, original));
   });
 
 function lastModel(rows: readonly SessionMessage[]) {
@@ -271,48 +273,12 @@ function lastModel(rows: readonly SessionMessage[]) {
   }
 }
 
-// Keep only a public label on this SDK-selected row. API payloads can contain private text.
-function nativeFailure(message: unknown, error: unknown) {
-  const { model, content, stop_reason } = object(message);
-  if (model !== '<synthetic>') return;
-  const block = Array.isArray(content) && content.length === 1 ? object(content[0]) : undefined;
-  if (block?.text === 'Request timed out') return '本轮回复超时';
-  if (
-    error === 'invalid_request' &&
-    stop_reason === 'stop_sequence' &&
-    block?.type === 'text' &&
-    block.text === 'Prompt is too long'
-  )
-    return '本轮上下文过长';
-  return '本轮回复失败';
-}
-
-// Restore only facts belonging to rows on the SDK-selected branch. In particular,
-// the SDK flattens visibility flags into is_meta and omits local_command.content.
-function nativeRow(row: SessionMessage, record?: TranscriptRecord): HistoryRow {
-  if (!record || record.entry.type !== row.type) return row;
-  const raw = record.entry;
-  if (row.type === 'system' && raw.subtype === 'local_command' && typeof raw.content === 'string')
-    return { ...row, message: { content: raw.content } };
-  if (row.type === 'assistant') {
-    const isApiErrorMessage = raw.isApiErrorMessage === true;
-    return {
-      ...row,
-      isApiErrorMessage,
-      apiFailure: isApiErrorMessage ? nativeFailure(row.message, raw.error) : undefined,
-      endByte: raw.forkedFrom ? undefined : record.endByte,
-    };
+function estimateSnapshotMemoryBytes(messages: readonly Message[], rangeCount: number): number {
+  let bytes = 1024 + rangeCount * 256;
+  for (const message of messages) {
+    bytes += 256 + (message.text ? message.text.length * 2 : 0);
   }
-  if (row.type !== 'user') return row;
-  return {
-    ...row,
-    origin: raw.origin,
-    isMeta: raw.isMeta,
-    isVisibleInTranscriptOnly: raw.isVisibleInTranscriptOnly,
-    isCompactSummary: raw.isCompactSummary === true,
-    sourceToolUseID: raw.sourceToolUseID,
-    toolUseResult: raw.toolUseResult,
-  };
+  return bytes;
 }
 
 interface TurnRange extends ObservedTurn {
@@ -351,75 +317,16 @@ function turnRanges(messages: readonly Message[], summaries: ReadonlyMap<string,
   return turns;
 }
 
-/** Restore the native logical parent at compaction boundaries before the SDK selects its branch. */
-async function readConversationRows(id: string, path: string) {
-  // A native compaction boundary can reference an event that was never persisted.
-  // Keep independently addressable history segments distinct rather than
-  // inventing a parent that the native records cannot prove.
-  let current: {
-    entries: SessionStoreEntry[];
-    byId: Map<string, TranscriptRecord>;
-    boundary?: string;
-  } = { entries: [], byId: new Map() };
-  const segments = [current];
-  for await (const record of transcriptEntries(path)) {
-    const { entry } = record;
-    let projected = entry;
-    if (
-      entry.type === 'system' &&
-      entry.subtype === 'compact_boundary' &&
-      entry.logicalParentUuid
-    ) {
-      if (typeof entry.logicalParentUuid !== 'string')
-        throw new PierError('source_unavailable', '原生会话的压缩关联格式无效。', 502);
-      if (current.byId.has(entry.logicalParentUuid)) {
-        projected = { ...entry, parentUuid: entry.logicalParentUuid };
-      } else {
-        if (typeof entry.uuid !== 'string')
-          throw new PierError('source_unavailable', '原生会话的压缩边界缺少标识。', 502);
-        current = { entries: [], byId: new Map(), boundary: entry.uuid };
-        segments.push(current);
-      }
-    }
-    current.entries.push(projected);
-    if (typeof entry.uuid === 'string') current.byId.set(entry.uuid, record);
-  }
-  const result: HistoryRow[] = [];
-  for (const segment of segments) {
-    const rows = await getSessionMessages(id, {
-      includeSystemMessages: true,
-      sessionStore: {
-        async load(key) {
-          if (key.sessionId !== id || key.subpath)
-            throw new PierError('source_identity_mismatch', '会话读取身份不一致。', 502);
-          return segment.entries;
-        },
-        async append() {
-          throw new Error('This session projection is read-only');
-        },
-      },
-    });
-    if (segment.boundary) {
-      const boundary = rows.find((row) => row.uuid === segment.boundary);
-      if (!boundary) throw new PierError('source_unavailable', '无法确认原生会话的压缩边界。', 502);
-      Object.assign(boundary, { history_gap: true });
-    }
-    for (const row of rows) result.push(nativeRow(row, segment.byId.get(row.uuid)));
-  }
-  if (segments.length > 1)
-    diagnostics.publish({ stage: 'history-segments', count: segments.length });
-  return result;
-}
-
 async function readSnapshot(id: string, file: TranscriptFile) {
   const start = performance.now();
-  const rows = await readConversationRows(id, file.path);
+  const rows = await readConversationRows(id, file);
   const projection = projectTurns(rows);
   const messages = convertMessages(rows, id, projection);
   const ranges = turnRanges(messages, projection.turns);
   const snapshot = {
     revision: file.revision,
     bytes: Number(file.size),
+    cacheBytes: estimateSnapshotMemoryBytes(messages, ranges.length),
     messages,
     ranges,
     terminalEnds: projection.terminalEnds,
@@ -441,11 +348,13 @@ async function readSnapshot(id: string, file: TranscriptFile) {
 }
 
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
-// This is an optimization within the isolated profile, bounded by entry count and source bytes.
+// Size the cache by projected in-memory footprint rather than raw JSONL disk size,
+// so large transcripts (100+ MiB of raw tool results projecting to a few MiB of UI
+// messages) actually hit the cache instead of being silently rejected on every read.
 const snapshots = new LRUCache<string, Snapshot>({
   max: 16,
-  maxSize: 32 * 1024 * 1024,
-  sizeCalculation: (snapshot) => snapshot.bytes,
+  maxSize: 64 * 1024 * 1024,
+  sizeCalculation: (snapshot) => Math.min(snapshot.cacheBytes, 32 * 1024 * 1024),
 });
 const reading = new Map<string, Promise<Snapshot>>();
 
@@ -468,6 +377,7 @@ function snapshotFor(id: string, file: TranscriptFile) {
 
 export const readClaudeTerminals = (profile: string, id: string, baselineBytes: number) =>
   readOriginal(profile, id, async (_, original) => {
+    if (Number(original.size) <= baselineBytes) return [];
     const { ranges, terminalEnds } = await snapshotFor(id, original);
     return ranges.flatMap(({ id, summary: { status } }) => {
       const end = terminalEnds.get(id);
@@ -548,6 +458,6 @@ export async function readClaudeHistoryPage(profile: string, id: string, request
 }
 
 export const readClaudeImage = (profile: string, id: string, key: string) =>
-  readOriginal(profile, id, async (path) =>
-    imageFromRows(await readConversationRows(id, path), id, key),
+  readOriginal(profile, id, async (_, original) =>
+    imageFromRows(await readConversationRows(id, original), id, key),
   );
