@@ -38,6 +38,7 @@ import { AcpLocatorStore, type AcpLocatorRecord } from './locator.ts';
 
 import {
   type ManagedSession,
+  buildDetailObservation,
   cancelled,
   summary,
   identity,
@@ -45,7 +46,6 @@ import {
   settingsUnavailable,
 } from './session.ts';
 import { createPromptHandler } from './prompt.ts';
-import { projectSnapshot } from './snapshot.ts';
 
 export interface AcpAdapterOptions {
   id: string;
@@ -128,7 +128,11 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     if (config.models || config.configOptions) models = catalog(config);
   }
 
-  const { handleFrame, prompt } = createPromptHandler({
+  const {
+    handleFrame,
+    prompt,
+    setPermissionMode: applyLivePermissionMode,
+  } = createPromptHandler({
     label,
     source,
     observerId,
@@ -454,36 +458,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     entry: ManagedSession,
     selection?: DetailReadOptions | { observe: HistoryObservationRequest },
   ): NativeObservation {
-    const session = summary(entry);
-    const snapshot = snapshotFor(entry);
-    const { page, activity, observation } = projectSnapshot(
-      session.nativeId,
-      snapshot,
-      session.activity,
-      selection && 'observe' in selection
-        ? selection
-        : { ...selection, recentTurns: selection?.recentTurns ?? snapshot.ranges.length },
-    );
-    const { turn } = entry;
-    const available = catalog(entry.config);
-    return {
-      ...(observation && { history: observation }),
-      detail: {
-        session: { ...session, activity },
-        access: turn?.approvals.size
-          ? { mode: 'read-only', reason: `${label} 正在等待原生审批。` }
-          : turn
-            ? { mode: 'read-only', reason: `${label} 正在执行当前轮次。` }
-            : { mode: 'reply' },
-        ...page,
-        canReview: !!turn?.approvals.size,
-        canConfigureReply:
-          !turn &&
-          (!!available.models.length || !!parsePermissionModesFromAcp(entry.config).length),
-        ...(available.current && { replySelection: available.current }),
-        ...(turn && { interruptibleTurnId: turn.id }),
-      },
-    };
+    return buildDetailObservation(entry, label, catalog, selection);
   }
 
   return {
@@ -505,6 +480,18 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       }
       await openRpc();
       return mergedPermissionModes();
+    },
+    async setPermissionMode(nativeId: string, mode: string) {
+      const record = await resolveRecord(nativeId);
+      let entry = manage(record);
+      if (
+        (!entry.rpc || entry.rpc.closed === true) &&
+        !parsePermissionModesFromAcp(entry.config).length &&
+        !mergedPermissionModes().length
+      ) {
+        entry = await load(nativeId, true);
+      }
+      return applyLivePermissionMode(entry, mode, mergedPermissionModes());
     },
     async createModels() {
       await openRpc();

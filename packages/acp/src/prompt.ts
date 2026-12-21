@@ -4,6 +4,7 @@ import {
   validateReplySettings,
   type NativeChange,
   type NativeStreamUpdate,
+  type PermissionMode,
   type Receipt,
   type ReplyImage,
   type ReplyModels,
@@ -226,6 +227,71 @@ export function createPromptHandler({
     recordConfig({ modes: { currentModeId, availableModes } }, entry);
   }
 
+  async function setOption(entry: ManagedSession, configId: string, value: string) {
+    const raw = await entry.rpc!.request(
+      'session/set_config_option',
+      { sessionId: entry.rawSessionId, configId, value },
+      { timeoutMs: 10_000 },
+    );
+    const result = decodeAcp(acpSessionInitResult, raw, 'session/set_config_option');
+    recordConfig(
+      {
+        configOptions:
+          result.configOptions ??
+          entry.config.configOptions?.map((item) =>
+            item.id === configId ? { ...item, currentValue: value } : item,
+          ),
+      },
+      entry,
+    );
+  }
+
+  async function applyPermissionMode(entry: ManagedSession, mode: string): Promise<string> {
+    if (!parsePermissionModesFromAcp(entry.config).some((item) => item.id === mode)) {
+      throw new PierError('permission_mode_unavailable', 'ACP Agent 不支持此权限模式。', 409);
+    }
+    const currentMode = catalog(entry.config).current?.permissionMode;
+    if (mode !== currentMode) {
+      const modeOption = entry.config.configOptions?.find(
+        (item) => item.id === 'mode' || item.category === 'mode',
+      );
+      if (modeOption) {
+        await setOption(entry, modeOption.id, mode);
+      } else {
+        await entry.rpc!.request(
+          'session/set_mode',
+          { sessionId: entry.rawSessionId, modeId: mode },
+          { timeoutMs: 10_000 },
+        );
+        setCurrentMode(entry, mode);
+      }
+    }
+    const applied = catalog(entry.config).current?.permissionMode ?? mode;
+    entry.preferredMode = applied;
+    return applied;
+  }
+
+  async function setPermissionMode(
+    entry: ManagedSession,
+    mode: string,
+    fallbackModes: readonly PermissionMode[],
+  ): Promise<{ permissionMode: string }> {
+    if (entry.rpc && entry.rpc.closed !== true) {
+      const applied = await applyPermissionMode(entry, mode);
+      publish({ nativeId: entry.info.nativeId, scope: 'session' });
+      return { permissionMode: applied };
+    }
+    const sessionModes = parsePermissionModesFromAcp(entry.config);
+    const modes = sessionModes.length ? sessionModes : fallbackModes;
+    if (!modes.some((item) => item.id === mode)) {
+      throw new PierError('permission_mode_unavailable', 'ACP Agent 不支持此权限模式。', 409);
+    }
+    entry.preferredMode = mode;
+    if (sessionModes.length) setCurrentMode(entry, mode);
+    publish({ nativeId: entry.info.nativeId, scope: 'session' });
+    return { permissionMode: mode };
+  }
+
   async function applySessionSettings(
     entry: ManagedSession,
     settings: ReplySettings,
@@ -240,33 +306,12 @@ export function createPromptHandler({
       entry.config.configOptions?.find((item) => item.id === id || item.category === id);
     const request = (method: string, params: Record<string, unknown>) =>
       entry.rpc!.request(method, { sessionId, ...params }, { timeoutMs: 10_000 });
-    async function setOption(configId: string, value: string) {
-      const raw = await request('session/set_config_option', { configId, value });
-      const result = decodeAcp(acpSessionInitResult, raw, 'session/set_config_option');
-      recordConfig(
-        {
-          configOptions:
-            result.configOptions ??
-            entry.config.configOptions?.map((item) =>
-              item.id === configId ? { ...item, currentValue: value } : item,
-            ),
-        },
-        entry,
-      );
-    }
-    if (permissionMode && permissionMode !== current.current?.permissionMode) {
-      if (!parsePermissionModesFromAcp(config).some((mode) => mode.id === permissionMode))
-        throw new PierError('permission_mode_unavailable', 'ACP Agent 不支持此权限模式。', 409);
-      const modeOption = option('mode');
-      if (modeOption) await setOption(modeOption.id, permissionMode);
-      else {
-        await request('session/set_mode', { modeId: permissionMode });
-        setCurrentMode(entry, permissionMode);
-      }
+    if (permissionMode) {
+      await applyPermissionMode(entry, permissionMode);
     }
     const modelOption = option('model');
     if (modelOption) {
-      if (model && model !== current.current?.model) await setOption(modelOption.id, model);
+      if (model && model !== current.current?.model) await setOption(entry, modelOption.id, model);
     } else if (model || effort) {
       const selected = current.models.find((item) => item.id === (model ?? current.current?.model));
       if (!selected || !config.models) settingsUnavailable();
@@ -286,7 +331,7 @@ export function createPromptHandler({
     if (effort && modelOption && effort !== afterModel.current?.effort) {
       const effortOption = option('thought_level');
       if (!effortOption) settingsUnavailable();
-      await setOption(effortOption.id, effort);
+      await setOption(entry, effortOption.id, effort);
     }
   }
 
@@ -300,10 +345,14 @@ export function createPromptHandler({
   ): Promise<Receipt> {
     if (entry.turn || entry.configuring)
       throw new PierError('send_in_progress', '这段会话已有轮次正在执行。', 409);
-    if (settings) {
+    const effectiveSettings =
+      !settings?.permissionMode && entry.preferredMode
+        ? { ...settings, permissionMode: entry.preferredMode }
+        : settings;
+    if (effectiveSettings) {
       entry.configuring = true;
       try {
-        await applySessionSettings(entry, settings, images.length > 0);
+        await applySessionSettings(entry, effectiveSettings, images.length > 0);
       } finally {
         entry.configuring = false;
       }
@@ -404,5 +453,5 @@ export function createPromptHandler({
     return { nativeId, turnId, ...(requestId && { clientMessageId: requestId }) };
   }
 
-  return { handleFrame, prompt };
+  return { handleFrame, prompt, setPermissionMode };
 }

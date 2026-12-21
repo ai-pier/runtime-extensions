@@ -373,6 +373,8 @@ export function createCommands({
       entry.loaded = true;
       entry.rpc = rpc;
       entry.skipPermissions = wantBypass;
+      entry.rpcBypass = wantBypass;
+      entry.unloadAfterTurn = false;
       if (settings?.permissionMode) entry.preferredMode = settings.permissionMode;
       entry.mcpAccess = mcpAccess;
       const acpCatalog = recordAcpModels(created, entry);
@@ -450,6 +452,8 @@ export function createCommands({
       entry.forked = true;
       entry.rpc = rpc;
       entry.skipPermissions = wantBypass;
+      entry.rpcBypass = wantBypass;
+      entry.unloadAfterTurn = false;
       if (settings?.permissionMode) entry.preferredMode = settings.permissionMode;
       entry.mcpAccess = inheritedMcp;
       const acpCatalog = recordAcpModels(forked, entry);
@@ -561,12 +565,13 @@ export function createCommands({
         !entry.loaded ||
         entry.mcpAccess !== mcpAccess ||
         entry.rpc !== rpc ||
-        Boolean(entry.skipPermissions) !== wantBypass
+        Boolean(entry.rpcBypass) !== wantBypass
       ) {
         if (entry.loaded) {
           await unloadSession(entry);
         }
         const prevSkip = entry.skipPermissions;
+        const prevRpcBypass = entry.rpcBypass;
         // Set skipPermissions BEFORE session/resume so mid-resume current_mode_update /
         // permission notifications cannot downgrade a full-access session back to 'default'.
         entry.skipPermissions = wantBypass;
@@ -601,10 +606,13 @@ export function createCommands({
           }
         } catch (error) {
           entry.skipPermissions = prevSkip;
+          entry.rpcBypass = prevRpcBypass;
           throw error;
         }
         entry.loaded = true;
         entry.rpc = rpc;
+        entry.rpcBypass = wantBypass;
+        entry.unloadAfterTurn = false;
         entry.mcpAccess = mcpAccess;
         const acpCatalog = recordAcpModels(resumed, entry);
         if (acpCatalog.models.length) catalog = acpCatalog;
@@ -616,6 +624,9 @@ export function createCommands({
           const { permissionMode: _stale, ...rest } = entry.currentSettings;
           entry.currentSettings = rest;
         }
+      } else {
+        entry.skipPermissions = wantBypass;
+        entry.unloadAfterTurn = false;
       }
       if (effectiveMode) entry.preferredMode = effectiveMode;
 

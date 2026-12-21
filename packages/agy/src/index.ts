@@ -14,6 +14,7 @@ import {
   type NativeChange,
   type ReplyModels,
 } from '@ai-pier/core';
+import { autoApproveOptionId } from './approvals.ts';
 import { heldAgyWriters } from './locks.ts';
 import {
   agyFullAccessModeId,
@@ -353,22 +354,60 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     },
     async setPermissionMode(nativeId: string, mode: string) {
       validateModeId(mode);
-      const entry = managed.get(nativeId);
+      let entry = managed.get(nativeId);
+      if (!entry) {
+        const session = await history.resolveStoredOrRpcSession(nativeId);
+        entry = registry.getOrCreateManaged(session);
+      }
       if (mode === agyFullAccessModeId) {
-        // full-access is selected by the `--dangerously-skip-permissions` transport
-        // flag at process launch; it cannot be applied to a live ACP connection.
-        throw new PierError(
-          'permission_mode_unavailable',
-          '完全访问需要以跳过权限的传输重新建立连接；请先处理当前审批，再在新一轮发送时选择“完全访问”。',
-          409,
-        );
+        entry.preferredMode = agyFullAccessModeId;
+        entry.skipPermissions = true;
+        entry.unloadAfterTurn = false;
+        entry.currentSettings = { ...entry.currentSettings, permissionMode: agyFullAccessModeId };
+        reconcilePendingApprovals(entry);
+        let clearedLiveApprovals = false;
+        for (const [key, pending] of [...entry.pendingApprovals]) {
+          const optionId = autoApproveOptionId(pending);
+          entry.pendingApprovals.delete(key);
+          if (
+            optionId &&
+            pending.rpc.closed !== true &&
+            typeof pending.rpc.respond === 'function'
+          ) {
+            clearedLiveApprovals = true;
+            try {
+              pending.rpc.respond(pending.requestId, {
+                outcome: { outcome: 'selected', optionId },
+              });
+            } catch {
+              // Transport closed mid-response; stale convergence runs on read.
+            }
+          }
+        }
+        if (clearedLiveApprovals || entry.pendingApprovals.size === 0) {
+          entry.staleApprovalAt = undefined;
+        }
+        publish({ nativeId, scope: 'session' });
+        return { permissionMode: agyFullAccessModeId };
       }
       const liveRpc =
-        entry?.rpc && entry.rpc.closed !== true
+        entry.rpc && entry.rpc.closed !== true
           ? entry.rpc
-          : [...(entry?.pendingApprovals.values() ?? [])].find(
-              (pending) => pending.rpc.closed !== true,
-            )?.rpc;
+          : [...entry.pendingApprovals.values()].find((pending) => pending.rpc.closed !== true)
+              ?.rpc;
+      const onBypassTransport = Boolean(entry.rpcBypass && entry.loaded && liveRpc);
+      if (onBypassTransport) {
+        entry.skipPermissions = false;
+        entry.preferredMode = mode;
+        entry.currentSettings = { ...entry.currentSettings, permissionMode: mode };
+        if (!entry.activeTurn && entry.pendingApprovals.size === 0) {
+          await registry.unloadSession(entry);
+        } else {
+          entry.unloadAfterTurn = true;
+        }
+        publish({ nativeId, scope: 'session' });
+        return { permissionMode: mode };
+      }
       if (liveRpc) {
         await liveRpc.request(
           'session/set_mode',
@@ -378,10 +417,10 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       }
       // Remembered even without a live connection: the send path applies it via
       // session/set_mode (or transport migration for full-access) on the next turn.
-      if (entry) {
-        entry.preferredMode = mode;
-        entry.currentSettings = { ...entry.currentSettings, permissionMode: mode };
-      }
+      entry.skipPermissions = false;
+      entry.unloadAfterTurn = false;
+      entry.preferredMode = mode;
+      entry.currentSettings = { ...entry.currentSettings, permissionMode: mode };
       publish({ nativeId, scope: 'session' });
       return { permissionMode: mode };
     },
@@ -439,6 +478,8 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         clearIdleTimer(entry);
         entry.loaded = false;
         entry.rpc = undefined;
+        entry.rpcBypass = undefined;
+        entry.unloadAfterTurn = false;
         if (entry.activeTurn?.liveTimer) {
           clearTimeout(entry.activeTurn.liveTimer);
           entry.activeTurn.liveTimer = undefined;

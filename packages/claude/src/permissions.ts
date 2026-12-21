@@ -19,15 +19,22 @@ const options: PermissionMode[] = [
 ];
 const run = promisify(execFile);
 
+export interface PermissionReader {
+  (): Promise<PermissionMode[]>;
+  supportsAllowBypass(): boolean;
+}
+
 export function createPermissionReader(
   executable: string,
   env: NodeJS.ProcessEnv,
   defaultMode: string,
-) {
+): PermissionReader {
   let cached: Promise<PermissionMode[]> | undefined;
-  return () =>
+  let allowBypassSupported = false;
+  const read = () =>
     (cached ??= run(executable, ['--help'], { env, timeout: 5000 })
       .then(({ stdout }) => {
+        allowBypassSupported = /--allow-dangerously-skip-permissions\b/.test(stdout);
         const match = /--permission-mode\s+<[^>]+>[\s\S]*?\(choices:\s*([^)]*)\)/.exec(stdout);
         if (!match)
           throw new PierError(
@@ -45,6 +52,7 @@ export function createPermissionReader(
         if (error instanceof PierError) throw error;
         throw new PierError('permissions_unavailable', '无法读取原生客户端的权限模式。', 502);
       }));
+  return Object.assign(read, { supportsAllowBypass: () => allowBypassSupported });
 }
 export async function validatePermissionMode(read: () => Promise<PermissionMode[]>, mode?: string) {
   if (mode && !(await read()).some((option) => option.id === mode))

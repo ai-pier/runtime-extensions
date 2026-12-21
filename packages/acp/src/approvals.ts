@@ -92,6 +92,17 @@ export function pickAutoApproveOption(
   return { requestId: parsed.data.id, sessionId, optionId };
 }
 
+/**
+ * Single source of truth for auto-approving an already-projected pending ACP
+ * approval (e.g. when hot-switching into full-access): prefers `always`
+ * (`allow_always`), falling back to `accept` (`allow_once`).
+ */
+export function autoApproveOptionId(
+  pending: Pick<PendingAcpApproval, 'optionFor'>,
+): string | undefined {
+  return pending.optionFor.always ?? pending.optionFor.accept;
+}
+
 export function buildPendingApproval(
   frame: unknown,
   cwd?: string,

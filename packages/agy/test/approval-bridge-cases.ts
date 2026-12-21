@@ -162,10 +162,11 @@ test('a dead owner RPC still holding a request is pruned on read and refused by 
   assert.equal(typeof detail.staleApproval?.at, 'string');
 });
 
-test('live setPermissionMode applies session/set_mode and rejects transport-level full-access honestly', async (t) => {
+test('live setPermissionMode applies session/set_mode, hot-switches to full-access to clear approvals, and downgrades cleanly', async (t) => {
   const ctx = await setupAdapter();
   t.after(() => teardown(ctx));
 
+  // 1. Standard mode hot-switch dispatches session/set_mode immediately.
   const result = await ctx.adapter.setPermissionMode!(ctx.sid, 'accept-edits');
   assert.deepEqual(result, { permissionMode: 'accept-edits' });
   assert.ok(
@@ -176,22 +177,180 @@ test('live setPermissionMode applies session/set_mode and rejects transport-leve
         call.params.modeId === 'accept-edits',
     ),
   );
+  assert.equal((await ctx.adapter.read(ctx.sid)).replySelection?.permissionMode, 'accept-edits');
 
-  const detail = await ctx.adapter.read(ctx.sid);
-  assert.equal(detail.replySelection?.permissionMode, 'accept-edits');
+  // 2. While waiting for multiple approvals, hot-switching to full-access auto-approves all live approvals
+  //    via allow_always/allow_once, clears pendingApprovals/staleApproval, and auto-approves subsequent prompts.
+  ctx.mock.emit(permissionFrame('perm-hot-1', ctx.sid));
+  ctx.mock.emit({
+    jsonrpc: '2.0',
+    id: 'perm-hot-2',
+    method: 'session/request_permission',
+    params: {
+      sessionId: ctx.sid,
+      toolCall: { toolCallId: 'tc-bridge-2', name: 'write_file', kind: 'edit' },
+      options: [
+        { optionId: 'allow_once_only', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
+      ],
+    },
+  });
+  await delay(10);
+  assert.equal((await ctx.adapter.read(ctx.sid)).approvals?.length, 2);
 
-  await assert.rejects(
-    ctx.adapter.setPermissionMode!(ctx.sid, 'full-access'),
-    (error: unknown) => (error as { code?: string }).code === 'permission_mode_unavailable',
-  );
-  assert.ok(
-    !ctx.mock.calls.some(
+  const escalated = await ctx.adapter.setPermissionMode!(ctx.sid, 'full-access');
+  assert.deepEqual(escalated, { permissionMode: 'full-access' });
+  assert.deepEqual(ctx.mock.responses, [
+    { id: 'perm-hot-1', result: { outcome: { outcome: 'selected', optionId: 'allow_always' } } },
+    {
+      id: 'perm-hot-2',
+      result: { outcome: { outcome: 'selected', optionId: 'allow_once_only' } },
+    },
+  ]);
+  assert.equal(
+    ctx.mock.calls.some(
       (call) => call.method === 'session/set_mode' && call.params.modeId === 'full-access',
     ),
+    false,
   );
+  const afterFull = await ctx.adapter.read(ctx.sid);
+  assert.equal(afterFull.replySelection?.permissionMode, 'full-access');
+  assert.equal(afterFull.approvals?.length ?? 0, 0);
+  assert.equal(afterFull.staleApproval, undefined);
+  assert.equal(afterFull.session.activity?.state, 'running');
+
+  // Subsequent permission requests during the same turn auto-approve without blocking.
+  ctx.mock.emit(permissionFrame('perm-hot-3', ctx.sid));
+  await delay(10);
+  assert.deepEqual(ctx.mock.responses.at(-1), {
+    id: 'perm-hot-3',
+    result: { outcome: { outcome: 'selected', optionId: 'allow_always' } },
+  });
+  assert.equal((await ctx.adapter.inspectApprovals!(ctx.sid)).length, 0);
+
+  // 3. Downgrading back to default on the standard connection sends session/set_mode and restores manual approvals.
+  const downgraded = await ctx.adapter.setPermissionMode!(ctx.sid, 'default');
+  assert.deepEqual(downgraded, { permissionMode: 'default' });
+  assert.ok(
+    ctx.mock.calls.some(
+      (call) =>
+        call.method === 'session/set_mode' &&
+        call.params.sessionId === ctx.sid &&
+        call.params.modeId === 'default',
+    ),
+  );
+  ctx.mock.emit(permissionFrame('perm-manual-again', ctx.sid));
+  await delay(10);
+  const manual = await ctx.adapter.read(ctx.sid);
+  assert.equal(manual.approvals?.length, 1);
+  assert.equal(manual.replySelection?.permissionMode, 'default');
 
   await assert.rejects(
     ctx.adapter.setPermissionMode!(ctx.sid, 'not-a-mode'),
     (error: unknown) => (error as { code?: string }).code === 'permission_mode_unavailable',
   );
+});
+
+test('hot-upgraded full-access migrates to bypass transport on next turn and bypass downgrade unloads properly', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-hotswitch-transport-'));
+  const work = join(dir, 'work');
+  const profile = join(dir, 'profile');
+  await mkdir(work, { recursive: true });
+  await mkdir(profile, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const sid = randomUUID();
+  let resolveStandard!: (v: unknown) => void;
+  let resolveBypass!: (v: unknown) => void;
+  const connectFlags: boolean[] = [];
+
+  const standard = mockRpc((method) => {
+    if (method === 'session/new' || method === 'session/resume' || method === 'session/load') {
+      return { sessionId: sid, modes: { currentModeId: 'default', availableModes: [] } };
+    }
+    if (method === 'session/set_mode' || method === 'session/close') return {};
+    if (method === 'session/prompt') {
+      return new Promise((r) => {
+        resolveStandard = r;
+      });
+    }
+    throw new Error('Unexpected standard RPC method: ' + method);
+  });
+  const bypass = mockRpc((method) => {
+    if (method === 'session/new' || method === 'session/resume') {
+      return { sessionId: sid, modes: { currentModeId: 'default', availableModes: [] } };
+    }
+    if (method === 'session/close') return {};
+    if (method === 'session/prompt') {
+      return new Promise((r) => {
+        resolveBypass = r;
+      });
+    }
+    throw new Error('Unexpected bypass RPC method: ' + method);
+  });
+
+  const adapter = createAgyAdapter({
+    profile,
+    watchFiles: false,
+    listModels: async () => sampleModels,
+    checkWriters: async () => new Set(),
+    connectRpc: async (opts) => {
+      connectFlags.push(Boolean(opts.skipPermissions));
+      return opts.skipPermissions ? bypass.rpc : standard.rpc;
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  // 1. Start on standard transport, hot-upgrade to full-access mid-turn, finish turn 1.
+  await adapter.create!(work, 'Turn 1 standard', [], { permissionMode: 'default' });
+  assert.deepEqual(connectFlags, [false]);
+  standard.emit(permissionFrame('p1', sid));
+  await delay(10);
+  await adapter.setPermissionMode!(sid, 'full-access');
+  assert.equal(standard.responses.length, 1);
+  resolveStandard({ stopReason: 'end_turn' });
+  await delay(20);
+
+  // 2. Turn 2 without repeating permissionMode MUST unload standard and migrate to bypass transport!
+  await adapter.send(sid, 'Turn 2 migrated to bypass');
+  assert.deepEqual(connectFlags, [false, true]);
+  assert.ok(standard.calls.some((c) => c.method === 'session/close' && c.params.sessionId === sid));
+  assert.ok(bypass.calls.some((c) => c.method === 'session/resume' && c.params.sessionId === sid));
+
+  // 3. Downgrade mid-turn on bypass transport: disables auto-approve immediately & unloads bypass on turn end.
+  await adapter.setPermissionMode!(sid, 'accept-edits');
+  assert.equal((await adapter.read(sid)).replySelection?.permissionMode, 'accept-edits');
+  // Even if bypass emits a fallback approval, skipPermissions is now false so it requires manual review.
+  bypass.emit(permissionFrame('p-bypass-fallback', sid));
+  await delay(10);
+  assert.equal((await adapter.inspectApprovals!(sid)).length, 1);
+  assert.equal(bypass.responses.length, 0);
+
+  resolveBypass({ stopReason: 'end_turn' });
+  await delay(25);
+  assert.ok(bypass.calls.some((c) => c.method === 'session/close' && c.params.sessionId === sid));
+
+  // 4. Turn 3 resumes on standard transport and applies accept-edits via session/set_mode!
+  await adapter.send(sid, 'Turn 3 back on standard');
+  assert.ok(
+    standard.calls.some(
+      (c) =>
+        c.method === 'session/set_mode' &&
+        c.params.sessionId === sid &&
+        c.params.modeId === 'accept-edits',
+    ),
+  );
+  resolveStandard({ stopReason: 'end_turn' });
+  await delay(20);
+
+  // 5. Upgrade back to full-access, run turn 4 on bypass, then downgrade while IDLE -> unloads immediately!
+  await adapter.setPermissionMode!(sid, 'full-access');
+  await adapter.send(sid, 'Turn 4 bypass');
+  resolveBypass({ stopReason: 'end_turn' });
+  await delay(20);
+  const bypassClosesBefore = bypass.calls.filter((c) => c.method === 'session/close').length;
+  await adapter.setPermissionMode!(sid, 'plan');
+  const bypassClosesAfter = bypass.calls.filter((c) => c.method === 'session/close').length;
+  assert.equal(bypassClosesAfter, bypassClosesBefore + 1);
+  assert.equal((await adapter.read(sid)).replySelection?.permissionMode, 'plan');
 });

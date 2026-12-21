@@ -1,20 +1,26 @@
 import {
   PierError,
   type Activity,
+  type DetailReadOptions,
+  type HistoryObservationRequest,
+  type NativeObservation,
   type NativeSession,
   type NativeStreamUpdate,
+  type ReplyModels,
 } from '@ai-pier/core';
 import {
   assignTurnInputSourceMessageId,
   buildSnapshotFromAcpUpdates,
   buildTurnRanges,
   mergeSnapshots,
+  parsePermissionModesFromAcp,
   type AcpRpc,
   type AcpSessionInitResult,
   type AcpSessionUpdate,
   type PendingAcpApproval,
   type TranscriptSnapshot,
 } from './core.ts';
+import { projectSnapshot } from './snapshot.ts';
 
 export interface Turn {
   id: string;
@@ -35,6 +41,7 @@ export interface ManagedSession {
   info: NativeSession;
   additionalDirectories: string[];
   config: AcpSessionInitResult;
+  preferredMode?: string;
   snapshot: TranscriptSnapshot;
   historyComplete: boolean;
   rpc?: AcpRpc;
@@ -105,4 +112,51 @@ export function snapshotFor(
 
 export function settingsUnavailable(): never {
   throw new PierError('reply_settings_unavailable', 'ACP Agent 未提供此模型或思考深度设置。', 409);
+}
+
+export function buildDetailObservation(
+  entry: ManagedSession,
+  label: string,
+  catalog: (config: AcpSessionInitResult) => ReplyModels,
+  selection?: DetailReadOptions | { observe: HistoryObservationRequest },
+): NativeObservation {
+  const session = summary(entry);
+  const snapshot = snapshotFor(entry);
+  const { page, activity, observation } = projectSnapshot(
+    session.nativeId,
+    snapshot,
+    session.activity,
+    selection && 'observe' in selection
+      ? selection
+      : { ...selection, recentTurns: selection?.recentTurns ?? snapshot.ranges.length },
+  );
+  const { turn } = entry;
+  const available = catalog(entry.config);
+  const effectivePermission = entry.rpc
+    ? available.current?.permissionMode
+    : (entry.preferredMode ?? available.current?.permissionMode);
+  const replySelection =
+    available.current || effectivePermission
+      ? {
+          ...available.current,
+          ...(effectivePermission && { permissionMode: effectivePermission }),
+        }
+      : undefined;
+  return {
+    ...(observation && { history: observation }),
+    detail: {
+      session: { ...session, activity },
+      access: turn?.approvals.size
+        ? { mode: 'read-only', reason: `${label} 正在等待原生审批。` }
+        : turn
+          ? { mode: 'read-only', reason: `${label} 正在执行当前轮次。` }
+          : { mode: 'reply' },
+      ...page,
+      canReview: !!turn?.approvals.size,
+      canConfigureReply:
+        !turn && (!!available.models.length || !!parsePermissionModesFromAcp(entry.config).length),
+      ...(replySelection && { replySelection }),
+      ...(turn && { interruptibleTurnId: turn.id }),
+    },
+  };
 }

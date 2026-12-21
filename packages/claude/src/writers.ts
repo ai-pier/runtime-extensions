@@ -1,9 +1,11 @@
 import {
+  agentName,
   nativeProviderId,
   PierError,
   validateReplySettings,
   type Adapter,
   type NativeSession,
+  type PierMcpAccess,
   type ReplySettings,
   type Receipt,
 } from '@ai-pier/core';
@@ -33,6 +35,26 @@ interface Dependencies {
   assertOpen(): void;
 }
 
+interface WriterIdentityFields {
+  cwd: string;
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
+  mcpAccess?: PierMcpAccess;
+  providerFingerprint: string;
+}
+
+function buildWriterIdentity(fields: WriterIdentityFields): string {
+  return JSON.stringify([
+    fields.cwd,
+    fields.model,
+    fields.effort,
+    fields.permissionMode,
+    fields.mcpAccess,
+    fields.providerFingerprint,
+  ]);
+}
+
 export function createWriters({
   options,
   profile,
@@ -59,6 +81,7 @@ export function createWriters({
     string,
     {
       identity: string;
+      identityFields: WriterIdentityFields;
       process: ReturnType<typeof openNativeContinuation>;
       timeout?: NodeJS.Timeout;
       finished?: Promise<void>;
@@ -101,6 +124,40 @@ export function createWriters({
     await entry.process.interrupt(turnId);
     if (!entry.process.running) await entry.finished;
   }
+  async function setPermissionMode(nativeId: string, mode: string) {
+    assertOpen();
+    const session = await history.lookup(nativeId);
+    await validatePermissionMode(permissionModes, mode);
+    const entry = retained.get(nativeId);
+    const inventory = await readInventory();
+    if (entry) {
+      const access = await sessionAccess(inventory, session, entry.process);
+      assertOpen();
+      if (retained.get(nativeId) !== entry) throw turnChanged();
+      if (access.mode === 'read-only') throw new PierError('read_only', access.reason, 409);
+      const applied = await entry.process.setPermissionMode(mode);
+      entry.identityFields = { ...entry.identityFields, permissionMode: applied };
+      entry.identity = buildWriterIdentity(entry.identityFields);
+      rememberedPermissions.set(nativeId, applied);
+      changed(nativeId);
+      return { permissionMode: applied };
+    }
+    const access = await accessFor(inventory, session);
+    assertOpen();
+    if (access.mode === 'read-only') {
+      if (inFlight.has(nativeId)) {
+        throw new PierError(
+          'permission_mode_unavailable',
+          `${agentName(agent)} 首轮执行无常驻控制通道，无法在当前轮次中途切换权限模式；请等待本轮结束后再切换。`,
+          409,
+        );
+      }
+      throw new PierError('read_only', access.reason, 409);
+    }
+    rememberedPermissions.set(nativeId, mode);
+    changed(nativeId);
+    return { permissionMode: mode };
+  }
   const send: Adapter['send'] = async (nativeId, text, images, settings, context) => {
     if (context?.delivery) {
       const { mode, turnId } = context.delivery;
@@ -141,14 +198,19 @@ export function createWriters({
       if (options.quotaScope && !launchProvider.isProxy) await quota.account(session.cwd, nativeId);
       if (!launchProvider.isProxy && (settings?.model || settings?.effort))
         validateReplySettings(await modelsFor(session.cwd), settings, !!images?.length);
+      const effectivePermission = settings?.permissionMode ?? rememberedPermissions.get(nativeId);
+      const baseSettings: ReplySettings | undefined =
+        effectivePermission && !settings?.permissionMode
+          ? { ...settings, permissionMode: effectivePermission }
+          : settings;
       const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
         ? {
-            ...settings,
-            ...(settings?.model || launchProvider.defaultModel
-              ? { model: settings?.model ?? launchProvider.defaultModel }
+            ...baseSettings,
+            ...(baseSettings?.model || launchProvider.defaultModel
+              ? { model: baseSettings?.model ?? launchProvider.defaultModel }
               : {}),
           }
-        : settings;
+        : baseSettings;
       // Ownership can change while discovering models. Check it once, at the
       // point just before launching the original session.
       const access = await accessFor(await readInventory(), session);
@@ -156,6 +218,7 @@ export function createWriters({
       checkIdle();
       if (access.mode === 'read-only') throw new PierError('read_only', access.reason, 409);
       const mcpAccess = mcp?.access(nativeId);
+      const baseExtraArgs = [...(extraArgs ?? []), ...launchProvider.extraArgs];
       const launch = {
         onQuotaEvent: (raw: unknown, id: string) =>
           quota.ingest(raw, id, launchProvider.providerId),
@@ -163,7 +226,7 @@ export function createWriters({
         executable,
         env: launchProvider.env,
         permissionMode,
-        extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
+        extraArgs: baseExtraArgs,
         mcpServers: mcpAccess && mcp!.servers(mcpAccess),
       };
       const confirm = (failed?: boolean, previous?: Set<string>) =>
@@ -177,14 +240,15 @@ export function createWriters({
           previous,
         );
       if (context?.requestId) {
-        const identity = JSON.stringify([
-          session.cwd,
-          effectiveSettings?.model,
-          effectiveSettings?.effort,
-          effectiveSettings?.permissionMode,
+        const identityFields: WriterIdentityFields = {
+          cwd: session.cwd,
+          model: effectiveSettings?.model,
+          effort: effectiveSettings?.effort,
+          permissionMode: effectiveSettings?.permissionMode,
           mcpAccess,
-          launchProvider.fingerprint,
-        ]);
+          providerFingerprint: launchProvider.fingerprint,
+        };
+        const identity = buildWriterIdentity(identityFields);
         let entry = retained.get(nativeId);
         if (entry && !entry.process.ready) {
           throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
@@ -199,8 +263,13 @@ export function createWriters({
         }
         if (!entry) {
           const releaseOnClose = launchProvider.release;
+          const continuationExtraArgs =
+            permissionModes.supportsAllowBypass() &&
+            !baseExtraArgs.includes('--allow-dangerously-skip-permissions')
+              ? [...baseExtraArgs, '--allow-dangerously-skip-permissions']
+              : baseExtraArgs;
           const process = openNativeContinuation(
-            launch,
+            { ...launch, extraArgs: continuationExtraArgs },
             session,
             effectiveSettings,
             async () => {
@@ -211,7 +280,7 @@ export function createWriters({
             () => changed(nativeId),
           );
           releaseTransferred = true;
-          entry = { identity, process };
+          entry = { identity, identityFields, process };
           retained.set(nativeId, entry);
         }
         if (!releaseTransferred) {
@@ -234,8 +303,10 @@ export function createWriters({
           const admit = (receipt: Receipt) => {
             if (settled) return;
             settled = true;
-            if (effectiveSettings?.permissionMode) {
-              rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
+            const currentPermission =
+              writer.identityFields.permissionMode ?? effectiveSettings?.permissionMode;
+            if (currentPermission) {
+              rememberedPermissions.set(nativeId, currentPermission);
             }
             resolve(receipt);
           };
@@ -256,8 +327,10 @@ export function createWriters({
             const observedScope = quota.sessionScope(nativeId);
             if (!launchProvider.isProxy && observedScope)
               await providers?.remember(nativeId, launchProvider.providerId, observedScope);
-            if (effectiveSettings?.permissionMode) {
-              rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
+            const settledPermission =
+              writer.identityFields.permissionMode ?? effectiveSettings?.permissionMode;
+            if (settledPermission) {
+              rememberedPermissions.set(nativeId, settledPermission);
             }
             if (writer.process.ready) {
               const owner = writer.process;
@@ -348,5 +421,5 @@ export function createWriters({
     const registrations = inventory.sessions.get(nativeId);
     return registrations?.length === 1 && registrations[0].pid === writer.pid;
   }
-  return { send, interrupt, accessFor, activeTurn, ownsIdle, close };
+  return { send, interrupt, setPermissionMode, accessFor, activeTurn, ownsIdle, close };
 }

@@ -521,5 +521,6 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     supportsTurnDelivery: true,
     send: writers.send,
     interrupt: writers.interrupt,
+    setPermissionMode: writers.setPermissionMode,
   };
 }

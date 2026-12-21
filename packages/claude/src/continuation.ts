@@ -74,6 +74,15 @@ function unknownDelivery() {
   return new PierError('delivery_unknown', '原生进程未确认消息送达，请核对原会话。', 502);
 }
 
+const CONTROL_REQUEST_TIMEOUT_MS = 10_000;
+
+interface PendingControl {
+  requestedMode: string;
+  resolve(mode: string): void;
+  reject(error: unknown): void;
+  timer: NodeJS.Timeout;
+}
+
 /** One stdin writer. Replays acknowledge individual inputs. A result ends the
  * native run, which can include several such inputs and has its own UUID. */
 export function openNativeContinuation(
@@ -96,6 +105,7 @@ export function openNativeContinuation(
   let drain: NodeJS.Timeout | undefined;
   let nextInit: NodeJS.Timeout | undefined;
   const submitted = new Set<string>();
+  const pendingControls = new Map<string, PendingControl>();
 
   function fail(turn: Turn) {
     turn.settled = true;
@@ -109,6 +119,17 @@ export function openNativeContinuation(
     if (!closing) {
       closing = true;
       clearTimeout(nextInit);
+      for (const [id, pending] of pendingControls) {
+        clearTimeout(pending.timer);
+        pendingControls.delete(id);
+        pending.reject(
+          new PierError(
+            'permission_mode_unavailable',
+            `${agentName(launch.agent)} 连接已关闭，未确认权限模式切换。`,
+            502,
+          ),
+        );
+      }
       if (active) fail(active);
       active = undefined;
       child.stdin.end();
@@ -237,19 +258,45 @@ export function openNativeContinuation(
   }
 
   function ingest(raw: unknown) {
-    const current = active;
-    if (!current || closing) return;
+    if (closing) return;
     const row = object(raw);
     launch.onQuotaEvent?.(row, nativeId);
     if (row.type === 'control_response') {
       const response = object(row.response);
-      const control = current.control;
-      if (
-        !control ||
-        response.request_id !== control.id ||
-        (row.session_id !== undefined && row.session_id !== nativeId)
-      )
+      if (row.session_id !== undefined && row.session_id !== nativeId) return;
+      const reqId = typeof response.request_id === 'string' ? response.request_id : undefined;
+      const pending = reqId ? pendingControls.get(reqId) : undefined;
+      if (pending && reqId) {
+        clearTimeout(pending.timer);
+        pendingControls.delete(reqId);
+        if (response.subtype === 'success') {
+          const payload = object(response.response);
+          const applied =
+            typeof payload.mode === 'string' && payload.mode.trim()
+              ? payload.mode.trim()
+              : pending.requestedMode;
+          pending.resolve(applied);
+        } else {
+          const detail =
+            typeof response.error === 'string' && response.error.trim()
+              ? response.error.trim()
+              : undefined;
+          pending.reject(
+            new PierError(
+              'permission_mode_unavailable',
+              detail
+                ? `${agentName(launch.agent)} 拒绝切换权限模式：${detail}`
+                : `${agentName(launch.agent)} 拒绝切换权限模式。`,
+              409,
+            ),
+          );
+        }
+        changed?.();
         return;
+      }
+      const current = active;
+      const control = current?.control;
+      if (!control || response.request_id !== control.id) return;
       if (response.subtype === 'success') control.accepted = true;
       else {
         current.control = undefined;
@@ -258,6 +305,8 @@ export function openNativeContinuation(
       }
       return;
     }
+    const current = active;
+    if (!current) return;
     if (row.type === 'system' && row.subtype === 'init') {
       if (row.session_id !== nativeId) throw new Error('Wrong native session');
       clearTimeout(nextInit);
@@ -416,6 +465,58 @@ export function openNativeContinuation(
         abort(error);
       }
       return control.done.promise;
+    },
+    setPermissionMode(mode: string, timeoutMs = CONTROL_REQUEST_TIMEOUT_MS): Promise<string> {
+      if (
+        closing ||
+        !child.stdin.writable ||
+        child.exitCode !== null ||
+        child.signalCode !== null
+      ) {
+        return Promise.reject(
+          new PierError('runtime_unavailable', `${agentName(launch.agent)} 会话连接已关闭。`, 503),
+        );
+      }
+      const id = randomUUID();
+      const done = deferred<string>();
+      const timer = setTimeout(() => {
+        if (!pendingControls.delete(id)) return;
+        done.reject(
+          new PierError(
+            'permission_mode_unavailable',
+            `${agentName(launch.agent)} 未在超时内确认权限模式切换。`,
+            504,
+          ),
+        );
+      }, timeoutMs);
+      timer.unref();
+      pendingControls.set(id, {
+        requestedMode: mode,
+        resolve: done.resolve,
+        reject: done.reject,
+        timer,
+      });
+      try {
+        child.stdin.write(
+          JSON.stringify({
+            type: 'control_request',
+            request_id: id,
+            request: { subtype: 'set_permission_mode', mode },
+          }) + '\n',
+        );
+      } catch (error) {
+        clearTimeout(timer);
+        pendingControls.delete(id);
+        abort(error);
+        done.reject(
+          new PierError(
+            'permission_mode_unavailable',
+            `${agentName(launch.agent)} 写入权限切换控制帧失败。`,
+            502,
+          ),
+        );
+      }
+      return done.promise;
     },
     async send(
       text: string,

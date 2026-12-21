@@ -123,6 +123,10 @@ export interface ManagedSession {
   forked?: boolean;
   preForkReplay?: TranscriptSnapshot;
   skipPermissions?: boolean;
+  /** Whether the currently loaded `rpc` belongs to the `--dangerously-skip-permissions` transport. */
+  rpcBypass?: boolean;
+  /** Unload the loaded bypass session as soon as the active turn settles after a downgrade. */
+  unloadAfterTurn?: boolean;
   preferredMode?: string;
   rpc?: AgyRpc;
   mcpAccess?: PierMcpAccess;
@@ -255,6 +259,8 @@ export function createSessionRegistry() {
     clearIdleTimer(entry);
     const rpc = entry.rpc;
     entry.rpc = undefined;
+    entry.rpcBypass = undefined;
+    entry.unloadAfterTurn = false;
     if (!entry.loaded) return;
     entry.loaded = false;
     try {

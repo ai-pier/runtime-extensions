@@ -16,7 +16,6 @@ import type {
   HistoryObservationRequest,
   HistoryRequest,
   NativeChange,
-  PermissionMode,
   ProviderProfile,
   QuestionResponse,
   ReplySettings,
@@ -52,6 +51,12 @@ import { createCodexModelCache, type CodexModelReadOptions } from './model-cache
 import { decode, fullThread, item, summary, thread, turn } from './protocol.ts';
 import type { FullThread, Thread as CodexThreadHeader } from './protocol.ts';
 import { liveApproval, observeApprovals, waitingForApproval } from './approvals.ts';
+import {
+  codexLiveSwitchUnsupportedError,
+  codexPermissionModes,
+  codexPermissionSettings,
+  codexThreadPermissionSettings,
+} from './permissions.ts';
 import { answerAsync, asyncCards, liveQuestions, observeInputs } from './questions.ts';
 
 export type { CodexRpc } from './transport.ts';
@@ -72,81 +77,6 @@ export interface CodexOptions {
     thread: CodexThreadHeader,
     options: NativeContextOptions,
   ): Promise<NativeRoute> | NativeRoute;
-}
-
-const codexPermissionModes: PermissionMode[] = [
-  {
-    id: 'read-only',
-    label: '只读模式',
-    description:
-      '在只读沙箱内运行，禁止写入文件与审批提权（Read-only sandbox, no writes or escalation）。',
-  },
-  {
-    id: 'ask-user',
-    label: '请求批准',
-    description: '在工作区内运行，超出沙箱的操作由你审批。',
-  },
-  {
-    id: 'auto-review',
-    label: '帮我批准',
-    description: '在工作区内运行，超出沙箱的操作由 Codex 自动评审。',
-  },
-  {
-    id: 'full-access',
-    label: '完全访问',
-    description: '允许 Agent 执行操作，无需逐项授权。',
-    requiresConfirmation: true,
-  },
-];
-function codexPermissionSettings(mode?: string) {
-  if (!mode) return {};
-  if (mode === 'read-only')
-    return {
-      approvalPolicy: 'never',
-      approvalsReviewer: 'user',
-      sandboxPolicy: { type: 'readOnly' },
-    };
-  if (mode === 'full-access')
-    return {
-      approvalPolicy: 'never',
-      approvalsReviewer: 'user',
-      sandboxPolicy: { type: 'dangerFullAccess' },
-    };
-  if (mode === 'ask-user' || mode === 'auto-review')
-    return {
-      approvalPolicy: 'on-request',
-      approvalsReviewer: mode === 'ask-user' ? 'user' : 'auto_review',
-      sandboxPolicy: {
-        type: 'workspaceWrite',
-        writableRoots: [],
-        networkAccess: false,
-        excludeTmpdirEnvVar: false,
-        excludeSlashTmp: false,
-      },
-    };
-  throw new PierError('permission_mode_unavailable', 'Codex 不支持此权限模式。', 409);
-}
-function codexThreadPermissionSettings(mode?: string) {
-  if (!mode) return {};
-  if (mode === 'read-only')
-    return {
-      approvalPolicy: 'never',
-      approvalsReviewer: 'user',
-      sandbox: 'read-only',
-    };
-  if (mode === 'full-access')
-    return {
-      approvalPolicy: 'never',
-      approvalsReviewer: 'user',
-      sandbox: 'danger-full-access',
-    };
-  if (mode === 'ask-user' || mode === 'auto-review')
-    return {
-      approvalPolicy: 'on-request',
-      approvalsReviewer: mode === 'ask-user' ? 'user' : 'auto_review',
-      sandbox: 'workspace-write',
-    };
-  throw new PierError('permission_mode_unavailable', 'Codex 不支持此权限模式。', 409);
 }
 
 type ThreadHeader = z.infer<typeof thread>;
@@ -1078,6 +1008,19 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     },
     async permissionModes() {
       return codexPermissionModes;
+    },
+    async setPermissionMode(nativeId, mode) {
+      codexPermissionSettings(mode);
+      const rpc = await readRpcFor(nativeId);
+      const t = await readTurns(rpc, nativeId, 'control');
+      await requireContext(rpc, t);
+      if (t.status.type === 'active') throw codexLiveSwitchUnsupportedError();
+      const route = await replyRoute(rpc, t, activity);
+      if (route.mode === 'steer') throw codexLiveSwitchUnsupportedError();
+      if (route.mode === 'read-only') throw new PierError('session_read_only', route.reason, 409);
+      rememberedPermissions.set(nativeId, mode);
+      publish({ nativeId, scope: 'session' });
+      return { permissionMode: mode };
     },
     async createModels(_cwd?: string, readOptions?: CodexModelReadOptions) {
       return modelCache.readForThread(await open(), undefined, readOptions);

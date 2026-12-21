@@ -42,7 +42,7 @@ export function createEventHandler({
   replayCaptures,
   recordAcpModels,
 }: EventContext) {
-  const { managed, scheduleIdleClose } = registry;
+  const { managed, scheduleIdleClose, unloadSession } = registry;
   function flushTurnLiveText(nativeId: string, turn: ActiveTurn) {
     if (turn.liveTimer) {
       clearTimeout(turn.liveTimer);
@@ -123,7 +123,12 @@ export function createEventHandler({
       transition: { type, turnId },
     });
     publish({ nativeId: entry.nativeId, scope: 'session' });
-    scheduleIdleClose(entry);
+    if (entry.unloadAfterTurn) {
+      entry.unloadAfterTurn = false;
+      void unloadSession(entry);
+    } else {
+      scheduleIdleClose(entry);
+    }
   }
 
   function handleRpcFrame(sourceRpc: AgyRpc, frame: Record<string, unknown> | null) {
@@ -146,6 +151,8 @@ export function createEventHandler({
         clearIdleTimer(entry);
         entry.loaded = false;
         entry.rpc = undefined;
+        entry.rpcBypass = undefined;
+        entry.unloadAfterTurn = false;
         if (removedApprovals > 0) publish({ nativeId: entry.nativeId, scope: 'session' });
         const turn = entry.activeTurn;
         if (turn) {
