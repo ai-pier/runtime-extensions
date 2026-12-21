@@ -608,11 +608,17 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   }
   const open = async () => {
     if (!connection) {
-      const next = options.rpc
-        ? Promise.resolve(options.rpc)
-        : connectCodex(config, () => {
-            if (connection === next) connection = undefined;
-          });
+      let next: Promise<CodexRpc> | undefined;
+      next = (
+        options.rpc
+          ? Promise.resolve(options.rpc)
+          : connectCodex(config, () => {
+              if (connection === next) connection = undefined;
+            })
+      ).catch((error) => {
+        if (connection === next) connection = undefined;
+        throw error;
+      });
       connection = next;
     }
     const rpc = await connection;
@@ -1598,7 +1604,9 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       await closePeer();
       await Promise.all([...proxyPool.entries()].map(([id, entry]) => closeProxyEntry(id, entry)));
       quota.close();
-      const rpc = options.rpc ?? (connection ? await connection : undefined);
+      const active = connection;
+      connection = undefined;
+      const rpc = options.rpc ?? (active ? await active.catch(() => undefined) : undefined);
       await rpc?.close?.();
     },
   };

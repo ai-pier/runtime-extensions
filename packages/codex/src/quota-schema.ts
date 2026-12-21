@@ -50,6 +50,14 @@ export const rateLimitsResponseSchema = z.object({
 export const quotaConfigSchema = z.object({
   config: z.object({ model_provider: text.nullish() }),
 });
+// `account/updated` notifies auth/plan changes; `reason === 'workspaceRoutingReady'`
+// signals initial routing discovery for the same authenticated owner.
+export const accountUpdatedSchema = z.object({
+  authMode: text.nullish(),
+  planType: text.nullish(),
+  reason: text.nullish(),
+  accountId: text.nullish(),
+});
 export const quotaAccountSchema = z.object({
   account: z
     .discriminatedUnion('type', [

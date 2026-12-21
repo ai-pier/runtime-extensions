@@ -1,9 +1,21 @@
 import assert from 'node:assert/strict';
+import { channel } from 'node:diagnostics_channel';
+import { once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { PierError } from '@ai-pier/core';
 import { createCodexQuota, normalizeCodexQuota, projectCodexQuotaHistory } from '../src/quota.ts';
 import { codexQuotaAttribution } from '../src/quota-attribution.ts';
-import { isUnsupportedMethod, type CodexRpc } from '../src/transport.ts';
+import {
+  connectCodex,
+  isRateLimitedQuotaError,
+  isTimeoutRpcError,
+  isUnsupportedMethod,
+  type CodexRpc,
+} from '../src/transport.ts';
 const scope = { quotaScopeId: 'scope-test', accountGeneration: 'generation-test' };
 const observedAt = '2026-12-18T00:00:00.000Z';
 const window = { usedPercent: 25, windowDurationMins: 10080, resetsAt: 1800000000 };
@@ -556,4 +568,653 @@ test('sparse 0.177 rateLimits/updated push merges without protocol failure', asy
     assert.equal(cached.snapshot.completeness, 'partial');
   }
   quota.close();
+});
+
+test('workspaceRoutingReady account/updated for chatgpt preserves verified scope, baseline, and in-flight refresh', async () => {
+  let listener: (raw: unknown) => void = () => {};
+  let releaseRead!: () => void;
+  const readGate = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+  let inFlightStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    inFlightStarted = resolve;
+  });
+  const rpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return captureConfig;
+      if (method === 'account/read') return captureAccount;
+      assert.equal(method, 'account/rateLimits/read');
+      inFlightStarted();
+      await readGate;
+      return captureRateLimits;
+    },
+    observe(next) {
+      listener = next;
+      return () => {};
+    },
+  };
+  const quota = createCodexQuota(
+    async () => rpc,
+    () => scope,
+  );
+  const pending = quota.read({ mode: 'refresh' });
+  await started;
+  // Real 0.177.4 routing-ready notification arriving mid-refresh must not break revision.
+  listener({
+    method: 'account/updated',
+    params: { authMode: 'chatgpt', planType: 'prolite', reason: 'workspaceRoutingReady' },
+  });
+  releaseRead();
+  const refreshed = await pending;
+  assert.equal(refreshed.kind, 'available');
+  assert.deepEqual(quota.scope(), scope);
+
+  // Post-refresh routing-ready notifications (including same accountId) keep cached baseline and scope.
+  listener({
+    method: 'account/updated',
+    params: { authMode: 'chatgpt', planType: 'prolite', reason: 'workspaceRoutingReady' },
+  });
+  listener({
+    method: 'account/updated',
+    params: {
+      authMode: 'chatgpt',
+      planType: 'pro',
+      reason: 'workspaceRoutingReady',
+      accountId: 'acct-synthetic',
+    },
+  });
+  assert.deepEqual(quota.scope(), scope);
+  assert.equal((await quota.read({ mode: 'cached' })).kind, 'available');
+  quota.close();
+});
+
+test('account/logout, non-chatgpt authMode, account switch, or mismatched accountId strictly invalidate verified state and in-flight refresh', async () => {
+  const invalidatingFrames: unknown[] = [
+    { method: 'account/logout', params: {} },
+    {
+      method: 'account/updated',
+      params: { authMode: 'apiKey', planType: null, reason: 'workspaceRoutingReady' },
+    },
+    {
+      method: 'account/updated',
+      params: { authMode: 'chatgpt', planType: 'pro', reason: null },
+    },
+    {
+      method: 'account/updated',
+      params: {
+        authMode: 'chatgpt',
+        planType: 'prolite',
+        reason: 'workspaceRoutingReady',
+        accountId: 'acct-other',
+      },
+    },
+  ];
+  for (const frame of invalidatingFrames) {
+    let listener: (raw: unknown) => void = () => {};
+    let holdSecondRead = false;
+    let releaseSecond!: () => void;
+    let secondStarted!: () => void;
+    const secondReady = new Promise<void>((resolve) => {
+      secondStarted = resolve;
+    });
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    const rpc: CodexRpc = {
+      async request(method) {
+        if (method === 'config/read') return captureConfig;
+        if (method === 'account/read') return captureAccount;
+        if (holdSecondRead) {
+          secondStarted();
+          await secondGate;
+        }
+        return captureRateLimits;
+      },
+      observe(next) {
+        listener = next;
+        return () => {};
+      },
+    };
+    const quota = createCodexQuota(
+      async () => rpc,
+      () => scope,
+    );
+    assert.equal((await quota.read({ mode: 'refresh' })).kind, 'available');
+    assert.deepEqual(quota.scope(), scope);
+
+    // Post-refresh invalidation clears verified scope and cached baseline.
+    listener(frame);
+    assert.equal(quota.scope(), undefined);
+    assert.deepEqual(await quota.read({ mode: 'cached' }), {
+      kind: 'unavailable',
+      reason: 'not-observed',
+    });
+
+    // Re-prime and verify in-flight refresh fails closed to scope-unverified.
+    assert.equal((await quota.read({ mode: 'refresh' })).kind, 'available');
+    holdSecondRead = true;
+    const pending = quota.read({ mode: 'refresh' });
+    await secondReady;
+    listener(frame);
+    releaseSecond();
+    assert.deepEqual(await pending, { kind: 'unavailable', reason: 'scope-unverified' });
+    assert.equal(quota.scope(), undefined);
+    quota.close();
+  }
+});
+
+test('refresh uses dedicated openObserver connection, closes it in finally, avoids shared head-of-line blocking, and keeps passive events on shared rpc', async () => {
+  let sharedListener: (raw: unknown) => void = () => {};
+  const sharedCalls: string[] = [];
+  const observerCalls: string[] = [];
+  let observerOpens = 0;
+  let observerCloses = 0;
+  let sharedCloses = 0;
+  const sharedRpc: CodexRpc = {
+    async request(method) {
+      sharedCalls.push(method);
+      // Simulate a 12.5s blocked shared socket (e.g. thread/list); quota must never wait on this.
+      return new Promise(() => {});
+    },
+    observe(next) {
+      sharedListener = next;
+      return () => {};
+    },
+    async openObserver() {
+      observerOpens++;
+      return {
+        async request(method) {
+          observerCalls.push(method);
+          if (method === 'config/read') return captureConfig;
+          if (method === 'account/read') return captureAccount;
+          assert.equal(method, 'account/rateLimits/read');
+          return captureRateLimits;
+        },
+        async close() {
+          observerCloses++;
+        },
+      };
+    },
+    async close() {
+      sharedCloses++;
+    },
+  };
+  const quota = createCodexQuota(
+    async () => sharedRpc,
+    () => scope,
+  );
+  const refreshed = await quota.read({ mode: 'refresh' });
+  assert.equal(refreshed.kind, 'available');
+  assert.equal(observerOpens, 1);
+  assert.equal(observerCloses, 1);
+  assert.equal(sharedCloses, 0);
+  assert.deepEqual(sharedCalls, []);
+  assert.deepEqual(observerCalls, ['config/read', 'account/read', 'account/rateLimits/read']);
+
+  // Passive rate-limit updates still arrive on the long-lived shared rpc.
+  sharedListener({
+    method: 'account/rateLimits/updated',
+    params: {
+      rateLimits: {
+        limitId: 'codex',
+        primary: { usedPercent: 42, windowDurationMins: 10080, resetsAt: 1797908363 },
+      },
+    },
+  });
+  const cached = await quota.read({ mode: 'cached' });
+  assert.equal(cached.kind, 'available');
+  if (cached.kind === 'available') {
+    const primary = cached.snapshot.windows.find((w) => w.id === 'codex:primary')!;
+    assert.equal(primary.metric.kind, 'percent');
+    if (primary.metric.kind === 'percent') assert.equal(primary.metric.usedPercent, 42);
+  }
+  quota.close();
+});
+
+test('openObserver connection failure is reported instead of silently falling back to shared rpc', async () => {
+  let sharedRequests = 0;
+  const events: unknown[] = [];
+  const onEvent = (message: unknown) => events.push(message);
+  channel('ai-pier.codex.quota').subscribe(onEvent);
+  try {
+    const sharedRpc: CodexRpc = {
+      async request() {
+        sharedRequests++;
+        return captureRateLimits;
+      },
+      async openObserver() {
+        throw new PierError(
+          'codex_unavailable',
+          'secret-endpoint unix:///private/sock failed',
+          503,
+        );
+      },
+    };
+    const quota = createCodexQuota(
+      async () => sharedRpc,
+      () => scope,
+    );
+    assert.deepEqual(await quota.read({ mode: 'refresh' }), {
+      kind: 'failed',
+      code: 'upstream-error',
+    });
+    assert.equal(sharedRequests, 0);
+    assert.equal(events.length, 1);
+    const diagnostic = events[0] as Record<string, unknown>;
+    assert.equal(diagnostic.code, 'upstream-error');
+    assert.equal(diagnostic.stage, 'open');
+    assert.equal(diagnostic.causeCode, 'codex_unavailable');
+    assert.ok(!JSON.stringify(diagnostic).includes('/private/sock'));
+    quota.close();
+  } finally {
+    channel('ai-pier.codex.quota').unsubscribe(onEvent);
+  }
+});
+
+test('rate-limit and timeout RPC errors classify accurately without false positives', async () => {
+  assert.equal(isRateLimitedQuotaError(429, 'throttled'), true);
+  assert.equal(isRateLimitedQuotaError(-32603, 'HTTP status 429 Too Many Requests'), true);
+  assert.equal(isRateLimitedQuotaError(-32603, 'rate limit exceeded'), true);
+  assert.equal(isRateLimitedQuotaError(-32603, 'Request rate-limited by backend'), true);
+  assert.equal(isRateLimitedQuotaError(-32603, 'failed to fetch rate limits: 500'), false);
+  assert.equal(isRateLimitedQuotaError(-32603, 'request timed out after 4290ms'), false);
+
+  assert.equal(isTimeoutRpcError(0, 'Request timeout'), true);
+  assert.equal(isTimeoutRpcError(-32603, 'upstream request timed out'), true);
+  assert.equal(isTimeoutRpcError(504, 'Gateway error'), true);
+  assert.equal(isTimeoutRpcError(-32603, 'internal server error'), false);
+
+  const makeQuota = (error: unknown) =>
+    createCodexQuota(
+      async () => ({
+        async request(method) {
+          if (method === 'config/read') return captureConfig;
+          if (method === 'account/read') return captureAccount;
+          throw error;
+        },
+        observe: () => () => {},
+      }),
+      () => scope,
+    );
+
+  const rateLimited = makeQuota(
+    new PierError(
+      'codex_rpc',
+      'Codex account/rateLimits/read failed (-32603): unexpected status 429 Too Many Requests',
+      502,
+      undefined,
+      { rpcCode: -32603 },
+    ),
+  );
+  assert.deepEqual(await rateLimited.read({ mode: 'refresh' }), {
+    kind: 'failed',
+    code: 'rate-limited',
+  });
+
+  const abortErr = Object.assign(new Error('operation aborted'), { name: 'AbortError' });
+  assert.deepEqual(await makeQuota(abortErr).read({ mode: 'refresh' }), {
+    kind: 'failed',
+    code: 'timeout',
+  });
+
+  const timeoutRpc = makeQuota(
+    new PierError('codex_timeout', 'Codex account/rateLimits/read timed out.', 504),
+  );
+  assert.deepEqual(await timeoutRpc.read({ mode: 'refresh' }), {
+    kind: 'failed',
+    code: 'timeout',
+  });
+});
+
+test('transient codex_disconnected retries once cleanly and reports error if reconnect also fails', async () => {
+  let opens = 0;
+  let observerCloses = 0;
+  const recoveringQuota = createCodexQuota(
+    async () => ({
+      async request() {
+        throw new Error('must use observer');
+      },
+      observe: () => () => {},
+      async openObserver() {
+        const attempt = ++opens;
+        return {
+          async request(method) {
+            if (method === 'config/read') return captureConfig;
+            if (method === 'account/read') return captureAccount;
+            if (attempt === 1) {
+              throw new PierError(
+                'codex_disconnected',
+                'Codex app-server connection was closed.',
+                503,
+              );
+            }
+            return captureRateLimits;
+          },
+          async close() {
+            observerCloses++;
+          },
+        };
+      },
+    }),
+    () => scope,
+  );
+  const recovered = await recoveringQuota.read({ mode: 'refresh' });
+  assert.equal(recovered.kind, 'available');
+  assert.equal(opens, 2);
+  assert.equal(observerCloses, 2);
+  recoveringQuota.close();
+
+  let persistentOpens = 0;
+  const failingQuota = createCodexQuota(
+    async () => {
+      persistentOpens++;
+      return {
+        async request(method) {
+          if (method === 'config/read') return captureConfig;
+          if (method === 'account/read') return captureAccount;
+          throw new PierError('codex_disconnected', 'Codex app-server connection was closed.', 503);
+        },
+        observe: () => () => {},
+      };
+    },
+    () => scope,
+  );
+  assert.deepEqual(await failingQuota.read({ mode: 'refresh' }), {
+    kind: 'failed',
+    code: 'upstream-error',
+  });
+  assert.equal(persistentOpens, 2);
+  failingQuota.close();
+});
+
+test('diagnostics channel publishes redacted stage and causeCode without leaking secrets or raw messages', async () => {
+  const events: Array<Record<string, unknown>> = [];
+  const onEvent = (message: unknown) => events.push(message as Record<string, unknown>);
+  channel('ai-pier.codex.quota').subscribe(onEvent);
+  try {
+    const secretToken = 'sk-secret-bearer-token-value';
+    const secretAccount = 'acct-private-99999';
+    const secretUrl = 'https://private.example.test/usage?token=secret';
+    let failAt: 'config' | 'account' | 'rateLimits' | 'none' = 'config';
+    let listener: (raw: unknown) => void = () => {};
+    const quota = createCodexQuota(
+      async () => ({
+        async request(method) {
+          if (method === 'config/read') {
+            if (failAt === 'config')
+              throw new Error(`config failed for ${secretAccount} ${secretUrl} ${secretToken}`);
+            return captureConfig;
+          }
+          if (method === 'account/read') {
+            if (failAt === 'account')
+              throw new PierError(
+                'codex_rpc',
+                `account failed for ${secretAccount} ${secretUrl} ${secretToken}`,
+                502,
+                undefined,
+                { rpcCode: -32001 },
+              );
+            return captureAccount;
+          }
+          if (failAt === 'rateLimits') {
+            throw new PierError(
+              'codex_rpc',
+              `failed for ${secretAccount} at ${secretUrl} with ${secretToken}`,
+              502,
+              undefined,
+              { rpcCode: -32603 },
+            );
+          }
+          return captureRateLimits;
+        },
+        observe(next) {
+          listener = next;
+          return () => {};
+        },
+      }),
+      () => scope,
+    );
+
+    assert.deepEqual(await quota.read({ mode: 'refresh' }), {
+      kind: 'failed',
+      code: 'upstream-error',
+    });
+    failAt = 'account';
+    assert.deepEqual(await quota.read({ mode: 'refresh' }), {
+      kind: 'failed',
+      code: 'upstream-error',
+    });
+    failAt = 'rateLimits';
+    assert.deepEqual(await quota.read({ mode: 'refresh' }), {
+      kind: 'failed',
+      code: 'upstream-error',
+    });
+    failAt = 'none';
+    assert.equal((await quota.read({ mode: 'refresh' })).kind, 'available');
+    listener({
+      method: 'account/rateLimits/updated',
+      params: { rateLimits: { ...limits, primary: { ...window, usedPercent: 101 } } },
+    });
+
+    assert.equal(events.length, 4);
+    assert.deepEqual(
+      events.map(({ code, stage, causeCode }) => ({ code, stage, causeCode })),
+      [
+        { code: 'upstream-error', stage: 'config', causeCode: 'Error' },
+        { code: 'upstream-error', stage: 'account', causeCode: 'rpc--32001' },
+        { code: 'upstream-error', stage: 'rateLimits', causeCode: 'rpc--32603' },
+        { code: 'protocol-error', stage: 'event', causeCode: 'ZodError' },
+      ],
+    );
+    for (const event of events) {
+      assert.equal(typeof event.operationId, 'string');
+      const serialized = JSON.stringify(event);
+      assert.ok(!serialized.includes(secretToken));
+      assert.ok(!serialized.includes(secretAccount));
+      assert.ok(!serialized.includes(secretUrl));
+    }
+    quota.close();
+  } finally {
+    channel('ai-pier.codex.quota').unsubscribe(onEvent);
+  }
+});
+
+test('adapter open() clears failed initial connection so a subsequent refresh reconnects cleanly', async (t) => {
+  const { createCodexAdapter } = await import('../src/index.ts');
+  const home = await mkdtemp(join(tmpdir(), 'codex-open-recover-'));
+  const marker = join(home, 'first-attempt');
+  const executable = join(home, 'flaky-codex.mjs');
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import { existsSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const marker = ${JSON.stringify(marker)};
+const first = !existsSync(marker);
+if (first) writeFileSync(marker, '1');
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialized') return;
+  let result;
+  if (msg.method === 'initialize') {
+    result = { codexHome: first ? '/' : process.env.CODEX_HOME };
+  } else if (msg.method === 'config/read') result = ${JSON.stringify(captureConfig)};
+  else if (msg.method === 'account/read') result = ${JSON.stringify(captureAccount)};
+  else if (msg.method === 'account/rateLimits/read') result = ${JSON.stringify(captureRateLimits)};
+  else result = {};
+  process.stdout.write(JSON.stringify({ id: msg.id, result }) + '\\n');
+});
+`,
+    { mode: 0o700 },
+  );
+  const adapter = createCodexAdapter({
+    home,
+    executable,
+    endpoint: 'stdio://',
+    quotaScope: () => scope,
+  });
+  t.after(async () => {
+    await adapter.close?.();
+    await rm(home, { recursive: true, force: true });
+  });
+  // First connect fails at initialize (codex_home_mismatch); open() must clear rejected connection.
+  assert.deepEqual(await adapter.readQuota!({ mode: 'refresh' }), {
+    kind: 'failed',
+    code: 'upstream-error',
+  });
+  const second = await adapter.readQuota!({ mode: 'refresh' });
+  assert.equal(second.kind, 'available');
+  assert.deepEqual(await adapter.quotaScope!(), scope);
+});
+
+test('real loopback WebSocket transport isolates quota refresh via openObserver and classifies RPC errors', async (t) => {
+  const { createCodexAdapter } = await import('../src/index.ts');
+  const home = await mkdtemp(join(tmpdir(), 'codex-ws-quota-'));
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const endpoint = `ws://127.0.0.1:${address.port}`;
+
+  let connectionCount = 0;
+  let observerSocketClosed = false;
+  let releaseList!: () => void;
+  const listGate = new Promise<void>((resolve) => {
+    releaseList = resolve;
+  });
+  let listReceived!: () => void;
+  const listStarted = new Promise<void>((resolve) => {
+    listReceived = resolve;
+  });
+  let mode: 'ok' | 'rate-limit-32603' | 'timeout-32603' | 'disconnect-once' = 'ok';
+  let disconnectTriggered = false;
+  let sharedSocket: WebSocket | undefined;
+
+  server.on('connection', (ws) => {
+    const index = ++connectionCount;
+    if (index === 1) sharedSocket = ws;
+    if (index === 2) {
+      ws.on('close', () => {
+        observerSocketClosed = true;
+      });
+    }
+    ws.on('message', async (raw) => {
+      const msg = JSON.parse(raw.toString()) as { id?: number; method?: string };
+      if (msg.method === 'initialized') return;
+      if (msg.method === 'initialize') {
+        ws.send(JSON.stringify({ id: msg.id, result: { codexHome: home } }));
+        // Emit 0.177.4 routing-ready notification right after initialize.
+        ws.send(
+          JSON.stringify({
+            method: 'account/updated',
+            params: { authMode: 'chatgpt', planType: 'prolite', reason: 'workspaceRoutingReady' },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'thread/list') {
+        listReceived();
+        await listGate;
+        ws.send(JSON.stringify({ id: msg.id, result: { data: [], nextCursor: null } }));
+        return;
+      }
+      if (msg.method === 'config/read') {
+        ws.send(JSON.stringify({ id: msg.id, result: captureConfig }));
+        return;
+      }
+      if (msg.method === 'account/read') {
+        ws.send(JSON.stringify({ id: msg.id, result: captureAccount }));
+        return;
+      }
+      if (msg.method === 'account/rateLimits/read') {
+        if (mode === 'rate-limit-32603') {
+          ws.send(
+            JSON.stringify({
+              id: msg.id,
+              error: { code: -32603, message: 'unexpected status 429 Too Many Requests' },
+            }),
+          );
+          return;
+        }
+        if (mode === 'timeout-32603') {
+          ws.send(
+            JSON.stringify({
+              id: msg.id,
+              error: { code: -32603, message: 'upstream request timed out' },
+            }),
+          );
+          return;
+        }
+        if (mode === 'disconnect-once' && !disconnectTriggered) {
+          disconnectTriggered = true;
+          ws.close();
+          return;
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: captureRateLimits }));
+      }
+    });
+  });
+
+  const adapter = createCodexAdapter({ home, endpoint, quotaScope: () => scope });
+  t.after(async () => {
+    releaseList();
+    await adapter.close?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  });
+
+  // Start a stalled thread/list on the shared connection; quota refresh must finish on observer socket.
+  const stalledList = adapter.list!();
+  await listStarted;
+  const refreshed = await adapter.readQuota!({ mode: 'refresh' });
+  assert.equal(refreshed.kind, 'available');
+  assert.deepEqual(await adapter.quotaScope!(), scope);
+  assert.equal(connectionCount, 2);
+  releaseList();
+  assert.deepEqual(await stalledList, []);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(observerSocketClosed, true);
+
+  // Passive update on the shared socket still reaches cached quota.
+  sharedSocket!.send(
+    JSON.stringify({
+      method: 'account/rateLimits/updated',
+      params: {
+        rateLimits: {
+          limitId: 'codex',
+          primary: { usedPercent: 55, windowDurationMins: 10080, resetsAt: 1797908363 },
+        },
+      },
+    }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const cached = await adapter.readQuota!({ mode: 'cached' });
+  assert.equal(cached.kind, 'available');
+  if (cached.kind === 'available') {
+    const primary = cached.snapshot.windows.find((w) => w.id === 'codex:primary')!;
+    if (primary.metric.kind === 'percent') assert.equal(primary.metric.usedPercent, 55);
+  }
+
+  // Transient disconnect on observer socket retries cleanly once and succeeds.
+  mode = 'disconnect-once';
+  assert.equal((await adapter.readQuota!({ mode: 'refresh' })).kind, 'available');
+  assert.equal(disconnectTriggered, true);
+
+  // Verify transport.ts error classification directly over real WS.
+  const direct = await connectCodex({ home, executable: 'codex', endpoint }, () => {});
+  try {
+    mode = 'rate-limit-32603';
+    await assert.rejects(
+      () => direct.request('account/rateLimits/read', { excludeResetCreditDetails: true }),
+      { code: 'quota_rate_limited', status: 429 },
+    );
+    mode = 'timeout-32603';
+    await assert.rejects(
+      () => direct.request('account/rateLimits/read', { excludeResetCreditDetails: true }),
+      { code: 'codex_timeout', status: 504 },
+    );
+  } finally {
+    await direct.close?.();
+  }
 });

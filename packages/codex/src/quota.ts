@@ -1,7 +1,4 @@
-import { randomUUID } from 'node:crypto';
-import { channel } from 'node:diagnostics_channel';
 import { z } from 'zod';
-import { PierError } from '@ai-pier/core';
 import type {
   LocalQuotaReadResult,
   LocalQuotaScope,
@@ -11,6 +8,13 @@ import type {
 } from '@ai-pier/core';
 import type { CodexRpc } from './transport.ts';
 import {
+  classifyQuotaFailure,
+  isDisconnectedError,
+  publishQuotaDiagnostic,
+  type QuotaDiagnosticStage,
+} from './quota-errors.ts';
+import {
+  accountUpdatedSchema,
   meaningful,
   quotaAccountSchema,
   quotaConfigSchema,
@@ -148,6 +152,30 @@ async function abortable<T>(operation: () => Promise<T>, signal: AbortSignal): P
   }
 }
 
+const QUOTA_READ_TIMEOUT_MS = 10_000;
+const DISCONNECT_RETRY_MIN_REMAINING_MS = 3_000;
+
+async function openDedicated(shared: CodexRpc, signal: AbortSignal): Promise<CodexRpc> {
+  if (!shared.openObserver) return shared;
+  let created: CodexRpc | undefined;
+  const opening = shared
+    .openObserver(() => {})
+    .then((link) => {
+      created = link;
+      return link;
+    });
+  try {
+    return await abortable(() => opening, signal);
+  } catch (error) {
+    if (created && created !== shared) {
+      void created.close?.().catch(() => {});
+    } else if (!created) {
+      void opening.then((link) => (link !== shared ? link.close?.() : undefined)).catch(() => {});
+    }
+    throw error;
+  }
+}
+
 export function createCodexQuota(
   open: () => Promise<CodexRpc>,
   resolveScope?: (identity?: string) => LocalQuotaScope,
@@ -159,8 +187,14 @@ export function createCodexQuota(
   let stop: (() => void) | undefined;
   let epoch = 0;
   let eventFailure = false;
-  const diagnose = (code: string) =>
-    channel('ai-pier.codex.quota').publish({ operationId: randomUUID(), code });
+  const diagnose = publishQuotaDiagnostic;
+  const invalidate = () => {
+    verified = undefined;
+    baseline = undefined;
+    accountIdentity = undefined;
+    epoch++;
+    eventFailure = false;
+  };
   function observe(rpc: CodexRpc) {
     if (watched === rpc) return;
     stop?.();
@@ -169,25 +203,32 @@ export function createCodexQuota(
       const frame = z.object({ method: z.string(), params: z.unknown().optional() }).safeParse(raw);
       if (!frame.success) {
         if (raw === null) {
-          verified = undefined;
-          baseline = undefined;
-          epoch++;
-          eventFailure = false;
+          watched = undefined;
+          stop = undefined;
+          invalidate();
         }
         return;
       }
-      if (frame.data.method === 'account/updated' || frame.data.method === 'account/logout') {
-        verified = undefined;
-        baseline = undefined;
-        epoch++;
-        eventFailure = false;
+      if (frame.data.method === 'account/logout') {
+        invalidate();
+        return;
+      }
+      if (frame.data.method === 'account/updated') {
+        const updated = accountUpdatedSchema.safeParse(frame.data.params);
+        const sameOwnerRoutingReady =
+          updated.success &&
+          updated.data.reason === 'workspaceRoutingReady' &&
+          updated.data.authMode === 'chatgpt' &&
+          (!updated.data.accountId ||
+            (accountIdentity !== undefined && updated.data.accountId === accountIdentity));
+        if (!sameOwnerRoutingReady) invalidate();
         return;
       }
       if (frame.data.method !== 'account/rateLimits/updated' || !verified || !baseline) return;
       const parsed = z.object({ rateLimits: rateLimitSnapshotSchema }).safeParse(frame.data.params);
       if (!parsed.success) {
         eventFailure = true;
-        diagnose('protocol-error');
+        diagnose('protocol-error', 'event', 'ZodError');
         return;
       }
       const snapshot = parsed.data.rateLimits;
@@ -198,7 +239,7 @@ export function createCodexQuota(
       for (const window of incoming) merged.set(window.id, window);
       if (merged.size > 64) {
         eventFailure = true;
-        diagnose('protocol-error');
+        diagnose('protocol-error', 'event', 'window-limit-exceeded');
         return;
       }
       eventFailure = false;
@@ -228,86 +269,104 @@ export function createCodexQuota(
           : baseline
             ? { kind: 'available', snapshot: baseline }
             : { kind: 'unavailable', reason: 'not-observed' };
+      const deadline = Date.now() + QUOTA_READ_TIMEOUT_MS;
       const signal = options.signal
-        ? AbortSignal.any([options.signal, AbortSignal.timeout(10000)])
-        : AbortSignal.timeout(10000);
-      try {
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(QUOTA_READ_TIMEOUT_MS)])
+        : AbortSignal.timeout(QUOTA_READ_TIMEOUT_MS);
+      let stage: QuotaDiagnosticStage = 'open';
+      const readOnce = async (): Promise<LocalQuotaReadResult> => {
+        stage = 'open';
         signal.throwIfAborted();
-        const rpc = await abortable(open, signal);
-        const config = quotaConfigSchema.parse(
-          await abortable(() => rpc.request('config/read', {}), signal),
-        );
-        // Null/absent provider means the CLI built-in default (OpenAI/ChatGPT);
-        // only an explicit third-party provider id leaves the subscription contract.
-        const modelProvider = config.config.model_provider;
-        if (modelProvider != null && modelProvider !== 'openai') {
-          verified = undefined;
-          baseline = undefined;
-          return { kind: 'unavailable', reason: 'not-subscription' };
+        const shared = await abortable(open, signal);
+        const reader = await openDedicated(shared, signal);
+        try {
+          stage = 'config';
+          const config = quotaConfigSchema.parse(
+            await abortable(() => reader.request('config/read', {}), signal),
+          );
+          // Null/absent provider means the CLI built-in default (OpenAI/ChatGPT);
+          // only an explicit third-party provider id leaves the subscription contract.
+          const modelProvider = config.config.model_provider;
+          if (modelProvider != null && modelProvider !== 'openai') {
+            invalidate();
+            return { kind: 'unavailable', reason: 'not-subscription' };
+          }
+          stage = 'account';
+          const account = quotaAccountSchema.parse(
+            await abortable(() => reader.request('account/read', {}), signal),
+          ).account;
+          if (!account || account.type !== 'chatgpt') {
+            invalidate();
+            return { kind: 'unavailable', reason: account ? 'not-subscription' : 'auth-required' };
+          }
+          observe(shared);
+          const revision = epoch;
+          stage = 'rateLimits';
+          const raw = await abortable(
+            () => reader.request('account/rateLimits/read', { excludeResetCreditDetails: true }),
+            signal,
+          );
+          const parsed = rateLimitsResponseSchema.parse(raw);
+          stage = 'scope';
+          if (!parsed.accountId || !resolveScope) {
+            diagnose(
+              'scope-unverified',
+              'scope',
+              !parsed.accountId ? 'missing-account-id' : 'missing-scope-resolver',
+            );
+            return { kind: 'unavailable', reason: 'scope-unverified' };
+          }
+          if (revision !== epoch) {
+            diagnose('scope-unverified', 'scope', 'account-changed');
+            return { kind: 'unavailable', reason: 'scope-unverified' };
+          }
+          if (accountIdentity && accountIdentity !== parsed.accountId) {
+            baseline = undefined;
+            verified = undefined;
+          }
+          accountIdentity = parsed.accountId;
+          const scope = resolveScope(parsed.accountId);
+          stage = 'rateLimits';
+          const snapshot = normalizeCodexQuota(raw, scope, new Date().toISOString());
+          if (!snapshot) {
+            baseline = undefined;
+            verified = undefined;
+            return { kind: 'unavailable', reason: 'not-observed' };
+          }
+          verified = scope;
+          baseline = snapshot;
+          eventFailure = false;
+          return { kind: 'available', snapshot };
+        } finally {
+          if (reader !== shared) {
+            await reader.close?.().catch(() => {});
+          }
         }
-        const account = quotaAccountSchema.parse(
-          await abortable(() => rpc.request('account/read', {}), signal),
-        ).account;
-        if (!account || account.type !== 'chatgpt') {
-          verified = undefined;
-          baseline = undefined;
-          return { kind: 'unavailable', reason: account ? 'not-subscription' : 'auth-required' };
+      };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          return await readOnce();
+        } catch (error) {
+          if (options.signal?.aborted) throw options.signal.reason;
+          if (
+            attempt === 0 &&
+            !signal.aborted &&
+            isDisconnectedError(error) &&
+            deadline - Date.now() >= DISCONNECT_RETRY_MIN_REMAINING_MS
+          ) {
+            continue;
+          }
+          return classifyQuotaFailure(error, stage, signal.aborted);
         }
-        observe(rpc);
-        const revision = epoch;
-        const raw = await abortable(
-          () => rpc.request('account/rateLimits/read', { excludeResetCreditDetails: true }),
-          signal,
-        );
-        const parsed = rateLimitsResponseSchema.parse(raw);
-        if (!parsed.accountId || !resolveScope)
-          return { kind: 'unavailable', reason: 'scope-unverified' };
-        if (revision !== epoch) return { kind: 'unavailable', reason: 'scope-unverified' };
-        if (accountIdentity && accountIdentity !== parsed.accountId) {
-          baseline = undefined;
-          verified = undefined;
-        }
-        accountIdentity = parsed.accountId;
-        const scope = resolveScope(parsed.accountId);
-        const snapshot = normalizeCodexQuota(raw, scope, new Date().toISOString());
-        if (!snapshot) {
-          baseline = undefined;
-          verified = undefined;
-          return { kind: 'unavailable', reason: 'not-observed' };
-        }
-        verified = scope;
-        baseline = snapshot;
-        eventFailure = false;
-        return { kind: 'available', snapshot };
-      } catch (error) {
-        if (options.signal?.aborted) throw options.signal.reason;
-        if (signal.aborted) return { kind: 'failed', code: 'timeout' };
-        if (error instanceof PierError && error.code === 'quota_unsupported')
-          return { kind: 'unavailable', reason: 'unsupported' };
-        if (error instanceof z.ZodError) return { kind: 'failed', code: 'protocol-error' };
-        const status = z
-          .object({
-            status: z.number().optional(),
-            code: z.union([z.number(), z.string()]).optional(),
-            retryAt: z.iso.datetime().optional(),
-          })
-          .safeParse(error);
-        if (
-          status.success &&
-          (status.data.status === 429 ||
-            status.data.code === 429 ||
-            status.data.code === 'quota_rate_limited')
-        )
-          return { kind: 'failed', code: 'rate-limited', retryAt: status.data.retryAt };
-        diagnose('upstream-error');
-        return { kind: 'failed', code: 'upstream-error' };
       }
+      diagnose('upstream-error', stage, 'unknown');
+      return { kind: 'failed', code: 'upstream-error' };
     },
     close() {
       stop?.();
-      verified = undefined;
-      baseline = undefined;
-      epoch++;
+      stop = undefined;
+      watched = undefined;
+      invalidate();
     },
   };
 }
