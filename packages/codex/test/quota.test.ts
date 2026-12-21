@@ -610,11 +610,7 @@ test('workspaceRoutingReady account/updated for chatgpt preserves verified scope
   assert.equal(refreshed.kind, 'available');
   assert.deepEqual(quota.scope(), scope);
 
-  // Post-refresh routing-ready notifications (including same accountId) keep cached baseline and scope.
-  listener({
-    method: 'account/updated',
-    params: { authMode: 'chatgpt', planType: 'prolite', reason: 'workspaceRoutingReady' },
-  });
+  // Post-refresh routing-ready notifications with the same accountId keep cached baseline and scope.
   listener({
     method: 'account/updated',
     params: {
@@ -626,6 +622,17 @@ test('workspaceRoutingReady account/updated for chatgpt preserves verified scope
   });
   assert.deepEqual(quota.scope(), scope);
   assert.equal((await quota.read({ mode: 'cached' })).kind, 'available');
+
+  // Once verified, a workspaceRoutingReady notification missing accountId must fail closed.
+  listener({
+    method: 'account/updated',
+    params: { authMode: 'chatgpt', planType: 'prolite', reason: 'workspaceRoutingReady' },
+  });
+  assert.equal(quota.scope(), undefined);
+  assert.deepEqual(await quota.read({ mode: 'cached' }), {
+    kind: 'unavailable',
+    reason: 'not-observed',
+  });
   quota.close();
 });
 
@@ -1001,10 +1008,10 @@ test('diagnostics channel publishes redacted stage and causeCode without leaking
     assert.deepEqual(
       events.map(({ code, stage, causeCode }) => ({ code, stage, causeCode })),
       [
-        { code: 'upstream-error', stage: 'config', causeCode: 'Error' },
-        { code: 'upstream-error', stage: 'account', causeCode: 'rpc--32001' },
-        { code: 'upstream-error', stage: 'rateLimits', causeCode: 'rpc--32603' },
-        { code: 'protocol-error', stage: 'event', causeCode: 'ZodError' },
+        { code: 'upstream-error', stage: 'config', causeCode: 'unknown' },
+        { code: 'upstream-error', stage: 'account', causeCode: 'codex_rpc' },
+        { code: 'upstream-error', stage: 'rateLimits', causeCode: 'codex_rpc' },
+        { code: 'protocol-error', stage: 'event', causeCode: 'zod_error' },
       ],
     );
     for (const event of events) {

@@ -42,7 +42,12 @@ export function isUnsupportedMethod(code: unknown, detail: string): boolean {
 
 /** HTTP 429 or explicit rate-limit RPC detail means the quota read was throttled. */
 export function isRateLimitedQuotaError(code: unknown, detail: string): boolean {
-  return code === 429 || /\b429\b|too many requests|rate[- ]?limit(?:ed|\s+exceeded)/i.test(detail);
+  return (
+    code === 429 ||
+    /(?:(?:http(?:\/\d(?:\.\d)?)?|status|code|error)(?:\s+(?:status|code))?[\s:=(\[#-]{1,4}429\b(?!\s*(?:ms|s|sec|secs|seconds|b|kb|mb)\b)|\b429\s+too\s+many\b|too many requests|rate[- ]?limit(?:ed|\s+exceeded))/i.test(
+      detail,
+    )
+  );
 }
 
 /** Local RPC timeout or an upstream timeout reported over JSON-RPC. */
@@ -198,6 +203,7 @@ export async function connectCodex(
 ): Promise<CodexRpc> {
   let wire: Wire | undefined;
   let ended = false;
+  let protocolError = false;
   const requests = new Map<number, { method: string; threadId?: string }>();
   let requestNumber = 0;
   const observers = new Set<(frame: unknown) => void>();
@@ -210,7 +216,11 @@ export async function connectCodex(
   const onEnd = () => {
     if (ended) return;
     ended = true;
-    client.rejectAllPendingRequests('Codex transport disconnected');
+    client.rejectAllPendingRequests(
+      protocolError
+        ? 'Codex transport received malformed JSON frame'
+        : 'Codex transport disconnected',
+    );
     for (const observer of observers) observer(null);
     observers.clear();
     disconnected();
@@ -236,6 +246,7 @@ export async function connectCodex(
           ? { nativeCode: String(error.code) }
           : {}),
       });
+      protocolError = true;
       onEnd();
       void wire?.stop();
     }
@@ -244,7 +255,9 @@ export async function connectCodex(
     experimentalApi: options.experimentalApi,
     async request(method, params) {
       if (ended)
-        throw new PierError('codex_disconnected', 'Codex app-server connection was closed.', 503);
+        throw protocolError
+          ? new PierError('codex_protocol', 'Codex app-server sent a malformed JSON frame.', 502)
+          : new PierError('codex_disconnected', 'Codex app-server connection was closed.', 503);
       const request = ++requestNumber;
       requests.set(request, {
         method,
@@ -255,18 +268,6 @@ export async function connectCodex(
       } catch (error) {
         const code = (error as { code?: number }).code;
         const detail = error instanceof Error ? error.message : 'RPC failed';
-        if (method === 'account/rateLimits/read' && isRateLimitedQuotaError(code, detail))
-          throw new PierError(
-            'quota_rate_limited',
-            'Codex account quota read is rate limited.',
-            429,
-          );
-        if (method === 'account/rateLimits/read' && isUnsupportedMethod(code, detail))
-          throw new PierError(
-            'quota_unsupported',
-            'Codex app-server does not provide account quota reads on this account.',
-            501,
-          );
         // json-rpc-2.0 uses code 0 for local disconnect, timeout and write errors.
         if (
           ['turn/start', 'turn/steer', 'turn/interrupt', 'thread/queue/add'].includes(method) &&
@@ -282,6 +283,13 @@ export async function connectCodex(
           (code === 0 || code == null) &&
           (ended || /transport is closed|websocket is not open/i.test(detail))
         ) {
+          if (protocolError) {
+            throw new PierError(
+              'codex_protocol',
+              'Codex app-server sent a malformed JSON frame.',
+              502,
+            );
+          }
           throw new PierError('codex_disconnected', 'Codex app-server connection was closed.', 503);
         }
         if (
@@ -296,6 +304,18 @@ export async function connectCodex(
             typeof code === 'number' ? { rpcCode: code } : undefined,
           );
         }
+        if (method === 'account/rateLimits/read' && isRateLimitedQuotaError(code, detail))
+          throw new PierError(
+            'quota_rate_limited',
+            'Codex account quota read is rate limited.',
+            429,
+          );
+        if (method === 'account/rateLimits/read' && isUnsupportedMethod(code, detail))
+          throw new PierError(
+            'quota_unsupported',
+            'Codex app-server does not provide account quota reads on this account.',
+            501,
+          );
         if (
           method.startsWith('thread/queue/') &&
           (code === -32601 ||
