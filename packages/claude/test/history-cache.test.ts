@@ -125,3 +125,96 @@ test('chunked transcriptEntries handles >2MiB lines and fileContainsUtf8Token ha
   assert.equal(await fileContainsUtf8Token(file, marker), true);
   assert.equal(await fileContainsUtf8Token(file, 'MISSING-' + randomUUID()), false);
 });
+
+test('summary revision cache returns fresh customTitle/updatedAt on change and wait tail cache honors live expiry', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'pier-claude-summary-cache-'));
+  const priorConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = profile;
+  t.after(async () => {
+    if (priorConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = priorConfigDir;
+    await rm(profile, { recursive: true, force: true });
+  });
+
+  const project = join(profile, 'projects', 'demo');
+  await mkdir(project, { recursive: true });
+  const id = randomUUID();
+  const file = join(project, `${id}.jsonl`);
+
+  const meta1 = randomUUID();
+  const meta2 = randomUUID();
+  const u1 = randomUUID();
+  const a1 = randomUUID();
+  // Two >40 KiB synthetic origin records place the first real prompt past 80 KiB (beyond the
+  // 64 KiB initial nativeStart chunk) while keeping the first line inside the SDK 64 KiB head.
+  const filler1 = record(id, profile, meta1, null, 'user', 'channel ' + 'S'.repeat(45_000), {
+    origin: { kind: 'channel' },
+  });
+  const filler2 = record(id, profile, meta2, meta1, 'user', 'channel ' + 'T'.repeat(45_000), {
+    origin: { kind: 'channel' },
+  });
+  await writeFile(
+    file,
+    [
+      filler1,
+      filler2,
+      record(id, profile, u1, meta2, 'user', 'initial prompt title'),
+      record(id, profile, a1, u1, 'assistant', [{ type: 'text', text: 'ok' }]),
+    ].join('\n') + '\n',
+  );
+
+  // 1. Cold and warm reads resolve title and cwd from nativeStart across >64 KiB boundary.
+  const firstRead = await readClaudeHistory(profile, id);
+  assert.equal(firstRead.session.title, 'initial prompt title');
+  assert.equal(firstRead.session.cwd, profile);
+  const warmFind = await findClaudeSession(profile, id);
+  assert.equal(warmFind.title, 'initial prompt title');
+  assert.equal(warmFind.updatedAt, firstRead.session.updatedAt);
+
+  // 2. Appending a custom-title immediately invalidates summaryCache on revision change.
+  await appendFile(
+    file,
+    JSON.stringify({ type: 'custom-title', sessionId: id, customTitle: 'Renamed Session' }) + '\n',
+  );
+  const afterRenameRead = await readClaudeHistory(profile, id);
+  assert.equal(afterRenameRead.session.title, 'Renamed Session');
+  const afterRenameFind = await findClaudeSession(profile, id);
+  assert.equal(afterRenameFind.title, 'Renamed Session');
+
+  // 3. Cached wait tail entries must still expire when wall-clock passes without any file change.
+  const wakeToolId = randomUUID();
+  const wakeTime = new Date(Date.now() - 200).toISOString();
+  await appendFile(
+    file,
+    JSON.stringify({
+      sessionId: id,
+      cwd: profile,
+      timestamp: wakeTime,
+      isSidechain: false,
+      parentUuid: a1,
+      type: 'assistant',
+      uuid: randomUUID(),
+      message: {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool_use',
+            id: wakeToolId,
+            name: 'ScheduleWakeup',
+            input: { delaySeconds: 0.45, reason: 'short timer' },
+          },
+        ],
+      },
+    }) + '\n',
+  );
+
+  const whileActive = await findClaudeSession(profile, id);
+  assert.equal(whileActive.waitItems?.length, 1);
+  assert.equal(whileActive.waitItems?.[0]?.kind, 'timer');
+  assert.equal(whileActive.waitItems?.[0]?.label, 'short timer');
+
+  // Wait past expiresAt without touching the file; cached waitTail entry must expire live!
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const afterExpiry = await findClaudeSession(profile, id);
+  assert.equal(afterExpiry.waitItems, undefined);
+});

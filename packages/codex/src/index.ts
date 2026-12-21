@@ -269,22 +269,28 @@ async function readTurns(
   }
   if (!legacyMode && request !== 'control') {
     const read = observation && new Set(observation.readTurns);
-    for (const current of read ? turns.filter(({ id }) => read.has(id)) : turns) {
-      const items = await pageAll(
-        rpc,
-        'thread/items/list',
-        { threadId: nativeId, turnId: current.id, sortDirection: 'asc' },
-        turnItem,
-        10,
+    const targetTurns = read ? turns.filter(({ id }) => read.has(id)) : turns;
+    const itemConcurrency = 4;
+    for (let i = 0; i < targetTurns.length; i += itemConcurrency) {
+      await Promise.all(
+        targetTurns.slice(i, i + itemConcurrency).map(async (current) => {
+          const items = await pageAll(
+            rpc,
+            'thread/items/list',
+            { threadId: nativeId, turnId: current.id, sortDirection: 'asc' },
+            turnItem,
+            10,
+          );
+          if (items.some((row) => row.turnId !== current.id))
+            throw new PierError('codex_identity', 'Codex 返回了其他轮次的记录。', 502);
+          current.items = items.map((row) => ({
+            ...row.item,
+            ...(row.startedAtMs != null && { startedAtMs: row.startedAtMs }),
+            ...(row.completedAtMs != null && { completedAtMs: row.completedAtMs }),
+          }));
+          current.itemsView = 'full';
+        }),
       );
-      if (items.some((row) => row.turnId !== current.id))
-        throw new PierError('codex_identity', 'Codex 返回了其他轮次的记录。', 502);
-      current.items = items.map((row) => ({
-        ...row.item,
-        ...(row.startedAtMs != null && { startedAtMs: row.startedAtMs }),
-        ...(row.completedAtMs != null && { completedAtMs: row.completedAtMs }),
-      }));
-      current.itemsView = 'full';
     }
   }
   return { ...metadata, turns, history, observation };
@@ -418,10 +424,10 @@ async function canForkThread(
 ): Promise<boolean> {
   if (context.mode === 'read-only') return false;
   if (!acceptsDirectInput(t)) return false;
-  if (!(await originalDirectory(t.cwd))) return false;
+  if (route.mode === 'resume') return true;
+  if (route.mode === 'read-only' && t.status.type !== 'systemError' && !writerHeld) return false;
   if (!t.path && !t.turns.length) return false;
-  if (route.mode !== 'read-only') return true;
-  return t.status.type === 'systemError' || writerHeld;
+  return Boolean(await originalDirectory(t.cwd));
 }
 
 export function createCodexAdapter(options: CodexOptions = {}): Adapter {
@@ -817,8 +823,11 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const load = (async () => {
         const rpc = await readRpcFor(nativeId);
         const source = await readTurns(rpc, nativeId, 'media');
-        const observed = await activity.observe(source);
-        return legacy.project(projectObservedTurn(source, observed.activeTurnId));
+        const [observed, projected] = await Promise.all([
+          activity.observe(source),
+          legacy.project(source),
+        ]);
+        return projectObservedTurn(projected, observed.activeTurnId);
       })();
       snapshot = load.finally(() => {
         if (mediaReads.get(nativeId) === snapshot) mediaReads.delete(nativeId);
@@ -927,28 +936,36 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     return [];
   }
   async function detail(rpc: CodexRpc, source: ThreadHistory, toolBodies?: 'on-demand') {
-    const observed = await activity.observe(source);
+    const read = source.observation && new Set(source.observation.readTurns);
+    const projectTarget = read
+      ? { ...source, turns: source.turns.filter(({ id }) => read.has(id)) }
+      : source;
+    const [observed, legacyProjected, context, permissionMode] = await Promise.all([
+      activity.observe(source),
+      legacy.project(projectTarget),
+      nativeRoute(rpc, source),
+      rememberedPermissions.get(source.id) ?? legacy.readPermissionMode(source),
+    ]);
     const t = projectObservedTurn(source, observed.activeTurnId);
-    const read = t.observation && new Set(t.observation.readTurns);
-    const projected = mergeLivePlans(
-      await legacy.project(read ? { ...t, turns: t.turns.filter(({ id }) => read.has(id)) } : t),
-    );
+    const projected = mergeLivePlans(projectObservedTurn(legacyProjected, observed.activeTurnId));
     const messages = history(projected, toolBodies);
-    const context = await nativeRoute(rpc, t);
     const route =
       context.mode === 'read-only'
         ? context
         : await replyRoute(rpc, t, activity, observed.writerHeld);
     const access: Access = route.mode === 'read-only' ? route : { mode: 'reply' };
-    const canFork = await canForkThread(t, context, route, observed.writerHeld);
-    const canReview =
-      context.mode === 'available' && waitingForApproval(t) && (await owned(rpc, t.id));
-    const pendingQuestions =
-      context.mode === 'available' ? await questionsFor(rpc, projected, route) : [];
-    const steerableTurnId =
-      context.mode === 'available' ? await deliveryTurn(rpc, t, route) : undefined;
-    const queuedMessages = steerableTurnId ? await readQueue(rpc, t.id) : undefined;
-    const permissionMode = rememberedPermissions.get(t.id) ?? (await legacy.readPermissionMode(t));
+    const [canFork, canReview, pendingQuestions, { steerableTurnId, queuedMessages }] =
+      await Promise.all([
+        canForkThread(t, context, route, observed.writerHeld),
+        context.mode === 'available' && waitingForApproval(t) ? owned(rpc, t.id) : false,
+        context.mode === 'available' ? questionsFor(rpc, projected, route) : [],
+        (async () => {
+          const turnId =
+            context.mode === 'available' ? await deliveryTurn(rpc, t, route) : undefined;
+          const queued = turnId ? await readQueue(rpc, t.id) : undefined;
+          return { steerableTurnId: turnId, queuedMessages: queued };
+        })(),
+      ]);
     const replySelection: ReplySettings | undefined =
       t.model || permissionMode
         ? {
@@ -1336,11 +1353,15 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     },
     async readHistory(nativeId, request) {
       const source = await readTurns(await readRpcFor(nativeId), nativeId, request);
-      const observed = await activity.observe(source);
+      const [observed, legacyProjected] = await Promise.all([
+        activity.observe(source),
+        legacy.project(source),
+      ]);
       const t = projectObservedTurn(source, observed.activeTurnId);
+      const projected = mergeLivePlans(projectObservedTurn(legacyProjected, observed.activeTurnId));
       return {
         source: { nativeId: t.id, cwd: t.cwd },
-        messages: history(mergeLivePlans(await legacy.project(t)), request.toolBodies),
+        messages: history(projected, request.toolBodies),
         turns: summarizeTurns(t),
         history: t.history,
       };

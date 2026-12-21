@@ -26,7 +26,12 @@ import { convertMessages } from './timeline.ts';
 import { readConversationRows } from './transcript-cache.ts';
 import { latestOpenTurn, projectTurns } from './turns.ts';
 import { object, string } from './tool-step.ts';
-import { scanClaudeWaitTail, scanClaudeWaits } from './wait-tracker.ts';
+import {
+  activeClaudeWaitItems,
+  scanClaudeWaits,
+  scanClaudeWaitTailEntries,
+  type ClaudeWaitEntry,
+} from './wait-tracker.ts';
 
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const diagnostics = channel('ai-pier.claude.history');
@@ -73,17 +78,37 @@ async function fileAt(path: string) {
 type TranscriptFile = NonNullable<Awaited<ReturnType<typeof fileAt>>>;
 
 const WAIT_TAIL_BYTES = 128 * 1024;
+const NATIVE_START_INITIAL_CHUNK_BYTES = 64 * 1024;
+
+const summaryCache = new LRUCache<string, { id: string; revision: string; session: NativeSession }>(
+  { max: 256 },
+);
+const waitTailCache = new LRUCache<
+  string,
+  { revision: string; entries: readonly ClaudeWaitEntry[] }
+>({ max: 256 });
 
 async function readWaitTail(owner: TranscriptFile): Promise<ActivityWaitItem[]> {
+  const cached = waitTailCache.get(owner.path);
+  if (cached?.revision === owner.revision) {
+    return activeClaudeWaitItems(cached.entries);
+  }
   const handle = await open(owner.path, 'r');
+  let raw: string;
   try {
     const length = Math.min(WAIT_TAIL_BYTES, Number(owner.size));
     const buffer = Buffer.alloc(length);
     const { bytesRead } = await handle.read(buffer, 0, length, Number(owner.size) - length);
-    return scanClaudeWaitTail(buffer.subarray(0, bytesRead).toString('utf8'));
+    raw = buffer.subarray(0, bytesRead).toString('utf8');
   } finally {
     await handle.close();
   }
+  const entries = scanClaudeWaitTailEntries(raw);
+  const current = await fileAt(owner.path);
+  if (current?.revision === owner.revision) {
+    waitTailCache.set(owner.path, { revision: owner.revision, entries });
+  }
+  return activeClaudeWaitItems(entries);
 }
 
 // The SDK catalog chooses the latest UUID copy; its UUID reader stops at the first project
@@ -140,7 +165,12 @@ async function nativeStart(path: string, id: string) {
   const maxBytes = Math.ceil((replyImageLimits.totalBytes * 4) / 3) + 256 * 1024;
   let cwd: string | undefined;
   let title: string | undefined;
-  for await (const { entry: row } of transcriptEntries(path, maxBytes)) {
+  for await (const { entry: row } of transcriptEntries(
+    path,
+    maxBytes,
+    0,
+    NATIVE_START_INITIAL_CHUNK_BYTES,
+  )) {
     if (row.sessionId !== id || row.isSidechain === true) continue;
     if (!cwd && typeof row.cwd === 'string' && row.cwd) cwd = row.cwd;
     if (!title && row.type === 'user') {
@@ -190,8 +220,15 @@ export async function listClaudeSessions(profile: string) {
         if (!files.length) return;
         const owner = files[0];
         try {
+          const cachedSummary = summaryCache.get(owner.path);
+          const summaryMatches =
+            cachedSummary &&
+            cachedSummary.id === info.sessionId &&
+            cachedSummary.revision === owner.revision &&
+            cachedSummary.session.updatedAt === new Date(info.lastModified).toISOString() &&
+            (!info.customTitle || cachedSummary.session.title === info.customTitle);
           const [session, waitItems] = await Promise.all([
-            completeSummary(info, owner.path),
+            summaryMatches ? cachedSummary.session : completeSummary(info, owner.path),
             readWaitTail(owner),
           ]);
           owners.set(info.sessionId, owner);
@@ -230,12 +267,19 @@ export async function listClaudeSessions(profile: string) {
   };
 }
 
-async function summary(id: string, path: string) {
+async function summary(id: string, file: TranscriptFile): Promise<NativeSession> {
+  const cached = summaryCache.get(file.path);
+  if (cached && cached.id === id && cached.revision === file.revision) return cached.session;
   const info = await getSessionInfo(id);
   if (!info) throw missing();
   if (info.sessionId !== id)
     throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
-  return completeSummary(info, path);
+  const session = await completeSummary(info, file.path);
+  const current = await fileAt(file.path);
+  if (current?.revision === file.revision) {
+    summaryCache.set(file.path, { id, revision: file.revision, session });
+  }
+  return session;
 }
 
 export const findClaudeSession = (profile: string, id: string, newInputId?: string) =>
@@ -253,7 +297,7 @@ export const findClaudeSession = (profile: string, id: string, newInputId?: stri
           throw new PierError('duplicate_request', '消息标识已使用。', 409);
       }
     }
-    const [session, waitItems] = await Promise.all([summary(id, path), readWaitTail(original)]);
+    const [session, waitItems] = await Promise.all([summary(id, original), readWaitTail(original)]);
     return waitItems.length ? { ...session, waitItems } : session;
   });
 
@@ -427,8 +471,11 @@ export const readClaudeHistory = (
   id: string,
   selection?: number | HistoryObservationRequest,
 ) =>
-  readOriginal(profile, id, async (path, original): Promise<HistoryProjection> => {
-    const [session, snapshot] = await Promise.all([summary(id, path), snapshotFor(id, original)]);
+  readOriginal(profile, id, async (_, original): Promise<HistoryProjection> => {
+    const [session, snapshot] = await Promise.all([
+      summary(id, original),
+      snapshotFor(id, original),
+    ]);
     const { openTurn, lastReplyModel, waiting } = snapshot;
     const state = { session, openTurn, lastReplyModel, waiting };
     if (typeof selection === 'number') return { ...state, ...historyPage(id, snapshot, selection) };
@@ -451,8 +498,11 @@ export const readClaudeHistory = (
 export async function readClaudeHistoryPage(profile: string, id: string, request: HistoryRequest) {
   if (!request.before.startsWith(id + '.'))
     throw new PierError('invalid_request', '历史游标不属于此会话。', 400);
-  return readOriginal(profile, id, async (path, original): Promise<NativeHistoryPage> => {
-    const [source, snapshot] = await Promise.all([summary(id, path), snapshotFor(id, original)]);
+  return readOriginal(profile, id, async (_, original): Promise<NativeHistoryPage> => {
+    const [source, snapshot] = await Promise.all([
+      summary(id, original),
+      snapshotFor(id, original),
+    ]);
     return { source, ...historyPage(id, snapshot, request.turns, request.before) };
   });
 }

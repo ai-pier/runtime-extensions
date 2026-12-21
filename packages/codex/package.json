@@ -8,6 +8,7 @@
   "dependencies": {
     "@ai-pier/core": "workspace:*",
     "json-rpc-2.0": "1.7.1",
+    "lru-cache": "11.5.4",
     "split2": "4.2.0",
     "ws": "8.18.3",
     "zod": "^4.1.0",

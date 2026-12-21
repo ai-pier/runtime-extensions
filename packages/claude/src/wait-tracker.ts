@@ -151,6 +151,23 @@ function parseJsonRecord(text: string): Record<string, unknown> | undefined {
   }
 }
 
+export interface ClaudeWaitEntry {
+  item: ActivityWaitItem;
+  expiresAt?: number;
+}
+
+export function activeClaudeWaitItems(
+  entries: readonly ClaudeWaitEntry[],
+  nowMs: number = Date.now(),
+): ActivityWaitItem[] {
+  const items: ActivityWaitItem[] = [];
+  for (const entry of entries) {
+    if (entry.expiresAt !== undefined && nowMs >= entry.expiresAt) continue;
+    items.push(entry.item);
+  }
+  return items;
+}
+
 /**
  * Reduce ordered Claude transcript rows to outstanding waits. `nowMs` is
  * injectable for duration-based wakeups and tests.
@@ -159,6 +176,11 @@ export function scanClaudeWaits(
   rows: readonly ClaudeWaitRow[],
   nowMs: number = Date.now(),
 ): ActivityWaitItem[] {
+  return activeClaudeWaitItems(scanClaudeWaitEntries(rows), nowMs);
+}
+
+/** Reduce ordered Claude transcript rows to static wait entries with optional expiry timestamps. */
+export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWaitEntry[] {
   const tasks = new Map<string, WaitState>();
   const timers = new Map<string, WaitState>();
   const byToolUse = new Map<string, string>();
@@ -508,32 +530,35 @@ export function scanClaudeWaits(
     }
   }
 
-  const items: ActivityWaitItem[] = [];
-  const nowMsValue = nowMs;
+  const entries: ClaudeWaitEntry[] = [];
   for (const state of tasks.values()) {
     if (!state.id && !state.label) continue;
-    if (state.expiresAt !== undefined && nowMsValue >= state.expiresAt) continue;
-    items.push({
-      kind: state.kind,
-      ...(state.id && { id: state.id }),
-      ...(state.label && { label: state.label }),
-      ...(state.since && { since: state.since }),
+    entries.push({
+      item: {
+        kind: state.kind,
+        ...(state.id && { id: state.id }),
+        ...(state.label && { label: state.label }),
+        ...(state.since && { since: state.since }),
+      },
+      ...(state.expiresAt !== undefined ? { expiresAt: state.expiresAt } : {}),
     });
   }
   for (const state of timers.values()) {
-    if (state.expiresAt !== undefined && nowMsValue >= state.expiresAt) continue;
-    items.push({
-      kind: 'timer',
-      ...(state.id && { id: state.id }),
-      ...(state.label && { label: state.label }),
-      ...(state.since && { since: state.since }),
+    entries.push({
+      item: {
+        kind: 'timer',
+        ...(state.id && { id: state.id }),
+        ...(state.label && { label: state.label }),
+        ...(state.since && { since: state.since }),
+      },
+      ...(state.expiresAt !== undefined ? { expiresAt: state.expiresAt } : {}),
     });
   }
-  return items;
+  return entries;
 }
 
-/** Scan a tail fragment whose final line may be partially flushed. */
-export function scanClaudeWaitTail(raw: string, nowMs: number = Date.now()): ActivityWaitItem[] {
+/** Scan a tail fragment whose final line may be partially flushed into static wait entries. */
+export function scanClaudeWaitTailEntries(raw: string): ClaudeWaitEntry[] {
   const complete = raw.slice(0, raw.lastIndexOf('\n') + 1);
   const rows: ClaudeWaitRow[] = [];
   for (const line of complete.split('\n')) {
@@ -545,5 +570,10 @@ export function scanClaudeWaitTail(raw: string, nowMs: number = Date.now()): Act
       // Ignore a partially written final record.
     }
   }
-  return scanClaudeWaits(rows, nowMs);
+  return scanClaudeWaitEntries(rows);
+}
+
+/** Scan a tail fragment whose final line may be partially flushed. */
+export function scanClaudeWaitTail(raw: string, nowMs: number = Date.now()): ActivityWaitItem[] {
+  return activeClaudeWaitItems(scanClaudeWaitTailEntries(raw), nowMs);
 }

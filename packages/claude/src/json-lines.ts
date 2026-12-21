@@ -62,20 +62,27 @@ export async function* transcriptEntries(
   path: string,
   maxBytes?: number,
   startOffset = 0,
+  initialChunkBytes?: number,
 ): AsyncGenerator<TranscriptRecord> {
   const handle = await open(path, 'r');
   let offset = startOffset;
   let readPosition = startOffset;
   let remaining = maxBytes === undefined ? undefined : Math.max(0, maxBytes);
-  const chunkSize =
+  const maxChunkSize =
     remaining === undefined ? READ_CHUNK_BYTES : Math.max(1, Math.min(READ_CHUNK_BYTES, remaining));
-  const buffer = Buffer.allocUnsafe(chunkSize);
+  let currentChunkSize =
+    initialChunkBytes === undefined
+      ? maxChunkSize
+      : Math.max(1, Math.min(maxChunkSize, initialChunkBytes));
+  let buffer = Buffer.allocUnsafe(currentChunkSize);
   let pendingParts: Buffer[] = [];
   let pendingBytes = 0;
   let partial = false;
   try {
     while (remaining === undefined || remaining > 0) {
-      const toRead = remaining === undefined ? chunkSize : Math.min(chunkSize, remaining);
+      if (buffer.length < currentChunkSize) buffer = Buffer.allocUnsafe(currentChunkSize);
+      const toRead =
+        remaining === undefined ? currentChunkSize : Math.min(currentChunkSize, remaining);
       const { bytesRead } = await handle.read(buffer, 0, toRead, readPosition);
       if (bytesRead === 0) break;
       readPosition += bytesRead;
@@ -105,6 +112,9 @@ export async function* transcriptEntries(
         const tail = Buffer.from(chunk.subarray(pos));
         pendingParts.push(tail);
         pendingBytes += tail.length;
+      }
+      if (currentChunkSize < maxChunkSize) {
+        currentChunkSize = maxChunkSize;
       }
     }
     if (pendingParts.length) {

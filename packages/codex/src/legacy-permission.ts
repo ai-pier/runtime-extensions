@@ -1,8 +1,22 @@
-import { createReadStream } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { objectValue } from './legacy-tools.ts';
+import {
+  captureRolloutFingerprint,
+  isIgnorableRolloutLine,
+  scanRolloutLines,
+  scanRolloutLinesReverse,
+  verifyRolloutFingerprint,
+  type RolloutFingerprint,
+} from './rollout-scan.ts';
 
-const PERMISSION_TAIL_BYTES = 256 * 1024;
+const TURN_CONTEXT_NEEDLE = Buffer.from('"turn_context"');
+const NO_EVENTS: ReadonlySet<string> = new Set();
+const NO_RESPONSE_ITEMS: ReadonlySet<string> = new Set();
+
+export interface PermissionModeSnapshot {
+  fingerprint?: RolloutFingerprint;
+  permissionMode?: string;
+}
 
 export function inferCodexPermissionMode(payload: unknown): string | undefined {
   if (!payload || typeof payload !== 'object') return undefined;
@@ -39,67 +53,64 @@ export function inferCodexPermissionMode(payload: unknown): string | undefined {
   return undefined;
 }
 
-function scanPermissionModeFromChunk(
-  raw: string,
-  skipLeadingPartial: boolean,
-): {
-  foundTurnContext: boolean;
-  permissionMode?: string;
-} {
-  const start = skipLeadingPartial ? raw.indexOf('\n') + 1 : 0;
-  const end = raw.lastIndexOf('\n');
-  if (end < start || (skipLeadingPartial && start === 0)) {
-    return { foundTurnContext: false };
+function permissionModeFromLine(line: Buffer): string | undefined {
+  if (!line.length) return undefined;
+  if (isIgnorableRolloutLine(line, NO_EVENTS, NO_RESPONSE_ITEMS)) return undefined;
+  if (line.indexOf(TURN_CONTEXT_NEEDLE) === -1) return undefined;
+  const parsed = objectValue(JSON.parse(line.toString('utf8')) as unknown);
+  if (parsed?.type !== 'turn_context') return undefined;
+  return inferCodexPermissionMode(parsed.payload);
+}
+
+export async function readPermissionModeSnapshot(
+  file: string,
+  size: number,
+  previous?: { fingerprint: RolloutFingerprint; permissionMode?: string },
+): Promise<PermissionModeSnapshot> {
+  if (!size) return { permissionMode: undefined };
+  const handle = await open(file, 'r');
+  try {
+    if (
+      previous &&
+      size >= previous.fingerprint.completeOffset &&
+      (await verifyRolloutFingerprint(handle, previous.fingerprint))
+    ) {
+      let permissionMode = previous.permissionMode;
+      const scannedOffset = await scanRolloutLines(
+        handle,
+        previous.fingerprint.completeOffset,
+        size,
+        (line) => {
+          const mode = permissionModeFromLine(line);
+          if (mode) permissionMode = mode;
+        },
+      );
+      const completeOffset = Math.max(previous.fingerprint.completeOffset, scannedOffset);
+      const fingerprint =
+        completeOffset > previous.fingerprint.completeOffset
+          ? await captureRolloutFingerprint(handle, completeOffset)
+          : previous.fingerprint;
+      return { fingerprint, permissionMode };
+    }
+
+    let permissionMode: string | undefined;
+    const { lastNewlineOffset } = await scanRolloutLinesReverse(handle, size, (line) => {
+      const mode = permissionModeFromLine(line);
+      if (mode) {
+        permissionMode = mode;
+        return false;
+      }
+    });
+    const fingerprint = await captureRolloutFingerprint(handle, lastNewlineOffset);
+    return { fingerprint, permissionMode };
+  } finally {
+    await handle.close();
   }
-  const rows = raw.slice(start, end).split('\n');
-  let foundTurnContext = false;
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const row = rows[i];
-    if (!row.includes('"turn_context"')) continue;
-    const parsed = objectValue(JSON.parse(row) as unknown);
-    if (parsed?.type !== 'turn_context') continue;
-    foundTurnContext = true;
-    const mode = inferCodexPermissionMode(parsed.payload);
-    if (mode) return { foundTurnContext: true, permissionMode: mode };
-  }
-  return { foundTurnContext };
 }
 
 export async function readPermissionModeFromFile(
   file: string,
   size: number,
 ): Promise<string | undefined> {
-  if (!size) return undefined;
-  const handle = await open(file, 'r');
-  try {
-    const length = Math.min(PERMISSION_TAIL_BYTES, size);
-    const offset = size - length;
-    const buf = Buffer.alloc(length);
-    const { bytesRead } = await handle.read(buf, 0, length, offset);
-    const tail = scanPermissionModeFromChunk(
-      buf.subarray(0, bytesRead).toString('utf8'),
-      offset > 0,
-    );
-    if (tail.permissionMode || tail.foundTurnContext || offset === 0) {
-      return tail.permissionMode;
-    }
-  } finally {
-    await handle.close();
-  }
-  // Fallback: if the latest turn_context predates the tail window, stream from start.
-  const stream = createReadStream(file, { encoding: 'utf8', start: 0, end: size - 1 });
-  let carry = '';
-  let latestMode: string | undefined;
-  for await (const chunk of stream) {
-    const rows = (carry + chunk).split('\n');
-    carry = rows.pop()!;
-    for (const row of rows) {
-      if (!row.includes('"turn_context"')) continue;
-      const parsed = objectValue(JSON.parse(row) as unknown);
-      if (parsed?.type !== 'turn_context') continue;
-      const mode = inferCodexPermissionMode(parsed.payload);
-      if (mode) latestMode = mode;
-    }
-  }
-  return latestMode;
+  return (await readPermissionModeSnapshot(file, size)).permissionMode;
 }

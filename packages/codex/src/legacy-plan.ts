@@ -1,8 +1,9 @@
-import { createReadStream } from 'node:fs';
+import { open, type FileHandle } from 'node:fs/promises';
 import { PierError } from '@ai-pier/core';
 import { isUpdatePlanTool, planExplanation, planFingerprint, planSteps } from './plan.ts';
 import {
   argumentsOf,
+  isRolloutTool,
   markRolloutTool,
   objectValue,
   recordedTime,
@@ -10,11 +11,104 @@ import {
   type LegacyItem as Item,
 } from './legacy-tools.ts';
 import type { PlanEntry } from './legacy-projection.ts';
+import {
+  captureRolloutFingerprint,
+  isIgnorableRolloutLine,
+  scanRolloutForNeedles,
+  scanRolloutLines,
+  verifyRolloutFingerprint,
+  type RolloutFingerprint,
+} from './rollout-scan.ts';
 
 interface PlanTurnFacts {
   calls: Map<string, Call>;
   plans: PlanEntry[];
   nextPlanEventSeq: number;
+}
+
+export interface PlanScanState {
+  mode: 'non-meta' | 'no-plans' | 'parsed';
+  turnId: string;
+  chat: number;
+  facts?: PlanTurnFacts;
+  turns: Map<string, PlanTurnFacts>;
+  pendingPlanCalls: Set<string>;
+}
+
+export interface PaginatedPlanSnapshot {
+  fingerprint?: RolloutFingerprint;
+  state?: PlanScanState;
+  result: Map<string, Call[]>;
+}
+
+const PLAN_FAST_NEEDLES: readonly Buffer[] = [
+  Buffer.from('plan_update'),
+  Buffer.from('update_plan'),
+];
+const PLAN_RELEVANT_NEEDLES: readonly Buffer[] = [
+  Buffer.from('"task_started"'),
+  Buffer.from('"turn_started"'),
+  Buffer.from('"turn_context"'),
+  Buffer.from('"task_complete"'),
+  Buffer.from('"turn_complete"'),
+  Buffer.from('"turn_aborted"'),
+  Buffer.from('"user_message"'),
+  Buffer.from('"agent_message"'),
+  Buffer.from('"plan_update"'),
+  Buffer.from('update_plan'),
+];
+const PLAN_OUTPUT_NEEDLES: readonly Buffer[] = [
+  Buffer.from('"function_call_output"'),
+  Buffer.from('"custom_tool_call_output"'),
+];
+const PLAN_ALLOWED_EVENTS = new Set([
+  'task_started',
+  'turn_started',
+  'task_complete',
+  'turn_complete',
+  'turn_aborted',
+  'user_message',
+  'agent_message',
+  'plan_update',
+]);
+const PLAN_ALLOWED_RESPONSE_ITEMS = new Set(['function_call', 'custom_tool_call']);
+const PLAN_ALLOWED_RESPONSE_ITEMS_WITH_OUTPUT = new Set([
+  'function_call',
+  'custom_tool_call',
+  'function_call_output',
+  'custom_tool_call_output',
+]);
+
+function createPlanState(mode: PlanScanState['mode']): PlanScanState {
+  return {
+    mode,
+    turnId: '',
+    chat: 0,
+    turns: new Map(),
+    pendingPlanCalls: new Set(),
+  };
+}
+
+function hasRelevantPlanToken(line: Buffer, hasPendingOutputs: boolean): boolean {
+  for (const needle of PLAN_RELEVANT_NEEDLES) {
+    if (line.indexOf(needle) !== -1) return true;
+  }
+  if (hasPendingOutputs) {
+    for (const needle of PLAN_OUTPUT_NEEDLES) {
+      if (line.indexOf(needle) !== -1) return true;
+    }
+  }
+  return false;
+}
+
+function materializePlanTurns(turns: ReadonlyMap<string, PlanTurnFacts>): Map<string, Call[]> {
+  const result = new Map<string, Call[]>();
+  for (const [id, entry] of turns) {
+    if (entry.calls.size > 0) {
+      result.set(id, [...entry.calls.values()]);
+    }
+  }
+  return result;
 }
 
 export function itemPlanFingerprint(item: Item): string | undefined {
@@ -81,9 +175,11 @@ export function recordPlanEvent(
     const entry = plans[i];
     if (!entry.fromEventMsg && !entry.paired && entry.fingerprint === fp) {
       entry.paired = true;
-      const existing = calls.get(entry.callId)?.item;
-      if (existing && existing.startedAtMs === undefined && Number.isFinite(at)) {
-        existing.startedAtMs = at;
+      const existingCall = calls.get(entry.callId);
+      if (existingCall && existingCall.item.startedAtMs === undefined && Number.isFinite(at)) {
+        const updated: Item = { ...existingCall.item, startedAtMs: at };
+        if (isRolloutTool(existingCall.item)) markRolloutTool(updated);
+        existingCall.item = updated;
       }
       return;
     }
@@ -134,145 +230,200 @@ export function applyUpdatePlanOutput(
   }
 }
 
+async function consumePlanLines(
+  handle: FileHandle,
+  startOffset: number,
+  end: number,
+  state: PlanScanState,
+): Promise<number> {
+  return scanRolloutLines(handle, startOffset, end, (rawLine) => {
+    if (!rawLine.length) return;
+    const hasPendingOutputs = state.pendingPlanCalls.size > 0;
+    if (
+      isIgnorableRolloutLine(
+        rawLine,
+        PLAN_ALLOWED_EVENTS,
+        hasPendingOutputs ? PLAN_ALLOWED_RESPONSE_ITEMS_WITH_OUTPUT : PLAN_ALLOWED_RESPONSE_ITEMS,
+      )
+    ) {
+      return;
+    }
+    if (!hasRelevantPlanToken(rawLine, hasPendingOutputs)) return;
+    const row = rawLine.toString('utf8');
+    if (!row.trim()) return;
+
+    const record = objectValue(JSON.parse(row) as unknown);
+    const p = objectValue(record?.payload);
+    if (!record || !p) return;
+    if (
+      (record.type === 'event_msg' && (p.type === 'task_started' || p.type === 'turn_started')) ||
+      record.type === 'turn_context'
+    ) {
+      if (typeof p.turn_id === 'string' && p.turn_id !== state.turnId) {
+        state.turnId = p.turn_id;
+        state.chat = 0;
+        const existing = state.turns.get(state.turnId) ?? {
+          calls: new Map(),
+          plans: [],
+          nextPlanEventSeq: 0,
+        };
+        state.facts = existing;
+        state.turns.set(state.turnId, existing);
+      }
+      return;
+    }
+    if (!state.facts) return;
+    if (record.type === 'event_msg') {
+      if (p.type === 'user_message' || (p.type === 'agent_message' && p.delivery !== 'async')) {
+        state.chat++;
+      }
+      if (p.type === 'plan_update') {
+        const currentFacts = state.facts;
+        recordPlanEvent(
+          currentFacts.calls,
+          currentFacts.plans,
+          p,
+          record.timestamp,
+          state.chat,
+          () => currentFacts.nextPlanEventSeq++,
+        );
+      }
+      if (p.type === 'task_complete' || p.type === 'turn_complete' || p.type === 'turn_aborted') {
+        state.turnId = '';
+        state.chat = 0;
+        state.facts = undefined;
+      }
+      return;
+    }
+    if (record.type !== 'response_item' || typeof p.call_id !== 'string') return;
+    if ((p.type === 'function_call' || p.type === 'custom_tool_call') && isUpdatePlanTool(p.name)) {
+      const args = argumentsOf(p.type === 'function_call' ? p.arguments : p.input);
+      const item: Item = {
+        id: p.call_id,
+        type: 'dynamicToolCall',
+        tool: p.name,
+        namespace: p.namespace,
+        arguments: args,
+      };
+      const at = recordedTime(record.timestamp);
+      if (at !== undefined) item.startedAtMs = at;
+      markRolloutTool(item);
+      recordPlanCall(state.facts.calls, state.facts.plans, item, state.chat);
+      state.pendingPlanCalls.add(p.call_id);
+    } else if (
+      (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') &&
+      state.pendingPlanCalls.has(p.call_id)
+    ) {
+      state.pendingPlanCalls.delete(p.call_id);
+      const call = state.facts.calls.get(p.call_id);
+      if (!call) return;
+      const updated: Item = { ...call.item, contentItems: p.output };
+      if (isRolloutTool(call.item)) markRolloutTool(updated);
+      applyUpdatePlanOutput(updated, p, p.output, record.timestamp);
+      call.item = updated;
+    }
+  });
+}
+
+export async function readPaginatedPlanSnapshot(
+  file: string,
+  nativeId: string,
+  end: number,
+  previous?: { fingerprint: RolloutFingerprint; state: PlanScanState },
+): Promise<PaginatedPlanSnapshot> {
+  if (!end) return { result: new Map() };
+  const handle = await open(file, 'r');
+  try {
+    if (
+      previous &&
+      end >= previous.fingerprint.completeOffset &&
+      (await verifyRolloutFingerprint(handle, previous.fingerprint))
+    ) {
+      if (previous.state.mode === 'non-meta') {
+        return { fingerprint: previous.fingerprint, state: previous.state, result: new Map() };
+      }
+      if (previous.state.mode === 'no-plans') {
+        const delta = await scanRolloutForNeedles(
+          handle,
+          previous.fingerprint.completeOffset,
+          end,
+          PLAN_FAST_NEEDLES,
+        );
+        if (!delta.found) {
+          const completeOffset = Math.max(
+            previous.fingerprint.completeOffset,
+            delta.lastNewlineOffset,
+          );
+          const fingerprint =
+            completeOffset > previous.fingerprint.completeOffset
+              ? await captureRolloutFingerprint(handle, completeOffset)
+              : previous.fingerprint;
+          return { fingerprint, state: previous.state, result: new Map() };
+        }
+        // First plan appeared in an append: upgrade once via full parse so active turn/chat offsets match.
+      } else {
+        const scannedOffset = await consumePlanLines(
+          handle,
+          previous.fingerprint.completeOffset,
+          end,
+          previous.state,
+        );
+        const completeOffset = Math.max(previous.fingerprint.completeOffset, scannedOffset);
+        const fingerprint =
+          completeOffset > previous.fingerprint.completeOffset
+            ? await captureRolloutFingerprint(handle, completeOffset)
+            : previous.fingerprint;
+        return {
+          fingerprint,
+          state: previous.state,
+          result: materializePlanTurns(previous.state.turns),
+        };
+      }
+    }
+
+    let firstRow: string | undefined;
+    let firstNextOffset = 0;
+    await scanRolloutLines(handle, 0, end, (rawLine, nextOffset) => {
+      if (!rawLine.length) return;
+      const text = rawLine.toString('utf8');
+      if (!text.trim()) return;
+      firstRow = text;
+      firstNextOffset = nextOffset;
+      return false;
+    });
+    if (firstRow === undefined) return { result: new Map() };
+
+    const first = objectValue(JSON.parse(firstRow) as unknown);
+    if (first?.type !== 'session_meta') {
+      // Activity-only or partial fixtures without session_meta have no verified rollout header.
+      const fingerprint = await captureRolloutFingerprint(handle, firstNextOffset);
+      return { fingerprint, state: createPlanState('non-meta'), result: new Map() };
+    }
+    if (objectValue(first.payload)?.id !== nativeId) {
+      throw new PierError('codex_identity', 'Codex rollout 与原生会话标识不一致。', 502);
+    }
+
+    const precheck = await scanRolloutForNeedles(handle, firstNextOffset, end, PLAN_FAST_NEEDLES);
+    if (!precheck.found) {
+      const completeOffset = Math.max(firstNextOffset, precheck.lastNewlineOffset);
+      const fingerprint = await captureRolloutFingerprint(handle, completeOffset);
+      return { fingerprint, state: createPlanState('no-plans'), result: new Map() };
+    }
+
+    const state = createPlanState('parsed');
+    const scannedOffset = await consumePlanLines(handle, firstNextOffset, end, state);
+    const completeOffset = Math.max(firstNextOffset, scannedOffset);
+    const fingerprint = await captureRolloutFingerprint(handle, completeOffset);
+    return { fingerprint, state, result: materializePlanTurns(state.turns) };
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function readPaginatedPlanHistory(
   file: string,
   nativeId: string,
   end: number,
 ): Promise<Map<string, Call[]>> {
-  const turns = new Map<string, PlanTurnFacts>();
-  if (!end) return new Map();
-  const stream = createReadStream(file, { encoding: 'utf8', start: 0, end: end - 1 });
-  const carryParts: string[] = [];
-  let identified = false;
-  let turnId = '';
-  let facts: PlanTurnFacts | undefined;
-  let chat = 0;
-  const pendingPlanCalls = new Set<string>();
-
-  for await (const chunk of stream) {
-    const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-    let newlineIdx = text.indexOf('\n');
-    if (newlineIdx === -1) {
-      carryParts.push(text);
-      continue;
-    }
-    const rows: string[] = [];
-    carryParts.push(text.slice(0, newlineIdx));
-    rows.push(carryParts.join(''));
-    carryParts.length = 0;
-    let start = newlineIdx + 1;
-    while ((newlineIdx = text.indexOf('\n', start)) !== -1) {
-      rows.push(text.slice(start, newlineIdx));
-      start = newlineIdx + 1;
-    }
-    if (start < text.length) carryParts.push(text.slice(start));
-    for (const row of rows) {
-      if (!row.trim()) continue;
-      if (!identified) {
-        const first = objectValue(JSON.parse(row) as unknown);
-        if (first?.type !== 'session_meta') {
-          // Activity-only or partial fixtures without session_meta have no verified rollout header.
-          return new Map();
-        }
-        if (objectValue(first?.payload)?.id !== nativeId) {
-          throw new PierError('codex_identity', 'Codex rollout 与原生会话标识不一致。', 502);
-        }
-        identified = true;
-        continue;
-      }
-      const relevant =
-        row.includes('"task_started"') ||
-        row.includes('"turn_started"') ||
-        row.includes('"turn_context"') ||
-        row.includes('"task_complete"') ||
-        row.includes('"turn_complete"') ||
-        row.includes('"turn_aborted"') ||
-        row.includes('"user_message"') ||
-        row.includes('"agent_message"') ||
-        row.includes('"plan_update"') ||
-        row.includes('update_plan') ||
-        (pendingPlanCalls.size > 0 &&
-          (row.includes('"function_call_output"') || row.includes('"custom_tool_call_output"')));
-      if (!relevant) continue;
-
-      const record = objectValue(JSON.parse(row) as unknown);
-      const p = objectValue(record?.payload);
-      if (!record || !p) continue;
-      if (
-        (record?.type === 'event_msg' &&
-          (p?.type === 'task_started' || p?.type === 'turn_started')) ||
-        record?.type === 'turn_context'
-      ) {
-        if (typeof p?.turn_id === 'string' && p.turn_id !== turnId) {
-          turnId = p.turn_id;
-          chat = 0;
-          facts = turns.get(turnId) ?? { calls: new Map(), plans: [], nextPlanEventSeq: 0 };
-          turns.set(turnId, facts);
-        }
-        continue;
-      }
-      if (!facts) continue;
-      if (record?.type === 'event_msg') {
-        if (p.type === 'user_message' || (p.type === 'agent_message' && p.delivery !== 'async'))
-          chat++;
-        if (p?.type === 'plan_update' && p && typeof p === 'object') {
-          const currentFacts = facts;
-          recordPlanEvent(
-            currentFacts.calls,
-            currentFacts.plans,
-            p as Record<string, unknown>,
-            record.timestamp,
-            chat,
-            () => currentFacts.nextPlanEventSeq++,
-          );
-        }
-        if (
-          p?.type === 'task_complete' ||
-          p?.type === 'turn_complete' ||
-          p?.type === 'turn_aborted'
-        ) {
-          turnId = '';
-          chat = 0;
-          facts = undefined;
-        }
-        continue;
-      }
-      if (record?.type !== 'response_item' || typeof p?.call_id !== 'string') continue;
-      if (
-        (p.type === 'function_call' || p.type === 'custom_tool_call') &&
-        isUpdatePlanTool(p.name)
-      ) {
-        const args = argumentsOf(p.type === 'function_call' ? p.arguments : p.input);
-        const item: Item = {
-          id: p.call_id,
-          type: 'dynamicToolCall',
-          tool: p.name,
-          namespace: p.namespace,
-          arguments: args,
-        };
-        const at = recordedTime(record.timestamp);
-        if (at !== undefined) item.startedAtMs = at;
-        markRolloutTool(item);
-        recordPlanCall(facts.calls, facts.plans, item, chat);
-        pendingPlanCalls.add(p.call_id);
-      } else if (
-        (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') &&
-        pendingPlanCalls.has(p.call_id)
-      ) {
-        pendingPlanCalls.delete(p.call_id);
-        const call = facts.calls.get(p.call_id);
-        if (!call) continue;
-        call.item.contentItems = p.output;
-        applyUpdatePlanOutput(call.item, p as Record<string, unknown>, p.output, record.timestamp);
-      }
-    }
-  }
-
-  const result = new Map<string, Call[]>();
-  for (const [id, entry] of turns) {
-    if (entry.calls.size > 0) {
-      result.set(id, [...entry.calls.values()]);
-    }
-  }
-  return result;
+  return (await readPaginatedPlanSnapshot(file, nativeId, end)).result;
 }
