@@ -100,14 +100,17 @@ for await (const line of createInterface({ input: process.stdin })) {
 process.stdin.destroy();
 `;
 
-async function setup(t: TestContext) {
+async function setup(
+  t: TestContext,
+  opts: { allowBypassEscalationFlag?: boolean; cliScript?: string; agent?: string } = {},
+) {
   const dir = await mkdtemp(join(tmpdir(), 'pier-claude-perm-hot-'));
   const sessions = join(dir, 'sessions');
   const project = join(dir, 'projects', 'project');
   await mkdir(project, { recursive: true });
   await mkdir(sessions);
   const executable = join(dir, 'cli.mjs');
-  await writeFile(executable, fixtureCli, { mode: 0o700 });
+  await writeFile(executable, opts.cliScript ?? fixtureCli, { mode: 0o700 });
   const nativeId = randomUUID();
   await writeFile(
     join(project, nativeId + '.jsonl'),
@@ -126,11 +129,14 @@ async function setup(t: TestContext) {
   const registrations = (): Registration[] =>
     readdirSync(sessions).map((name) => JSON.parse(readFileSync(join(sessions, name), 'utf8')));
   const adapter = createClaudeCompatibleAdapter({
-    agent: 'claude',
+    agent: opts.agent ?? 'claude',
     profile: dir,
     executable,
     env: process.env,
     permissionMode: 'manual',
+    ...(opts.allowBypassEscalationFlag !== undefined
+      ? { allowBypassEscalationFlag: opts.allowBypassEscalationFlag }
+      : {}),
     inventory: async () => {
       const rows = registrations().concat(external);
       return {
@@ -158,7 +164,7 @@ async function setup(t: TestContext) {
 }
 
 test('Claude setPermissionMode remembers cold mode, switches live during active and idle continuation, and reuses process', async (t) => {
-  const { adapter, nativeId, readJsonl } = await setup(t);
+  const { adapter, nativeId, readJsonl } = await setup(t, { allowBypassEscalationFlag: true });
 
   // 1. Cold setPermissionMode (no continuation yet) remembers mode and applies on next send.
   const cold = await adapter.setPermissionMode!(nativeId, 'acceptEdits');
@@ -262,4 +268,46 @@ test('Claude setPermissionMode surfaces CLI rejection, EOF, unknown modes, and e
     code: 'permission_mode_unavailable',
     status: 502,
   });
+});
+
+test('Compatible CLI omits --allow-dangerously-skip-permissions by default and surfaces pre-init stderr rejections as 422 native_rejected', async (t) => {
+  const sandboxGuardCli = fixtureCli.replace(
+    "const session_id = args[args.indexOf('--resume') + 1];",
+    `if (args.includes('--allow-dangerously-skip-permissions')) {
+  console.error('--dangerously-skip-permissions can only be used in Docker/sandbox containers');
+  process.exit(1);
+}
+const session_id = args[args.indexOf('--resume') + 1];`,
+  );
+  const { adapter, nativeId, readJsonl } = await setup(t, {
+    agent: 'compatible',
+    cliScript: sandboxGuardCli,
+  });
+  // Warm permission reader (--help advertises --allow-dangerously-skip-permissions)
+  await adapter.permissionModes!();
+  // Default compatible adapter must NOT pass --allow-dangerously-skip-permissions.
+  await adapter.send(nativeId, 'once', [], undefined, { requestId: randomUUID() });
+  await t.waitFor(
+    async () => assert.equal((await adapter.read(nativeId)).session.activity?.state, 'idle'),
+    { interval: 10 },
+  );
+  const launches = readJsonl<{ args: string[] }>('launches.jsonl');
+  assert.equal(launches.length, 1);
+  assert.ok(!launches[0].args.includes('--allow-dangerously-skip-permissions'));
+
+  // When a CLI rejects startup flags before init and writes stderr, surface 422 native_rejected instead of 502 delivery_unknown.
+  const failing = await setup(t, {
+    agent: 'compatible',
+    allowBypassEscalationFlag: true,
+    cliScript: sandboxGuardCli,
+  });
+  await failing.adapter.permissionModes!();
+  await assert.rejects(
+    failing.adapter.send(failing.nativeId, 'once', [], undefined, { requestId: randomUUID() }),
+    {
+      code: 'native_rejected',
+      status: 422,
+      message: /--dangerously-skip-permissions can only be used in Docker\/sandbox containers/,
+    },
+  );
 });

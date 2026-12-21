@@ -67,6 +67,7 @@ export function createClaudeAdapter(options: ClaudeOptions = {}): Adapter {
     env,
     permissionMode: 'manual',
     extraArgs: ['--permission-prompts', 'none'],
+    allowBypassEscalationFlag: process.getuid?.() !== 0 || Boolean(env.IS_SANDBOX),
     inventory: () => activeClaudeInventory(executable, claudeEnvironment(env, profile)),
   });
 }
@@ -87,6 +88,14 @@ export interface CompatibleOptions {
   env: NodeJS.ProcessEnv;
   permissionMode: string;
   extraArgs?: readonly string[];
+  /**
+   * Opt-in for CLIs (such as non-root official Claude Code) that require
+   * `--allow-dangerously-skip-permissions` at spawn time to accept live
+   * `set_permission_mode(bypassPermissions)` control requests. Defaults to
+   * `false` because compatible CLIs can reject that flag at startup outside
+   * Docker/sandbox environments even under non-bypass permission modes.
+   */
+  allowBypassEscalationFlag?: boolean;
   mcp?: SessionMcpProvider;
   providers?: SessionProviderResolver;
   inventory(): Promise<Inventory>;

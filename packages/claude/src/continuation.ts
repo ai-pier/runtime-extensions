@@ -13,6 +13,7 @@ import {
 import { jsonLines } from './json-lines.ts';
 import { object } from './tool-step.ts';
 import {
+  formatNativeDiagnosticLine,
   nativeResultSchema,
   resumeProcess,
   resultReceipt,
@@ -378,16 +379,30 @@ export function openNativeContinuation(
       control?.accepted && result?.subtype === 'error_during_execution' && result.is_error;
     const publish = (event: NativeStreamUpdate) => current.progress?.publish(event);
     try {
-      if (!result && !initialized && /not logged in|authentication|unauthorized/i.test(stderr)) {
-        publish({ type: 'interrupted' });
-        throw new PierError(
-          launch.agent + '_auth_required',
-          agentName(launch.agent) + ' 未登录或认证配置不可用。',
-          422,
-        );
-      }
       if (!current.next && !interrupted && (result?.subtype !== 'success' || result.is_error))
         await close();
+      if (!result && !initialized) {
+        if (/not logged in|authentication|unauthorized/i.test(stderr)) {
+          publish({ type: 'interrupted' });
+          throw new PierError(
+            launch.agent + '_auth_required',
+            agentName(launch.agent) + ' 未登录或认证配置不可用。',
+            422,
+          );
+        }
+        const detail =
+          child.exitCode !== null && child.exitCode !== 0
+            ? formatNativeDiagnosticLine(stderr)
+            : undefined;
+        if (detail && !root.accepted && !(await root.confirm(true).catch(() => undefined))) {
+          publish({ type: 'interrupted' });
+          throw new PierError(
+            'native_rejected',
+            `${agentName(launch.agent)} 启动失败：${detail}`,
+            422,
+          );
+        }
+      }
       if (interrupted) publish({ type: 'interrupted' });
 
       const receipt = await resultReceipt(

@@ -264,6 +264,7 @@ export function createWriters({
         if (!entry) {
           const releaseOnClose = launchProvider.release;
           const continuationExtraArgs =
+            options.allowBypassEscalationFlag &&
             permissionModes.supportsAllowBypass() &&
             !baseExtraArgs.includes('--allow-dangerously-skip-permissions')
               ? [...baseExtraArgs, '--allow-dangerously-skip-permissions']

@@ -14,6 +14,7 @@ import {
 import { startClaude } from './native-start.ts';
 import { object } from './tool-step.ts';
 import {
+  formatNativeDiagnosticLine,
   nativeResultSchema,
   resumeProcess,
   reportNativeError,
@@ -157,6 +158,13 @@ export async function resumeClaude(
       `${agentName(agent)} 未登录或认证配置不可用，请检查该设备的原生客户端认证后重新发送`,
       422,
     );
+  }
+  if (initialized === undefined && !result && !malformed && exitCode !== null && exitCode !== 0) {
+    const detail = formatNativeDiagnosticLine(stderr);
+    if (detail && !(await confirmDelivery?.(true).catch(() => undefined))) {
+      publish({ type: 'interrupted' });
+      throw new PierError('native_rejected', `${agentName(agent)} 启动失败：${detail}`, 422);
+    }
   }
   if (malformed) {
     publish({ type: 'interrupted' });

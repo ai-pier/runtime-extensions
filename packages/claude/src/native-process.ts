@@ -210,20 +210,24 @@ export function turnReceipt(nativeId: string, turn: TurnSummary): Receipt {
   return { nativeId, turnId: turn.id, ...(turn.status === 'failed' && { turnStatus: 'failed' }) };
 }
 
-function formatNativeResultError(result: Result): string | undefined {
+export function formatNativeDiagnosticLine(text: string): string | undefined {
   const maxLength = 240;
   const stackFrame =
     /^(?:at\s|node:|internal\/|Require stack:|(?:file:\/\/|[\\/]|[a-z]:[\\/]).*:\d+(?::\d+)?$)/i;
-  for (const value of [...(result.errors ?? []), result.result ?? '']) {
-    const line = stripVTControlCharacters(value)
-      .trim()
-      .split(/[\r\n\u2028\u2029]/, 1)[0]
-      .trim();
+  for (const rawLine of stripVTControlCharacters(text).split(/[\r\n\u2028\u2029]/)) {
+    const line = rawLine.trim();
     if (!line || stackFrame.test(line)) continue;
     const detail = line.startsWith('Error [ERR_MODULE_NOT_FOUND]:')
       ? line.split(' imported from ', 1)[0]
       : line;
     return detail.length <= maxLength ? detail : detail.slice(0, maxLength - 1) + '…';
+  }
+}
+
+function formatNativeResultError(result: Result): string | undefined {
+  for (const value of [...(result.errors ?? []), result.result ?? '']) {
+    const detail = formatNativeDiagnosticLine(value);
+    if (detail) return detail;
   }
 }
 
