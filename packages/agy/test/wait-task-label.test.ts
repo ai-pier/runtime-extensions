@@ -34,18 +34,18 @@ test('summarizeCommandLine skips shell boilerplate, joins continuations, and com
 
   const continuedWithUuid = [
     'set -euo pipefail',
-    'pier matter memory a1b2c3d4-e5f6-4789-8abc-def012345678 \\',
+    'cli-tool sync a1b2c3d4-e5f6-4789-8abc-def012345678 \\',
     '  --key release-gate --value passed',
   ].join('\n');
   assert.equal(
     summarizeCommandLine(continuedWithUuid),
-    'pier matter memory a1b2c3d4… --key release-gate --value passed',
+    'cli-tool sync a1b2c3d4… --key release-gate --value passed',
   );
 
   // Truncated receipt ending on a dangling backslash continuation
   assert.equal(
-    summarizeCommandLine('pier matter memory a1b2c3d4-e5f6-4789-8abc-def012345678 \\'),
-    'pier matter memory a1b2c3d4…',
+    summarizeCommandLine('cli-tool sync a1b2c3d4-e5f6-4789-8abc-def012345678 \\'),
+    'cli-tool sync a1b2c3d4…',
   );
 
   // Long path and long opaque argument are compacted instead of eating the whole 120-char budget
@@ -226,7 +226,7 @@ test('scanTranscriptWaits falls back to cleaned command line when run_command om
     'set -euo pipefail',
     'export DEBUG=1',
     'cd /workspace/app',
-    'pier matter memory a1b2c3d4-e5f6-4789-8abc-def012345678 \\',
+    'cli-tool sync a1b2c3d4-e5f6-4789-8abc-def012345678 \\',
     '  --key progress --value green',
   ].join('\n');
   const rows: WaitTranscriptRow[] = [
@@ -245,7 +245,7 @@ test('scanTranscriptWaits falls back to cleaned command line when run_command om
 
   const items = scanTranscriptWaits(rows, NOW, { sessionId: SESSION });
   assert.equal(items.length, 1);
-  assert.equal(items[0].label, 'pier matter memory a1b2c3d4… --key progress --value green');
+  assert.equal(items[0].label, 'cli-tool sync a1b2c3d4… --key progress --value green');
 });
 
 test('scanTranscriptWaits pairs run_workflow Description with its RUNNING receipt', () => {
