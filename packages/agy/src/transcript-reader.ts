@@ -1,6 +1,5 @@
-import { createReadStream, type BigIntStats } from 'node:fs';
-import { stat as defaultStat } from 'node:fs/promises';
-import { StringDecoder } from 'node:string_decoder';
+import { type BigIntStats } from 'node:fs';
+import { open, stat as defaultStat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { LRUCache } from 'lru-cache';
 import { PierError, type Message } from '@ai-pier/core';
@@ -13,14 +12,20 @@ import {
 } from './transcript.ts';
 import { readNativeErrorSteps, type NativeErrorSet } from './native-errors.ts';
 
+const READ_CHUNK_BYTES = 2 * 1024 * 1024;
+const CACHE_IDLE_TTL_MS = 5 * 60_000;
+const EMPTY_BUFFER = Buffer.alloc(0);
+
 // `bytes` proxies source-file size; cached DTOs share object identity with the
 // BuildState reuse maps, so the retained heap is far smaller than this proxy.
-// The bound must exceed the largest real transcript (~35 MB observed) or the
-// entry is rejected on set and every unchanged read rebuilds.
+// The bound must exceed multiple large real transcripts (~60 MB observed) so
+// switching across sessions does not thrash cold rebuilds.
 const snapshots = new LRUCache<string, TranscriptSnapshot>({
   max: 32,
-  maxSize: 128 * 1024 * 1024,
+  maxSize: 256 * 1024 * 1024,
   sizeCalculation: (snapshot) => Math.max(1024, snapshot.bytes),
+  ttl: CACHE_IDLE_TTL_MS,
+  updateAgeOnGet: true,
 });
 
 const pendingSnapshots = new Map<string, Promise<TranscriptSnapshot | undefined>>();
@@ -63,18 +68,20 @@ interface BuildState {
   size: number;
   dev: bigint;
   ino: bigint;
-  /** Unterminated trailing line carried across reads. */
-  partial: string;
+  /** Unterminated trailing raw bytes carried across chunks and reads (UTF-8 safe). */
+  pendingBytes: Buffer;
   /** A LF-terminated line failed to parse and a following line appeared. */
   badLine: boolean;
-  /** Stateful UTF-8 decoder so a multibyte char split across reads survives. */
-  decoder: StringDecoder;
   messages: Map<string, Message>;
   bodies: Map<string, StoredToolBody>;
   ranges: Map<string, CachedTurnRange>;
 }
 
-const buildStates = new LRUCache<string, BuildState>({ max: 4 });
+const buildStates = new LRUCache<string, BuildState>({
+  max: 12,
+  ttl: CACHE_IDLE_TTL_MS,
+  updateAgeOnGet: true,
+});
 
 function createBuildState(dev: bigint, ino: bigint): BuildState {
   return {
@@ -82,9 +89,8 @@ function createBuildState(dev: bigint, ino: bigint): BuildState {
     size: 0,
     dev,
     ino,
-    partial: '',
+    pendingBytes: EMPTY_BUFFER,
     badLine: false,
-    decoder: new StringDecoder('utf8'),
     messages: new Map(),
     bodies: new Map(),
     ranges: new Map(),
@@ -116,70 +122,131 @@ function stripCr(line: string): string {
   return line.endsWith('\r') ? line.slice(0, -1) : line;
 }
 
-/**
- * Ingest newly decoded text into the retained row set. Mirrors the historical
- * whole-file tolerance: a parse failure is tolerated only while it is the
- * final line of the current read; any later non-empty line makes the history
- * unusable. A complete JSON object without a trailing LF is accepted early.
- */
-function ingestText(state: BuildState, text: string): void {
-  if (!text) return;
-  const combined = state.partial + text;
-  const segments = combined.split('\n');
-  const endsWithLf = combined.endsWith('\n');
-  const completeLines = endsWithLf ? segments.slice(0, -1) : segments.slice(0, -1);
-  const tail = endsWithLf ? '' : segments[segments.length - 1];
-
-  let badLine = state.badLine;
-  for (const rawLine of completeLines) {
-    const line = stripCr(rawLine);
-    if (!line.trim()) continue;
-    if (badLine) throw corruptHistory();
-    const record = parseRecord(line);
-    if (record === undefined) {
-      badLine = true;
-      continue;
+function isAsciiBlank(buf: Buffer): boolean {
+  for (let i = 0; i < buf.length; i++) {
+    const b = buf[i];
+    if (b !== 0x20 && b !== 0x09 && b !== 0x0d && b !== 0x0a && b !== 0x0b && b !== 0x0c) {
+      return false;
     }
-    badLine = false;
-    if (record) state.rows.push(record);
   }
+  return true;
+}
 
+function ingestCompleteLine(state: BuildState, rawBuf: Buffer): void {
+  const len =
+    rawBuf.length > 0 && rawBuf[rawBuf.length - 1] === 0x0d ? rawBuf.length - 1 : rawBuf.length;
+  const lineBuf = len === rawBuf.length ? rawBuf : rawBuf.subarray(0, len);
+  if (isAsciiBlank(lineBuf)) return;
+  const line = lineBuf.toString('utf8');
+  if (!line.trim()) return;
+  if (state.badLine) throw corruptHistory();
+  const record = parseRecord(line);
+  if (record === undefined) {
+    state.badLine = true;
+    return;
+  }
+  state.badLine = false;
+  if (record) state.rows.push(record);
+}
+
+/**
+ * Ingest a raw UTF-8 byte chunk by scanning for LF (`0x0a`). Because `0x0a`
+ * never occurs inside multibyte UTF-8 sequences, buffering raw unterminated
+ * bytes across chunks preserves split multibyte characters without assembling
+ * whole-file strings.
+ */
+function ingestBuffer(state: BuildState, chunk: Buffer): void {
+  if (chunk.length === 0) return;
+  let start = 0;
+  const firstNl = chunk.indexOf(0x0a, 0);
+  if (firstNl === -1) {
+    state.pendingBytes =
+      state.pendingBytes.length > 0
+        ? Buffer.concat([state.pendingBytes, chunk])
+        : Buffer.from(chunk);
+    return;
+  }
+  if (state.pendingBytes.length > 0) {
+    const combined = Buffer.concat([state.pendingBytes, chunk.subarray(0, firstNl)]);
+    state.pendingBytes = EMPTY_BUFFER;
+    ingestCompleteLine(state, combined);
+  } else {
+    ingestCompleteLine(state, chunk.subarray(0, firstNl));
+  }
+  start = firstNl + 1;
+
+  while (start < chunk.length) {
+    const nl = chunk.indexOf(0x0a, start);
+    if (nl === -1) break;
+    ingestCompleteLine(state, chunk.subarray(start, nl));
+    start = nl + 1;
+  }
+  if (start < chunk.length) {
+    state.pendingBytes = Buffer.from(chunk.subarray(start));
+  }
+}
+
+/**
+ * Evaluate any unterminated trailing bytes after the final chunk of a read.
+ * Mirrors whole-file tolerance: a parse failure is tolerated only while it is
+ * the final line; a complete JSON object without a trailing LF is accepted early.
+ */
+function finishPendingLine(state: BuildState): void {
+  if (state.pendingBytes.length === 0) return;
+  const tail = state.pendingBytes.toString('utf8');
   if (tail.trim()) {
-    if (badLine) throw corruptHistory();
+    if (state.badLine) throw corruptHistory();
     const record = parseRecord(stripCr(tail));
     if (record === undefined) {
-      // The owner may still be flushing the final line; carry it forward.
-      state.partial = tail;
+      // The owner may still be flushing the final line or a split UTF-8 codepoint.
       state.badLine = false;
       return;
     }
-    state.partial = '';
+    state.pendingBytes = EMPTY_BUFFER;
     state.badLine = false;
     if (record) state.rows.push(record);
     return;
   }
-
-  state.partial = '';
-  state.badLine = badLine;
+  state.pendingBytes = EMPTY_BUFFER;
 }
 
-function readTail(filePath: string, start: number, end: number): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    const stream = createReadStream(filePath, { start, end });
-    stream.on('data', (chunk: Buffer | string) => {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    });
-    stream.on('end', () => resolve(Buffer.concat(chunks)));
-    stream.on('error', reject);
-  });
+async function readRangeIntoState(
+  filePath: string,
+  start: number,
+  endExclusive: number,
+  state: BuildState,
+): Promise<boolean> {
+  const remaining = endExclusive - start;
+  if (remaining <= 0) return true;
+  const handle = await open(filePath, 'r');
+  try {
+    const chunkSize = Math.min(READ_CHUNK_BYTES, remaining);
+    const readBuf = Buffer.allocUnsafe(chunkSize);
+    let pos = start;
+    while (pos < endExclusive) {
+      const toRead = Math.min(chunkSize, endExclusive - pos);
+      const { bytesRead } = await handle.read(readBuf, 0, toRead, pos);
+      if (bytesRead === 0) {
+        finishPendingLine(state);
+        state.size = pos;
+        return false;
+      }
+      pos += bytesRead;
+      ingestBuffer(state, readBuf.subarray(0, bytesRead));
+    }
+    finishPendingLine(state);
+    state.size = pos;
+    return true;
+  } finally {
+    await handle.close();
+  }
 }
 
 async function readRevision(
   filePath: string,
   nativeId: string,
   statImpl: TranscriptStat,
-  readTailImpl: TranscriptReadTail,
+  readTailImpl: TranscriptReadTail | undefined,
   errors: NativeErrorSet,
 ): Promise<TranscriptSnapshot | undefined> {
   let info: BigIntStats;
@@ -210,16 +277,24 @@ async function readRevision(
     buildStates.set(filePath, state);
   }
 
+  let readComplete = true;
   if (bytes > state.size) {
     try {
-      const buffer = await readTailImpl(filePath, state.size, bytes - 1);
-      const decoded = state.decoder.write(buffer);
-      ingestText(state, decoded);
-      state.size = bytes;
+      if (readTailImpl) {
+        const buffer = await readTailImpl(filePath, state.size, bytes - 1);
+        ingestBuffer(state, buffer);
+        finishPendingLine(state);
+        state.size = bytes;
+      } else {
+        readComplete = await readRangeIntoState(filePath, state.size, bytes, state);
+      }
     } catch (error) {
       buildStates.delete(filePath);
       throw error;
     }
+  }
+  if (!readComplete) {
+    buildStates.delete(filePath);
   }
 
   const reuse: SnapshotReuseIndex = {
@@ -243,6 +318,7 @@ async function readRevision(
     },
   );
   if (
+    readComplete &&
     current &&
     `${current.dev}:${current.ino}:${current.size}:${current.mtimeNs}:${current.ctimeNs}` ===
       fileRevision
@@ -258,7 +334,7 @@ export async function readTranscriptSnapshot(
   options: ReadTranscriptSnapshotOptions = {},
 ): Promise<TranscriptSnapshot | undefined> {
   const statImpl = options.stat ?? defaultStat;
-  const readTailImpl = options.readTail ?? readTail;
+  const readTailImpl = options.readTail;
   const readErrors = options.readErrors ?? readNativeErrorSteps;
   const filePath = join(
     profile,

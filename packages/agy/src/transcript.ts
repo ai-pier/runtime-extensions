@@ -281,23 +281,34 @@ export function buildSnapshotFromRows(
     }
     const stepIndex = typeof row.step_index === 'number' ? row.step_index : i;
     if (typeof row.step_index === 'number') emitNativeErrors(row.step_index);
-    const at = row.created_at ? normalizeTimestamp(row.created_at) : undefined;
     const type = str(row.type);
     const source = str(row.source);
-
     if (type === 'USER_INPUT' || source === 'USER_EXPLICIT') {
       const prevMeta = turnMeta.get(currentTurnId);
       if (prevMeta?.status === 'running') prevMeta.status = 'completed';
       currentTurnId = `turn-${stepIndex}`;
       focus = undefined;
+      const rawContent = str(row.content);
+      const cachedUser = reuse?.messages.get(`user:${i}`);
+      if (
+        cachedUser &&
+        !rawContent.includes('<ADDITIONAL_METADATA>') &&
+        !rawContent.includes(pierAttachmentHeader)
+      ) {
+        const startedAt =
+          cachedUser.at ?? (row.created_at ? normalizeTimestamp(row.created_at) : undefined);
+        turnMeta.set(currentTurnId, { status: 'completed', ...(startedAt && { startedAt }) });
+        messages.push(cachedUser);
+        continue;
+      }
+      const at = row.created_at ? normalizeTimestamp(row.created_at) : undefined;
       turnMeta.set(currentTurnId, { status: 'completed', ...(at && { startedAt: at }) });
-      const { text, uploadedImages } = extractUserInput(str(row.content));
+      const { text, uploadedImages } = extractUserInput(rawContent);
       const sourceMessageId = `step-${stepIndex}`;
       if (text || uploadedImages.length === 0) {
         const key = `user:${i}`;
-        const cached = reuse?.messages.get(key);
         const message: Message =
-          cached ??
+          cachedUser ??
           ({
             id: `${currentTurnId}/step-${stepIndex}`,
             turnId: currentTurnId,
@@ -307,7 +318,7 @@ export function buildSnapshotFromRows(
             text,
             ...(at && { at }),
           } satisfies Message);
-        if (!cached) reuse?.messages.set(key, message);
+        if (!cachedUser) reuse?.messages.set(key, message);
         messages.push(message);
       }
       uploadedImages.forEach((imgPath, imgIndex) => {
@@ -346,7 +357,6 @@ export function buildSnapshotFromRows(
     if (type === 'PLANNER_RESPONSE') {
       if (typeof row.model === 'string' && row.model) lastReplyModel = row.model;
       const meta = turnMeta.get(currentTurnId);
-      if (meta && at) meta.completedAt = at;
       if (meta) {
         const st = str(row.status).toUpperCase();
         if (st === 'RUNNING') meta.status = 'running';
@@ -355,9 +365,27 @@ export function buildSnapshotFromRows(
         else if (st === 'DONE' || st === 'COMPLETED' || st === 'SUCCESS') meta.status = 'completed';
       }
 
+      let atComputed = false;
+      let cachedAt: string | undefined;
+      const getAt = (): string | undefined => {
+        if (!atComputed) {
+          atComputed = true;
+          cachedAt = row.created_at ? normalizeTimestamp(row.created_at) : undefined;
+        }
+        return cachedAt;
+      };
+      const seedAt = (value: string | undefined): void => {
+        if (value && !atComputed) {
+          atComputed = true;
+          cachedAt = value;
+        }
+      };
+
       if (typeof row.thinking === 'string' && row.thinking.trim()) {
         const key = `reasoning:${i}`;
         const cached = reuse?.messages.get(key);
+        if (cached) seedAt(cached.at);
+        const at = cached ? cached.at : getAt();
         const message: Message =
           cached ??
           ({
@@ -374,6 +402,7 @@ export function buildSnapshotFromRows(
       }
 
       const calls = Array.isArray(row.tool_calls) ? row.tool_calls : [];
+      let completedAtSetByTool = false;
       if (calls.length > 0) {
         const plannerIndex = i;
         // Gather immediately following GENERIC tool outputs corresponding to this planner step.
@@ -389,18 +418,42 @@ export function buildSnapshotFromRows(
         let batchHasRunning = false;
         for (let k = 0; k < calls.length; k++) {
           const call = calls[k];
+          const resultRow = genericOutputs[k];
+          const itemId = `step-${stepIndex}-tool-${k}`;
+          const bodyKey = `${currentTurnId}/${itemId}`;
+          const toolKey = `tool:${plannerIndex}:${k}:${resultRow ? plannerIndex + 1 + k : 'none'}`;
+          const cachedMessage = reuse?.messages.get(toolKey);
+          if (cachedMessage) {
+            seedAt(cachedMessage.at);
+            if (meta && cachedMessage.completedAt) {
+              meta.completedAt = cachedMessage.completedAt;
+              completedAtSetByTool = true;
+            }
+            const cachedStatus =
+              cachedMessage.presentation?.kind === 'tool'
+                ? cachedMessage.presentation.status
+                : undefined;
+            if (cachedStatus === 'interrupted') batchHasInterrupted = true;
+            else if (cachedStatus === 'running') batchHasRunning = true;
+            messages.push(cachedMessage);
+            const cachedBody = reuse?.bodies.get(bodyKey);
+            if (cachedBody) toolBodies.set(bodyKey, cachedBody);
+            continue;
+          }
+          const at = getAt();
           const name = str(call.name) || 'tool';
           const args = asObject(call.args);
-          const resultRow = genericOutputs[k];
           const rawOutput = resultRow ? str(resultRow.content) : '';
           const cleaned = rawOutput ? cleanGenericOutput(rawOutput) : '';
           const exitCode = resultRow ? parseExitCode(cleaned, resultRow.exit_code) : undefined;
           const status = resultRow
             ? stepStatusFromTranscript(resultRow.status, exitCode, cleaned)
             : stepStatusFromTranscript(row.status);
-          const itemId = `step-${stepIndex}-tool-${k}`;
           const resultAt = resultRow?.created_at ? normalizeTimestamp(resultRow.created_at) : at;
-          if (meta && resultAt) meta.completedAt = resultAt;
+          if (meta && resultAt) {
+            meta.completedAt = resultAt;
+            completedAtSetByTool = true;
+          }
           if (status === 'interrupted') batchHasInterrupted = true;
           else if (status === 'running') batchHasRunning = true;
           const progress = parseProgress(name, args, status);
@@ -428,15 +481,6 @@ export function buildSnapshotFromRows(
               } satisfies Message);
             if (!cached) reuse?.messages.set(key, message);
             messages.push(message);
-            continue;
-          }
-          const bodyKey = `${currentTurnId}/${itemId}`;
-          const toolKey = `tool:${plannerIndex}:${k}:${resultRow ? plannerIndex + 1 + k : 'none'}`;
-          const cachedMessage = reuse?.messages.get(toolKey);
-          if (cachedMessage) {
-            messages.push(cachedMessage);
-            const cachedBody = reuse?.bodies.get(bodyKey);
-            if (cachedBody) toolBodies.set(bodyKey, cachedBody);
             continue;
           }
           const { presentation, body } = buildToolPresentation(
@@ -478,6 +522,8 @@ export function buildSnapshotFromRows(
       if (typeof row.content === 'string' && row.content.length > 0) {
         const key = `agent:${i}`;
         const cached = reuse?.messages.get(key);
+        if (cached) seedAt(cached.at);
+        const at = cached ? cached.at : getAt();
         const message: Message =
           cached ??
           ({
@@ -493,27 +539,34 @@ export function buildSnapshotFromRows(
         if (!cached) reuse?.messages.set(key, message);
         messages.push(message);
       }
+      if (meta && !completedAtSetByTool) {
+        const plannerAt = getAt();
+        if (plannerAt) meta.completedAt = plannerAt;
+      }
       continue;
     }
 
     // Standalone GENERIC steps not paired with a PLANNER_RESPONSE (rare edge case).
     if (type === 'GENERIC' && typeof row.content === 'string' && row.content.trim()) {
+      const key = `generic:${i}`;
+      const cached = reuse?.messages.get(key);
+      if (cached) {
+        messages.push(cached);
+        continue;
+      }
       const cleaned = cleanGenericOutput(row.content);
       if (cleaned) {
-        const key = `generic:${i}`;
-        const cached = reuse?.messages.get(key);
-        const message: Message =
-          cached ??
-          ({
-            id: `${currentTurnId}/step-${stepIndex}`,
-            turnId: currentTurnId,
-            nativeType: 'generic',
-            role: 'system',
-            text: cleaned,
-            ...(at && { at }),
-            presentation: { kind: 'notice', title: '工具输出', detail: cleaned },
-          } satisfies Message);
-        if (!cached) reuse?.messages.set(key, message);
+        const at = row.created_at ? normalizeTimestamp(row.created_at) : undefined;
+        const message: Message = {
+          id: `${currentTurnId}/step-${stepIndex}`,
+          turnId: currentTurnId,
+          nativeType: 'generic',
+          role: 'system',
+          text: cleaned,
+          ...(at && { at }),
+          presentation: { kind: 'notice', title: '工具输出', detail: cleaned },
+        };
+        reuse?.messages.set(key, message);
         messages.push(message);
       }
     }

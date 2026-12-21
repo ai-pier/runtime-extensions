@@ -12,6 +12,7 @@ import {
   closeSummaryDatabases,
   extractUserInput,
   listActiveChildSummaries,
+  listChildSummaryState,
   listStoredSessions,
   lookupStoredSession,
   mergeSnapshots,
@@ -501,4 +502,54 @@ test('slicePrefixSnapshot and mergeSnapshots preserve inherited turns, tool bodi
   const older = paginateSnapshot('fork-1', merged, 1, latest.history.before);
   assert.equal(older.turns?.[0].id, 'inherited-0');
   assert.equal(older.history?.before, undefined);
+});
+
+test('child summary index caches unchanged WAL/DELETE snapshots and invalidates immediately on commit', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-child-index-'));
+  const profile = join(root, 'antigravity');
+  await mkdir(profile, { recursive: true });
+  t.after(() => {
+    closeSummaryDatabases();
+    return rm(root, { recursive: true, force: true });
+  });
+
+  const parent = '11111111-1111-1111-1111-111111111111';
+  const child = '22222222-2222-2222-2222-222222222222';
+  const db = createSummaryDb(profile);
+  db.exec('PRAGMA journal_mode=WAL;');
+  db.prepare(
+    `INSERT INTO conversation_summaries
+     (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, parent_conversation_id, not_fully_idle, killed, app_data_dir)
+     VALUES (?, 'Sub', 'Sub', 1, '2026-12-20 00:00:00+00:00', '[]', 'CASCADE_RUN_STATUS_RUNNING', ?, 1, 0, 'antigravity')`,
+  ).run(child, parent);
+
+  const first = await listChildSummaryState(profile, parent);
+  assert.equal(first.dbAvailable, true);
+  assert.deepEqual(
+    first.active.map((item) => item.id),
+    [child],
+  );
+  // Mutating returned collections must never pollute the cached index.
+  first.active.length = 0;
+  first.inactiveIds.add('polluted');
+
+  const second = await listChildSummaryState(profile, parent);
+  assert.deepEqual(
+    second.active.map((item) => item.id),
+    [child],
+  );
+  assert.equal(second.inactiveIds.has('polluted'), false);
+
+  // Concurrent WAL commit immediately invalidates via PRAGMA data_version.
+  db.prepare(
+    `UPDATE conversation_summaries
+     SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0
+     WHERE conversation_id = ?`,
+  ).run(child);
+  db.close();
+
+  const third = await listChildSummaryState(profile, parent);
+  assert.equal(third.active.length, 0);
+  assert.equal(third.inactiveIds.has(child), true);
+  assert.deepEqual(await listActiveChildSummaries(profile, parent), []);
 });

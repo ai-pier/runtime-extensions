@@ -1,7 +1,7 @@
 import { readFile, realpath } from 'node:fs/promises';
-import { statSync, type Stats } from 'node:fs';
+import { statSync, type BigIntStats } from 'node:fs';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { LRUCache } from 'lru-cache';
 import { PierError, type ActivityWaitItem, type NativeSession } from '@ai-pier/core';
@@ -114,20 +114,36 @@ export async function mapWithConcurrency<T, R>(
   return results;
 }
 
+interface ChildIndexBucket {
+  active: ActiveChildSummary[];
+  inactiveIds: Set<string>;
+}
+
+interface ChildSummaryIndex {
+  dataVersion: number;
+  appDataDir: string;
+  allActive: ActiveChildSummary[];
+  byParent: Map<string, ChildIndexBucket>;
+}
+
 interface SummaryDbEntry {
   db: DatabaseSync;
-  mtimeMs: number;
-  size: number;
-  ino: number;
+  dataVersionStmt: StatementSync;
+  dev: bigint;
+  ino: bigint;
+  mtimeNs: bigint;
+  size: bigint;
+  columnsVersion?: number;
+  columns?: Set<string>;
+  childIndex?: ChildSummaryIndex;
 }
 
 /**
  * The App's `conversation_summaries.db` is queried on every trailing scan by
- * several readers. Opening and closing a fresh read-only handle per query
- * produced a steady openat/close storm. Reuse one handle per resolved path and
- * reopen only when the file is replaced or its metadata changes. A long-lived
- * WAL reader still observes committed frames on each statement, so data
- * freshness does not depend on reopening.
+ * several readers. Reuse one read-only handle per resolved path and validate
+ * cached schema/child indexes via SQLite `PRAGMA data_version` so any commit
+ * from another connection (DELETE or WAL mode) invalidates immediately while
+ * unchanged reads avoid repeated `PRAGMA table_info` and full-table scans.
  */
 const SUMMARY_DB_CACHE_MAX = 16;
 const summaryDbs = new LRUCache<string, SummaryDbEntry>({
@@ -153,10 +169,10 @@ export function closeSummaryDatabases(dbPath?: string): void {
   summaryDbs.clear();
 }
 
-function openSummaryDb(dbPath: string): DatabaseSync | undefined {
-  let info: Stats;
+function openSummaryDb(dbPath: string): SummaryDbEntry | undefined {
+  let info: BigIntStats;
   try {
-    info = statSync(dbPath);
+    info = statSync(dbPath, { bigint: true });
   } catch {
     return undefined;
   }
@@ -164,21 +180,32 @@ function openSummaryDb(dbPath: string): DatabaseSync | undefined {
   const cached = summaryDbs.get(dbPath);
   if (
     cached &&
-    cached.mtimeMs === info.mtimeMs &&
+    cached.dev === info.dev &&
+    cached.ino === info.ino &&
     cached.size === info.size &&
-    cached.ino === info.ino
+    cached.mtimeNs === info.mtimeNs
   ) {
-    return cached.db;
+    return cached;
   }
   evictSummaryDb(dbPath);
   let db: DatabaseSync;
+  let dataVersionStmt: StatementSync;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+    dataVersionStmt = db.prepare('PRAGMA data_version');
   } catch {
     return undefined;
   }
-  summaryDbs.set(dbPath, { db, mtimeMs: info.mtimeMs, size: info.size, ino: info.ino });
-  return db;
+  const entry: SummaryDbEntry = {
+    db,
+    dataVersionStmt,
+    dev: info.dev,
+    ino: info.ino,
+    mtimeNs: info.mtimeNs,
+    size: info.size,
+  };
+  summaryDbs.set(dbPath, entry);
+  return entry;
 }
 
 /**
@@ -186,11 +213,11 @@ function openSummaryDb(dbPath: string): DatabaseSync | undefined {
  * replaced, WAL reset, schema change) evict and reopen once before giving up;
  * callers preserve the historical "unavailable → transcript authority" fallback.
  */
-function withSummaryDb<T>(dbPath: string, run: (db: DatabaseSync) => T): T | undefined {
-  const db = openSummaryDb(dbPath);
-  if (!db) return undefined;
+function withSummaryDb<T>(dbPath: string, run: (entry: SummaryDbEntry) => T): T | undefined {
+  const entry = openSummaryDb(dbPath);
+  if (!entry) return undefined;
   try {
-    return run(db);
+    return run(entry);
   } catch {
     evictSummaryDb(dbPath);
     const reopened = openSummaryDb(dbPath);
@@ -201,6 +228,11 @@ function withSummaryDb<T>(dbPath: string, run: (db: DatabaseSync) => T): T | und
       return undefined;
     }
   }
+}
+
+function readDataVersion(entry: SummaryDbEntry): number {
+  const row = entry.dataVersionStmt.get() as { data_version?: number } | undefined;
+  return typeof row?.data_version === 'number' ? row.data_version : -1;
 }
 
 interface SummaryRow {
@@ -247,13 +279,22 @@ export interface ChildSummaryState {
   inactiveIds: Set<string>;
 }
 
-function tableColumns(db: DatabaseSync, table: string): Set<string> {
-  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
-  return new Set(columns.map((col) => col.name ?? ''));
+function summaryColumns(entry: SummaryDbEntry, dataVersion?: number): Set<string> {
+  const version = dataVersion ?? readDataVersion(entry);
+  if (entry.columns && entry.columnsVersion === version && version >= 0) {
+    return entry.columns;
+  }
+  const columns = entry.db.prepare('PRAGMA table_info(conversation_summaries)').all() as Array<{
+    name?: string;
+  }>;
+  const set = new Set(columns.map((col) => col.name ?? ''));
+  entry.columns = set;
+  entry.columnsVersion = version;
+  return set;
 }
 
-function hasAppDataDirColumn(db: DatabaseSync): boolean {
-  return tableColumns(db, 'conversation_summaries').has('app_data_dir');
+function hasAppDataDirColumn(entry: SummaryDbEntry): boolean {
+  return summaryColumns(entry).has('app_data_dir');
 }
 
 /** Project live child rows (subagents) from the App's summary database. */
@@ -266,6 +307,85 @@ export function childWaitItems(children: readonly ActiveChildSummary[]): Activit
   }));
 }
 
+function isLiveChildRow(row: ChildSummaryRow): boolean {
+  if (Number(row.killed ?? 0) !== 0) return false;
+  return Number(row.not_fully_idle ?? 0) === 1 || String(row.status ?? '').includes('RUNNING');
+}
+
+/**
+ * Index all child summary rows for a profile keyed by `(PRAGMA data_version,
+ * app_data_dir)`. Because `conversation_summaries` has no index on
+ * `parent_conversation_id`, caching this single-pass index eliminates repeated
+ * full-table scans on unchanged DB snapshots while staying immediately fresh
+ * across every commit.
+ */
+function loadChildSummaryIndex(entry: SummaryDbEntry, profile: string): ChildSummaryIndex {
+  const dataVersion = readDataVersion(entry);
+  const appDataDir = basename(profile);
+  if (
+    entry.childIndex &&
+    entry.childIndex.dataVersion === dataVersion &&
+    dataVersion >= 0 &&
+    entry.childIndex.appDataDir === appDataDir
+  ) {
+    return entry.childIndex;
+  }
+  const columns = summaryColumns(entry, dataVersion);
+  const select = [
+    'conversation_id',
+    'parent_conversation_id',
+    'title',
+    'status',
+    'not_fully_idle',
+    'COALESCE(killed, 0) AS killed',
+    'last_modified_time',
+  ];
+  if (columns.has('agent_name')) select.splice(3, 0, 'agent_name');
+  const filters = ["(parent_conversation_id IS NOT NULL AND parent_conversation_id != '')"];
+  const params: string[] = [];
+  if (columns.has('app_data_dir')) {
+    filters.push("(app_data_dir = '' OR app_data_dir IS NULL OR app_data_dir = ?)");
+    params.push(appDataDir);
+  }
+  const rows = entry.db
+    .prepare(
+      `SELECT ${select.join(', ')}
+       FROM conversation_summaries
+       WHERE ${filters.join(' AND ')}
+       ORDER BY last_modified_time DESC`,
+    )
+    .all(...params) as unknown as ChildSummaryRow[];
+
+  const allActive: ActiveChildSummary[] = [];
+  const byParent = new Map<string, ChildIndexBucket>();
+  for (const row of rows) {
+    let bucket = byParent.get(row.parent_conversation_id);
+    if (!bucket) {
+      bucket = { active: [], inactiveIds: new Set() };
+      byParent.set(row.parent_conversation_id, bucket);
+    }
+    if (isLiveChildRow(row)) {
+      const summary: ActiveChildSummary = {
+        parentId: row.parent_conversation_id,
+        id: row.conversation_id,
+        role: row.agent_name?.trim() || undefined,
+        title: row.title?.trim() || undefined,
+        status: row.status || '',
+        notFullyIdle: Boolean(row.not_fully_idle),
+        updatedAt: normalizeTimestamp(row.last_modified_time),
+      };
+      allActive.push(summary);
+      bucket.active.push(summary);
+    } else {
+      bucket.inactiveIds.add(row.conversation_id);
+    }
+  }
+
+  const index: ChildSummaryIndex = { dataVersion, appDataDir, allActive, byParent };
+  entry.childIndex = index;
+  return index;
+}
+
 /**
  * Active child conversations across all parents (or one parent). A child is
  * live when it is not killed and either the parent's `not_fully_idle` flag is
@@ -276,55 +396,10 @@ export async function listActiveChildSummaries(
   parentId?: string,
 ): Promise<ActiveChildSummary[]> {
   const dbPath = join(profile, 'conversation_summaries.db');
-  const rows = withSummaryDb(dbPath, (db) => {
-    const columns = tableColumns(db, 'conversation_summaries');
-    const select = [
-      'conversation_id',
-      'parent_conversation_id',
-      'title',
-      'status',
-      'not_fully_idle',
-      'last_modified_time',
-    ];
-    if (columns.has('agent_name')) select.splice(3, 0, 'agent_name');
-    const filters = [
-      "(parent_conversation_id IS NOT NULL AND parent_conversation_id != '')",
-      'COALESCE(killed, 0) = 0',
-      '(COALESCE(not_fully_idle, 0) = 1 OR status LIKE ?)',
-    ];
-    const params: string[] = ['%RUNNING%'];
-    if (parentId) {
-      filters.push('parent_conversation_id = ?');
-      params.push(parentId);
-    }
-    if (columns.has('app_data_dir')) {
-      filters.push("(app_data_dir = '' OR app_data_dir IS NULL OR app_data_dir = ?)");
-      params.push(basename(profile));
-    }
-    return db
-      .prepare(
-        `SELECT ${select.join(', ')}
-         FROM conversation_summaries
-         WHERE ${filters.join(' AND ')}
-         ORDER BY last_modified_time DESC`,
-      )
-      .all(...params) as unknown as ChildSummaryRow[];
-  });
-  if (!rows) return [];
-  return rows.map((row) => ({
-    parentId: row.parent_conversation_id,
-    id: row.conversation_id,
-    role: row.agent_name?.trim() || undefined,
-    title: row.title?.trim() || undefined,
-    status: row.status || '',
-    notFullyIdle: Boolean(row.not_fully_idle),
-    updatedAt: normalizeTimestamp(row.last_modified_time),
-  }));
-}
-
-function isLiveChildRow(row: ChildSummaryRow): boolean {
-  if (Number(row.killed ?? 0) !== 0) return false;
-  return Number(row.not_fully_idle ?? 0) === 1 || String(row.status ?? '').includes('RUNNING');
+  const index = withSummaryDb(dbPath, (entry) => loadChildSummaryIndex(entry, profile));
+  if (!index) return [];
+  if (parentId) return [...(index.byParent.get(parentId)?.active ?? [])];
+  return [...index.allActive];
 }
 
 /**
@@ -338,63 +413,21 @@ export async function listChildSummaryState(
   parentId: string,
 ): Promise<ChildSummaryState> {
   const dbPath = join(profile, 'conversation_summaries.db');
-  const rows = withSummaryDb(dbPath, (db) => {
-    const columns = tableColumns(db, 'conversation_summaries');
-    const select = [
-      'conversation_id',
-      'parent_conversation_id',
-      'title',
-      'status',
-      'not_fully_idle',
-      'COALESCE(killed, 0) AS killed',
-      'last_modified_time',
-    ];
-    if (columns.has('agent_name')) select.splice(3, 0, 'agent_name');
-    const filters = [
-      "(parent_conversation_id IS NOT NULL AND parent_conversation_id != '')",
-      'parent_conversation_id = ?',
-    ];
-    const params: string[] = [parentId];
-    if (columns.has('app_data_dir')) {
-      filters.push("(app_data_dir = '' OR app_data_dir IS NULL OR app_data_dir = ?)");
-      params.push(basename(profile));
-    }
-    return db
-      .prepare(
-        `SELECT ${select.join(', ')}
-         FROM conversation_summaries
-         WHERE ${filters.join(' AND ')}
-         ORDER BY last_modified_time DESC`,
-      )
-      .all(...params) as unknown as ChildSummaryRow[];
-  });
-  if (!rows) return { dbAvailable: false, active: [], inactiveIds: new Set() };
-
-  const active: ActiveChildSummary[] = [];
-  const inactiveIds = new Set<string>();
-  for (const row of rows) {
-    if (isLiveChildRow(row)) {
-      active.push({
-        parentId: row.parent_conversation_id,
-        id: row.conversation_id,
-        role: row.agent_name?.trim() || undefined,
-        title: row.title?.trim() || undefined,
-        status: row.status || '',
-        notFullyIdle: Boolean(row.not_fully_idle),
-        updatedAt: normalizeTimestamp(row.last_modified_time),
-      });
-    } else {
-      inactiveIds.add(row.conversation_id);
-    }
-  }
-  return { dbAvailable: true, active, inactiveIds };
+  const index = withSummaryDb(dbPath, (entry) => loadChildSummaryIndex(entry, profile));
+  if (!index) return { dbAvailable: false, active: [], inactiveIds: new Set() };
+  const bucket = index.byParent.get(parentId);
+  return {
+    dbAvailable: true,
+    active: bucket ? [...bucket.active] : [],
+    inactiveIds: bucket ? new Set(bucket.inactiveIds) : new Set(),
+  };
 }
 
 export async function listStoredSessions(profile: string): Promise<StoredSession[] | undefined> {
   const dbPath = join(profile, 'conversation_summaries.db');
-  const rows = withSummaryDb(dbPath, (db) => {
-    if (hasAppDataDirColumn(db)) {
-      return db
+  const rows = withSummaryDb(dbPath, (entry) => {
+    if (hasAppDataDirColumn(entry)) {
+      return entry.db
         .prepare(
           `SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle
            FROM conversation_summaries
@@ -405,7 +438,7 @@ export async function listStoredSessions(profile: string): Promise<StoredSession
         )
         .all(basename(profile)) as unknown as SummaryRow[];
     }
-    return db
+    return entry.db
       .prepare(
         `SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle
          FROM conversation_summaries
@@ -435,9 +468,9 @@ export async function lookupStoredSession(
   nativeId: string,
 ): Promise<StoredSession | undefined> {
   const dbPath = join(profile, 'conversation_summaries.db');
-  const row = withSummaryDb(dbPath, (db) => {
-    if (hasAppDataDirColumn(db)) {
-      return db
+  const row = withSummaryDb(dbPath, (entry) => {
+    if (hasAppDataDirColumn(entry)) {
+      return entry.db
         .prepare(
           `SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle
            FROM conversation_summaries
@@ -448,7 +481,7 @@ export async function lookupStoredSession(
         )
         .get(nativeId, basename(profile)) as unknown as SummaryRow | undefined;
     }
-    return db
+    return entry.db
       .prepare(
         `SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle
          FROM conversation_summaries

@@ -46,7 +46,7 @@ export interface ChooseTaskLabelOptions {
 
 const DEFAULT_LABEL_MAX = 120;
 const LONG_TOKEN_THRESHOLD = 48;
-const TASK_HINT_ORDINAL_WINDOW = 16;
+export const TASK_HINT_ORDINAL_WINDOW = 16;
 const UUID_GLOBAL_RE =
   /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g;
 

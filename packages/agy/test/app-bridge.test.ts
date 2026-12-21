@@ -60,3 +60,39 @@ test('pre-write missing socket keeps the read-only availability classification',
     status: 409,
   });
 });
+
+test('concurrent non-force health probes coalesce into a single UDS round-trip', async (t) => {
+  let connections = 0;
+  const socketPath = await withSocketServer(t, (socket) => {
+    connections += 1;
+    socket.once('data', () => {
+      setTimeout(() => {
+        socket.end(
+          JSON.stringify({
+            ok: true,
+            protocolVersion: 1,
+            canSend: true,
+            canCreate: false,
+          }) + '\n',
+        );
+      }, 25);
+    });
+  });
+
+  const bridge = createAgyAppBridgeClient(socketPath);
+  const [a, b, c] = await Promise.all([bridge.health(), bridge.health(), bridge.health()]);
+  assert.equal(connections, 1);
+  assert.deepEqual(a, b);
+  assert.deepEqual(b, c);
+  assert.equal(a?.canSend, true);
+
+  // Subsequent non-force probe hits short cache without opening a socket.
+  const cached = await bridge.health();
+  assert.equal(connections, 1);
+  assert.deepEqual(cached, a);
+
+  // Explicit force=true bypasses cache and performs a fresh probe.
+  const forced = await bridge.health(true);
+  assert.equal(connections, 2);
+  assert.equal(forced?.canSend, true);
+});
