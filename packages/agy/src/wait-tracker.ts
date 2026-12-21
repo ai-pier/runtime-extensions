@@ -3,6 +3,16 @@ import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { normalizeTimestamp } from '@ai-pier/adapter-acp/core';
 import type { ActivityWaitItem } from '@ai-pier/core';
+import {
+  applyTaskLabelSnapshots,
+  argString,
+  clipLabel,
+  extractToolCallTaskHint,
+  parseContextSummaryTasks,
+  parseTaskListDetails,
+  resolveRunningTaskLabel,
+  type PendingTaskHint,
+} from './wait-task-label.ts';
 
 /**
  * Pure reducer for Agy transcript wait bookkeeping.
@@ -76,6 +86,7 @@ interface OpenSubagent {
 interface OpenTask {
   id: string;
   label?: string;
+  hasSummary?: boolean;
   since?: string;
 }
 
@@ -100,7 +111,6 @@ const TASK_START_RE = new RegExp(
 );
 const SUBAGENT_CREATED_RE =
   /(?:^|\n)Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"/g;
-const TASK_DESC_RE = /Task Description:\s*([^\r\n]+)/;
 const SENDER_RE = /sender=([^\s,;)\]}]+)/g;
 // Accepts both native terminal shapes:
 //   `Task id "<id>" finished ...` (SYSTEM_MESSAGE envelope)
@@ -118,31 +128,15 @@ const CONTEXT_FALSE_ID_RES = [
   /"(?:conversationId|conversation_id|subagentId|id)"\s*:\s*"([0-9a-fA-F-]{36})"[\s\S]{0,500}?"running"\s*:\s*false/g,
   /"running"\s*:\s*false[\s\S]{0,500}?"(?:conversationId|conversation_id|subagentId|id)"\s*:\s*"([0-9a-fA-F-]{36})"/g,
 ];
-const TASK_LIST_EMPTY_RE = /no background tasks|you have 0 background tasks?/i;
-const TASK_LIST_ID_RE = /["']?(?:taskId|task_id)["']?\s*[:=]\s*["']([^"'\s]+)["']/gi;
 
 function text(value: unknown): string {
   return typeof value === 'string' ? value : '';
-}
-
-function clipLabel(value: string, max = 120): string | undefined {
-  const trimmed = value.trim().replace(/\s+/g, ' ');
-  if (!trimmed) return undefined;
-  return trimmed.length > max ? trimmed.slice(0, max - 1) + '…' : trimmed;
 }
 
 function isoSince(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   const normalized = normalizeTimestamp(raw);
   return normalized || undefined;
-}
-
-function argString(args: Record<string, unknown>, ...keys: string[]): string | undefined {
-  for (const key of keys) {
-    const value = args[key];
-    if (typeof value === 'string' && value.trim()) return value;
-  }
-  return undefined;
 }
 
 function argStringArray(args: Record<string, unknown>, ...keys: string[]): string[] {
@@ -158,14 +152,6 @@ function argStringArray(args: Record<string, unknown>, ...keys: string[]): strin
   return [];
 }
 
-/** Parse an `manage_task(action=list)` result snapshot. */
-function parseTaskListSnapshot(content: string): { empty: boolean; ids: string[] } | undefined {
-  if (TASK_LIST_EMPTY_RE.test(content)) return { empty: true, ids: [] };
-  const ids = [...content.matchAll(TASK_LIST_ID_RE)].map((match) => match[1]);
-  if (ids.length) return { empty: false, ids };
-  return undefined;
-}
-
 /**
  * Reduce a transcript's rows to the waits still outstanding.
  * `nowMs` lets duration-based schedule waits expire for live activity; tests
@@ -178,6 +164,7 @@ export function scanTranscriptWaits(
 ): ActivityWaitItem[] {
   const sessionId = options.sessionId;
   const pendingInvokes: OpenSubagent[] = [];
+  const pendingTaskHints: PendingTaskHint[] = [];
   const subagents = new Map<string, OpenSubagent>();
   const tasks = new Map<string, OpenTask>();
   const timers: OpenTimer[] = [];
@@ -204,6 +191,8 @@ export function scanTranscriptWaits(
     for (const call of row.tool_calls ?? []) {
       const name = text(call.name);
       const args = call.args ?? {};
+      const hint = extractToolCallTaskHint(call);
+      if (hint) pendingTaskHints.push({ ...hint, ordinal, used: false });
       if (name === 'invoke_subagent') {
         pendingInvokes.push({
           role: clipLabel(text(args.Role)),
@@ -253,7 +242,7 @@ export function scanTranscriptWaits(
     if (taskListCallOrdinal !== undefined) {
       const distance = ordinal - taskListCallOrdinal;
       if (distance > 0 && distance <= 3) {
-        const snapshot = parseTaskListSnapshot(content);
+        const snapshot = parseTaskListDetails(content);
         if (snapshot) {
           if (snapshot.empty) {
             tasks.clear();
@@ -262,6 +251,7 @@ export function scanTranscriptWaits(
             for (const id of [...tasks.keys()]) {
               if (!live.has(id)) closeTask(id);
             }
+            applyTaskLabelSnapshots(tasks, snapshot.entries);
           }
           taskListCallOrdinal = undefined;
         }
@@ -291,9 +281,8 @@ export function scanTranscriptWaits(
       for (const match of content.matchAll(TASK_START_RE)) {
         const id = match[1];
         if (sessionId && !id.startsWith(sessionId + '/')) continue;
-        const desc = TASK_DESC_RE.exec(content);
-        const label = desc ? clipLabel(desc[1]) : undefined;
-        tasks.set(id, { id, label, since });
+        const { label, hasSummary } = resolveRunningTaskLabel(pendingTaskHints, ordinal, content);
+        tasks.set(id, { id, label, hasSummary, since });
 
         const unlinked = timers.filter(
           (timer) => !timer.backingTaskId && !closedTimers.has(timer.key),
@@ -367,13 +356,17 @@ export function scanTranscriptWaits(
       }
     }
 
-    // Context summaries carry explicit per-subagent running flags.
+    // Context summaries carry explicit per-subagent running flags and may
+    // carry `Running Background Tasks` JSON snapshots that upgrade task labels.
     if (content.includes('CONTEXT_SUMMARY')) {
       for (const pattern of CONTEXT_FALSE_ID_RES) {
         for (const match of content.matchAll(pattern)) {
           subagents.delete(match[1]);
         }
       }
+      applyTaskLabelSnapshots(tasks, parseContextSummaryTasks(content));
+    } else if (row.type === 'CHECKPOINT') {
+      applyTaskLabelSnapshots(tasks, parseContextSummaryTasks(content));
     }
   });
 
