@@ -1,5 +1,6 @@
 import { createCodexQuota } from './quota.ts';
 import { codexQuotaAttribution } from './quota-attribution.ts';
+import { canonicalStoragePath } from './canonical-path.ts';
 import { channel } from 'node:diagnostics_channel';
 import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
@@ -1073,7 +1074,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   return {
     agent: 'codex',
     async nativeSessionRef(nativeId) {
-      return { family: 'codex', storage: await realpath(config.home), nativeId };
+      return { family: 'codex', storage: await canonicalStoragePath(config.home), nativeId };
     },
     quotaCapabilities: quota.capabilities,
     quotaScope: async () => quota.scope(),
