@@ -263,6 +263,7 @@ async function readTurns(
   nativeId: string,
   request:
     | 'full'
+    | 'media'
     | 'control'
     | 'approval'
     | (Omit<HistoryRequest, 'before'> & { before?: string })
@@ -302,8 +303,16 @@ async function readTurns(
   let history: TranscriptPage['history'];
   let observation: HistoryObservation | undefined;
   let turns: FullThread['turns'];
-  if (request === 'full' || (typeof request === 'object' && 'observe' in request)) {
-    turns = await pageAll(rpc, method, { ...params, sortDirection: 'asc' }, turn);
+  if (entireHistory || request === 'media') {
+    // Legacy media pages carry full items (including live imageView). A bulk
+    // thread/read can exceed the WS message limit and drop unrelated RPCs.
+    turns = await pageAll(
+      rpc,
+      method,
+      { ...params, sortDirection: 'asc' },
+      turn,
+      legacyMode ? 4 : undefined,
+    );
     if (typeof request === 'object') observation = planObservation(turns, request.observe);
   } else {
     const latestOnly = request === 'control' || request === 'approval';
@@ -377,32 +386,6 @@ function projectObservedTurn<T extends FullThread>(t: T, activeTurnId?: string):
       ? { ...turn, status: 'inProgress', error: undefined }
       : turn,
   );
-  return { ...t, turns };
-}
-
-async function mergeLiveLegacyTurn(rpc: CodexRpc, t: FullThread): Promise<FullThread> {
-  if (t.historyMode !== 'legacy' || t.status.type !== 'active') return t;
-  // In legacy mode, thread/read omits live in-memory items (e.g. imageView, latest tool calls)
-  // for an active turn, while thread/turns/list(itemsView: 'full') returns them.
-  const page = await readPage(
-    rpc,
-    'thread/turns/list',
-    { threadId: t.id, itemsView: 'full', sortDirection: 'desc' },
-    turn,
-    1,
-  );
-  const [latest] = page.data;
-  if (!latest) return t;
-  const index = t.turns.findIndex((entry) => entry.id === latest.id);
-  if (index === -1) return { ...t, turns: [...t.turns, latest] };
-  const existing = t.turns[index];
-  const liveIds = new Set(latest.items.map((entry) => entry.id));
-  const preserved = existing.items.filter(
-    (entry) => !/^item-\d+$/.test(entry.id) && !liveIds.has(entry.id),
-  );
-  const merged = preserved.length ? { ...latest, items: [...latest.items, ...preserved] } : latest;
-  const turns = [...t.turns];
-  turns[index] = merged;
   return { ...t, turns };
 }
 
@@ -920,17 +903,16 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       });
     });
   }
-  // One native full read for simultaneous image/HTML requests. Nothing survives a completed read or native edit.
+  // One native snapshot for simultaneous image/HTML requests. Nothing survives a completed read or native edit.
   const mediaReads = new Map<string, Promise<FullThread>>();
   const mediaThread = (nativeId: string) => {
     let snapshot = mediaReads.get(nativeId);
     if (!snapshot) {
       const load = (async () => {
         const rpc = await readRpcFor(nativeId);
-        const source = await readTurns(rpc, nativeId, 'full');
+        const source = await readTurns(rpc, nativeId, 'media');
         const observed = await activity.observe(source);
-        const current = await mergeLiveLegacyTurn(rpc, source);
-        return legacy.project(projectObservedTurn(current, observed.activeTurnId));
+        return legacy.project(projectObservedTurn(source, observed.activeTurnId));
       })();
       snapshot = load.finally(() => {
         if (mediaReads.get(nativeId) === snapshot) mediaReads.delete(nativeId);

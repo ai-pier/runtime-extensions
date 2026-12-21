@@ -666,11 +666,13 @@ test('legacy rollout custom_tool_call_output inline images resolve through readI
     ],
   };
   let fullReads = 0;
+  let mediaPages = 0;
   const adapter = createCodexAdapter({
     home,
     rpc: {
       async request(method, params) {
         if (method === 'thread/read' && params.includeTurns) fullReads++;
+        if (method === 'thread/turns/list' && params.itemsView === 'full') mediaPages++;
         return paginatedFixture(method, params, thread) ?? { thread };
       },
     },
@@ -686,8 +688,10 @@ test('legacy rollout custom_tool_call_output inline images resolve through readI
   assert.deepEqual(keys(recent.messages), detailKeys);
   assert.doesNotMatch(JSON.stringify(detail.messages), new RegExp(tinyPngBase64.slice(0, 24)));
   fullReads = 0;
+  mediaPages = 0;
   const [jpeg, png] = await Promise.all(detailKeys.map((key) => adapter.readImage!('one', key)));
-  assert.equal(fullReads, 1, 'simultaneous image reads deduplicate into one media snapshot');
+  assert.equal(fullReads, 0, 'media must not request a bulk legacy frame');
+  assert.equal(mediaPages, 1, 'simultaneous image reads deduplicate into one media snapshot');
   assert.deepEqual(Buffer.from(jpeg), tinyJpegBytes);
   assert.deepEqual(Buffer.from(png), Buffer.from(tinyPngBase64, 'base64'));
 });
