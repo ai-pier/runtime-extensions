@@ -31,7 +31,7 @@ import { trackTurns } from './turn-tracker.ts';
 import { providerResolver } from './provider.ts';
 import { createWriters } from './writers.ts';
 import { forkClaude, resumeClaude, type ChildHandle } from './native.ts';
-import { createReplyModelReader } from './reply-models.ts';
+import { createReplyModelReader, type ReplyModelReadOptions } from './reply-models.ts';
 import { createPermissionReader, validatePermissionMode } from './permissions.ts';
 import { randomUUID } from 'node:crypto';
 import { LRUCache } from 'lru-cache';
@@ -488,7 +488,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       return (await readNative(nativeId, options?.recentTurns)).detail;
     },
     readImage: history.image,
-    async replyModels(nativeId) {
+    async replyModels(nativeId, readOptions?: ReplyModelReadOptions) {
       const { session, inventory } = await lookupOriginal(nativeId);
       const access = await accessFor(inventory, session);
       if (access.mode === 'read-only') throw new PierError('read_only', access.reason, 409);
@@ -516,7 +516,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
           };
         }
       }
-      return modelsFor(session.cwd);
+      return modelsFor(session.cwd, readOptions);
     },
     supportsTurnDelivery: true,
     send: writers.send,

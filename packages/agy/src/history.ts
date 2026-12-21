@@ -50,6 +50,7 @@ import { readTranscriptWaitItems, reconcileWaitItems } from './wait-tracker.ts';
 import { agyExecutablePresent } from './cli-presence.ts';
 import { type AgyRpc } from './transport.ts';
 
+import type { AgyModelReadOptions } from './model-cache.ts';
 import {
   type ManagedSession,
   type AgyOptions,
@@ -71,7 +72,7 @@ interface HistoryContext {
   isClosed: () => boolean;
   runReadOnlyRpc: RunReadOnlyRpc;
   recordAcpModels: RecordAcpModels;
-  discoverModels: (model?: string) => Promise<ReplyModels>;
+  discoverModels: (model?: string, readOptions?: AgyModelReadOptions) => Promise<ReplyModels>;
   currentModels: () => ReplyModels | undefined;
   publish: ChangePublisher;
 }
@@ -483,10 +484,10 @@ export function createHistory({
     | 'readToolBody'
     | 'readImage'
   > = {
-    async createModels(_cwd: string) {
-      return discoverModels();
+    async createModels(_cwd: string, readOptions?: AgyModelReadOptions) {
+      return discoverModels(undefined, readOptions);
     },
-    async replyModels(nativeId: string) {
+    async replyModels(nativeId: string, readOptions?: AgyModelReadOptions) {
       const session = await resolveStoredOrRpcSession(nativeId);
       const writers = await checkWriters(profile, [nativeId]);
       const access = await accessFor(session, writers);
@@ -502,7 +503,10 @@ export function createHistory({
         );
       }
       const local = await readTranscriptSnapshot(profile, nativeId).catch(() => undefined);
-      const catalog = await discoverModels(entry?.currentSettings?.model ?? local?.lastReplyModel);
+      const catalog = await discoverModels(
+        entry?.currentSettings?.model ?? local?.lastReplyModel,
+        readOptions,
+      );
       const effectivePermissionMode = entry?.skipPermissions
         ? agyFullAccessModeId
         : entry?.loaded

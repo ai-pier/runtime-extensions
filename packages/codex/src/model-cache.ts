@@ -1,0 +1,184 @@
+import { z } from 'zod';
+import { nativeProviderId, PierError, type ReplyModels } from '@ai-pier/core';
+import { decode, nativeModel, type FullThread } from './protocol.ts';
+import type { CodexRpc } from './transport.ts';
+
+export const DEFAULT_CODEX_MODEL_FRESH_TTL_MS = 10 * 60_000;
+export const DEFAULT_CODEX_MODEL_STALE_TTL_MS = 60 * 60_000;
+
+export interface CodexModelCatalogBase {
+  controls: ReplyModels['controls'];
+  models: ReplyModels['models'];
+}
+
+export interface CodexModelReadOptions {
+  providerId?: string;
+  refresh?: boolean;
+}
+
+export interface CodexModelCacheOptions {
+  freshTtlMs?: number;
+  staleTtlMs?: number;
+  now?: () => number;
+  load?: (rpc: CodexRpc) => Promise<CodexModelCatalogBase>;
+}
+
+export interface CodexModelCache {
+  read(rpc: CodexRpc, options?: CodexModelReadOptions): Promise<CodexModelCatalogBase>;
+  readForThread(
+    rpc: CodexRpc,
+    thread?: Pick<FullThread, 'model' | 'reasoningEffort'>,
+    options?: CodexModelReadOptions,
+  ): Promise<ReplyModels>;
+  clear(): void;
+}
+
+interface CacheSlot {
+  cached?: { at: number; catalog: CodexModelCatalogBase };
+  inFlight?: Promise<CodexModelCatalogBase>;
+}
+
+const modelListPage = z.object({
+  data: z.array(nativeModel),
+  nextCursor: z.string().nullish(),
+});
+
+export async function fetchCodexModelCatalog(rpc: CodexRpc): Promise<CodexModelCatalogBase> {
+  const entries: Array<z.infer<typeof nativeModel>> = [];
+  const cursors = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const page: z.infer<typeof modelListPage> = decode(
+      modelListPage,
+      await rpc.request('model/list', {
+        includeHidden: false,
+        limit: 100,
+        ...(cursor != null && { cursor }),
+      }),
+      'model/list',
+    );
+    entries.push(...page.data);
+    cursor = page.nextCursor ?? null;
+    if (cursor !== null) {
+      if (cursors.has(cursor)) {
+        throw new PierError('codex_protocol', 'Codex returned a repeated pagination cursor.', 502);
+      }
+      cursors.add(cursor);
+    }
+  } while (cursor !== null);
+
+  const models = new Map<string, ReplyModels['models'][number]>();
+  for (const entry of entries) {
+    if (entry.hidden || models.has(entry.model)) continue;
+    models.set(entry.model, {
+      id: entry.model,
+      name: entry.displayName,
+      efforts: entry.supportedReasoningEfforts.map((effort) => ({
+        id: effort.reasoningEffort,
+        description: effort.description,
+      })),
+      ...(entry.defaultReasoningEffort && { defaultEffort: entry.defaultReasoningEffort }),
+      acceptsImages: !entry.inputModalities || entry.inputModalities.includes('image'),
+    });
+  }
+  return {
+    controls: { model: true, effort: true },
+    models: [...models.values()],
+  };
+}
+
+export function attachCodexCurrent(
+  base: CodexModelCatalogBase,
+  thread?: Pick<FullThread, 'model' | 'reasoningEffort'>,
+): ReplyModels {
+  return {
+    controls: base.controls,
+    models: base.models,
+    ...(thread?.model && {
+      current: {
+        model: thread.model,
+        ...(thread.reasoningEffort && { effort: thread.reasoningEffort }),
+      },
+    }),
+  };
+}
+
+export function createCodexModelCache(options: CodexModelCacheOptions = {}): CodexModelCache {
+  const freshTtlMs = options.freshTtlMs ?? DEFAULT_CODEX_MODEL_FRESH_TTL_MS;
+  const staleTtlMs = Math.max(freshTtlMs, options.staleTtlMs ?? DEFAULT_CODEX_MODEL_STALE_TTL_MS);
+  const now = options.now ?? Date.now;
+  const load = options.load ?? fetchCodexModelCatalog;
+
+  let slots = new WeakMap<CodexRpc, Map<string, CacheSlot>>();
+
+  function slotFor(rpc: CodexRpc, providerId: string): CacheSlot {
+    let byProvider = slots.get(rpc);
+    if (!byProvider) {
+      byProvider = new Map();
+      slots.set(rpc, byProvider);
+    }
+    let slot = byProvider.get(providerId);
+    if (!slot) {
+      slot = {};
+      byProvider.set(providerId, slot);
+    }
+    return slot;
+  }
+
+  function fetchCatalog(
+    rpc: CodexRpc,
+    slot: CacheSlot,
+    background: boolean,
+  ): Promise<CodexModelCatalogBase> {
+    if (!slot.inFlight) {
+      const task = load(rpc)
+        .then((catalog) => {
+          slot.cached = { at: now(), catalog };
+          return catalog;
+        })
+        .finally(() => {
+          if (slot.inFlight === task) slot.inFlight = undefined;
+        });
+      slot.inFlight = task;
+    }
+    const current = slot.inFlight;
+    if (background) {
+      // Suppress unhandled rejections on detached refreshes while preserving rejection for awaiters.
+      void current.catch(() => {});
+    }
+    return current;
+  }
+
+  async function read(
+    rpc: CodexRpc,
+    readOptions?: CodexModelReadOptions,
+  ): Promise<CodexModelCatalogBase> {
+    const providerId = readOptions?.providerId ?? nativeProviderId;
+    const slot = slotFor(rpc, providerId);
+    if (readOptions?.refresh) {
+      return fetchCatalog(rpc, slot, false);
+    }
+    if (slot.cached) {
+      const age = now() - slot.cached.at;
+      if (age >= 0 && age < freshTtlMs) {
+        return slot.cached.catalog;
+      }
+      if (age < staleTtlMs) {
+        fetchCatalog(rpc, slot, true);
+        return slot.cached.catalog;
+      }
+    }
+    return fetchCatalog(rpc, slot, false);
+  }
+
+  return {
+    read,
+    async readForThread(rpc, thread, readOptions) {
+      const base = await read(rpc, readOptions);
+      return attachCodexCurrent(base, thread);
+    },
+    clear() {
+      slots = new WeakMap();
+    },
+  };
+}

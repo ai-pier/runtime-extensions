@@ -19,7 +19,6 @@ import type {
   PermissionMode,
   ProviderProfile,
   QuestionResponse,
-  ReplyModels,
   ReplySettings,
   ResolvedProvider,
   SessionMcpProvider,
@@ -49,7 +48,8 @@ import {
 } from './native-context.ts';
 import { connectCodex } from './transport.ts';
 import type { CodexRpc } from './transport.ts';
-import { decode, fullThread, item, nativeModel, summary, thread, turn } from './protocol.ts';
+import { createCodexModelCache, type CodexModelReadOptions } from './model-cache.ts';
+import { decode, fullThread, item, summary, thread, turn } from './protocol.ts';
 import type { FullThread, Thread as CodexThreadHeader } from './protocol.ts';
 import { liveApproval, observeApprovals, waitingForApproval } from './approvals.ts';
 import { answerAsync, asyncCards, liveQuestions, observeInputs } from './questions.ts';
@@ -494,36 +494,11 @@ async function canForkThread(
   return t.status.type === 'systemError' || writerHeld;
 }
 
-async function startModels(rpc: CodexRpc, t?: FullThread): Promise<ReplyModels> {
-  // Session callers have already passed the unified native-context guard.
-  const entries = await pageAll(rpc, 'model/list', { includeHidden: false }, nativeModel);
-  const models = new Map<string, ReplyModels['models'][number]>();
-  for (const entry of entries) {
-    if (entry.hidden || models.has(entry.model)) continue;
-    models.set(entry.model, {
-      id: entry.model,
-      name: entry.displayName,
-      efforts: entry.supportedReasoningEfforts.map((effort) => ({
-        id: effort.reasoningEffort,
-        description: effort.description,
-      })),
-      ...(entry.defaultReasoningEffort && { defaultEffort: entry.defaultReasoningEffort }),
-      acceptsImages: !entry.inputModalities || entry.inputModalities.includes('image'),
-    });
-  }
-  return {
-    controls: { model: true, effort: true },
-    ...(t?.model && {
-      current: { model: t.model, ...(t.reasoningEffort && { effort: t.reasoningEffort }) },
-    }),
-    models: [...models.values()],
-  };
-}
-
 export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   const mcp = options.mcp;
   const providers = options.providers;
   const launchPreset = createCodexLaunchPreset();
+  const modelCache = createCodexModelCache();
   const config = {
     home: resolve(options.home ?? process.env.CODEX_HOME ?? join(homedir(), '.codex')),
     endpoint: options.endpoint ?? process.env.PIER_CODEX_ENDPOINT,
@@ -1104,8 +1079,8 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     async permissionModes() {
       return codexPermissionModes;
     },
-    async createModels() {
-      return startModels(await open());
+    async createModels(_cwd?: string, readOptions?: CodexModelReadOptions) {
+      return modelCache.readForThread(await open(), undefined, readOptions);
     },
     supportsPierMcp: !!mcp,
     pierMcpAccess: (nativeId) => mcp?.access(nativeId),
@@ -1118,7 +1093,11 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const threadPermission = codexThreadPermissionSettings(settings?.permissionMode);
       const target = await openForProvider(settings?.provider);
       if (!target.isProxy && (settings?.model || settings?.effort))
-        validateReplySettings(await startModels(target.rpc), settings, images.length > 0);
+        validateReplySettings(
+          await modelCache.readForThread(target.rpc, undefined, { providerId: target.providerId }),
+          settings,
+          images.length > 0,
+        );
       const effectiveModel =
         settings?.model ?? (target.isProxy ? target.profile?.defaultModel : undefined);
       const rpc = target.rpc;
@@ -1218,7 +1197,11 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         settings?.provider ?? providers?.assigned(nativeId) ?? nativeProviderId;
       const target = await openForProvider(targetProviderId);
       if (!target.isProxy && (settings?.model || settings?.effort))
-        validateReplySettings(await startModels(target.rpc), settings, images.length > 0);
+        validateReplySettings(
+          await modelCache.readForThread(target.rpc, undefined, { providerId: target.providerId }),
+          settings,
+          images.length > 0,
+        );
       const effectiveModel =
         settings?.model ?? (target.isProxy ? target.profile?.defaultModel : undefined);
       const inheritedMcp = pierMcp ?? mcp?.access(nativeId);
@@ -1469,7 +1452,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     async readHtml(nativeId, key) {
       return readVisualization(config.home, await mediaThread(nativeId), key);
     },
-    async replyModels(nativeId) {
+    async replyModels(nativeId, readOptions?: CodexModelReadOptions) {
       const assigned = providers?.assigned(nativeId) ?? nativeProviderId;
       const rpc = await readRpcFor(nativeId);
       const t = await readTurns(rpc, nativeId, 'control');
@@ -1509,7 +1492,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           };
         }
       }
-      return startModels(rpc, t);
+      return modelCache.readForThread(rpc, t, { ...readOptions, providerId: assigned });
     },
     async send(nativeId, text, images = [], settings, context) {
       const assigned = providers?.assigned(nativeId) ?? nativeProviderId;
@@ -1599,7 +1582,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const permission = codexPermissionSettings(effectivePermissionMode);
       const threadPermission = codexThreadPermissionSettings(effectivePermissionMode);
       if (!target.isProxy && (settings?.model || settings?.effort)) {
-        const catalog = await startModels(rpc, t);
+        const catalog = await modelCache.readForThread(rpc, t, { providerId: target.providerId });
         validateReplySettings(catalog, settings, images.length > 0);
       }
       const effectiveModel =
@@ -1647,6 +1630,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       stopObserving?.();
       listeners.clear();
       livePlans.clear();
+      modelCache.clear();
       await closePeer();
       await Promise.all([...proxyPool.entries()].map(([id, entry]) => closeProxyEntry(id, entry)));
       quota.close();

@@ -6,11 +6,48 @@ import { PierError, type ReplyControls, type ReplyModel, type ReplyModels } from
 
 const run = promisify(execFile);
 
-export function createReplyModelReader(executable: string, env: NodeJS.ProcessEnv) {
-  // The picker and send validate against the same native discovery for this
-  // profile and project. Keep its freshness window aligned with the picker.
-  const catalogs = new LRUCache<string, Promise<ReplyModels>>({ max: 32, ttl: 30_000 });
+export const DEFAULT_MODEL_CATALOG_FRESH_TTL_MS = 10 * 60_000;
+export const DEFAULT_MODEL_CATALOG_STALE_TTL_MS = 60 * 60_000;
+const DEFAULT_MAX_ENTRIES = 32;
+
+export interface ReplyModelReadOptions {
+  refresh?: boolean;
+}
+
+export interface ReplyModelReaderOptions {
+  freshTtlMs?: number;
+  staleTtlMs?: number;
+  maxEntries?: number;
+  now?: () => number;
+  discover?: (cwd: string) => Promise<ReplyModels>;
+}
+
+export type ReplyModelReader = (
+  cwd: string,
+  options?: ReplyModelReadOptions,
+) => Promise<ReplyModels>;
+
+interface CachedCatalog {
+  at: number;
+  catalog: ReplyModels;
+}
+
+export function createReplyModelReader(
+  executable: string,
+  env: NodeJS.ProcessEnv,
+  options: ReplyModelReaderOptions = {},
+): ReplyModelReader {
+  const freshTtlMs = options.freshTtlMs ?? DEFAULT_MODEL_CATALOG_FRESH_TTL_MS;
+  const staleTtlMs = Math.max(freshTtlMs, options.staleTtlMs ?? DEFAULT_MODEL_CATALOG_STALE_TTL_MS);
+  const maxEntries = options.maxEntries ?? DEFAULT_MAX_ENTRIES;
+  const now = options.now ?? Date.now;
+
+  // Bounded LRU of resolved per-cwd catalogs; freshness and SWR windows are evaluated
+  // against `now()` so background refreshes preserve stale snapshots deterministically.
+  const catalogs = new LRUCache<string, CachedCatalog>({ max: maxEntries });
+  const inFlight = new Map<string, Promise<ReplyModels>>();
   let flags: Promise<ReplyControls> | undefined;
+
   function readFlags() {
     return (flags ??= run(executable, ['--help'], { env, timeout: 5000 })
       .then(({ stdout }) => ({
@@ -23,7 +60,7 @@ export function createReplyModelReader(executable: string, env: NodeJS.ProcessEn
       }));
   }
 
-  async function discover(cwd: string): Promise<ReplyModels> {
+  async function discoverNative(cwd: string): Promise<ReplyModels> {
     const abortController = new AbortController();
     let native: ReturnType<typeof query> | undefined;
     const timeout = setTimeout(() => abortController.abort(), 10_000);
@@ -88,14 +125,60 @@ export function createReplyModelReader(executable: string, env: NodeJS.ProcessEn
     }
   }
 
-  return (cwd: string) => {
+  const probe = options.discover ?? discoverNative;
+
+  function fetchCatalog(cwd: string, background: boolean): Promise<ReplyModels> {
+    let task = inFlight.get(cwd);
+    if (!task) {
+      task = probe(cwd)
+        .then((catalog) => {
+          catalogs.set(cwd, { at: now(), catalog });
+          return catalog;
+        })
+        .finally(() => {
+          if (inFlight.get(cwd) === task) inFlight.delete(cwd);
+        });
+      inFlight.set(cwd, task);
+    }
+    if (background) {
+      // Detach background rejection handling while keeping `task` rejected for synchronous awaiters.
+      void task.catch(() => {});
+    }
+    return task;
+  }
+
+  function findRecentSnapshot(currentTime: number): CachedCatalog | undefined {
+    let latest: CachedCatalog | undefined;
+    for (const entry of catalogs.values()) {
+      const age = currentTime - entry.at;
+      if (age < 0 || age >= staleTtlMs) continue;
+      if (!latest || entry.at > latest.at) latest = entry;
+    }
+    return latest;
+  }
+
+  return (cwd: string, readOptions?: ReplyModelReadOptions) => {
+    if (readOptions?.refresh) {
+      return fetchCatalog(cwd, false);
+    }
+    const currentTime = now();
     const cached = catalogs.get(cwd);
-    if (cached) return cached;
-    const read = discover(cwd).catch((error: unknown) => {
-      if (catalogs.get(cwd) === read) catalogs.delete(cwd);
-      throw error;
-    });
-    catalogs.set(cwd, read);
-    return read;
+    if (cached) {
+      const age = currentTime - cached.at;
+      if (age >= 0 && age < freshTtlMs) {
+        return Promise.resolve(cached.catalog);
+      }
+      if (age < staleTtlMs) {
+        fetchCatalog(cwd, true);
+        return Promise.resolve(cached.catalog);
+      }
+    } else {
+      const recent = findRecentSnapshot(currentTime);
+      if (recent) {
+        fetchCatalog(cwd, true);
+        return Promise.resolve(recent.catalog);
+      }
+    }
+    return fetchCatalog(cwd, false);
   };
 }

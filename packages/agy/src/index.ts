@@ -42,6 +42,7 @@ import {
 import { createEventHandler } from './events.ts';
 import { createHistory } from './history.ts';
 import { createCommands } from './commands.ts';
+import { createAgyModelCache, type AgyModelReadOptions } from './model-cache.ts';
 import { reconcileSubmittedTurns } from './turns.ts';
 export type { AgyOptions } from './session.ts';
 export type { AgyRpc } from './transport.ts';
@@ -95,7 +96,28 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
   const { managed } = registry;
   const replayCaptures = new Map<string, AcpSessionUpdate[]>();
 
-  let cachedModels: { at: number; catalog: ReplyModels } | undefined;
+  const modelCache = createAgyModelCache({
+    load: async () => {
+      try {
+        const { stdout } = await execFileAsync(executable, ['models'], {
+          env,
+          timeout: 15_000,
+          maxBuffer: 2 * 1024 * 1024,
+        });
+        return parseModelsFromCli(stdout);
+      } catch (error) {
+        diagnostics.publish({
+          stage: 'models',
+          code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+        });
+        throw new PierError(
+          'reply_settings_unavailable',
+          '无法获取 Agy CLI 可用模型列表，请检查登录状态。',
+          503,
+        );
+      }
+    },
+  });
   let closed = false;
 
   const publish = (hint: NativeChange) => {
@@ -145,7 +167,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
   function recordAcpModels(result: AcpSessionInitResult, entry?: ManagedSession) {
     const catalog = parseModelsFromAcp(result, entry?.currentSettings?.model);
     if (catalog.models.length > 0) {
-      cachedModels = { at: Date.now(), catalog };
+      modelCache.seed(catalog);
     }
     if (entry && catalog.current) {
       entry.currentSettings = {
@@ -157,7 +179,10 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     return catalog;
   }
 
-  async function discoverModels(fallbackSlug?: string): Promise<ReplyModels> {
+  async function discoverModels(
+    fallbackSlug?: string,
+    readOptions?: AgyModelReadOptions,
+  ): Promise<ReplyModels> {
     if (options.listModels) {
       const catalog = await options.listModels();
       if (fallbackSlug && !catalog.current) {
@@ -166,36 +191,12 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       }
       return catalog;
     }
-    if (cachedModels && Date.now() - cachedModels.at < 60_000) {
-      const catalog = cachedModels.catalog;
-      if (fallbackSlug) {
-        const current = currentSelection(catalog.models, fallbackSlug);
-        return { ...catalog, ...(current && { current: { ...catalog.current, ...current } }) };
-      }
-      return catalog;
+    const catalog = await modelCache.read(readOptions);
+    if (fallbackSlug) {
+      const current = currentSelection(catalog.models, fallbackSlug);
+      return { ...catalog, ...(current && { current }) };
     }
-    try {
-      const { stdout } = await execFileAsync(executable, ['models'], {
-        env,
-        timeout: 15_000,
-        maxBuffer: 2 * 1024 * 1024,
-      });
-      const catalog = parseModelsFromCli(stdout, fallbackSlug);
-      if (catalog.models.length > 0) {
-        cachedModels = { at: Date.now(), catalog };
-      }
-      return catalog;
-    } catch (error) {
-      diagnostics.publish({
-        stage: 'models',
-        code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
-      });
-      throw new PierError(
-        'reply_settings_unavailable',
-        '无法获取 Agy CLI 可用模型列表，请检查登录状态。',
-        503,
-      );
-    }
+    return catalog;
   }
 
   const isClosed = () => closed;
@@ -229,7 +230,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     runReadOnlyRpc,
     recordAcpModels,
     discoverModels,
-    currentModels: () => cachedModels?.catalog,
+    currentModels: () => modelCache.peek(),
     publish,
   });
   const commands = createCommands({
@@ -450,6 +451,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         }
       }
       await Promise.all([standardSlot.close(), bypassSlot.close()]);
+      modelCache.clear();
       managed.clear();
       history.clear();
     },

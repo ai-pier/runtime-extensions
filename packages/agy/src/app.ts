@@ -53,6 +53,7 @@ import { projectAgySnapshot } from './progress.ts';
 import { observeAgyFiles } from './watch.ts';
 
 import { mergeAppModels, resolveAppModelSlug } from './app-models.ts';
+import { createAgyModelCache, type AgyModelReadOptions } from './model-cache.ts';
 import {
   saveUploadedImages,
   canonicalPath,
@@ -115,7 +116,21 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
   let summaryInitialized = false;
   let reconcilingSummary = false;
   let summaryPending = false;
-  let cachedModels: { at: number; catalog: ReplyModels } | undefined;
+  const modelCache = createAgyModelCache({
+    load: async () => {
+      try {
+        const { stdout } = await execFileAsync(executable, ['models'], {
+          env,
+          timeout: 15_000,
+          maxBuffer: 2 * 1024 * 1024,
+        });
+        return parseModelsFromCli(stdout);
+      } catch (error) {
+        diagnostics.publish({ stage: 'models', code: diagnosticCode(error) });
+        throw error;
+      }
+    },
+  });
 
   function summarySignature(session: StoredSession): string {
     return [
@@ -238,27 +253,18 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     throw new PierError('session_not_found', '原生来源中没有找到这段会话', 404);
   }
 
-  async function discoverModels(fallbackSlug?: string): Promise<ReplyModels> {
+  async function discoverModels(
+    fallbackSlug?: string,
+    readOptions?: AgyModelReadOptions,
+  ): Promise<ReplyModels> {
     if (options.listModels) {
       const cliCatalog = await options.listModels();
       return mergeAppModels(cliCatalog, fallbackSlug);
     }
-    if (cachedModels && Date.now() - cachedModels.at < 60_000) {
-      return mergeAppModels(cachedModels.catalog, fallbackSlug);
-    }
     try {
-      const { stdout } = await execFileAsync(executable, ['models'], {
-        env,
-        timeout: 15_000,
-        maxBuffer: 2 * 1024 * 1024,
-      });
-      const cliCatalog = parseModelsFromCli(stdout);
-      if (cliCatalog.models.length > 0) {
-        cachedModels = { at: Date.now(), catalog: cliCatalog };
-      }
+      const cliCatalog = await modelCache.read(readOptions);
       return mergeAppModels(cliCatalog, fallbackSlug);
-    } catch (error) {
-      diagnostics.publish({ stage: 'models', code: diagnosticCode(error) });
+    } catch {
       return mergeAppModels(undefined, fallbackSlug);
     }
   }
@@ -385,14 +391,14 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
       const snapshot = await snapshotFor(nativeId);
       return readStoredImage(profile, nativeId, snapshot, key, [sidecarUploadDir]);
     },
-    async replyModels(nativeId: string): Promise<ReplyModels> {
+    async replyModels(nativeId: string, readOptions?: AgyModelReadOptions): Promise<ReplyModels> {
       await requireSession(nativeId);
       const health = await bridge.health(true);
       if (!health?.canSend) {
         throw new PierError('session_read_only', readOnlyReason, 409);
       }
       const snapshot = await snapshotFor(nativeId);
-      return discoverModels(snapshot.lastReplyModel);
+      return discoverModels(snapshot.lastReplyModel, readOptions);
     },
     async send(
       nativeId: string,
@@ -485,13 +491,14 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     },
     async close() {
       listeners.clear();
+      modelCache.clear();
       clear();
       createdSessions.clear();
     },
   };
 
   if (enableCreate) {
-    adapter.createModels = async () => {
+    adapter.createModels = async (_cwd: string, readOptions?: AgyModelReadOptions) => {
       const health = await bridge.health(true);
       if (!health?.canCreate) {
         throw new PierError(
@@ -500,7 +507,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
           409,
         );
       }
-      return discoverModels();
+      return discoverModels(undefined, readOptions);
     };
 
     adapter.create = async (
