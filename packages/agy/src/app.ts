@@ -41,6 +41,7 @@ import {
   listChildSummaryState,
   listStoredSessions,
   lookupStoredSession,
+  mapWithConcurrency,
   readStoredImage,
   readTranscriptSnapshot,
   resolveStoredToolBody,
@@ -153,21 +154,14 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     }
   }
 
-  /** DB child authority plus transcript receipts (tasks/timers); detail paths merge both. */
-  async function waitingFor(nativeId: string, deep: boolean): Promise<ActivityWaitItem[]> {
-    const authority = await listChildSummaryState(profile, nativeId).catch((error: unknown) => {
-      diagnostics.publish({ stage: 'wait-children', code: diagnosticCode(error) });
-      return undefined;
-    });
-    const childItems = childWaitItems(authority?.active ?? []);
-    if (!deep) return childItems;
-    const transcriptItems = await readTranscriptWaitItems(profile, nativeId).catch(
-      (error: unknown) => {
-        diagnostics.publish({ stage: 'wait-transcript', code: diagnosticCode(error) });
-        return [] as ActivityWaitItem[];
-      },
-    );
-    return reconcileWaitItems(authority, transcriptItems);
+  // Only the native summary knows which catalog rows may still have work.
+  // For those rows apply exactly the same receipt and child authority as a read.
+  async function waitingFor(nativeId: string): Promise<ActivityWaitItem[]> {
+    const [authority, transcript] = await Promise.all([
+      listChildSummaryState(profile, nativeId),
+      readTranscriptWaitItems(profile, nativeId),
+    ]);
+    return reconcileWaitItems(authority, transcript);
   }
 
   function recordSummarySnapshot(
@@ -278,7 +272,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
       snapshotFor(nativeId),
       checkWriters(profile, [nativeId]),
       bridge.health(),
-      waitingFor(nativeId, true),
+      waitingFor(nativeId),
     ]);
     const activity = activityFor(session, writers, waiting);
     const access: Access = health?.canSend ? { mode: 'reply' } : readOnlyAccess;
@@ -334,19 +328,19 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
         profile,
         merged.map((s) => s.nativeId),
       );
-      return merged.map(
-        (session): NativeSession => ({
+      return mapWithConcurrency(merged, 2, async (session): Promise<NativeSession> => {
+        const waiting =
+          session.notFullyIdle || session.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING'
+            ? await waitingFor(session.nativeId)
+            : childWaitItems(childrenByParent.get(session.nativeId) ?? []);
+        return {
           nativeId: session.nativeId,
           title: session.title,
           cwd: session.cwd,
           updatedAt: session.updatedAt,
-          activity: activityFor(
-            session,
-            writers,
-            childWaitItems(childrenByParent.get(session.nativeId) ?? []),
-          ),
-        }),
-      );
+          activity: activityFor(session, writers, waiting),
+        };
+      });
     },
     async locate(nativeId: string) {
       const session = await requireSession(nativeId);
@@ -356,7 +350,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
       const session = await requireSession(nativeId);
       const [writers, waiting] = await Promise.all([
         checkWriters(profile, [nativeId]),
-        waitingFor(nativeId, true),
+        waitingFor(nativeId),
       ]);
       return {
         nativeId: session.nativeId,

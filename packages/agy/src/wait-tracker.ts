@@ -1,4 +1,5 @@
-import { readFile } from 'node:fs/promises';
+import { LRUCache } from 'lru-cache';
+import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { normalizeTimestamp } from '@ai-pier/adapter-acp/core';
 import type { ActivityWaitItem } from '@ai-pier/core';
@@ -40,6 +41,7 @@ export interface ScanTranscriptOptions {
    * `${sessionId}/`; ids copied from other transcripts are rejected.
    */
   sessionId?: string;
+  onDeadline?: (deadline: number) => void;
 }
 
 /**
@@ -399,6 +401,7 @@ export function scanTranscriptWaits(
     if (timer.durationSeconds !== undefined) {
       const deadline = timer.sinceMs + timer.durationSeconds * 1000;
       if (nowMs >= deadline) continue;
+      options.onDeadline?.(deadline);
     }
     items.push({ kind: 'timer', id: timer.key, label: timer.prompt, since: timer.since });
   }
@@ -505,11 +508,22 @@ export function reconcileWaitItems(
   return order.map((key) => byKey.get(key)!);
 }
 
+// Cache only the reduced receipts. Reconcile child liveness on every read, and
+// invalidate at the first timer deadline even when no new row has been written.
+const receipts = new LRUCache<
+  string,
+  {
+    revision: string;
+    scannedAt: number;
+    expiresAt: number;
+    items: ActivityWaitItem[];
+  }
+>({ max: 64, maxSize: 4096, sizeCalculation: ({ items }) => items.length + 1 });
+
 export async function readTranscriptWaitItems(
   profile: string,
   nativeId: string,
   nowMs: number = Date.now(),
-  options: ScanTranscriptOptions = {},
 ): Promise<ActivityWaitItem[]> {
   const filePath = join(
     profile,
@@ -520,7 +534,14 @@ export async function readTranscriptWaitItems(
     'transcript_full.jsonl',
   );
   let raw: string;
+  let revision: string;
   try {
+    const info = await stat(filePath, { bigint: true });
+    revision = [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+    const cached = receipts.get(filePath);
+    if (cached?.revision === revision && cached.scannedAt <= nowMs && nowMs < cached.expiresAt) {
+      return cached.items;
+    }
     raw = await readFile(filePath, 'utf8');
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -537,5 +558,13 @@ export async function readTranscriptWaitItems(
       // A partially flushed final line is ignored; the next read picks it up.
     }
   }
-  return scanTranscriptWaits(rows, nowMs, { sessionId: nativeId, ...options });
+  let expiresAt = Infinity;
+  const items = scanTranscriptWaits(rows, nowMs, {
+    sessionId: nativeId,
+    onDeadline(deadline) {
+      expiresAt = Math.min(expiresAt, deadline);
+    },
+  });
+  receipts.set(filePath, { revision, scannedAt: nowMs, expiresAt, items });
+  return items;
 }

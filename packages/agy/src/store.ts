@@ -94,7 +94,7 @@ async function readAnnotationTitle(profile: string, nativeId: string): Promise<s
 /** Annotation reads are small but there can be hundreds of sessions; cap concurrent opens to avoid EMFILE. */
 const ANNOTATION_READ_CONCURRENCY = 16;
 
-async function mapWithConcurrency<T, R>(
+export async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
   fn: (item: T, index: number) => Promise<R>,

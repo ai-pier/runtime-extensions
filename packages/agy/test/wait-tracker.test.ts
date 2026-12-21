@@ -821,10 +821,11 @@ test('agy-app list/lookup uses the DB as subagent authority while enriching acti
   assert.equal(row.activity.state, 'idle');
   assert.deepEqual(
     row.activity.waiting?.map((item) => item.id).sort(),
-    [dbRoleChild, roleOnlyChild].sort(),
+    [dbRoleChild, roleOnlyChild, recentUnknown, `${parent}/task-3`, 'schedule:1-0'].sort(),
   );
 
   const detail = await adapter.lookup(parent);
+  assert.deepEqual(row.activity, detail.activity);
   assert.ok(detail.activity);
   assert.equal(detail.activity.state, 'idle');
   const waiting = detail.activity.waiting ?? [];
