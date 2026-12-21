@@ -63,6 +63,12 @@ export function projectTurns(rows: readonly HistoryRow[]) {
       openTurn = timestamp ? { id: uuid, startedAt: timestamp, changedAt: timestamp } : undefined;
       compacted = undefined;
     } else if (!child && input?.interrupted) {
+      if (current && current.id === openTurn?.id) {
+        current.status = 'interrupted';
+        terminalEnds.set(current.id, row.endByte);
+        if (timestamp) current.completedAt = timestamp;
+        pendingTools.delete(current.id);
+      }
       openTurn = compacted = undefined;
     } else if (!child && row.type === 'assistant' && !row.is_meta) {
       const stop = string(object(row.message).stop_reason);

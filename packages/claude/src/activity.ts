@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { access, open, readdir, stat } from 'node:fs/promises';
+import { access, open, stat } from 'node:fs/promises';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import type { Access, Activity, NativeSession } from '@ai-pier/core';
@@ -8,7 +8,7 @@ import type { Access, Activity, NativeSession } from '@ai-pier/core';
 const exec = promisify(execFile);
 
 export interface ExecutableProbeOptions {
-  /** Inject the target platform so Windows resolution is testable on any host. */
+  /** Inject the target platform so Windows resolution is testable across hosts. */
   platform?: NodeJS.Platform;
 }
 
@@ -207,7 +207,7 @@ export async function sessionActivity(
 export async function sessionAccess(
   inventory: Inventory,
   session: NativeSession,
-  retained?: { pid: number | undefined; ready: boolean },
+  retained?: { pid: number | undefined; ready: boolean; activeTurnId?: string },
 ): Promise<Access> {
   if (
     !isAbsolute(session.cwd) ||
@@ -217,8 +217,9 @@ export async function sessionAccess(
   }
   if ('reason' in inventory) return { mode: 'read-only', reason: inventory.reason };
   const registrations = inventory.sessions.get(session.nativeId);
+  if (retained?.activeTurnId && retained.pid && !registrations) return { mode: 'reply' };
   if (
-    retained?.ready &&
+    (retained?.ready || retained?.activeTurnId) &&
     retained.pid &&
     registrations?.length === 1 &&
     registrations[0].pid === retained.pid

@@ -1,0 +1,342 @@
+import {
+  nativeProviderId,
+  PierError,
+  validateReplySettings,
+  type Adapter,
+  type NativeSession,
+  type ReplySettings,
+  type Receipt,
+} from '@ai-pier/core';
+import type { LRUCache } from 'lru-cache';
+import { readRegistration, sessionAccess, type Inventory } from './activity.ts';
+import { openNativeContinuation, resumeClaude } from './native.ts';
+import { reportNativeError } from './native-process.ts';
+import { turnChanged } from './continuation.ts';
+import type { CompatibleOptions } from './index.ts';
+import type { createProfileReader } from './profile-reader.ts';
+import type { trackTurns } from './turn-tracker.ts';
+import type { createClaudeQuotaEvents } from './quota-events.ts';
+import type { createReplyModelReader } from './reply-models.ts';
+import { validatePermissionMode, type createPermissionReader } from './permissions.ts';
+import type { providerResolver } from './provider.ts';
+
+interface Dependencies {
+  options: CompatibleOptions;
+  profile: string;
+  history: ReturnType<typeof createProfileReader>;
+  tracker: ReturnType<typeof trackTurns>;
+  quota: ReturnType<typeof createClaudeQuotaEvents>;
+  modelsFor: ReturnType<typeof createReplyModelReader>;
+  permissionModes: ReturnType<typeof createPermissionReader>;
+  rememberedPermissions: LRUCache<string, string>;
+  resolveProviderLaunch: ReturnType<typeof providerResolver>;
+  assertOpen(): void;
+}
+
+export function createWriters({
+  options,
+  profile,
+  history,
+  tracker,
+  quota,
+  modelsFor,
+  permissionModes,
+  rememberedPermissions,
+  resolveProviderLaunch,
+  assertOpen,
+}: Dependencies) {
+  const {
+    agent,
+    executable,
+    mcp,
+    providers,
+    permissionMode,
+    extraArgs,
+    inventory: readInventory,
+  } = options;
+  const { inFlight, holdSession, confirmInput, changed } = tracker;
+  const retained = new Map<
+    string,
+    {
+      identity: string;
+      process: ReturnType<typeof openNativeContinuation>;
+      timeout?: NodeJS.Timeout;
+      finished?: Promise<void>;
+    }
+  >();
+  async function accessFor(inventory: Inventory, session: NativeSession) {
+    if (inFlight.has(session.nativeId) && !activeTurn(session.nativeId)) {
+      return {
+        mode: 'read-only' as const,
+        reasonCode: 'session_in_use' as const,
+        reason: '会话正在执行，请等待当前轮次结束。',
+      };
+    }
+    const access = await sessionAccess(inventory, session, retained.get(session.nativeId)?.process);
+    if (access.mode === 'reply' && options.checkWritable) {
+      const reason = await options.checkWritable();
+      if (reason) return { mode: 'read-only' as const, reason };
+    }
+    return access;
+  }
+
+  function activeTurn(nativeId: string) {
+    return retained.get(nativeId)?.process.activeTurnId;
+  }
+  async function target(nativeId: string, turnId: string, newInputId?: string) {
+    assertOpen();
+    const entry = retained.get(nativeId);
+    if (!entry || !turnId || entry.process.activeTurnId !== turnId) throw turnChanged();
+    const session = await history.lookup(nativeId, newInputId);
+    const inventory = await readInventory();
+    const access = await accessFor(inventory, session);
+    assertOpen();
+    if (retained.get(nativeId) !== entry || entry.process.activeTurnId !== turnId)
+      throw turnChanged();
+    if (access.mode === 'read-only') throw new PierError('read_only', access.reason, 409);
+    return { entry, session };
+  }
+  async function interrupt(nativeId: string, turnId: string) {
+    const { entry } = await target(nativeId, turnId);
+    await entry.process.interrupt(turnId);
+    if (!entry.process.running) await entry.finished;
+  }
+  const send: Adapter['send'] = async (nativeId, text, images, settings, context) => {
+    if (context?.delivery) {
+      const { mode, turnId } = context.delivery;
+      if (mode !== 'steer')
+        throw new PierError('queue_unavailable', '原生客户端不支持排到下一轮。', 409);
+      if (settings)
+        throw new PierError('reply_settings_unavailable', '引导当前轮次时不能修改设置。', 409);
+      const { entry, session } = await target(nativeId, turnId, context.requestId);
+      return entry.process.steer(
+        turnId,
+        text,
+        images ?? [],
+        context.requestId,
+        (failed) =>
+          confirmInput(nativeId, session.cwd, context.requestId, text, images?.length ?? 0, failed),
+        context.onStream,
+      );
+    }
+    assertOpen();
+    function checkIdle() {
+      if (inFlight.has(nativeId))
+        throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
+    }
+    checkIdle();
+    const session = await history.lookup(nativeId, context?.requestId);
+    const assignedProvider = providers?.assigned(nativeId) ?? nativeProviderId;
+    if (settings?.provider && settings.provider !== assignedProvider) {
+      throw new PierError(
+        'fork_required',
+        '切换已有会话的模型通道需要 Fork 为新会话，请确认后执行 Fork。',
+        409,
+      );
+    }
+    await validatePermissionMode(permissionModes, settings?.permissionMode);
+    const launchProvider = await resolveProviderLaunch(assignedProvider, settings?.model);
+    let releaseTransferred = false;
+    try {
+      if (options.quotaScope && !launchProvider.isProxy) await quota.account(session.cwd, nativeId);
+      if (!launchProvider.isProxy && (settings?.model || settings?.effort))
+        validateReplySettings(await modelsFor(session.cwd), settings, !!images?.length);
+      const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
+        ? {
+            ...settings,
+            ...(settings?.model || launchProvider.defaultModel
+              ? { model: settings?.model ?? launchProvider.defaultModel }
+              : {}),
+          }
+        : settings;
+      // Ownership can change while discovering models. Check it once, at the
+      // point just before launching the original session.
+      const access = await accessFor(await readInventory(), session);
+      assertOpen();
+      checkIdle();
+      if (access.mode === 'read-only') throw new PierError('read_only', access.reason, 409);
+      const mcpAccess = mcp?.access(nativeId);
+      const launch = {
+        onQuotaEvent: (raw: unknown, id: string) =>
+          quota.ingest(raw, id, launchProvider.providerId),
+        agent,
+        executable,
+        env: launchProvider.env,
+        permissionMode,
+        extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
+        mcpServers: mcpAccess && mcp!.servers(mcpAccess),
+      };
+      const confirm = (failed: boolean, previous?: Set<string>) =>
+        confirmInput(
+          nativeId,
+          session.cwd,
+          context?.requestId,
+          text,
+          images?.length ?? 0,
+          failed,
+          previous,
+        );
+      if (context?.requestId) {
+        const identity = JSON.stringify([
+          session.cwd,
+          effectiveSettings?.model,
+          effectiveSettings?.effort,
+          effectiveSettings?.permissionMode,
+          mcpAccess,
+          launchProvider.fingerprint,
+        ]);
+        let entry = retained.get(nativeId);
+        if (entry && !entry.process.ready) {
+          throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
+        }
+        if (entry && entry.identity !== identity) {
+          await entry.process.close();
+          const fresh = await accessFor(await readInventory(), session);
+          assertOpen();
+          checkIdle();
+          if (fresh.mode === 'read-only') throw new PierError('read_only', fresh.reason, 409);
+          entry = undefined;
+        }
+        if (!entry) {
+          const releaseOnClose = launchProvider.release;
+          const process = openNativeContinuation(
+            launch,
+            session,
+            effectiveSettings,
+            async () => {
+              clearTimeout(retained.get(nativeId)?.timeout);
+              retained.delete(nativeId);
+              await releaseOnClose?.();
+            },
+            () => changed(nativeId),
+          );
+          releaseTransferred = true;
+          entry = { identity, process };
+          retained.set(nativeId, entry);
+        }
+        if (!releaseTransferred) {
+          releaseTransferred = true;
+          await launchProvider.release?.();
+          assertOpen();
+          checkIdle();
+          if (retained.get(nativeId) !== entry) throw turnChanged();
+        }
+        clearTimeout(entry.timeout);
+        entry.timeout = undefined;
+        const writer = entry;
+        // The CLI may start another run for an input that missed the previous
+        // result. Settle the original request at that boundary while keeping
+        // the process and its ownership until the last native run drains.
+        return new Promise<Receipt>((resolve, reject) => {
+          let hold = holdSession(nativeId, context.requestId);
+          let transferred = false;
+          const run = async () => {
+            const receipt = await writer.process.send(
+              text,
+              images ?? [],
+              context.requestId,
+              context.onStream,
+              confirm,
+              (receipt, nextId) => {
+                hold.release();
+                hold = holdSession(nativeId, nextId);
+                if (!transferred) {
+                  transferred = true;
+                  resolve(receipt);
+                }
+              },
+            );
+            const observedScope = quota.sessionScope(nativeId);
+            if (!launchProvider.isProxy && observedScope)
+              await providers?.remember(nativeId, launchProvider.providerId, observedScope);
+            if (effectiveSettings?.permissionMode) {
+              rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
+            }
+            if (writer.process.ready) {
+              const owner = writer.process;
+              const registration = owner.pid
+                ? await readRegistration(profile, owner.pid)
+                : undefined;
+              // A result proves this turn ran. Only the native process registry can
+              // prove this writer can be kept for a later turn on the original ID.
+              if (
+                registration?.sessionId !== nativeId ||
+                !owner.ready ||
+                retained.get(nativeId) !== writer
+              ) {
+                await owner.close();
+                return receipt;
+              }
+              writer.timeout = setTimeout(() => void owner.close(), 30_000);
+              writer.timeout.unref();
+              // Keep the most recently used idle writers. Active turns never
+              // consume this budget or get evicted by another session.
+              retained.delete(nativeId);
+              retained.set(nativeId, writer);
+              const idle = [...retained.values()].filter((item) => item.process.ready);
+              if (idle.length > 4) void idle[0].process.close();
+            }
+            return receipt;
+          };
+          writer.finished = run()
+            .finally(() => {
+              hold.release();
+              changed(nativeId);
+            })
+            .then(
+              (receipt) => resolve(receipt),
+              (error) => {
+                if (transferred) reportNativeError('continuation-drain', error);
+                else reject(error);
+              },
+            );
+        });
+      }
+      if (retained.has(nativeId))
+        throw new PierError('send_in_progress', '原会话仍由当前发送进程持有。', 409);
+      const hold = holdSession(nativeId);
+      try {
+        // Without a client UUID only a single new prompt can identify this submission.
+        const previous = new Set((await history.read(nativeId)).turns.map(({ id }) => id));
+        const receipt = await resumeClaude(
+          launch,
+          session,
+          text,
+          images,
+          effectiveSettings,
+          false,
+          undefined,
+          context?.requestId,
+          context?.onStream,
+          (failed) => confirm(failed, previous),
+        );
+        const observedScope = quota.sessionScope(nativeId);
+        if (!launchProvider.isProxy && observedScope)
+          await providers?.remember(nativeId, launchProvider.providerId, observedScope);
+        if (effectiveSettings?.permissionMode) {
+          rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
+        }
+        return receipt;
+      } finally {
+        hold.release();
+      }
+    } finally {
+      if (!releaseTransferred) await launchProvider.release?.();
+    }
+  };
+  async function close() {
+    await Promise.all(
+      [...retained.values()].map(async ({ process, finished }) => {
+        await process.close();
+        await finished;
+      }),
+    );
+  }
+  function ownsIdle(nativeId: string, inventory: Inventory) {
+    const writer = retained.get(nativeId)?.process;
+    if (!writer?.ready || !writer.pid || !('sessions' in inventory)) return false;
+    const registrations = inventory.sessions.get(nativeId);
+    return registrations?.length === 1 && registrations[0].pid === writer.pid;
+  }
+  return { send, interrupt, accessFor, activeTurn, ownsIdle, close };
+}

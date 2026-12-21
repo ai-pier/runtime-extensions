@@ -1,0 +1,422 @@
+import { randomUUID } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
+import {
+  PierError,
+  agentName,
+  type NativeSession,
+  type NativeStreamUpdate,
+  type Receipt,
+  type ReplyImage,
+  type ReplySettings,
+  type TurnSummary,
+} from '@ai-pier/core';
+import { jsonLines } from './json-lines.ts';
+import { object } from './tool-step.ts';
+import {
+  resumeProcess,
+  resultReceipt,
+  textProgress,
+  userFrame,
+  type NativeLaunch,
+  type Result,
+} from './native-process.ts';
+
+type Confirm = (failed: boolean) => Promise<TurnSummary | undefined>;
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+
+interface Input {
+  id: string;
+  confirm: Confirm;
+  receipt?: ReturnType<typeof deferred<Receipt>>;
+  accepted: boolean;
+  onStream?: (event: NativeStreamUpdate) => void;
+}
+
+interface Turn {
+  root: Input;
+  inputs: Map<string, Input>;
+  initialized: boolean;
+  control?: { id: string; accepted: boolean; done: ReturnType<typeof deferred<void>> };
+  result: ReturnType<typeof deferred<Result | undefined>>;
+  next?: Turn;
+  progress?: ReturnType<typeof textProgress>;
+}
+
+function turn(root: Input, inputs = [root]): Turn {
+  return {
+    root,
+    inputs: new Map(inputs.map((input) => [input.id, input])),
+    initialized: false,
+    result: deferred<Result | undefined>(),
+  };
+}
+
+export function turnChanged() {
+  return new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
+}
+
+function unknownDelivery() {
+  return new PierError('delivery_unknown', '原生进程未确认消息送达，请核对原会话。', 502);
+}
+
+/** One stdin writer. Replays acknowledge individual inputs. A result ends the
+ * native run, which can include several such inputs and has its own UUID. */
+export function openNativeContinuation(
+  launch: NativeLaunch,
+  session: NativeSession,
+  settings: ReplySettings | undefined,
+  onClose: () => void | Promise<void>,
+  changed?: () => void,
+) {
+  const { nativeId } = session;
+  const child = resumeProcess(launch, session, settings, true, true, true);
+  const lines = jsonLines(child.stdout);
+  const closed = deferred<void>();
+  let closing = false;
+  let initialized = false;
+  let stderr = '';
+  let active: Turn | undefined;
+  let busy = false;
+  let kill: NodeJS.Timeout | undefined;
+  let drain: NodeJS.Timeout | undefined;
+  let nextInit: NodeJS.Timeout | undefined;
+  const submitted = new Set<string>();
+
+  function fail(turn: Turn) {
+    for (const input of turn.inputs.values()) {
+      if (!input.accepted) input.receipt?.reject(unknownDelivery());
+    }
+    turn.control?.done.reject(new PierError('interrupt_failed', '原生进程未确认中断。', 502));
+    turn.result.resolve(undefined);
+  }
+  function close() {
+    if (!closing) {
+      closing = true;
+      clearTimeout(nextInit);
+      if (active) fail(active);
+      active = undefined;
+      child.stdin.end();
+      kill = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 2000);
+    }
+    return closed.promise;
+  }
+  function abort(error?: unknown) {
+    if (!closing && error)
+      channel('ai-pier.claude.native').publish({
+        agent: launch.agent,
+        stage: 'continuation',
+        code: error instanceof Error ? error.name : 'invalid_frame',
+      });
+    void close();
+  }
+  // A descendant can keep the pipes open after the CLI exits. Drain buffered
+  // terminal frames first, then detach inherited descriptors.
+  child.once('exit', () => {
+    if (!closing)
+      drain = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 2000);
+  });
+  child.once('close', () => {
+    clearTimeout(drain);
+    void close();
+    clearTimeout(kill);
+    void Promise.resolve()
+      .then(onClose)
+      .then(closed.resolve, (error) => {
+        channel('ai-pier.claude.native').publish({
+          agent: launch.agent,
+          stage: 'release',
+          code: error instanceof Error ? error.name : 'unknown',
+        });
+        closed.resolve();
+      });
+  });
+  child.on('error', abort);
+  child.stdin.on('error', abort);
+  child.stdout.on('error', abort);
+  child.stderr.on('error', abort);
+  child.stderr.on('data', (chunk: Buffer) => {
+    stderr = (stderr + chunk.toString()).slice(-8192);
+  });
+  lines.on('error', abort);
+  lines.once('end', () => abort());
+
+  function acknowledge(current: Turn, id: string) {
+    const input = current.inputs.get(id);
+    if (!input || input.accepted) return;
+    input.accepted = true;
+    input.receipt?.resolve({ nativeId, turnId: current.root.id, clientMessageId: id });
+  }
+
+  function finish(current: Turn, row: Result) {
+    const ids = [
+      ...(row.user_message_uuids ?? []),
+      ...(row.user_message_uuid ? [row.user_message_uuid] : []),
+    ];
+    if (
+      (row.user_message_uuids || row.user_message_uuid !== undefined) &&
+      !ids.includes(current.root.id)
+    )
+      return;
+    if (!current.initialized) throw new Error('Unexpected result before init');
+    for (const id of ids) acknowledge(current, id);
+    const success = row.subtype === 'success' && !row.is_error;
+    if (success && !current.root.accepted) {
+      abort(new Error('Unconfirmed native result'));
+      return;
+    }
+    // An input sent near a stop can be replayed only after the next init.
+    // Never attribute that input to this result or release its writer.
+    const pending = [...current.inputs.values()].filter(
+      (input) => input.receipt && !input.accepted,
+    );
+    if (pending.length) {
+      for (const input of pending) current.inputs.delete(input.id);
+      current.next = turn(pending[0], pending);
+      const { onStream } = current.next.root;
+      if (onStream) current.next.progress = textProgress(nativeId, onStream);
+      nextInit = setTimeout(() => abort(new Error('Missing continuation init')), 30_000);
+    }
+    active = current.next;
+    current.result.resolve(row);
+  }
+
+  function ingest(raw: unknown) {
+    const current = active;
+    if (!current || closing) return;
+    const row = object(raw);
+    launch.onQuotaEvent?.(row, nativeId);
+    if (row.type === 'control_response') {
+      const response = object(row.response);
+      const control = current.control;
+      if (
+        !control ||
+        response.request_id !== control.id ||
+        (row.session_id !== undefined && row.session_id !== nativeId)
+      )
+        return;
+      if (response.subtype === 'success') control.accepted = true;
+      else {
+        current.control = undefined;
+        control.done.reject(new PierError('interrupt_failed', '原生进程拒绝中断。', 502));
+        changed?.();
+      }
+      return;
+    }
+    if (row.type === 'system' && row.subtype === 'init') {
+      if (row.session_id !== nativeId) throw new Error('Wrong native session');
+      clearTimeout(nextInit);
+      current.initialized = initialized = true;
+      stderr = '';
+      changed?.();
+    }
+    if (
+      row.session_id !== nativeId ||
+      row.parent_tool_use_id != null ||
+      row.parent_agent_id != null
+    )
+      return;
+    if (
+      current.initialized &&
+      row.type === 'user' &&
+      (row.isReplay === undefined || row.isReplay === true) &&
+      typeof row.uuid === 'string'
+    )
+      acknowledge(current, row.uuid);
+    current.progress?.ingest(row);
+    if (row.type === 'result') {
+      const { subtype, is_error, user_message_uuid, user_message_uuids } = row;
+      if (
+        typeof subtype !== 'string' ||
+        (is_error !== undefined && typeof is_error !== 'boolean') ||
+        (user_message_uuid !== undefined && typeof user_message_uuid !== 'string') ||
+        (user_message_uuids !== undefined &&
+          (!Array.isArray(user_message_uuids) ||
+            !user_message_uuids.every((id) => typeof id === 'string')))
+      )
+        throw new Error('Invalid result');
+      finish(current, {
+        type: 'result',
+        session_id: nativeId,
+        subtype,
+        is_error,
+        user_message_uuid,
+        user_message_uuids,
+      });
+    }
+  }
+  lines.on('data', (line: string) => {
+    if (!line.trim() || closing) return;
+    try {
+      ingest(JSON.parse(line));
+    } catch (error) {
+      abort(error);
+    }
+  });
+
+  function activeTurnId() {
+    return active?.initialized &&
+      !active.control &&
+      !closing &&
+      child.stdin.writable &&
+      child.exitCode === null &&
+      child.signalCode === null
+      ? active.root.id
+      : undefined;
+  }
+  function requireTurn(id: string) {
+    if (!active || activeTurnId() !== id) throw turnChanged();
+    return active;
+  }
+  function submit(current: Turn, input: Input, text: string, images: readonly ReplyImage[]) {
+    if (!input.id || submitted.has(input.id))
+      throw new PierError('duplicate_request', '消息标识已使用。', 409);
+    const frame = userFrame(nativeId, text, images, input.id);
+    submitted.add(input.id);
+    current.inputs.set(input.id, input);
+    try {
+      child.stdin.write(frame);
+    } catch (error) {
+      abort(error);
+    }
+  }
+  async function settle(current: Turn) {
+    const result = await current.result.promise;
+    const { control, root } = current;
+    const interrupted =
+      control?.accepted && result?.subtype === 'error_during_execution' && result.is_error;
+    const publish = (event: NativeStreamUpdate) => current.progress?.publish(event);
+    try {
+      if (!result && !initialized && /not logged in|authentication|unauthorized/i.test(stderr)) {
+        publish({ type: 'interrupted' });
+        throw new PierError(
+          launch.agent + '_auth_required',
+          agentName(launch.agent) + ' 未登录或认证配置不可用。',
+          422,
+        );
+      }
+      if (!current.next && !interrupted && (result?.subtype !== 'success' || result.is_error))
+        await close();
+      if (interrupted) publish({ type: 'interrupted' });
+
+      const receipt = await resultReceipt(
+        result,
+        launch.agent,
+        nativeId,
+        publish,
+        root.id,
+        root.confirm,
+        interrupted,
+      );
+      if (interrupted && !root.accepted && !receipt.turnId) throw unknownDelivery();
+      for (const input of current.inputs.values()) {
+        if (input !== root && input.accepted)
+          await resultReceipt(
+            result,
+            launch.agent,
+            nativeId,
+            publish,
+            input.id,
+            input.confirm,
+            interrupted,
+          );
+      }
+      return receipt;
+    } finally {
+      if (interrupted) control?.done.resolve();
+      else control?.done.reject(turnChanged());
+    }
+  }
+  return {
+    pid: child.pid,
+    get ready() {
+      return (
+        initialized && !closing && !busy && child.exitCode === null && child.signalCode === null
+      );
+    },
+    get running() {
+      return !!active;
+    },
+    get activeTurnId() {
+      return activeTurnId();
+    },
+    close,
+    steer(
+      turnId: string,
+      text: string,
+      images: readonly ReplyImage[],
+      id: string,
+      confirm: Confirm,
+      onStream?: Input['onStream'],
+    ) {
+      const current = requireTurn(turnId);
+      const receipt = deferred<Receipt>();
+      submit(current, { id, confirm, receipt, accepted: false, onStream }, text, images);
+      return receipt.promise;
+    },
+    interrupt(turnId: string) {
+      const current = requireTurn(turnId);
+      const control = { id: randomUUID(), accepted: false, done: deferred<void>() };
+      current.control = control;
+      try {
+        child.stdin.write(
+          JSON.stringify({
+            type: 'control_request',
+            request_id: control.id,
+            request: { subtype: 'interrupt' },
+          }) + '\n',
+        );
+      } catch (error) {
+        abort(error);
+      }
+      return control.done.promise;
+    },
+    async send(
+      text: string,
+      images: readonly ReplyImage[],
+      requestId: string,
+      onStream: ((event: NativeStreamUpdate) => void) | undefined,
+      confirm: Confirm,
+      onRollover?: (receipt: Receipt, nextId: string) => void,
+    ) {
+      if (busy || closing)
+        throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
+      busy = true;
+      const first = turn({ id: requestId, confirm, accepted: false });
+      first.progress = onStream && textProgress(nativeId, onStream);
+      active = first;
+      try {
+        submit(first, first.root, text, images);
+        let current = first;
+        let receipt = await settle(first);
+        const initial = receipt;
+        while (current.next) {
+          onRollover?.(receipt, current.next.root.id);
+          current = current.next;
+          receipt = await settle(current);
+        }
+        return initial;
+      } catch (error) {
+        await close();
+        throw error;
+      } finally {
+        busy = false;
+      }
+    },
+  };
+}

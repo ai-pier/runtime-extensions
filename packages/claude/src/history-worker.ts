@@ -24,7 +24,10 @@ export type HistoryRequests = {
       conflict?: ErrorInfo;
     };
   };
-  lookup: { args: [id: string]; value: Awaited<ReturnType<typeof findClaudeSession>> };
+  lookup: {
+    args: [id: string, newInputId?: string];
+    value: Awaited<ReturnType<typeof findClaudeSession>>;
+  };
   read: {
     args: [id: string, selection?: number | HistoryObservationRequest];
     value: Awaited<ReturnType<typeof readClaudeHistory>>;
@@ -65,7 +68,7 @@ const methods = {
     const { sessions, conflict } = await listClaudeSessions(profile);
     return { sessions, ...(conflict && { conflict: errorInfo(conflict) }) };
   },
-  lookup: (id: string) => findClaudeSession(profile, id),
+  lookup: (id: string, newInputId?: string) => findClaudeSession(profile, id, newInputId),
   read: (id: string, selection?: number | HistoryObservationRequest) =>
     readClaudeHistory(profile, id, selection),
   page: (id: string, request: PageRequest) => readClaudeHistoryPage(profile, id, request),

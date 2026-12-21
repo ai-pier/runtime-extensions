@@ -137,7 +137,7 @@ export function createProfileReader(profile: string, options: ProfileReaderOptio
 
   return {
     list: () => request('list'),
-    lookup: (id: string) => request('lookup', id),
+    lookup: (id: string, newInputId?: string) => request('lookup', id, newInputId),
     read: (id: string, selection?: number | HistoryObservationRequest) =>
       request('read', id, selection),
     page: (id: string, options: PageRequest) => request('page', id, options),

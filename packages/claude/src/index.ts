@@ -1,8 +1,8 @@
 import { createClaudeQuotaEvents } from './quota-events.ts';
 import { createClaudeQuotaAccountReader, claudeQuotaAttribution } from './quota-attribution.ts';
-import { chmod, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import {
   PierError,
@@ -16,34 +16,26 @@ import {
   type NativeObservation,
   type NativeSession,
   type ReplySettings,
-  type ResolvedProvider,
   type SessionMcpProvider,
   type SessionProviderResolver,
-  type TurnSummary,
 } from '@ai-pier/core';
 import {
   activeClaudeInventory,
   executablePresent,
-  readRegistration,
-  sessionAccess,
   sessionActivity,
   sessionForkable,
   type Inventory,
 } from './activity.ts';
 import { createProfileReader } from './profile-reader.ts';
-import { observeClaude } from './watch.ts';
-import { forkClaude, openNativeContinuation, resumeClaude, type ChildHandle } from './native.ts';
+import { trackTurns } from './turn-tracker.ts';
+import { providerResolver } from './provider.ts';
+import { createWriters } from './writers.ts';
+import { forkClaude, resumeClaude, type ChildHandle } from './native.ts';
 import { createReplyModelReader } from './reply-models.ts';
 import { createPermissionReader, validatePermissionMode } from './permissions.ts';
 import { randomUUID } from 'node:crypto';
 import { LRUCache } from 'lru-cache';
 
-/**
- * Terminal corrections are keyed per native turn and only consulted while a
- * turn is projected. Bound the registry so a long-lived daemon observing a
- * high-volume profile cannot accumulate one entry per historical turn forever.
- */
-const RESULT_STATUS_LIMIT = 16_384;
 /** One remembered permission mode per native session; only cold sessions evict. */
 const REMEMBERED_PERMISSION_LIMIT = 4_096;
 
@@ -86,7 +78,7 @@ function claudeEnvironment(inherited: NodeJS.ProcessEnv, profile: string) {
   return env;
 }
 
-interface CompatibleOptions {
+export interface CompatibleOptions {
   quotaScope?: () => import('@ai-pier/core').LocalQuotaScope;
   quotaAccountInfo?: (cwd?: string) => Promise<unknown>;
   agent: string;
@@ -99,86 +91,6 @@ interface CompatibleOptions {
   providers?: SessionProviderResolver;
   inventory(): Promise<Inventory>;
   checkWritable?(): Promise<string | undefined>;
-}
-
-function buildProviderEnv(
-  baseEnv: NodeJS.ProcessEnv,
-  resolved: ResolvedProvider,
-  requestedModel?: string,
-): NodeJS.ProcessEnv {
-  if (resolved.profile.mode !== 'proxy') return baseEnv;
-  const next: NodeJS.ProcessEnv = { ...baseEnv };
-  if (resolved.profile.baseUrl) next.ANTHROPIC_BASE_URL = resolved.profile.baseUrl;
-  if (resolved.apiKey) {
-    next.ANTHROPIC_AUTH_TOKEN = resolved.apiKey;
-    next.ANTHROPIC_API_KEY = resolved.apiKey;
-  } else {
-    delete next.ANTHROPIC_API_KEY;
-    delete next.ANTHROPIC_AUTH_TOKEN;
-  }
-  if (resolved.profile.publicHeaders && Object.keys(resolved.profile.publicHeaders).length) {
-    next.ANTHROPIC_CUSTOM_HEADERS = Object.entries(resolved.profile.publicHeaders)
-      .map(([name, value]) => `${name}: ${value}`)
-      .join('\n');
-  }
-  const effectiveModel = requestedModel?.trim() || resolved.profile.defaultModel;
-  if (effectiveModel) {
-    next.ANTHROPIC_MODEL = effectiveModel;
-    next.ANTHROPIC_DEFAULT_OPUS_MODEL = effectiveModel;
-    next.ANTHROPIC_DEFAULT_SONNET_MODEL = effectiveModel;
-    next.ANTHROPIC_DEFAULT_HAIKU_MODEL = effectiveModel;
-    next.CLAUDE_CODE_SUBAGENT_MODEL = effectiveModel;
-  } else {
-    delete next.ANTHROPIC_MODEL;
-  }
-  next.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
-  next.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = '1';
-  return next;
-}
-
-async function writeProviderSettingsFile(
-  resolved: ResolvedProvider,
-  requestedModel?: string,
-): Promise<{ path: string; cleanup: () => Promise<void> } | undefined> {
-  if (resolved.profile.mode !== 'proxy') return undefined;
-  const dir = await mkdtemp(join(tmpdir(), 'pier-claude-provider-'));
-  await chmod(dir, 0o700);
-  const settingsPath = join(dir, 'settings.json');
-  const effectiveModel = requestedModel?.trim() || resolved.profile.defaultModel;
-  const envOverrides: Record<string, string> = {
-    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
-    CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1',
-    ANTHROPIC_AUTH_TOKEN: resolved.apiKey ?? '',
-    ANTHROPIC_API_KEY: resolved.apiKey ?? '',
-    ANTHROPIC_CUSTOM_HEADERS:
-      resolved.profile.publicHeaders && Object.keys(resolved.profile.publicHeaders).length
-        ? Object.entries(resolved.profile.publicHeaders)
-            .map(([name, value]) => `${name}: ${value}`)
-            .join('\n')
-        : '',
-  };
-  if (resolved.profile.baseUrl) envOverrides.ANTHROPIC_BASE_URL = resolved.profile.baseUrl;
-  if (effectiveModel) {
-    envOverrides.ANTHROPIC_MODEL = effectiveModel;
-    envOverrides.ANTHROPIC_DEFAULT_OPUS_MODEL = effectiveModel;
-    envOverrides.ANTHROPIC_DEFAULT_SONNET_MODEL = effectiveModel;
-    envOverrides.ANTHROPIC_DEFAULT_HAIKU_MODEL = effectiveModel;
-    envOverrides.CLAUDE_CODE_SUBAGENT_MODEL = effectiveModel;
-  }
-  const payload: Record<string, unknown> = {
-    env: envOverrides,
-    ...(effectiveModel && {
-      model: effectiveModel,
-      availableModels: [effectiveModel],
-    }),
-  };
-  await writeFile(settingsPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
-  return {
-    path: settingsPath,
-    cleanup: async () => {
-      await rm(dir, { recursive: true, force: true }).catch(() => {});
-    },
-  };
 }
 
 export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapter {
@@ -198,119 +110,8 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   const profile = existsSync(resolvedProfile) ? realpathSync(resolvedProfile) : resolvedProfile;
   const env = claudeEnvironment(options.env, profile);
   const history = createProfileReader(profile);
-  const observers = new Set<Awaited<ReturnType<typeof observeClaude>>>();
-  const inFlight = new Map<
-    string,
-    { refs: number; turnIds: Set<string>; pending: Map<string, TurnSummary> }
-  >();
-  // Some CLI results (e.g. error_max_turns) have no corresponding assistant stop in JSONL.
-  const resultStatuses = new LRUCache<string, 'completed' | 'failed'>({
-    max: RESULT_STATUS_LIMIT,
-  });
-  function withResult(nativeId: string, turn: TurnSummary): TurnSummary {
-    const active = inFlight.get(nativeId);
-    if (active?.turnIds.has(turn.id)) return { ...turn, status: 'running' };
-    const status = resultStatuses.get(nativeId + ':' + turn.id);
-    return status && turn.status !== 'failed' ? { ...turn, status } : turn;
-  }
-  function publishTerminal(nativeId: string, turn: TurnSummary) {
-    if (turn.status === 'completed' || turn.status === 'failed') {
-      const active = inFlight.get(nativeId);
-      if (active) {
-        active.pending.set(turn.id, turn);
-        return;
-      }
-      for (const observer of observers) observer.terminal(nativeId, turn.id, turn.status);
-    }
-  }
-  function holdSession(initialNativeId: string, initialTurnId?: string) {
-    const ids = new Set<string>();
-    let released = false;
-    const add = (id: string) => {
-      if (released || ids.has(id)) return;
-      ids.add(id);
-      const entry = inFlight.get(id);
-      if (entry) {
-        entry.refs += 1;
-        if (initialTurnId) entry.turnIds.add(initialTurnId);
-      } else {
-        inFlight.set(id, {
-          refs: 1,
-          turnIds: new Set(initialTurnId ? [initialTurnId] : []),
-          pending: new Map(),
-        });
-      }
-    };
-    add(initialNativeId);
-    const release = () => {
-      if (released) return;
-      released = true;
-      for (const id of ids) {
-        const entry = inFlight.get(id);
-        if (!entry) continue;
-        entry.refs -= 1;
-        if (entry.refs > 0) continue;
-        inFlight.delete(id);
-        for (const turn of entry.pending.values()) {
-          publishTerminal(id, withResult(id, turn));
-        }
-      }
-    };
-    return { add, release };
-  }
-  async function canonicalCwd(value: string): Promise<string> {
-    return realpath(value).catch(() => resolve(value));
-  }
-  async function confirmInput(
-    nativeId: string,
-    cwd: string,
-    requestId: string | undefined,
-    text: string,
-    imageCount: number,
-    failed?: boolean,
-    previous?: Set<string>,
-  ) {
-    const { session, turns, messages } = await history.read(nativeId);
-    if (session.cwd !== cwd && (await canonicalCwd(session.cwd)) !== (await canonicalCwd(cwd)))
-      return;
-    // The prompt UUID owns the turn. A result frame has its own, unrelated UUID.
-    const candidates = turns.filter(({ id }) =>
-      requestId
-        ? id === requestId
-        : !previous?.has(id) && messages.some((m) => m.role === 'user' && m.turnId === id),
-    );
-    if (candidates.length !== 1) return;
-    const [turn] = candidates;
-    const input = messages.filter((m) => m.role === 'user' && m.turnId === turn.id);
-    if (
-      !input.some((m) => (requestId ? m.sourceMessageId === requestId : !text || m.text === text))
-    )
-      return;
-    if (
-      imageCount &&
-      input.filter(
-        (message) =>
-          message.presentation?.kind === 'attachment' &&
-          message.presentation.imageSource === 'input',
-      ).length < imageCount
-    )
-      return;
-    if (failed === undefined) {
-      inFlight.get(nativeId)?.turnIds.add(turn.id);
-    } else {
-      inFlight.get(nativeId)?.turnIds.delete(turn.id);
-    }
-    if (failed && turn.status !== 'failed') resultStatuses.set(nativeId + ':' + turn.id, 'failed');
-    if (
-      failed === false &&
-      turn.status === 'running' &&
-      messages.some((m) => m.turnId === turn.id && m.phase === 'final_answer' && m.text)
-    )
-      resultStatuses.set(nativeId + ':' + turn.id, 'completed');
-    const confirmed = withResult(nativeId, turn);
-    if (failed !== undefined) publishTerminal(nativeId, confirmed);
-    return confirmed;
-  }
+  const tracker = trackTurns(profile, history, readInventory);
+  const { inFlight, holdSession, confirmInput, withResult } = tracker;
   const modelsFor = createReplyModelReader(executable, env);
   const permissionModes = createPermissionReader(executable, env, permissionMode);
   const rememberedPermissions = new LRUCache<string, string>({
@@ -325,83 +126,21 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   }
   const defaultPermissionMode =
     permissionMode && permissionMode !== 'manual' ? permissionMode : undefined;
-  const retained = new Map<
-    string,
-    {
-      identity: string;
-      process: ReturnType<typeof openNativeContinuation>;
-      timeout?: NodeJS.Timeout;
-    }
-  >();
-  async function resolveProviderLaunch(providerId?: string, requestedModel?: string) {
-    const requested = providerId ?? nativeProviderId;
-    if (requested === nativeProviderId) {
-      return {
-        providerId: nativeProviderId,
-        isProxy: false,
-        env,
-        extraArgs: [] as readonly string[],
-        fingerprint: nativeProviderId,
-        defaultModel: undefined as string | undefined,
-        release: undefined as (() => void | Promise<void>) | undefined,
-      };
-    }
-    if (!providers) {
-      throw new PierError(
-        'provider_unavailable',
-        '当前 Claude Code 来源未配置模型通道管理器。',
-        409,
-      );
-    }
-    const resolved = await providers.resolve(requested, ['anthropic-messages']);
-    const isProxy = resolved.profile.mode === 'proxy';
-    const launchEnv = buildProviderEnv(env, resolved, requestedModel);
-    let settingsFile: { path: string; cleanup: () => Promise<void> } | undefined;
-    try {
-      settingsFile = await writeProviderSettingsFile(resolved, requestedModel);
-    } catch (error) {
-      await resolved.release?.();
-      throw error;
-    }
-    let released = false;
-    const release = async () => {
-      if (released) return;
-      released = true;
-      await settingsFile?.cleanup();
-      await resolved.release?.();
-    };
-    const fingerprint = JSON.stringify([
-      resolved.profile.id,
-      resolved.profile.baseUrl,
-      requestedModel ?? resolved.profile.defaultModel,
-      resolved.profile.publicHeaders,
-      Boolean(resolved.apiKey),
-    ]);
-    return {
-      providerId: resolved.profile.id,
-      isProxy,
-      env: launchEnv,
-      extraArgs: settingsFile ? (['--settings', settingsFile.path] as const) : ([] as const),
-      fingerprint,
-      defaultModel: resolved.profile.defaultModel,
-      release,
-    };
-  }
-  async function accessFor(inventory: Inventory, session: NativeSession) {
-    if (inFlight.has(session.nativeId)) {
-      return {
-        mode: 'read-only' as const,
-        reasonCode: 'session_in_use' as const,
-        reason: '会话正在执行，请等待当前轮次结束。',
-      };
-    }
-    const access = await sessionAccess(inventory, session, retained.get(session.nativeId)?.process);
-    if (access.mode === 'reply' && options.checkWritable) {
-      const reason = await options.checkWritable();
-      if (reason) return { mode: 'read-only' as const, reason };
-    }
-    return access;
-  }
+
+  const resolveProviderLaunch = providerResolver(env, providers);
+  const writers = createWriters({
+    options,
+    profile,
+    history,
+    tracker,
+    quota,
+    modelsFor,
+    permissionModes,
+    rememberedPermissions,
+    resolveProviderLaunch,
+    assertOpen,
+  });
+  const { accessFor } = writers;
   async function withActivity(
     session: NativeSession,
     inventory: Inventory,
@@ -415,7 +154,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         activity: { state: 'running', ...(waiting && { waiting }) },
       };
     }
-    const activity = await sessionActivity(profile, inventory, session.nativeId, readOpenTurn);
+    const activity = writers.ownsIdle(session.nativeId, inventory)
+      ? { state: 'idle' as const }
+      : await sessionActivity(profile, inventory, session.nativeId, readOpenTurn);
     return {
       ...session,
       activity: waiting ? { ...activity, waiting } : activity,
@@ -446,6 +187,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       access,
       messages.length > 0 || turns.length > 0,
     );
+    const active = access.mode === 'reply' && writers.activeTurn(nativeId);
     return {
       history: transcript.observation,
       detail: {
@@ -464,7 +206,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         ...(currentPermissionMode && {
           replySelection: { permissionMode: currentPermissionMode },
         }),
-        ...(access.mode === 'reply' && { canConfigureReply: true }),
+        ...(active
+          ? { steerableTurnId: active, interruptibleTurnId: active }
+          : access.mode === 'reply' && { canConfigureReply: true }),
       },
     };
   }
@@ -695,38 +439,13 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         throw error;
       }
     },
-    async observe(publish) {
-      const observer = await observeClaude(
-        profile,
-        readInventory,
-        async (nativeId, baseline) => {
-          const turns = await history.terminals(nativeId, baseline);
-          const active = inFlight.get(nativeId);
-          if (!active) {
-            return turns.map((turn) => {
-              const status = resultStatuses.get(nativeId + ':' + turn.id);
-              return status && turn.status !== 'failed' ? { ...turn, status } : turn;
-            });
-          }
-          // The result can still report a CLI-level failure after the assistant has stopped.
-          for (const turn of turns) active.pending.set(turn.id, turn);
-          return [];
-        },
-        publish,
-      );
-      observers.add(observer);
-      return () => {
-        observers.delete(observer);
-        observer.close();
-      };
-    },
+    observe: tracker.observe,
     locate: history.lookup,
     async close() {
       adapterClosed = true;
-      for (const observer of observers) observer.close();
-      observers.clear();
+      tracker.close();
       await Promise.all([
-        ...[...retained.values()].map(({ process }) => process.close()),
+        writers.close(),
         ...[...backgroundChildren].map((child) => child.close()),
       ]);
       await history.close();
@@ -799,175 +518,8 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       }
       return modelsFor(session.cwd);
     },
-    async send(nativeId, text, images, settings, context) {
-      assertOpen();
-      function checkIdle() {
-        if (inFlight.has(nativeId))
-          throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
-      }
-      checkIdle();
-      const session = await history.lookup(nativeId);
-      const assignedProvider = providers?.assigned(nativeId) ?? nativeProviderId;
-      if (settings?.provider && settings.provider !== assignedProvider) {
-        throw new PierError(
-          'fork_required',
-          '切换已有会话的模型通道需要 Fork 为新会话，请确认后执行 Fork。',
-          409,
-        );
-      }
-      await validatePermissionMode(permissionModes, settings?.permissionMode);
-      const launchProvider = await resolveProviderLaunch(assignedProvider, settings?.model);
-      let releaseTransferred = false;
-      try {
-        if (options.quotaScope && !launchProvider.isProxy)
-          await quota.account(session.cwd, nativeId);
-        if (!launchProvider.isProxy && (settings?.model || settings?.effort))
-          validateReplySettings(await modelsFor(session.cwd), settings, !!images?.length);
-        const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
-          ? {
-              ...settings,
-              ...(settings?.model || launchProvider.defaultModel
-                ? { model: settings?.model ?? launchProvider.defaultModel }
-                : {}),
-            }
-          : settings;
-        // Ownership can change while discovering models. Check it once, at the
-        // point just before launching the original session.
-        const access = await accessFor(await readInventory(), session);
-        assertOpen();
-        checkIdle();
-        if (access.mode === 'read-only') throw new PierError('read_only', access.reason, 409);
-        const mcpAccess = mcp?.access(nativeId);
-        const launch = {
-          onQuotaEvent: (raw: unknown, id: string) =>
-            quota.ingest(raw, id, launchProvider.providerId),
-          agent,
-          executable,
-          env: launchProvider.env,
-          permissionMode,
-          extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
-          mcpServers: mcpAccess && mcp!.servers(mcpAccess),
-        };
-        const confirm = (failed: boolean, previous?: Set<string>) =>
-          confirmInput(
-            nativeId,
-            session.cwd,
-            context?.requestId,
-            text,
-            images?.length ?? 0,
-            failed,
-            previous,
-          );
-        if (context?.requestId) {
-          const identity = JSON.stringify([
-            session.cwd,
-            effectiveSettings?.model,
-            effectiveSettings?.effort,
-            effectiveSettings?.permissionMode,
-            mcpAccess,
-            launchProvider.fingerprint,
-          ]);
-          let entry = retained.get(nativeId);
-          if (entry && !entry.process.ready) {
-            throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
-          }
-          if (entry && entry.identity !== identity) {
-            await entry.process.close();
-            const fresh = await accessFor(await readInventory(), session);
-            assertOpen();
-            checkIdle();
-            if (fresh.mode === 'read-only') throw new PierError('read_only', fresh.reason, 409);
-            entry = undefined;
-          }
-          if (!entry) {
-            const releaseOnClose = launchProvider.release;
-            releaseTransferred = true;
-            const process = openNativeContinuation(launch, session, effectiveSettings, async () => {
-              clearTimeout(retained.get(nativeId)?.timeout);
-              retained.delete(nativeId);
-              await releaseOnClose?.();
-            });
-            entry = { identity, process };
-            retained.set(nativeId, entry);
-          }
-          if (!releaseTransferred) await launchProvider.release?.();
-          releaseTransferred = true;
-          clearTimeout(entry.timeout);
-          entry.timeout = undefined;
-          const hold = holdSession(nativeId, context.requestId);
-          let receipt;
-          try {
-            receipt = await entry.process.send(
-              text,
-              images ?? [],
-              context.requestId,
-              context.onStream,
-              confirm,
-            );
-          } finally {
-            hold.release();
-          }
-          const observedScope = quota.sessionScope(nativeId);
-          if (!launchProvider.isProxy && observedScope)
-            await providers?.remember(nativeId, launchProvider.providerId, observedScope);
-          if (effectiveSettings?.permissionMode) {
-            rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
-          }
-          if (entry.process.ready) {
-            const owner = entry.process;
-            const registration = owner.pid ? await readRegistration(profile, owner.pid) : undefined;
-            // A result proves this turn ran. Only the native process registry can
-            // prove this writer can be kept for a later turn on the original ID.
-            if (
-              registration?.sessionId !== nativeId ||
-              !owner.ready ||
-              retained.get(nativeId) !== entry
-            ) {
-              await owner.close();
-              return receipt;
-            }
-            entry.timeout = setTimeout(() => void owner.close(), 30_000);
-            entry.timeout.unref();
-            // Keep the most recently used idle writers. Active turns never
-            // consume this budget or get evicted by another session.
-            retained.delete(nativeId);
-            retained.set(nativeId, entry);
-            const idle = [...retained.values()].filter((item) => item.process.ready);
-            if (idle.length > 4) void idle[0].process.close();
-          }
-          return receipt;
-        }
-        if (retained.has(nativeId))
-          throw new PierError('send_in_progress', '原会话仍由当前发送进程持有。', 409);
-        const hold = holdSession(nativeId);
-        try {
-          // Without a client UUID only a single new prompt can identify this submission.
-          const previous = new Set((await history.read(nativeId)).turns.map(({ id }) => id));
-          const receipt = await resumeClaude(
-            launch,
-            session,
-            text,
-            images,
-            effectiveSettings,
-            false,
-            undefined,
-            context?.requestId,
-            context?.onStream,
-            (failed) => confirm(failed, previous),
-          );
-          const observedScope = quota.sessionScope(nativeId);
-          if (!launchProvider.isProxy && observedScope)
-            await providers?.remember(nativeId, launchProvider.providerId, observedScope);
-          if (effectiveSettings?.permissionMode) {
-            rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
-          }
-          return receipt;
-        } finally {
-          hold.release();
-        }
-      } finally {
-        if (!releaseTransferred) await launchProvider.release?.();
-      }
-    },
+    supportsTurnDelivery: true,
+    send: writers.send,
+    interrupt: writers.interrupt,
   };
 }

@@ -91,7 +91,7 @@ async function readWaitTail(owner: TranscriptFile): Promise<ActivityWaitItem[]> 
 
 // The SDK catalog chooses the latest UUID copy; its UUID reader stops at the first project
 // containing that filename. A physical location is not part of SDKSessionInfo. Check the local
-// index by filename before reading any raw metadata for an SDK-selected session.
+// index by filename before reading raw metadata for an SDK-selected session.
 async function transcriptFiles(paths: string[]) {
   return (await Promise.all(paths.map(fileAt))).filter((owner) => owner !== undefined);
 }
@@ -241,8 +241,14 @@ async function summary(id: string, path: string) {
   return completeSummary(info, path);
 }
 
-export const findClaudeSession = (profile: string, id: string) =>
+export const findClaudeSession = (profile: string, id: string, newInputId?: string) =>
   readOriginal(profile, id, async (path, original): Promise<ClaudeSessionFacts> => {
+    // A fresh writer must not replay an input already recorded on the selected branch.
+    if (
+      newInputId &&
+      (await snapshotFor(id, original)).ranges.some((range) => range.id === newInputId)
+    )
+      throw new PierError('duplicate_request', '消息标识已使用。', 409);
     const [session, waitItems] = await Promise.all([summary(id, path), readWaitTail(original)]);
     return waitItems.length ? { ...session, waitItems } : session;
   });
@@ -466,7 +472,9 @@ export const readClaudeTerminals = (profile: string, id: string, baselineBytes: 
     return ranges.flatMap(({ id, summary: { status } }) => {
       const end = terminalEnds.get(id);
       if (end === undefined || end <= baselineBytes) return [];
-      return status === 'completed' || status === 'failed' ? [{ id, status }] : [];
+      return status === 'completed' || status === 'failed' || status === 'interrupted'
+        ? [{ id, status }]
+        : [];
     });
   });
 

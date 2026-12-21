@@ -48,7 +48,11 @@ export async function observeClaude(
   let ready = false;
   let closed = false;
   let updates = Promise.resolve();
-  function terminal(nativeId: string, turnId: string, status: 'completed' | 'failed') {
+  function terminal(
+    nativeId: string,
+    turnId: string,
+    status: 'completed' | 'failed' | 'interrupted',
+  ) {
     const key = nativeId + ':' + turnId;
     if (closed || emitted.has(key)) return;
     emitted.add(key);
@@ -93,7 +97,7 @@ export async function observeClaude(
         // Advance to the boundary observed before the RPC: every complete
         // record at or below this size was evaluated. An append racing the read
         // sits above it and is re-evaluated by the next invalidation; emitted
-        // dedupes any terminal returned twice.
+        // dedupes a terminal returned twice.
         baseline.set(id, size);
         signatures.set(id, sig);
       })
@@ -168,6 +172,7 @@ export async function observeClaude(
   watcher.on('error', report);
   return {
     terminal,
+    hint,
     close() {
       closed = true;
       void watcher.close();
