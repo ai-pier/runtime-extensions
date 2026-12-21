@@ -185,14 +185,14 @@ test('Relay/Claude stdout preserves JSON string separators and ignores replay, t
     { ...text('hidden'), parent_agent_id: 'child' },
     { ...text('hidden'), parent_tool_use_id: 'tool' },
     text(delta),
+    event({ type: 'content_block_stop', index: 0 }),
+    event({ type: 'message_delta', delta: { stop_reason: 'end_turn' } }),
+    event({ type: 'message_stop' }),
     {
       type: 'assistant',
       uuid: 'answer',
       message: { id: 'msg', content: [{ type: 'text', text: delta }] },
     },
-    event({ type: 'content_block_stop', index: 0 }),
-    event({ type: 'message_delta', delta: { stop_reason: 'end_turn' } }),
-    event({ type: 'message_stop' }),
     { type: 'result', subtype: 'success', is_error: false },
   ]
     .map((row) => JSON.stringify({ session_id: nativeId, ...row }))

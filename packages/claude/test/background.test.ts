@@ -271,6 +271,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     unwatchFile(gate);
     if (action === 'interrupt') process.exit(1);
     const jsonl = join(${JSON.stringify(project)}, id + '.jsonl');
+    const assistantId = randomUUID();
     if (action === 'send' || action === 'fail') {
       const prior = JSON.parse(readFileSync(jsonl, 'utf8').trim().split('\\n').at(-1));
       appendFileSync(jsonl, JSON.stringify({ type: 'user', uuid, parentUuid: prior.uuid, sessionId: id, cwd: process.cwd(), timestamp: new Date().toISOString(), isSidechain: false, message }) + '\\n');
@@ -280,10 +281,12 @@ createInterface({ input: process.stdin }).on('line', line => {
       stream({ type: 'message_start', message: { id: 'm' } });
       stream({ type: 'content_block_start', index: 0, content_block: { type: 'text' } });
       stream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'reply' } });
-      emit({ type: 'assistant', uuid: 'a', message: { id: 'm', content: [{ type: 'text', text: 'reply' }] } });
+      stream({ type: 'content_block_stop', index: 0 });
+      stream({ type: 'message_stop' });
+      emit({ type: 'assistant', uuid: assistantId, message: { id: 'm', content: [{ type: 'text', text: 'reply' }] } });
     }
     if (action !== 'fail') {
-      appendFileSync(jsonl, JSON.stringify({ type: 'assistant', uuid: randomUUID(), parentUuid: uuid, sessionId: id, cwd: process.cwd(), timestamp: new Date().toISOString(), isSidechain: false, message: { id: 'm', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'reply' }] } }) + '\\n');
+      appendFileSync(jsonl, JSON.stringify({ type: 'assistant', uuid: assistantId, parentUuid: uuid, sessionId: id, cwd: process.cwd(), timestamp: new Date().toISOString(), isSidechain: false, message: { id: 'm', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'reply' }] } }) + '\\n');
     }
     emit({ type: 'result', subtype: action === 'fail' ? 'error_during_execution' : 'success', is_error: action === 'fail' });
     if (args.includes('--session-id')) process.exit(0);
@@ -404,13 +407,18 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     if (action !== 'send')
       assert.equal(await readFile(join(dir, requestId + '.exit'), 'utf8'), 'true');
+    const observed = await adapter.read(nativeId);
     if (action === 'send') {
       assert.ok(existsSync(settings));
       retainedSettings = settings;
+      const sourceMessageId = observed.messages.findLast(
+        (message) => message.role === 'assistant' && message.turnId === requestId,
+      )?.sourceMessageId;
+      assert.ok(sourceMessageId);
       assert.deepEqual(updates, [
         { type: 'start', messageId: 'm:0' },
         { type: 'delta', messageId: 'm:0', text: 'reply' },
-        { type: 'complete', messageId: 'm:0', sourceMessageId: 'a' },
+        { type: 'complete', messageId: 'm:0', sourceMessageId },
       ]);
     } else if (action === 'fail') {
       assert.equal(settings, retainedSettings);
@@ -418,6 +426,6 @@ createInterface({ input: process.stdin }).on('line', line => {
     } else if (action === 'interrupt') {
       assert.deepEqual(updates, [{ type: 'interrupted' }]);
     }
-    assert.equal((await adapter.read(nativeId)).access.mode, 'reply');
+    assert.equal(observed.access.mode, 'reply');
   }
 }
