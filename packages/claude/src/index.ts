@@ -1,5 +1,6 @@
 import { createClaudeQuotaEvents } from './quota-events.ts';
 import { createClaudeQuotaAccountReader, claudeQuotaAttribution } from './quota-attribution.ts';
+import { canonicalStoragePath } from './canonical-path.ts';
 import { chmod, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -471,7 +472,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   return {
     agent,
     async nativeSessionRef(nativeId) {
-      return { family: 'claude', storage: await realpath(profile), nativeId };
+      return { family: 'claude', storage: await canonicalStoragePath(profile), nativeId };
     },
     quotaCapabilities: quota.capabilities,
     quotaScope: async () => quota.scope(),

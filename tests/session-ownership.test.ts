@@ -99,12 +99,19 @@ for (const family of ['codex', 'claude'] as const) {
     const native =
       family === 'codex' ? createCodexAdapter({ home: profile }) : createClaudeAdapter({ profile });
     try {
+      const beforeCreate = await native.nativeSessionRef!('native-one');
+      assert.deepEqual(beforeCreate, {
+        family,
+        storage: join(await realpath(root), 'new-profile'),
+        nativeId: 'native-one',
+      });
       await mkdir(profile);
       assert.deepEqual(await native.nativeSessionRef!('native-one'), {
         family,
         storage: await realpath(profile),
         nativeId: 'native-one',
       });
+      assert.deepEqual(beforeCreate, await native.nativeSessionRef!('native-one'));
     } finally {
       await native.close?.();
       await rm(linked);

@@ -425,7 +425,7 @@ test(
         await page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches),
         true,
       );
-      await page.getByRole('button', { name: '‹ 会话列表' }).click();
+      await page.getByRole('button', { name: '会话列表' }).click();
       await page.getByTestId('session-row').filter({ hasText: other.title }).click();
       await transcript.getByText('另一段原始记录。', { exact: true }).waitFor();
       assert.equal(await transcript.getByTestId('work-group').count(), 0);
