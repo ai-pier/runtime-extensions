@@ -40,6 +40,21 @@ export function isUnsupportedMethod(code: unknown, detail: string): boolean {
   );
 }
 
+/** HTTP 429 or explicit rate-limit RPC detail means the quota read was throttled. */
+export function isRateLimitedQuotaError(code: unknown, detail: string): boolean {
+  return code === 429 || /\b429\b|too many requests|rate[- ]?limit(?:ed|\s+exceeded)/i.test(detail);
+}
+
+/** Local RPC timeout or an upstream timeout reported over JSON-RPC. */
+export function isTimeoutRpcError(code: unknown, detail: string): boolean {
+  return (
+    code === 408 ||
+    code === 504 ||
+    ((code === 0 || code == null) && /request timeout/i.test(detail)) ||
+    /\b(?:timed?\s*out|timeout|deadline exceeded|etimedout)\b/i.test(detail)
+  );
+}
+
 async function nativeEndpoint(options: ConnectionOptions) {
   if (options.forceStdio) return 'stdio://';
   if (options.endpoint) return options.endpoint;
@@ -240,7 +255,7 @@ export async function connectCodex(
       } catch (error) {
         const code = (error as { code?: number }).code;
         const detail = error instanceof Error ? error.message : 'RPC failed';
-        if (method === 'account/rateLimits/read' && code === 429)
+        if (method === 'account/rateLimits/read' && isRateLimitedQuotaError(code, detail))
           throw new PierError(
             'quota_rate_limited',
             'Codex account quota read is rate limited.',
@@ -261,6 +276,24 @@ export async function connectCodex(
             'delivery_unknown',
             '提交操作后未收到 Codex 原生回执，请核对原会话',
             502,
+          );
+        }
+        if (
+          (code === 0 || code == null) &&
+          (ended || /transport is closed|websocket is not open/i.test(detail))
+        ) {
+          throw new PierError('codex_disconnected', 'Codex app-server connection was closed.', 503);
+        }
+        if (
+          ((code === 0 || code == null) && /request timeout/i.test(detail)) ||
+          (method === 'account/rateLimits/read' && isTimeoutRpcError(code, detail))
+        ) {
+          throw new PierError(
+            'codex_timeout',
+            `Codex ${method} timed out.`,
+            504,
+            undefined,
+            typeof code === 'number' ? { rpcCode: code } : undefined,
           );
         }
         if (
@@ -287,6 +320,8 @@ export async function connectCodex(
           'codex_rpc',
           `Codex ${method} failed (${code ?? 'transport'}): ${detail}`,
           502,
+          undefined,
+          typeof code === 'number' ? { rpcCode: code } : undefined,
         );
       } finally {
         requests.delete(request);
