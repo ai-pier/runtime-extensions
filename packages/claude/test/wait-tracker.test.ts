@@ -27,13 +27,26 @@ function assistantToolUse(
   };
 }
 
-function toolResult(toolUseId: string, content: unknown, timestamp = later): ClaudeWaitRow {
+function toolResult(
+  toolUseId: string,
+  content: unknown,
+  timestamp = later,
+  extra?: { isError?: boolean; toolUseResult?: unknown },
+): ClaudeWaitRow {
   return {
     type: 'user',
     timestamp,
+    ...(extra?.toolUseResult !== undefined ? { toolUseResult: extra.toolUseResult } : {}),
     message: {
       role: 'user',
-      content: [{ type: 'tool_result', tool_use_id: toolUseId, content }],
+      content: [
+        {
+          type: 'tool_result',
+          tool_use_id: toolUseId,
+          content,
+          ...(extra?.isError ? { is_error: true } : {}),
+        },
+      ],
     },
   };
 }
@@ -144,16 +157,109 @@ test('tool calls provide legacy identity and direct XML notifications close back
   ]);
 });
 
-test('background Agent defaults to an asynchronous subagent wait', () => {
-  const waits = scanClaudeWaits([
+test('Agent omitting run_in_background waits while running and closes on synchronous tool result', () => {
+  const rows: ClaudeWaitRow[] = [
     assistantToolUse('toolu_agent', 'Agent', {
       description: 'Research alternatives',
       subagent_type: 'researcher',
     }),
-  ]);
-  assert.deepEqual(waits, [
+    toolResult('toolu_agent', 'Research finished.', later, {
+      toolUseResult: { status: 'completed', agentId: 'a65d9d4aae68abdfa' },
+    }),
+  ];
+  assert.deepEqual(scanClaudeWaits(rows.slice(0, 1)), [
     { kind: 'subagent', id: 'toolu_agent', label: 'Research alternatives', since: at },
   ]);
+  assert.deepEqual(scanClaudeWaits(rows), []);
+});
+
+test('Agent promoted to async_launched stays open, rekeys to agentId, and closes on queued task-notification', () => {
+  const notification = `<task-notification>
+    <task-id>afcebdf9c77f56424</task-id>
+    <tool-use-id>toolu_async_agent</tool-use-id>
+    <status>completed</status>
+  </task-notification>`;
+  const rows: ClaudeWaitRow[] = [
+    assistantToolUse('toolu_async_agent', 'Agent', {
+      description: 'Gather evidence in background',
+      subagent_type: 'general-purpose',
+    }),
+    toolResult('toolu_async_agent', 'Async agent launched', later, {
+      toolUseResult: { isAsync: true, status: 'async_launched', agentId: 'afcebdf9c77f56424' },
+    }),
+    {
+      type: 'queue-operation',
+      operation: 'enqueue',
+      timestamp: '2026-12-18T10:02:00.000Z',
+      content: notification,
+    },
+  ];
+  assert.deepEqual(scanClaudeWaits(rows.slice(0, 2)), [
+    {
+      kind: 'subagent',
+      id: 'afcebdf9c77f56424',
+      label: 'Gather evidence in background',
+      since: at,
+    },
+  ]);
+  assert.deepEqual(scanClaudeWaits(rows), []);
+});
+
+test('background Bash binds backgroundTaskId and closes on TaskStop or error tool result', () => {
+  const stoppedRows: ClaudeWaitRow[] = [
+    assistantToolUse('toolu_bg_bash', 'Bash', {
+      command: 'sleep 600',
+      description: 'Long running check',
+      run_in_background: true,
+    }),
+    toolResult('toolu_bg_bash', 'Command running in background with ID: buysxg3xl', later, {
+      toolUseResult: { backgroundTaskId: 'buysxg3xl' },
+    }),
+    assistantToolUse(
+      'toolu_stop',
+      'TaskStop',
+      { task_id: 'buysxg3xl' },
+      '2026-12-18T10:02:00.000Z',
+    ),
+    toolResult('toolu_stop', 'Successfully stopped task: buysxg3xl', '2026-12-18T10:02:01.000Z', {
+      toolUseResult: { task_id: 'buysxg3xl' },
+    }),
+  ];
+  assert.deepEqual(scanClaudeWaits(stoppedRows.slice(0, 2)), [
+    { kind: 'task', id: 'buysxg3xl', label: 'Long running check', since: at },
+  ]);
+  assert.deepEqual(scanClaudeWaits(stoppedRows), []);
+
+  const erroredRows: ClaudeWaitRow[] = [
+    assistantToolUse('toolu_bg_err', 'Agent', {
+      description: 'Denied background agent',
+      run_in_background: true,
+    }),
+    toolResult('toolu_bg_err', 'Permission denied', later, { isError: true }),
+  ];
+  assert.deepEqual(scanClaudeWaits(erroredRows), []);
+});
+
+test('CronCreate pairs structured toolUseResult id when tool result text is plain prose', () => {
+  const rows: ClaudeWaitRow[] = [
+    assistantToolUse('toolu_cron_meta', 'CronCreate', {
+      cron: '25 21 9 12 *',
+      prompt: 'Check status',
+    }),
+    toolResult('toolu_cron_meta', 'Scheduled one-shot task 9dacfbd4 (25 21 9 12 *).', later, {
+      toolUseResult: { id: '9dacfbd4', recurring: false },
+    }),
+    assistantToolUse(
+      'toolu_cron_del',
+      'CronDelete',
+      { id: '9dacfbd4' },
+      '2026-12-18T10:02:00.000Z',
+    ),
+  ];
+  assert.deepEqual(scanClaudeWaits(rows.slice(0, 2)), [
+    { kind: 'timer', id: '9dacfbd4', label: 'Check status', since: at },
+  ]);
+  assert.deepEqual(scanClaudeWaits(rows), []);
 });
 
 test('foreground Agent remains a wait until its tool result returns', () => {

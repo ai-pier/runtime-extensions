@@ -1,5 +1,7 @@
-import { Parser } from 'htmlparser2';
 import type { ActivityWaitItem, ActivityWaitKind } from '@ai-pier/core';
+import { parseTaskNotification } from './task-notification-xml.ts';
+
+export { parseTaskNotification };
 
 /**
  * Pure projection of Claude Code background execution into the cross-runtime
@@ -36,6 +38,8 @@ export interface ClaudeWaitRow {
   message?: unknown;
   content?: unknown;
   origin?: unknown;
+  operation?: unknown;
+  toolUseResult?: unknown;
 }
 
 interface WaitState {
@@ -138,61 +142,6 @@ function resultText(content: unknown): string {
     .join('\n');
 }
 
-interface NotificationEnvelope {
-  taskId?: string;
-  toolUseId?: string;
-  status?: string;
-}
-
-/** Read only direct task-notification fields; nested result fields are ignored. */
-export function parseTaskNotification(text: string): NotificationEnvelope[] {
-  const results: NotificationEnvelope[] = [];
-  let depth = 0;
-  let rootDepth = -1;
-  let field: 'task-id' | 'tool-use-id' | 'status' | undefined;
-  let current: NotificationEnvelope | undefined;
-  let buffer = '';
-  const parser = new Parser(
-    {
-      onopentag(name) {
-        depth += 1;
-        if (depth === 1 && name === 'task-notification') {
-          rootDepth = 1;
-          current = {};
-        } else if (depth === 2 && rootDepth === 1) {
-          if (name === 'task-id' || name === 'tool-use-id' || name === 'status') {
-            field = name;
-            buffer = '';
-          }
-        }
-      },
-      ontext(value) {
-        if (field) buffer += value;
-      },
-      onclosetag(name) {
-        if (depth === 2 && field && current) {
-          const value = buffer.trim();
-          if (field === 'task-id' && value) current.taskId = value;
-          if (field === 'tool-use-id' && value) current.toolUseId = value;
-          if (field === 'status' && value) current.status = value.toLowerCase();
-          field = undefined;
-          buffer = '';
-        }
-        depth -= 1;
-        if (depth === 0 && rootDepth === 1 && current) {
-          if (current.taskId || current.toolUseId) results.push(current);
-          current = undefined;
-          rootDepth = -1;
-        }
-        if (name === 'task-notification' && depth === 0) rootDepth = -1;
-      },
-    },
-    { xmlMode: true },
-  );
-  parser.end(text);
-  return results;
-}
-
 function parseJsonRecord(text: string): Record<string, unknown> | undefined {
   try {
     const value: unknown = JSON.parse(text);
@@ -215,10 +164,30 @@ export function scanClaudeWaits(
   const byToolUse = new Map<string, string>();
   const toolCalls = new Map<string, ToolCallFact>();
   const cronByToolUse = new Map<string, string>();
+  const stopTargets = new Map<string, string>();
 
   const rememberTool = (toolUseId: string, fact: ToolCallFact) => {
     toolCalls.set(toolUseId, fact);
     byToolUse.set(toolUseId, fact.key);
+  };
+
+  const rekeyToolTask = (toolUseId: string, nativeId: string) => {
+    const oldKey = byToolUse.get(toolUseId);
+    const newKey = `task:${nativeId}`;
+    const existing = oldKey ? tasks.get(oldKey) : undefined;
+    if (!existing) return;
+    if (oldKey && oldKey !== newKey) tasks.delete(oldKey);
+    const merged = tasks.get(newKey);
+    tasks.set(newKey, {
+      ...existing,
+      key: newKey,
+      id: nativeId,
+      since: merged?.since ?? existing.since,
+      label: existing.label ?? merged?.label,
+    });
+    byToolUse.set(toolUseId, newKey);
+    const fact = toolCalls.get(toolUseId);
+    if (fact) fact.key = newKey;
   };
 
   const removeByTaskId = (taskId: string) => {
@@ -227,7 +196,10 @@ export function scanClaudeWaits(
     if (state?.id) tasks.delete(`task:${state.id}`);
     tasks.delete(key);
     for (const [toolUseId, mapped] of byToolUse) {
-      if (mapped === key) byToolUse.delete(toolUseId);
+      if (mapped === key) {
+        byToolUse.delete(toolUseId);
+        toolCalls.delete(toolUseId);
+      }
     }
   };
 
@@ -364,6 +336,11 @@ export function scanClaudeWaits(
     }
 
     const blocks = toolBlocks(row.message);
+    const toolResultCount = blocks.reduce(
+      (count, block) => count + (block.type === 'tool_result' ? 1 : 0),
+      0,
+    );
+    const rowToolMeta = toolResultCount === 1 ? record(row.toolUseResult) : {};
     for (const block of blocks) {
       if (block.type === 'tool_use') {
         const toolUseId = stringField(block.id);
@@ -402,8 +379,14 @@ export function scanClaudeWaits(
           continue;
         }
 
+        if (name === 'taskstop' || name === 'killshell') {
+          const targetId = stringField(input.task_id) ?? stringField(input.shell_id);
+          if (targetId) stopTargets.set(toolUseId, targetId);
+          continue;
+        }
+
         if (name === 'agent' || name === 'task') {
-          const background = input.run_in_background !== false;
+          const background = booleanField(input.run_in_background);
           const key = `task:tool:${toolUseId}`;
           tasks.set(key, {
             key,
@@ -453,25 +436,69 @@ export function scanClaudeWaits(
         const toolUseId = stringField(block.tool_use_id);
         if (!toolUseId) continue;
         const text = resultText(block.content);
+        const isError = booleanField(block.is_error);
+
+        const stopId = stopTargets.get(toolUseId);
+        if (stopId !== undefined) {
+          stopTargets.delete(toolUseId);
+          if (!isError) {
+            removeByTaskId(stringField(rowToolMeta.task_id) ?? stopId);
+          }
+        }
+
         const cronKey = cronByToolUse.get(toolUseId);
         if (cronKey) {
-          const output = parseJsonRecord(text);
-          const cronId = stringField(output?.id);
-          if (cronId) {
-            const state = timers.get(cronKey);
-            if (state) {
-              state.id = cronId;
-              timers.set(`timer:${cronId}`, state);
-              timers.delete(cronKey);
+          cronByToolUse.delete(toolUseId);
+          if (isError) {
+            timers.delete(cronKey);
+          } else {
+            const output = parseJsonRecord(text);
+            const cronId = stringField(rowToolMeta.id) ?? stringField(output?.id);
+            if (cronId) {
+              const state = timers.get(cronKey);
+              if (state) {
+                state.id = cronId;
+                timers.set(`timer:${cronId}`, state);
+                timers.delete(cronKey);
+              }
             }
           }
         }
+
         const fact = toolCalls.get(toolUseId);
-        if (fact && !fact.background) removeByToolUse(toolUseId);
+        if (fact) {
+          const metaStatus = stringField(rowToolMeta.status)?.toLowerCase();
+          const asyncLaunched =
+            booleanField(rowToolMeta.isAsync) || metaStatus === 'async_launched';
+          const nativeTaskId =
+            stringField(rowToolMeta.backgroundTaskId) ??
+            stringField(rowToolMeta.agentId) ??
+            stringField(rowToolMeta.task_id);
+          if (isError || (metaStatus && TERMINAL_STATUSES.has(metaStatus))) {
+            removeByToolUse(toolUseId);
+          } else if (asyncLaunched) {
+            fact.background = true;
+            const state = tasks.get(fact.key);
+            if (state) state.background = true;
+            if (nativeTaskId) rekeyToolTask(toolUseId, nativeTaskId);
+          } else if (!fact.background) {
+            removeByToolUse(toolUseId);
+          } else if (nativeTaskId) {
+            rekeyToolTask(toolUseId, nativeTaskId);
+          }
+        }
       }
     }
 
-    for (const text of textBlocks(row.message)) {
+    const notificationTexts = textBlocks(row.message);
+    if (
+      row.type === 'queue-operation' &&
+      stringField(row.operation) === 'enqueue' &&
+      typeof row.content === 'string'
+    ) {
+      notificationTexts.push(row.content);
+    }
+    for (const text of notificationTexts) {
       for (const notice of parseTaskNotification(text)) {
         const terminal = !notice.status || TERMINAL_STATUSES.has(notice.status);
         if (!terminal) continue;
