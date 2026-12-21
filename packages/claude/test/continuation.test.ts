@@ -64,6 +64,12 @@ for await(const line of createInterface({input:process.stdin})){
     register('idle');
     emit({type:'result',uuid:randomUUID(),subtype:'error_during_execution',is_error:true});
     if(pending){
+      if(mode==='reject-next'){
+        emit({type:'result',subtype:'error_during_execution',is_error:true,num_turns:0,
+          user_message_uuid:pending.uuid,errors:['Invalid input']});
+        process.exitCode=1;
+        break;
+      }
       init();
       replay(pending);
       pending=undefined;
@@ -321,6 +327,27 @@ test(
     await assert.rejects(stop(turnId), { code: 'turn_changed' });
     await stop(id);
     assert.equal((await read()).session.activity?.state, 'idle');
+  },
+);
+
+test(
+  'a pre-init failure settles the steer that became the root of the next run',
+  { timeout: 10000 },
+  async (t) => {
+    const { nativeId, turnId, steer, waitForFile, stop, running, registrations } = await setup(
+      t,
+      'reject-next',
+    );
+    const rejected = assert.rejects(steer('defer', randomUUID()), {
+      code: 'native_rejected',
+      status: 422,
+      message: /Invalid input/,
+    });
+    await waitForFile('deferred');
+    await stop();
+    await rejected;
+    assert.deepEqual(await running, { nativeId, turnId });
+    assert.deepEqual(registrations(), []);
   },
 );
 

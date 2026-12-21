@@ -12,7 +12,9 @@ import {
   type NativeStreamUpdate,
 } from '@ai-pier/core';
 import { startClaude } from './native-start.ts';
+import { object } from './tool-step.ts';
 import {
+  nativeResultSchema,
   resumeProcess,
   reportNativeError,
   resultReceipt,
@@ -95,12 +97,15 @@ export async function resumeClaude(
   lines.on('data', (line: string) => {
     if (!line.trim()) return;
     try {
-      const row: Result = JSON.parse(line);
+      const raw: unknown = JSON.parse(line);
+      if (raw === null) throw new Error('Invalid native frame');
+      const row = object(raw);
       onQuotaEvent?.(row, session.nativeId);
       progress?.ingest(row);
       if (row.type === 'system' && row.subtype === 'init')
         initialized = row.session_id === session.nativeId;
-      if (row.type === 'result') result = row;
+      if (row.type === 'result' && row.parent_tool_use_id == null && row.parent_agent_id == null)
+        result = nativeResultSchema.parse(row);
     } catch {
       malformed = true;
     }

@@ -13,6 +13,7 @@ import {
 import { jsonLines } from './json-lines.ts';
 import { object } from './tool-step.ts';
 import {
+  nativeResultSchema,
   resumeProcess,
   resultReceipt,
   textProgress,
@@ -173,9 +174,18 @@ export function openNativeContinuation(
       !ids.includes(current.root.id)
     )
       return;
-    if (!current.initialized) throw new Error('Unexpected result before init');
-    for (const id of ids) acknowledge(current, id);
     const success = row.subtype === 'success' && !row.is_error;
+    if (!current.initialized) {
+      if (success) throw new Error('Unexpected result before init');
+      // A terminal rejection ends this run even if the root was a pending steer.
+      active = undefined;
+      for (const input of current.inputs.values()) {
+        if (input !== current.root) input.receipt?.reject(unknownDelivery());
+      }
+      current.result.resolve(row);
+      return;
+    }
+    for (const id of ids) acknowledge(current, id);
     if (success && !current.root.accepted) {
       abort(new Error('Unconfirmed native result'));
       return;
@@ -239,26 +249,7 @@ export function openNativeContinuation(
     )
       acknowledge(current, row.uuid);
     current.progress?.ingest(row);
-    if (row.type === 'result') {
-      const { subtype, is_error, user_message_uuid, user_message_uuids } = row;
-      if (
-        typeof subtype !== 'string' ||
-        (is_error !== undefined && typeof is_error !== 'boolean') ||
-        (user_message_uuid !== undefined && typeof user_message_uuid !== 'string') ||
-        (user_message_uuids !== undefined &&
-          (!Array.isArray(user_message_uuids) ||
-            !user_message_uuids.every((id) => typeof id === 'string')))
-      )
-        throw new Error('Invalid result');
-      finish(current, {
-        type: 'result',
-        session_id: nativeId,
-        subtype,
-        is_error,
-        user_message_uuid,
-        user_message_uuids,
-      });
-    }
+    if (row.type === 'result') finish(current, nativeResultSchema.parse(row));
   }
   lines.on('data', (line: string) => {
     if (!line.trim() || closing) return;
@@ -336,7 +327,11 @@ export function openNativeContinuation(
             interrupted,
           );
       }
+      root.receipt?.resolve({ ...receipt, clientMessageId: root.id });
       return receipt;
+    } catch (error) {
+      root.receipt?.reject(error);
+      throw error;
     } finally {
       if (interrupted) control?.done.resolve();
       else control?.done.reject(turnChanged());

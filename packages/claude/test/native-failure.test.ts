@@ -4,7 +4,12 @@ import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/pro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import type { NativeChange, NativeDetail, NativeStreamUpdate } from '@ai-pier/core';
+import {
+  PierError,
+  type NativeChange,
+  type NativeDetail,
+  type NativeStreamUpdate,
+} from '@ai-pier/core';
 import { selectConversation } from '@ai-pier/core/agent-view';
 import { visibleAnswer } from '@ai-pier/core/timeline';
 import { createClaudeCompatibleAdapter } from '../src/index.ts';
@@ -76,6 +81,138 @@ function summary(detail: NativeDetail, agent: string) {
     },
     1,
   ).exchanges[0];
+}
+
+const resizeError =
+  'Unable to resize image — dimensions exceed the 2000x2000px limit and image processing failed. Please resize the image to reduce its pixel dimensions.';
+const stackFrame = '    at resolve (node:internal/modules/esm/resolve:100:10)';
+const rejectedResult = {
+  subtype: 'error_during_execution',
+  duration_ms: 0,
+  is_error: true,
+  num_turns: 0,
+  errors: [
+    `${resizeError}\n${stackFrame}`,
+    `Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'sharp'\n${stackFrame}`,
+  ],
+};
+
+for (const continuation of [true, false]) {
+  const mode = continuation ? 'continuation' : 'one-shot resume';
+  const cases = [
+    {
+      name: 'reports the CLI image rejection before init',
+      status: 422,
+      detail: resizeError,
+    },
+    {
+      name: 'uses a bounded result summary when errors contains only stack frames',
+      row: {
+        subtype: 'success',
+        errors: [stackFrame, 'file:///example/node_modules/fixture.mjs:1:2'],
+        result: 'Invalid input: ' + 'x'.repeat(500) + '\n' + stackFrame,
+      },
+      status: 422,
+      detail: 'Invalid input: ' + 'x'.repeat(240 - 'Invalid input: '.length - 1) + '…',
+    },
+    {
+      name: 'keeps a failure after an attempted turn uncertain',
+      init: true,
+      row: { num_turns: 1 },
+      status: 502,
+      detail: resizeError,
+    },
+    {
+      name: 'keeps a pre-init failure without a turn count uncertain',
+      row: { num_turns: undefined },
+      status: 502,
+      detail: resizeError,
+    },
+    {
+      name: 'rejects a result for another session',
+      row: { session_id: 'other' },
+      status: 502,
+      detail: '回执未对应选中的原会话',
+    },
+    {
+      name: 'rejects a nonnumeric turn count',
+      row: { num_turns: '0' },
+      status: 502,
+    },
+    {
+      name: 'rejects a nonstring entry in errors',
+      row: { errors: [resizeError, { message: 'Invalid CLI payload' }] },
+      status: 502,
+    },
+    {
+      name: 'rejects a nonstring result detail',
+      row: { result: { message: 'Invalid CLI payload' } },
+      status: 502,
+    },
+    ...(continuation
+      ? [
+          {
+            name: 'rejects success before init even when the result references the input',
+            row: { subtype: 'success', is_error: false, user_message_uuid: 'request' },
+            status: 502,
+          },
+        ]
+      : []),
+  ];
+  for (const { name, row, init, status, detail } of cases) {
+    test(`${mode} ${name}`, async (t) => {
+      const { nativeId, file, executable, open, row: historyRow, lines } = await transcript(t);
+      const seed = historyRow('user', 'seed');
+      await writeFile(file, lines(seed));
+      const frames = [
+        { type: 'system', subtype: 'hook_started', session_id: nativeId },
+        { type: 'system', subtype: 'hook_response', session_id: nativeId },
+        ...(init ? [{ type: 'system', subtype: 'init', session_id: nativeId }] : []),
+        { type: 'result', session_id: nativeId, ...rejectedResult, ...row },
+      ];
+      await writeFile(
+        executable,
+        `#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { createInterface } from 'node:readline';
+for await (const line of createInterface({ input: process.stdin })) {
+  const input = JSON.parse(line);
+  assert.equal(input.session_id, ${JSON.stringify(nativeId)});
+  assert.equal(input.message.content.at(-1).type, 'image');
+  process.stdout.write(${JSON.stringify(frames.map((frame) => JSON.stringify(frame)).join('\n') + '\n')});
+  process.exitCode = 1;
+  break;
+}
+process.stdin.destroy();
+`,
+        { mode: 0o700 },
+      );
+      const adapter = open('relay');
+      t.after(() => adapter.close!());
+      await assert.rejects(
+        adapter.send(
+          nativeId,
+          'inspect',
+          [{ mediaType: 'image/png', data: 'AA==' }],
+          undefined,
+          continuation ? { requestId: 'request' } : undefined,
+        ),
+        (error: unknown) => {
+          assert.ok(error instanceof PierError);
+          assert.equal(error.status, status);
+          assert.equal(error.code, status === 422 ? 'native_rejected' : 'delivery_unknown');
+          if (detail) assert.ok(error.message.includes(detail), error.message);
+          if (status === 422) assert.doesNotMatch(error.message, /回执未对应选中的原会话/);
+          assert.doesNotMatch(
+            error.message,
+            /[\r\n]|ERR_MODULE_NOT_FOUND|node:internal|node_modules/,
+          );
+          return true;
+        },
+      );
+      assert.equal(await readFile(file, 'utf8'), lines(seed));
+    });
+  }
 }
 
 for (const agent of ['claude', 'relay']) {

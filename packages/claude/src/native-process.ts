@@ -1,6 +1,8 @@
 import type { ProjectWatchFactory } from './project-watch.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { channel } from 'node:diagnostics_channel';
+import { stripVTControlCharacters } from 'node:util';
+import { z } from 'zod';
 import { nativeTextStream } from './stream.ts';
 import {
   PierError,
@@ -21,14 +23,22 @@ export function reportNativeError(stage: string, error: unknown) {
   });
 }
 
-export interface Result {
+export const nativeResultSchema = z.object({
+  type: z.literal('result'),
+  subtype: z.string(),
+  session_id: z.string().optional(),
+  user_message_uuid: z.string().optional(),
+  user_message_uuids: z.array(z.string()).optional(),
+  is_error: z.boolean().optional(),
+  errors: z.array(z.string()).optional(),
+  result: z.string().optional(),
+  num_turns: z.number().finite().optional(),
+});
+
+export interface Result extends Omit<z.infer<typeof nativeResultSchema>, 'type' | 'subtype'> {
   type?: string;
   subtype?: string;
-  session_id?: string;
   uuid?: string;
-  user_message_uuid?: string;
-  user_message_uuids?: string[];
-  is_error?: boolean;
 }
 const START_KILL_GRACE_MS = 2_000;
 
@@ -200,6 +210,23 @@ export function turnReceipt(nativeId: string, turn: TurnSummary): Receipt {
   return { nativeId, turnId: turn.id, ...(turn.status === 'failed' && { turnStatus: 'failed' }) };
 }
 
+function formatNativeResultError(result: Result): string | undefined {
+  const maxLength = 240;
+  const stackFrame =
+    /^(?:at\s|node:|internal\/|Require stack:|(?:file:\/\/|[\\/]|[a-z]:[\\/]).*:\d+(?::\d+)?$)/i;
+  for (const value of [...(result.errors ?? []), result.result ?? '']) {
+    const line = stripVTControlCharacters(value)
+      .trim()
+      .split(/[\r\n\u2028\u2029]/, 1)[0]
+      .trim();
+    if (!line || stackFrame.test(line)) continue;
+    const detail = line.startsWith('Error [ERR_MODULE_NOT_FOUND]:')
+      ? line.split(' imported from ', 1)[0]
+      : line;
+    return detail.length <= maxLength ? detail : detail.slice(0, maxLength - 1) + '…';
+  }
+}
+
 export async function resultReceipt(
   result: Result | undefined,
   agent: NativeLaunch['agent'],
@@ -237,9 +264,16 @@ export async function resultReceipt(
   }
   if (failed) {
     publish({ type: 'interrupted' });
+    const detail = formatNativeResultError(result);
+    if (result.num_turns === 0)
+      throw new PierError(
+        'native_rejected',
+        `${agentName(agent)} 拒绝了本轮消息${detail ? `：${detail}` : '。'}`,
+        422,
+      );
     throw new PierError(
       'delivery_unknown',
-      `${agentName(agent)} 报告本轮失败，尚未确认消息送达，请核对原会话`,
+      `${agentName(agent)} 报告本轮失败${detail ? `（${detail}）` : ''}，尚未确认消息送达，请核对原会话`,
       502,
     );
   }
