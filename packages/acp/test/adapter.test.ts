@@ -27,8 +27,8 @@ test('both presets coexist in PierService and reopen public IDs without listing 
   const o = await mount('o', opencode);
   const service = new PierService([g, o], () => true);
   assert.deepEqual(service.runtimeSources(), [
-    { id: 'acp-gemini', label: 'Gemini CLI', canCreate: true },
-    { id: 'acp-opencode', label: 'OpenCode', canCreate: true },
+    { id: 'acp-gemini', label: 'Gemini CLI', canCreate: true, canListModels: true },
+    { id: 'acp-opencode', label: 'OpenCode', canCreate: true, canListModels: true },
   ]);
   assert.deepEqual(g.launch.args, ['--acp']);
   assert.equal(g.launch.gemini, g.profile);

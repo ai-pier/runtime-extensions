@@ -129,7 +129,7 @@ test('fork() supports zero-turn read-only plan fork on locked sessions and retai
   assert.equal(adapter.forkRequiresPrompt, false);
   const service = new PierService([{ source: profile, adapter, label: 'Agy CLI' }], () => true);
   assert.deepEqual(service.runtimeSources(), [
-    { id: 'agy', label: 'Agy CLI', canCreate: true, canFork: true },
+    { id: 'agy', label: 'Agy CLI', canCreate: true, canListModels: true, canFork: true },
   ]);
 
   // Zero-turn read-only fork: permissionMode='plan' + pierMcp='read' overrides parent's read-write!

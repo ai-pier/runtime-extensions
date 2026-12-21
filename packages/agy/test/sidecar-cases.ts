@@ -157,7 +157,7 @@ test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and p
 
   const service = new PierService([{ source: profile, adapter, label: 'Agy App' }], () => true);
   assert.deepEqual(service.runtimeSources(), [
-    { id: 'agy-app', label: 'Agy App', canCreate: true },
+    { id: 'agy-app', label: 'Agy App', canCreate: true, canListModels: true },
   ]);
 
   // Existing session shows access: reply and acceptsImages: true even while Antigravity App holds presence lock.

@@ -120,7 +120,9 @@ test('Agy CLI full HTTP daemon flow: runtime discovery, create, stream, approval
 
   // 1. Runtime discovery & permission modes & models
   const runtimes = await client.runtimes();
-  assert.deepEqual(runtimes, [{ id: 'agy', label: 'Agy CLI', canCreate: true, canFork: true }]);
+  assert.deepEqual(runtimes, [
+    { id: 'agy', label: 'Agy CLI', canCreate: true, canListModels: true, canFork: true },
+  ]);
   const modes = await client.permissionModes('agy');
   assert.ok(modes.some((m) => m.id === 'default' && m.isDefault));
   assert.ok(modes.some((m) => m.id === 'accept-edits'));
