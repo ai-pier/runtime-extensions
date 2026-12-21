@@ -445,6 +445,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   const legacy = new LegacyHistory(config.home);
   const rememberedPermissions = new Map<string, string>();
   const listeners = new Set<(hint: NativeChange) => void>();
+  let adapterClosed = false;
   let connection: Promise<CodexRpc> | undefined;
   let observedRpc: CodexRpc | undefined;
   let stopObserving: (() => void) | undefined;
@@ -607,6 +608,9 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     }
   }
   const open = async () => {
+    if (adapterClosed) {
+      throw new PierError('codex_disconnected', 'Codex adapter is closed.', 503);
+    }
     if (!connection) {
       let next: Promise<CodexRpc> | undefined;
       next = (
@@ -622,6 +626,10 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       connection = next;
     }
     const rpc = await connection;
+    if (adapterClosed) {
+      if (!options.rpc) await rpc.close?.().catch(() => {});
+      throw new PierError('codex_disconnected', 'Codex adapter is closed.', 503);
+    }
     observeInputs(rpc);
     observeApprovals(rpc);
     if (listeners.size && observedRpc !== rpc) {
@@ -640,6 +648,9 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     isProxy: boolean;
     profile?: ProviderProfile;
   }> {
+    if (adapterClosed) {
+      throw new PierError('codex_disconnected', 'Codex adapter is closed.', 503);
+    }
     const requested = providerId ?? nativeProviderId;
     if (requested === nativeProviderId) {
       return { rpc: await open(), providerId: nativeProviderId, isProxy: false };
@@ -702,6 +713,10 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       );
     }
 
+    if (adapterClosed) {
+      await resolved.release?.();
+      throw new PierError('codex_disconnected', 'Codex adapter is closed.', 503);
+    }
     const entry: {
       fingerprint: string;
       rpc: Promise<CodexRpc>;
@@ -762,7 +777,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     return open();
   }
   function observeLoaded(control: CodexRpc, metadata: ThreadHeader) {
-    if (observedRpc !== control || !control.openObserver) return;
+    if (adapterClosed || observedRpc !== control || !control.openObserver) return;
     if (metadata.status.type === 'notLoaded') {
       joined.delete(metadata.id);
       controlSubscriptions.delete(metadata.id);
@@ -778,6 +793,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     joined.set(id, join);
     void (async () => {
       await requireContext(control, metadata);
+      if (adapterClosed) return;
       if (!peer) {
         const opening = control.openObserver!(() => {
           if (peer !== opening) return;
@@ -1597,13 +1613,14 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       return { nativeId, turnId: result.turn.id, ...identity };
     },
     async close() {
+      adapterClosed = true;
       stopObserving?.();
       listeners.clear();
       livePlans.clear();
       modelCache.clear();
+      quota.close();
       await closePeer();
       await Promise.all([...proxyPool.entries()].map(([id, entry]) => closeProxyEntry(id, entry)));
-      quota.close();
       const active = connection;
       connection = undefined;
       const rpc = options.rpc ?? (active ? await active.catch(() => undefined) : undefined);
