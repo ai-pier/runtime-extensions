@@ -263,12 +263,15 @@ appendFileSync(${JSON.stringify(file)},${JSON.stringify(lines(prompt, progress, 
           requestId,
           onStream: (event) => stream.push(event),
         });
-        assert.deepEqual(receipt, { nativeId, turnId: requestId, turnStatus: 'failed' });
+        assert.deepEqual(receipt, { nativeId, turnId: requestId, clientMessageId: requestId });
+        await t.waitFor(
+          () => assert.deepEqual(transitions, [{ type: 'turn.failed', turnId: requestId }]),
+          { interval: 10 },
+        );
         assert.deepEqual(stream, [{ type: 'turnFailed', turnId: requestId }]);
         current = (
           await live.readObserved!(nativeId, { changedTurns: [requestId], rewritten: false })
         ).detail;
-        assert.deepEqual(transitions, [{ type: 'turn.failed', turnId: requestId }]);
       } finally {
         stop();
         await live.close!();

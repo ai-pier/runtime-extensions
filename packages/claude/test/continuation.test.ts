@@ -97,6 +97,11 @@ for await(const line of createInterface({input:process.stdin})){
   }
   mode=action;
   init();
+  if(mode==='stream-without-replay'){
+    append('user',frame.message,frame.uuid);
+    emit({type:'stream_event',event:{type:'message_start',message:{id:'m'}}});
+    continue;
+  }
   replay(frame);
   if(mode==='once')end();
 }
@@ -164,11 +169,12 @@ async function setup(t: TestContext, mode = 'wait') {
   const stop = (id: string = turnId) => adapter.interrupt!(nativeId, id);
   const waitForFile = (name: string) =>
     t.waitFor(() => assert.ok(existsSync(join(dir, name))), { interval: 10 });
-  const running = send(mode, turnId);
   t.after(async () => {
     await adapter.close!();
     await rm(dir, { recursive: true, force: true });
   });
+  const receipt = await send(mode, turnId);
+  assert.deepEqual(receipt, { nativeId, turnId, clientMessageId: turnId });
   await t.waitFor(async () => assert.equal((await read()).steerableTurnId, turnId), {
     interval: 10,
   });
@@ -182,7 +188,6 @@ async function setup(t: TestContext, mode = 'wait') {
     stop,
     read,
     waitForFile,
-    running,
     external,
     registrations,
     create,
@@ -194,7 +199,7 @@ test(
   'one writer acknowledges each steer by UUID before its shared result',
   { timeout: 10000 },
   async (t) => {
-    const { adapter, dir, nativeId, turnId, steer, stop, read, running } = await setup(t);
+    const { adapter, dir, nativeId, turnId, steer, stop, read } = await setup(t);
     const detail = await read();
     assert.equal(adapter.supportsTurnDelivery, true);
     assert.deepEqual(detail.access, { mode: 'reply' });
@@ -217,13 +222,19 @@ test(
     await assert.rejects(steer('more', first), { code: 'duplicate_request' });
     assert.equal((await read()).interruptibleTurnId, turnId);
     assert.deepEqual(await steer('finish', last), { nativeId, turnId, clientMessageId: last });
-    assert.deepEqual(await running, { nativeId, turnId });
+    await t.waitFor(
+      async () => {
+        const settled = await read();
+        assert.equal(settled.steerableTurnId, undefined);
+        assert.equal(settled.session.activity?.state, 'idle');
+      },
+      { interval: 10 },
+    );
     assert.deepEqual(readFileSync(join(dir, 'writes'), 'utf8').trim().split('\n'), [
       turnId,
       first,
       last,
     ]);
-    assert.equal((await read()).steerableTurnId, undefined);
     await assert.rejects(steer('late', randomUUID()), { code: 'turn_changed' });
   },
 );
@@ -232,7 +243,7 @@ test(
   'only the live writer owns controls, a second registration or another adapter cannot take over',
   { timeout: 10000 },
   async (t) => {
-    const { nativeId, turnId, steer, stop, read, running, external, create } = await setup(t);
+    const { nativeId, turnId, steer, stop, read, external, create } = await setup(t);
     const other = create();
     try {
       const detail = await other.read(nativeId);
@@ -258,7 +269,7 @@ test(
     await assert.rejects(stop(), { code: 'read_only' });
     external.pop();
     await stop();
-    await running;
+    assert.equal((await read()).session.activity?.state, 'idle');
   },
 );
 
@@ -266,7 +277,7 @@ test(
   'interrupt waits for the matching control response and terminal, then reuses the idle writer',
   { timeout: 10000 },
   async (t) => {
-    const { adapter, nativeId, turnId, stop, read, running, send, registrations, updates, create } =
+    const { adapter, nativeId, turnId, stop, read, send, registrations, updates, create } =
       await setup(t);
     const pid = registrations()[0].pid;
     const transitions: string[] = [];
@@ -281,11 +292,17 @@ test(
     assert.equal(idle.access.mode, 'reply');
     assert.equal(idle.interruptibleTurnId, undefined);
     assert.equal(idle.steerableTurnId, undefined);
-    assert.deepEqual(await running, { nativeId, turnId });
     assert.deepEqual(updates, [{ type: 'interrupted' }]);
     await assert.rejects(stop(), { code: 'turn_changed' });
     const next = randomUUID();
-    assert.deepEqual(await send('once', next), { nativeId, turnId: next });
+    assert.deepEqual(await send('once', next), {
+      nativeId,
+      turnId: next,
+      clientMessageId: next,
+    });
+    await t.waitFor(async () => assert.equal((await read()).session.activity?.state, 'idle'), {
+      interval: 10,
+    });
     assert.equal(registrations()[0].pid, pid);
     await adapter.close!();
     const fresh = create();
@@ -304,25 +321,37 @@ test(
 );
 
 test('a rejected interrupt leaves the running turn steerable', { timeout: 10000 }, async (t) => {
-  const { turnId, stop, read, steer, running } = await setup(t, 'deny');
+  const { turnId, stop, read, steer } = await setup(t, 'deny');
   await assert.rejects(stop(), { code: 'interrupt_failed' });
   assert.equal((await read()).steerableTurnId, turnId);
   await steer('finish', randomUUID());
-  await running;
+  await t.waitFor(async () => assert.equal((await read()).session.activity?.state, 'idle'), {
+    interval: 10,
+  });
 });
+
+test(
+  'a compatible CLI that streams after persisting user input admits without a user replay frame',
+  { timeout: 10000 },
+  async (t) => {
+    const { turnId, read, stop } = await setup(t, 'stream-without-replay');
+    assert.equal((await read()).interruptibleTurnId, turnId);
+    await stop();
+    assert.equal((await read()).session.activity?.state, 'idle');
+  },
+);
 
 test(
   'a steer replayed after interrupt belongs to the next native run',
   { timeout: 10000 },
   async (t) => {
-    const { nativeId, turnId, steer, waitForFile, stop, running, read } = await setup(t);
+    const { nativeId, turnId, steer, waitForFile, stop, read } = await setup(t);
     const id = randomUUID();
     const pending = steer('defer', id);
     await waitForFile('deferred');
     await assert.rejects(steer('defer', id), { code: 'duplicate_request' });
     await stop();
     assert.deepEqual(await pending, { nativeId, turnId: id, clientMessageId: id });
-    assert.deepEqual(await running, { nativeId, turnId });
     assert.equal((await read()).interruptibleTurnId, id);
     await assert.rejects(stop(turnId), { code: 'turn_changed' });
     await stop(id);
@@ -334,10 +363,7 @@ test(
   'a pre-init failure settles the steer that became the root of the next run',
   { timeout: 10000 },
   async (t) => {
-    const { nativeId, turnId, steer, waitForFile, stop, running, registrations } = await setup(
-      t,
-      'reject-next',
-    );
+    const { steer, waitForFile, stop, registrations } = await setup(t, 'reject-next');
     const rejected = assert.rejects(steer('defer', randomUUID()), {
       code: 'native_rejected',
       status: 422,
@@ -346,8 +372,7 @@ test(
     await waitForFile('deferred');
     await stop();
     await rejected;
-    assert.deepEqual(await running, { nativeId, turnId });
-    assert.deepEqual(registrations(), []);
+    await t.waitFor(() => assert.deepEqual(registrations(), []), { interval: 10 });
   },
 );
 
@@ -355,31 +380,33 @@ test(
   'stdout EOF reaps a child that keeps running after closing its pipe',
   { timeout: 10000 },
   async (t) => {
-    const { registrations, stop, running } = await setup(t, 'pipe');
+    const { registrations, stop, read } = await setup(t, 'pipe');
     const pid = registrations()[0].pid;
     assert.ok(pid);
-    await Promise.all([
-      assert.rejects(running, { code: 'delivery_unknown' }),
-      assert.rejects(stop(), { code: 'interrupt_failed' }),
-    ]);
-    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+    await assert.rejects(stop(), { code: 'interrupt_failed' });
+    await t.waitFor(
+      async () => {
+        assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+        assert.equal((await read()).interruptibleTurnId, undefined);
+      },
+      { interval: 20, timeout: 5000 },
+    );
   },
 );
 
 for (const mode of ['eof', 'hold']) {
   test(
-    'pending steer, interrupt and initial send settle on ' + (mode === 'eof' ? 'EOF' : 'close'),
+    'pending steer and interrupt settle cleanly on ' + (mode === 'eof' ? 'EOF' : 'close'),
     { timeout: 10000 },
     async (t) => {
-      const { adapter, steer, stop, waitForFile, running, registrations } = await setup(t, mode);
-      const initial = assert.rejects(running, { code: 'delivery_unknown' });
+      const { adapter, steer, stop, waitForFile, registrations } = await setup(t, mode);
       const pending = assert.rejects(steer('defer', randomUUID()), { code: 'delivery_unknown' });
       await waitForFile('deferred');
       const control = assert.rejects(stop(), { code: 'interrupt_failed' });
       await waitForFile('control');
       if (mode === 'hold') await adapter.close!();
-      await Promise.all([initial, pending, control]);
-      assert.deepEqual(registrations(), []);
+      await Promise.all([pending, control]);
+      await t.waitFor(() => assert.deepEqual(registrations(), []), { interval: 10 });
     },
   );
 }

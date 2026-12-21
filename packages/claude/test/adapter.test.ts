@@ -98,12 +98,16 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.deepEqual(receipt, {
         nativeId,
         turnId: requestId,
-        ...(failed && { turnStatus: 'failed' }),
+        clientMessageId: requestId,
       });
-      assert.deepEqual(events[index].transition, {
-        type: failed ? 'turn.failed' : 'turn.completed',
-        turnId: requestId,
-      });
+      await t.waitFor(
+        () =>
+          assert.deepEqual(events[index]?.transition, {
+            type: failed ? 'turn.failed' : 'turn.completed',
+            turnId: requestId,
+          }),
+        { interval: 10 },
+      );
       const { detail } = await adapter.readObserved!(nativeId, {
         changedTurns: [requestId],
         rewritten: false,
@@ -120,8 +124,16 @@ for await (const line of createInterface({ input: process.stdin })) {
     assert.deepEqual(await adapter.send(nativeId, 'limit', [], undefined, { requestId: limited }), {
       nativeId,
       turnId: limited,
-      turnStatus: 'failed',
+      clientMessageId: limited,
     });
+    await t.waitFor(
+      () =>
+        assert.deepEqual(events[2]?.transition, {
+          type: 'turn.failed',
+          turnId: limited,
+        }),
+      { interval: 10 },
+    );
     assert.equal((await adapter.read(nativeId)).turns?.at(-1)?.status, 'failed');
     await appendFile(
       file,

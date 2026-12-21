@@ -340,24 +340,22 @@ createInterface({ input: process.stdin }).on('line', line => {
     const type = action === 'fail' ? 'turn.failed' : 'turn.completed';
     const requestId = randomUUID();
     const updates: NativeStreamUpdate[] = [];
-    let pendingSend: Promise<Awaited<ReturnType<typeof adapter.send>>> | undefined;
+    const isContinuation = action !== 'create' && action !== 'fork';
     if (action === 'create') {
       ({ nativeId } = await adapter.create!(dir, action, [], { provider: 'proxy' }, { requestId }));
     } else if (action === 'fork') {
       ({ nativeId } = await adapter.fork!(nativeId, { text: action, requestId }));
     } else {
-      pendingSend = adapter.send(nativeId, action, [], undefined, {
+      const receipt = await adapter.send(nativeId, action, [], undefined, {
         requestId,
         onStream: (update) => updates.push(update),
       });
-      await t.waitFor(() => assert.ok(existsSync(join(dir, requestId + '.settings'))), {
-        interval: 10,
-      });
+      assert.deepEqual(receipt, { nativeId, turnId: requestId, clientMessageId: requestId });
     }
     const settings = await readFile(join(dir, requestId + '.settings'), 'utf8');
     assert.ok(existsSync(settings));
     const detail = await adapter.read(nativeId);
-    if (pendingSend) {
+    if (isContinuation) {
       assert.equal(detail.access.mode, 'reply');
       assert.equal(detail.steerableTurnId, requestId);
       assert.equal(detail.interruptibleTurnId, requestId);
@@ -375,18 +373,6 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.deepEqual(updates, []);
     // The child cannot emit a result or text until after ownership checks.
     await writeFile(join(dir, requestId + '.finish'), '');
-    if (pendingSend) {
-      if (action === 'interrupt') {
-        await assert.rejects(pendingSend, { code: 'delivery_unknown' });
-      } else {
-        const receipt = await pendingSend;
-        assert.deepEqual(receipt, {
-          nativeId,
-          turnId: requestId,
-          ...(action === 'fail' && { turnStatus: 'failed' }),
-        });
-      }
-    }
     if (action !== 'interrupt') {
       await t.waitFor(
         () => {
@@ -403,7 +389,13 @@ createInterface({ input: process.stdin }).on('line', line => {
         { interval: 10 },
       );
     } else {
-      await t.waitFor(() => assert.ok(!existsSync(dirname(settings))), { interval: 10 });
+      await t.waitFor(
+        async () => {
+          assert.ok(!existsSync(dirname(settings)));
+          assert.equal((await adapter.read(nativeId)).session.activity?.state, 'idle');
+        },
+        { interval: 10 },
+      );
     }
     if (action !== 'send')
       assert.equal(await readFile(join(dir, requestId + '.exit'), 'utf8'), 'true');
@@ -423,6 +415,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     } else if (action === 'fail') {
       assert.equal(settings, retainedSettings);
       assert.deepEqual(updates, [{ type: 'turnFailed', turnId: requestId }]);
+      assert.equal(observed.turns?.find((item) => item.id === requestId)?.status, 'failed');
     } else if (action === 'interrupt') {
       assert.deepEqual(updates, [{ type: 'interrupted' }]);
     }

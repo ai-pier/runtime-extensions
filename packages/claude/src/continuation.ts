@@ -22,7 +22,7 @@ import {
   type Result,
 } from './native-process.ts';
 
-type Confirm = (failed: boolean) => Promise<TurnSummary | undefined>;
+type Confirm = (failed?: boolean) => Promise<TurnSummary | undefined>;
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -38,6 +38,7 @@ interface Input {
   id: string;
   confirm: Confirm;
   receipt?: ReturnType<typeof deferred<Receipt>>;
+  onAdmitted?: (receipt: Receipt) => void;
   accepted: boolean;
   onStream?: (event: NativeStreamUpdate) => void;
 }
@@ -46,6 +47,8 @@ interface Turn {
   root: Input;
   inputs: Map<string, Input>;
   initialized: boolean;
+  settled: boolean;
+  probed: { stream: boolean; assistant: boolean };
   control?: { id: string; accepted: boolean; done: ReturnType<typeof deferred<void>> };
   result: ReturnType<typeof deferred<Result | undefined>>;
   next?: Turn;
@@ -57,6 +60,8 @@ function turn(root: Input, inputs = [root]): Turn {
     root,
     inputs: new Map(inputs.map((input) => [input.id, input])),
     initialized: false,
+    settled: false,
+    probed: { stream: false, assistant: false },
     result: deferred<Result | undefined>(),
   };
 }
@@ -93,6 +98,7 @@ export function openNativeContinuation(
   const submitted = new Set<string>();
 
   function fail(turn: Turn) {
+    turn.settled = true;
     for (const input of turn.inputs.values()) {
       if (!input.accepted) input.receipt?.reject(unknownDelivery());
     }
@@ -157,11 +163,34 @@ export function openNativeContinuation(
   lines.on('error', abort);
   lines.once('end', () => abort());
 
-  function acknowledge(current: Turn, id: string) {
+  function acknowledge(current: Turn, id: string, live = true) {
     const input = current.inputs.get(id);
     if (!input || input.accepted) return;
     input.accepted = true;
-    input.receipt?.resolve({ nativeId, turnId: current.root.id, clientMessageId: id });
+    const receipt: Receipt = { nativeId, turnId: current.root.id, clientMessageId: id };
+    if (live) input.onAdmitted?.(receipt);
+    if (live || input !== current.root) input.receipt?.resolve(receipt);
+  }
+
+  function probeAdmission(current: Turn, trigger: 'stream' | 'assistant') {
+    if (!current.initialized || current.settled || current.root.accepted || current.probed[trigger])
+      return;
+    current.probed[trigger] = true;
+    void Promise.resolve()
+      .then(() => current.root.confirm(undefined))
+      .then(
+        (confirmed) => {
+          if (!confirmed || closing || active !== current || current.settled) return;
+          acknowledge(current, current.root.id);
+        },
+        (error) => {
+          channel('ai-pier.claude.native').publish({
+            agent: launch.agent,
+            stage: 'probe-admission',
+            code: error instanceof PierError ? error.code : 'history_unavailable',
+          });
+        },
+      );
   }
 
   function finish(current: Turn, row: Result) {
@@ -174,6 +203,7 @@ export function openNativeContinuation(
       !ids.includes(current.root.id)
     )
       return;
+    current.settled = true;
     const success = row.subtype === 'success' && !row.is_error;
     if (!current.initialized) {
       if (success) throw new Error('Unexpected result before init');
@@ -185,7 +215,7 @@ export function openNativeContinuation(
       current.result.resolve(row);
       return;
     }
-    for (const id of ids) acknowledge(current, id);
+    for (const id of ids) acknowledge(current, id, false);
     if (success && !current.root.accepted) {
       abort(new Error('Unconfirmed native result'));
       return;
@@ -248,6 +278,12 @@ export function openNativeContinuation(
       typeof row.uuid === 'string'
     )
       acknowledge(current, row.uuid);
+    else if (
+      current.initialized &&
+      !current.root.accepted &&
+      (row.type === 'stream_event' || (row.type === 'assistant' && row.isApiErrorMessage !== true))
+    )
+      probeAdmission(current, row.type === 'stream_event' ? 'stream' : 'assistant');
     current.progress?.ingest(row);
     if (row.type === 'result') finish(current, nativeResultSchema.parse(row));
   }
@@ -388,11 +424,12 @@ export function openNativeContinuation(
       onStream: ((event: NativeStreamUpdate) => void) | undefined,
       confirm: Confirm,
       onRollover?: (receipt: Receipt, nextId: string) => void,
+      onAdmitted?: (receipt: Receipt) => void,
     ) {
       if (busy || closing)
         throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
       busy = true;
-      const first = turn({ id: requestId, confirm, accepted: false });
+      const first = turn({ id: requestId, confirm, onAdmitted, accepted: false });
       first.progress = onStream && textProgress(nativeId, onStream);
       active = first;
       try {

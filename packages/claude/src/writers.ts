@@ -166,7 +166,7 @@ export function createWriters({
         extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
         mcpServers: mcpAccess && mcp!.servers(mcpAccess),
       };
-      const confirm = (failed: boolean, previous?: Set<string>) =>
+      const confirm = (failed?: boolean, previous?: Set<string>) =>
         confirmInput(
           nativeId,
           session.cwd,
@@ -224,12 +224,21 @@ export function createWriters({
         clearTimeout(entry.timeout);
         entry.timeout = undefined;
         const writer = entry;
-        // The CLI may start another run for an input that missed the previous
-        // result. Settle the original request at that boundary while keeping
-        // the process and its ownership until the last native run drains.
+        // Return the receipt as soon as the native process confirms admission
+        // (matching create/fork/steer) so the daemon journal releases its session
+        // lock while the turn drains in the background. Keep session ownership
+        // held until the final native run and any rollover chain complete.
         return new Promise<Receipt>((resolve, reject) => {
           let hold = holdSession(nativeId, context.requestId);
-          let transferred = false;
+          let settled = false;
+          const admit = (receipt: Receipt) => {
+            if (settled) return;
+            settled = true;
+            if (effectiveSettings?.permissionMode) {
+              rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
+            }
+            resolve(receipt);
+          };
           const run = async () => {
             const receipt = await writer.process.send(
               text,
@@ -240,11 +249,9 @@ export function createWriters({
               (receipt, nextId) => {
                 hold.release();
                 hold = holdSession(nativeId, nextId);
-                if (!transferred) {
-                  transferred = true;
-                  resolve(receipt);
-                }
+                admit(receipt);
               },
+              admit,
             );
             const observedScope = quota.sessionScope(nativeId);
             if (!launchProvider.isProxy && observedScope)
@@ -284,10 +291,13 @@ export function createWriters({
               changed(nativeId);
             })
             .then(
-              (receipt) => resolve(receipt),
+              (receipt) => admit(receipt),
               (error) => {
-                if (transferred) reportNativeError('continuation-drain', error);
-                else reject(error);
+                if (settled) reportNativeError('continuation-drain', error);
+                else {
+                  settled = true;
+                  reject(error);
+                }
               },
             );
         });
