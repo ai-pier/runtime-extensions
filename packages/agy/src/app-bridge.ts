@@ -156,25 +156,38 @@ function isUnavailableSocketError(error: unknown) {
 
 export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
   let cachedHealth: { at: number; value: BridgeHealth | undefined } | undefined;
+  let inflightHealth: Promise<BridgeHealth | undefined> | undefined;
 
   async function probe(useCache: boolean): Promise<BridgeHealth | undefined> {
     if (useCache && cachedHealth && Date.now() - cachedHealth.at < 2_500) {
       return cachedHealth.value;
     }
-    try {
-      const response = await sendUdsRequest(socketPath, { op: 'health' }, 1_000);
-      const value =
-        response.ok === true &&
-        'protocolVersion' in response &&
-        response.protocolVersion === bridgeProtocolVersion
-          ? response
-          : undefined;
-      cachedHealth = { at: Date.now(), value };
-      return value;
-    } catch {
-      cachedHealth = { at: Date.now(), value: undefined };
-      return undefined;
+    if (useCache && inflightHealth) {
+      return inflightHealth;
     }
+    const request = (async () => {
+      try {
+        const response = await sendUdsRequest(socketPath, { op: 'health' }, 1_000);
+        const value =
+          response.ok === true &&
+          'protocolVersion' in response &&
+          response.protocolVersion === bridgeProtocolVersion
+            ? response
+            : undefined;
+        cachedHealth = { at: Date.now(), value };
+        return value;
+      } catch {
+        cachedHealth = { at: Date.now(), value: undefined };
+        return undefined;
+      }
+    })();
+    if (useCache) {
+      inflightHealth = request;
+      void request.finally(() => {
+        if (inflightHealth === request) inflightHealth = undefined;
+      });
+    }
+    return request;
   }
 
   return {
@@ -185,6 +198,7 @@ export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
         response = await sendUdsRequest(socketPath, { op: 'send', ...input }, 35_000);
       } catch (error) {
         cachedHealth = undefined;
+        inflightHealth = undefined;
         if (wasWritten(error)) {
           throw new PierError(
             'delivery_unknown',
@@ -220,6 +234,7 @@ export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
         response = await sendUdsRequest(socketPath, { op: 'create', ...input }, 35_000);
       } catch (error) {
         cachedHealth = undefined;
+        inflightHealth = undefined;
         if (wasWritten(error)) {
           throw new PierError(
             'delivery_unknown',
@@ -255,6 +270,7 @@ export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
         response = await sendUdsRequest(socketPath, { op: 'metadata', conversationId }, 12_000);
       } catch (error) {
         cachedHealth = undefined;
+        inflightHealth = undefined;
         if (error instanceof PierError) throw error;
         throw new PierError('agy_app_bridge_error', '无法连接 Antigravity App Sidecar。', 503);
       }

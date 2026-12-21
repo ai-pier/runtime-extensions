@@ -249,3 +249,77 @@ test('concurrent append revisions advance one shared state without duplicate row
   const serialized = second.messages.map((message) => JSON.stringify(message));
   assert.equal(new Set(serialized).size, serialized.length, 'no message is ingested twice');
 });
+
+test('chunked >2 MiB reads preserve a multibyte UTF-8 character straddling the 2 MiB boundary', async (t) => {
+  const { profile, file } = await setupProfile();
+  t.after(() => rm(profile, { recursive: true, force: true }));
+
+  const targetBoundary = 2 * 1024 * 1024;
+  const header = userRow(0, 'boundary start') + '\n';
+  const marker = '跨块中文边界🎉完成';
+  const padLine = plannerRow(1, 'a'.repeat(32 * 1024)) + '\n';
+  const chunks: string[] = [header];
+  let byteLen = Buffer.byteLength(header, 'utf8');
+  let step = 2;
+  while (byteLen + Buffer.byteLength(padLine, 'utf8') < targetBoundary - 64) {
+    chunks.push(plannerRow(step++, 'a'.repeat(32 * 1024)) + '\n');
+    byteLen += Buffer.byteLength(chunks[chunks.length - 1], 'utf8');
+  }
+  // Place `中` (3 UTF-8 bytes) so it straddles the exact 2 MiB chunk boundary.
+  const prefixTemplate = JSON.stringify({
+    step_index: step,
+    source: 'MODEL',
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    created_at: '2026-12-19T01:00:01Z',
+    model: 'test-model',
+    content: '',
+  });
+  const emptyPrefixBytes = Buffer.byteLength(prefixTemplate.slice(0, -2), 'utf8');
+  const fillerLen = Math.max(0, targetBoundary - byteLen - emptyPrefixBytes - 1);
+  const boundaryText = 'p'.repeat(fillerLen) + marker;
+  chunks.push(plannerRow(step, boundaryText) + '\n');
+  await writeFile(file, chunks.join(''));
+
+  const snapshot = await readTranscriptSnapshot(profile, nativeId);
+  assert.ok(snapshot);
+  assert.ok(snapshot.bytes > targetBoundary);
+  assert.equal(
+    snapshot.messages.some((m) => m.text === boundaryText),
+    true,
+    'multibyte UTF-8 sequence split across 2 MiB read chunks must decode intact',
+  );
+});
+
+test('buildStates retains more than 4 sessions across switches and preserves message identity on append', async (t) => {
+  const roots: string[] = [];
+  t.after(() => Promise.all(roots.map((dir) => rm(dir, { recursive: true, force: true }))));
+
+  const sessions: Array<{ profile: string; file: string; firstMessage: unknown }> = [];
+  for (let i = 0; i < 6; i++) {
+    const setup = await setupProfile();
+    roots.push(setup.profile);
+    await writeFile(
+      setup.file,
+      [userRow(0, `session-${i}-q1`), plannerRow(1, `session-${i}-a1`)].join('\n') + '\n',
+    );
+    const snap = await readTranscriptSnapshot(setup.profile, nativeId);
+    assert.ok(snap);
+    sessions.push({ ...setup, firstMessage: snap.messages[0] });
+  }
+
+  // Switching back to the 1st session after opening 5 others must keep its BuildState warm.
+  const firstSession = sessions[0];
+  await appendFile(
+    firstSession.file,
+    [userRow(2, 'session-0-q2'), plannerRow(3, 'session-0-a2')].join('\n') + '\n',
+  );
+  const updated = await readTranscriptSnapshot(firstSession.profile, nativeId);
+  assert.ok(updated);
+  assert.equal(updated.messages.length, 4);
+  assert.equal(
+    updated.messages[0],
+    firstSession.firstMessage,
+    'first session remains cached past 4 sibling sessions',
+  );
+});
