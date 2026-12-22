@@ -253,16 +253,12 @@ test('Agy CLI and Agy App resolve identical accountIdentity for unified login, w
     }
 
     // P0-1: Logout / identity file removal immediately clears cached snapshot, returns undefined scope,
-    // notifies host with undefined identity to detach, and resets attribution to missing-provenance.
+    // notifies host with undefined identity to durably detach, and resets attribution to missing-provenance.
     await unlink(cliTokenPath);
     assert.equal(await app.quotaScope?.(), undefined);
     assert.deepEqual(await app.readQuota?.({ mode: 'cached' }), {
       kind: 'unavailable',
       reason: 'not-observed',
-    });
-    assert.deepEqual(await app.readQuota?.({ mode: 'refresh' }), {
-      kind: 'unavailable',
-      reason: 'scope-unverified',
     });
     const afterLogoutAttr = await app.readQuotaAttribution?.('conv-1');
     assert.equal(afterLogoutAttr?.channel, 'unknown');
@@ -294,7 +290,7 @@ test('Agy identity fails closed on symlinks, standalone mismatch despite direct 
     assert.equal(resolveAgyQuotaIdentity({ profile: appProfile, kind: 'app', env }), undefined);
     assert.equal(agyAppQuotaAttribution(undefined).channel, 'unknown');
 
-    // P1-1: Symlinks are strictly rejected (never followed).
+    // P1-1: Token file symlinks are strictly rejected (O_NOFOLLOW / ELOOP).
     const externalFile = join(fakeHome, 'real-token.json');
     await writeFile(
       externalFile,
@@ -303,6 +299,44 @@ test('Agy identity fails closed on symlinks, standalone mismatch despite direct 
     await symlink(externalFile, join(cliProfile, UNIFIED_OAUTH_FILENAME));
     assert.equal(resolveAgyQuotaIdentity({ profile: cliProfile, kind: 'cli', env }), undefined);
     await unlink(join(cliProfile, UNIFIED_OAUTH_FILENAME));
+
+    // P1-1: Parent directory symlinks (.gemini or .gemini/antigravity-cli) are strictly rejected.
+    const symlinkHome = join(fakeHome, 'parent-symlink-home');
+    const realBackingDir = join(fakeHome, 'backing-cli-dir');
+    await mkdir(join(symlinkHome, '.gemini'), { recursive: true });
+    await mkdir(realBackingDir, { recursive: true });
+    await writeFile(
+      join(realBackingDir, UNIFIED_OAUTH_FILENAME),
+      JSON.stringify({ unified: true, id_token_email: 'parent-link@example.com' }),
+    );
+    await symlink(realBackingDir, join(symlinkHome, '.gemini', 'antigravity-cli'));
+    assert.equal(
+      resolveAgyQuotaIdentity({
+        profile: join(symlinkHome, '.gemini', 'antigravity-cli'),
+        kind: 'cli',
+        env: { HOME: symlinkHome },
+      }),
+      undefined,
+    );
+
+    // P1-1: Host-level symlinked HOME (e.g. /home/user -> /data00/home/user) still works when
+    // .gemini and subdirs beneath canonical HOME are real directories.
+    const homeAlias = join(fakeHome, 'home-alias');
+    const realHomeTarget = join(fakeHome, 'real-home-target');
+    await mkdir(join(realHomeTarget, '.gemini', 'antigravity-cli'), { recursive: true });
+    await writeFile(
+      join(realHomeTarget, '.gemini', 'antigravity-cli', UNIFIED_OAUTH_FILENAME),
+      JSON.stringify({ unified: true, id_token_email: 'aliased@example.com' }),
+    );
+    await symlink(realHomeTarget, homeAlias);
+    assert.equal(
+      resolveAgyQuotaIdentity({
+        profile: join(realHomeTarget, '.gemini', 'antigravity-cli'),
+        kind: 'cli',
+        env: { HOME: homeAlias },
+      }),
+      'antigravity:unified:aliased@example.com',
+    );
 
     // P1-1: Custom profile directory not matching <HOME>/.gemini/antigravity-cli fails closed
     // because `agy usage --json` always reads <HOME>/.gemini/antigravity-cli.

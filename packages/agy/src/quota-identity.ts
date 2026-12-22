@@ -1,6 +1,14 @@
-import { lstatSync, readFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 
 export const UNIFIED_OAUTH_FILENAME = 'antigravity-oauth-token-unified';
 export const APP_STANDALONE_OAUTH_FILENAME = 'jetski-standalone-oauth-token-unified';
@@ -18,10 +26,9 @@ interface ParsedUnifiedTokenFile extends ParsedUnifiedTokenFields {
 
 /**
  * Parse a unified OAuth JSON string in a single pass, retaining only `unified`
- * and normalized `id_token_email`. Note: the file text itself temporarily enters
- * process memory during `JSON.parse`, so the parsed object and raw string are
- * immediately discarded after extracting those two fields; `token` is never
- * accessed, copied, logged, or returned across any boundary.
+ * and normalized `id_token_email`. The raw JSON text enters process memory briefly
+ * for parsing and is immediately discarded without accessing, copying, logging,
+ * or returning the `token` field.
  */
 function parseUnifiedTokenFields(rawJson: string): ParsedUnifiedTokenFields {
   let parsed: unknown;
@@ -52,27 +59,53 @@ export function parseAgyUnifiedAccountIdentity(rawJson: string): string | undefi
 }
 
 /**
- * Read a local unified OAuth token file with fail-closed symlink rejection.
- * Rejects symlinks (`lstatSync`), non-regular files, and oversized payloads.
+ * Verify that every directory segment beneath `baseDir` exists as a real directory
+ * and contains no symbolic links (`lstatSync`).
+ */
+function verifyRealDirSegments(baseDir: string, segments: readonly string[]): string | undefined {
+  let current = baseDir;
+  for (const segment of segments) {
+    current = join(current, segment);
+    try {
+      const info = lstatSync(current);
+      if (info.isSymbolicLink() || !info.isDirectory()) return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return current;
+}
+
+/**
+ * Atomically open and read a local unified OAuth file using a single file descriptor
+ * with `O_NOFOLLOW` + `fstatSync`, eliminating symlink and stat-vs-read TOCTOU races.
  */
 function readUnifiedTokenFile(filePath: string): ParsedUnifiedTokenFile {
+  let fd: number;
   try {
-    const info = lstatSync(filePath);
-    if (
-      info.isSymbolicLink() ||
-      !info.isFile() ||
-      info.size <= 0 ||
-      info.size > MAX_OAUTH_FILE_BYTES
-    ) {
-      return { exists: true };
-    }
-    const fields = parseUnifiedTokenFields(readFileSync(filePath, 'utf8'));
-    return { exists: true, ...fields };
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+    fd = openSync(filePath, flags);
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
       return { exists: false };
     }
     return { exists: true };
+  }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size <= 0 || info.size > MAX_OAUTH_FILE_BYTES) {
+      return { exists: true };
+    }
+    const fields = parseUnifiedTokenFields(readFileSync(fd, 'utf8'));
+    return { exists: true, ...fields };
+  } catch {
+    return { exists: true };
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore descriptor close errors on teardown.
+    }
   }
 }
 
@@ -82,38 +115,71 @@ export interface AgyQuotaIdentityOptions {
   env?: Readonly<NodeJS.ProcessEnv>;
 }
 
-function resolveEffectiveHome(env?: Readonly<NodeJS.ProcessEnv>): string {
-  const fromEnv = env?.HOME?.trim();
-  return resolve(fromEnv || homedir());
+function resolveCanonicalHome(env?: Readonly<NodeJS.ProcessEnv>):
+  | {
+      resolvedHome: string;
+      canonicalHome: string;
+    }
+  | undefined {
+  const rawHome = env?.HOME?.trim() || homedir();
+  if (!rawHome) return undefined;
+  const resolvedHome = resolve(rawHome);
+  try {
+    const canonicalHome = realpathSync(resolvedHome);
+    const info = lstatSync(canonicalHome);
+    if (info.isSymbolicLink() || !info.isDirectory()) return undefined;
+    return { resolvedHome, canonicalHome };
+  } catch {
+    return undefined;
+  }
+}
+
+function profileMatchesDefault(
+  profile: string,
+  homes: { resolvedHome: string; canonicalHome: string },
+  subDir: 'antigravity-cli' | 'antigravity',
+): boolean {
+  const resolvedProfile = resolve(profile);
+  return (
+    resolvedProfile === join(homes.resolvedHome, '.gemini', subDir) ||
+    resolvedProfile === join(homes.canonicalHome, '.gemini', subDir)
+  );
 }
 
 /**
  * Resolve the normalized Antigravity unified account identity for local host-side
  * SHA-256 scoping.
  *
- * `agy usage --json` always resolves the official login under `<HOME>/.gemini/antigravity-cli`
- * (it does not accept custom profile-dir flags or `PIER_AGY_HOME`). Therefore, any custom
- * profile path that cannot be proven to match `<HOME>/.gemini/antigravity-cli` (for CLI) or
- * `<HOME>/.gemini/antigravity` (for App) fails closed (`undefined`).
+ * `agy usage --json` always resolves the official login under `<HOME>/.gemini/antigravity-cli`.
+ * Therefore:
+ * 1) Any custom profile path not matching the canonical default home layout fails closed.
+ * 2) Every directory component under `<canonicalHome>/.gemini/...` must be a real non-symlink directory.
+ * 3) Target token files are read via a single `O_NOFOLLOW` descriptor (`openSync` + `fstatSync`).
  */
 export function resolveAgyQuotaIdentity(options: AgyQuotaIdentityOptions): string | undefined {
-  const profile = resolve(options.profile);
-  const effectiveHome = resolveEffectiveHome(options.env);
-  const expectedCliProfile = join(effectiveHome, '.gemini', 'antigravity-cli');
-  const expectedAppProfile = join(effectiveHome, '.gemini', 'antigravity');
+  const homes = resolveCanonicalHome(options.env);
+  if (!homes) return undefined;
+
+  const geminiDir = verifyRealDirSegments(homes.canonicalHome, ['.gemini']);
+  if (!geminiDir) return undefined;
+
+  const cliDir = verifyRealDirSegments(homes.canonicalHome, ['.gemini', 'antigravity-cli']);
+  if (!cliDir) return undefined;
 
   if (options.kind === 'cli') {
-    if (profile !== expectedCliProfile) return undefined;
-    return readUnifiedTokenFile(join(expectedCliProfile, UNIFIED_OAUTH_FILENAME)).identity;
+    if (!profileMatchesDefault(options.profile, homes, 'antigravity-cli')) return undefined;
+    return readUnifiedTokenFile(join(cliDir, UNIFIED_OAUTH_FILENAME)).identity;
   }
 
-  if (profile !== expectedAppProfile) return undefined;
+  if (!profileMatchesDefault(options.profile, homes, 'antigravity')) return undefined;
+  const appDir = verifyRealDirSegments(homes.canonicalHome, ['.gemini', 'antigravity']);
+  if (!appDir) return undefined;
 
-  const cliToken = readUnifiedTokenFile(join(expectedCliProfile, UNIFIED_OAUTH_FILENAME));
+  const cliToken = readUnifiedTokenFile(join(cliDir, UNIFIED_OAUTH_FILENAME));
   if (!cliToken.identity) return undefined;
 
   // If the app profile itself contains a unified token file, it must agree with CLI login.
-  const directAppToken = readUnifiedTokenFile(join(expectedAppProfile, UNIFIED_OAUTH_FILENAME));
+  const directAppToken = readUnifiedTokenFile(join(appDir, UNIFIED_OAUTH_FILENAME));
   if (directAppToken.exists) {
     if (directAppToken.unifiedFalse || directAppToken.identity !== cliToken.identity) {
       return undefined;
@@ -121,9 +187,7 @@ export function resolveAgyQuotaIdentity(options: AgyQuotaIdentityOptions): strin
   }
 
   // Always verify sibling standalone Desktop App unified token when present (never bypassed).
-  const standaloneAppToken = readUnifiedTokenFile(
-    join(dirname(expectedAppProfile), APP_STANDALONE_OAUTH_FILENAME),
-  );
+  const standaloneAppToken = readUnifiedTokenFile(join(geminiDir, APP_STANDALONE_OAUTH_FILENAME));
   if (standaloneAppToken.exists) {
     if (standaloneAppToken.unifiedFalse || standaloneAppToken.identity !== cliToken.identity) {
       return undefined;
