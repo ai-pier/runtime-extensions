@@ -7,6 +7,7 @@ import { nativeTextStream } from './stream.ts';
 import {
   PierError,
   agentName,
+  normalizeReplyEffortId,
   type Agent,
   type NativeSession,
   type Receipt,
@@ -138,6 +139,7 @@ export function resumeProcess(
   streamOutput: boolean,
   acknowledgeInput = false,
 ) {
+  const normalizedEffort = normalizeReplyEffortId(settings?.effort);
   const child = spawn(
     executable,
     [
@@ -145,7 +147,7 @@ export function resumeProcess(
       '--resume',
       session.nativeId,
       ...(settings?.model ? ['--model', settings.model] : []),
-      ...(settings?.effort ? ['--effort', settings.effort] : []),
+      ...(normalizedEffort ? ['--effort', normalizedEffort] : []),
       ...(streamInput ? ['--input-format', 'stream-json'] : []),
       '--output-format',
       'stream-json',

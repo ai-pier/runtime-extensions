@@ -1104,6 +1104,13 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
             settings?.effort,
           )
         : settings?.effort;
+      const startConfig =
+        servers || effectiveEffort
+          ? {
+              ...(servers && { mcp_servers: servers }),
+              ...(effectiveEffort && { model_reasoning_effort: effectiveEffort }),
+            }
+          : undefined;
       const rpc = target.rpc;
       const started = decode(
         z.object({ thread }),
@@ -1113,7 +1120,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           ...threadPermission,
           ...(target.isProxy && { modelProvider: target.providerId }),
           ...(effectiveModel && { model: effectiveModel }),
-          ...(servers && { config: { mcp_servers: servers } }),
+          ...(startConfig && { config: startConfig }),
         }),
         'thread/start',
       );
@@ -1197,9 +1204,10 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const { text, images = [], settings, pierMcp, requestId } = forkOptions;
       const permission = codexPermissionSettings(settings?.permissionMode);
       const threadPermission = codexThreadPermissionSettings(settings?.permissionMode);
-      const targetProviderId =
-        settings?.provider ?? providers?.assigned(nativeId) ?? nativeProviderId;
+      const sourceProviderId = providers?.assigned(nativeId) ?? nativeProviderId;
+      const targetProviderId = settings?.provider ?? sourceProviderId;
       const target = await openForProvider(targetProviderId);
+      const sameProvider = target.providerId === sourceProviderId;
       if (!target.isProxy && (settings?.model || settings?.effort))
         validateReplySettings(
           await modelCache.readForThread(target.rpc, undefined, { providerId: target.providerId }),
@@ -1207,7 +1215,12 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           images.length > 0,
         );
       const effectiveModel =
-        settings?.model ?? (target.isProxy ? target.profile?.defaultModel : undefined);
+        settings?.model ??
+        (target.isProxy
+          ? sameProvider
+            ? (sourceThread.model ?? target.profile?.defaultModel)
+            : target.profile?.defaultModel
+          : undefined);
       const effectiveEffort = target.isProxy
         ? await resolveCodexProxyEffort(
             providers,
@@ -1220,6 +1233,13 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       if (inheritedMcp && !mcp)
         throw new PierError('pier_mcp_unavailable', '当前 Codex 来源未配置 Pier MCP。', 409);
       const servers = inheritedMcp ? mcp!.servers(inheritedMcp, { requestId }) : undefined;
+      const forkConfig =
+        servers || effectiveEffort
+          ? {
+              ...(servers && { mcp_servers: servers }),
+              ...(effectiveEffort && { model_reasoning_effort: effectiveEffort }),
+            }
+          : undefined;
       const forked = decode(
         z.object({ thread }),
         await target.rpc.request('thread/fork', {
@@ -1229,7 +1249,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           ...threadPermission,
           ...(target.isProxy && { modelProvider: target.providerId }),
           ...(effectiveModel && { model: effectiveModel }),
-          ...(servers && { config: { mcp_servers: servers } }),
+          ...(forkConfig && { config: forkConfig }),
         }),
         'thread/fork',
       );

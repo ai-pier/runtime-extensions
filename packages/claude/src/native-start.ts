@@ -11,6 +11,7 @@ import {
 import {
   PierError,
   agentName,
+  normalizeReplyEffortId,
   type NativeSession,
   type Receipt,
   type TurnSummary,
@@ -95,6 +96,7 @@ export async function startClaude(
           hasEarlyWatchError = true;
         }
       });
+      const normalizedEffort = normalizeReplyEffortId(settings?.effort);
       const spawned = spawn(
         executable,
         [
@@ -102,7 +104,7 @@ export async function startClaude(
           '--session-id',
           session.nativeId,
           ...(settings?.model ? ['--model', settings.model] : []),
-          ...(settings?.effort ? ['--effort', settings.effort] : []),
+          ...(normalizedEffort ? ['--effort', normalizedEffort] : []),
           '--input-format',
           'stream-json',
           '--output-format',
@@ -362,6 +364,7 @@ export async function forkClaude(
           hasEarlyWatchError = true;
         }
       });
+      const normalizedEffort = normalizeReplyEffortId(settings?.effort);
       const spawned = spawn(
         executable,
         [
@@ -372,7 +375,7 @@ export async function forkClaude(
           '--session-id',
           forkedNativeId,
           ...(settings?.model ? ['--model', settings.model] : []),
-          ...(settings?.effort ? ['--effort', settings.effort] : []),
+          ...(normalizedEffort ? ['--effort', normalizedEffort] : []),
           '--input-format',
           'stream-json',
           '--output-format',

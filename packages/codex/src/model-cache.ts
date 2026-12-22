@@ -164,11 +164,17 @@ export async function resolveCodexProxyEffort(
 ): Promise<string | undefined> {
   const normalized = normalizeReplyEffortId(requestedEffort);
   if (!normalized) return undefined;
-  if (!providers?.models) return normalized;
-  const catalog = await providers.models(providerId, {
-    currentModel: effectiveModel,
-  });
-  if (catalog.controls?.effort !== true) return undefined;
+  // Fail closed: without an authoritative proxy model catalog, never forward unverified effort.
+  if (!providers?.models) return undefined;
+  let catalog: ReplyModels;
+  try {
+    catalog = await providers.models(providerId, {
+      currentModel: effectiveModel,
+    });
+  } catch {
+    return undefined;
+  }
+  if (catalog.controls?.effort !== true || catalog.models.length === 0) return undefined;
   const model = findReplyModel(
     catalog.models,
     effectiveModel ?? catalog.current?.model ?? catalog.models.find((m) => m.isDefault)?.id,

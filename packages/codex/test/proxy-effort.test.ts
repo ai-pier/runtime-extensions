@@ -46,6 +46,7 @@ test('Codex proxy replyModels preserves catalog efforts and current.effort while
   t.after(() => rm(home, { recursive: true, force: true }));
 
   const turnStarts: Params[] = [];
+  const threadForks: Params[] = [];
   const modelCalls: Array<{ providerId: string; options?: Record<string, unknown> }> = [];
   const assigned = new Map<string, string>();
   const threads = new Map<
@@ -93,9 +94,13 @@ test('Codex proxy replyModels preserves catalog efforts and current.effort while
           };
         }
         if (method === 'thread/fork') {
+          threadForks.push(p);
           const forkedId = `proxy-fork-${nextForkIndex++}`;
           const model = String(p.model ?? 'proxy-reasoner');
-          threads.set(forkedId, { id: forkedId, model, turns: [] });
+          const cfg = (p.config ?? {}) as Record<string, unknown>;
+          const reasoningEffort =
+            typeof cfg.model_reasoning_effort === 'string' ? cfg.model_reasoning_effort : undefined;
+          threads.set(forkedId, { id: forkedId, model, reasoningEffort, turns: [] });
           return {
             thread: {
               id: forkedId,
@@ -106,6 +111,7 @@ test('Codex proxy replyModels preserves catalog efforts and current.effort while
               status: { type: 'idle' },
               historyMode: 'paginated',
               model,
+              ...(reasoningEffort && { reasoningEffort }),
               turns: [],
             },
           };
@@ -291,4 +297,159 @@ test('Codex proxy replyModels preserves catalog efforts and current.effort while
   });
   assert.equal(turnStarts[4].model, 'proxy-plain');
   assert.equal('effort' in turnStarts[4], false);
+
+  // 7. P1-3: Promptless (zero-message) fork passes model_reasoning_effort via thread/fork config
+  const promptlessFork = await adapter.fork!(created.nativeId, {
+    settings: { provider: 'proxy-gw', model: 'proxy-reasoner', effort: 'xhigh' },
+  });
+  assert.deepEqual(threadForks.at(-1)?.config, { model_reasoning_effort: 'xhigh' });
+  const promptlessCatalog = await adapter.replyModels!(promptlessFork.nativeId);
+  assert.deepEqual(promptlessCatalog.current, { model: 'proxy-reasoner', effort: 'xhigh' });
+
+  // 8. P1-2: Cross-provider fork without explicit model uses target defaultModel (not source model)
+  threads.set('native-source', { id: 'native-source', model: 'native-non-reasoning', turns: [] });
+  const crossFork = await adapter.fork!('native-source', {
+    text: 'cross provider fork',
+    settings: { provider: 'proxy-gw', effort: 'high' },
+  });
+  assert.equal(threadForks.at(-1)?.model, 'proxy-reasoner');
+  assert.deepEqual(threadForks.at(-1)?.config, { model_reasoning_effort: 'high' });
+  assert.equal(turnStarts.at(-1)?.model, 'proxy-reasoner');
+  assert.equal(turnStarts.at(-1)?.effort, 'high');
+  assert.ok(crossFork.nativeId);
+});
+
+test('Codex proxy fails closed and drops effort when providers.models is absent or fails (P1-1)', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-proxy-fail-closed-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const turnStarts: Params[] = [];
+  const threadStarts: Params[] = [];
+  const threadForks: Params[] = [];
+  const observers = new Set<(frame: unknown) => void>();
+  const threads = new Map<string, { id: string; model: string }>();
+
+  const rpc: CodexRpc = {
+    async request(method, params) {
+      const p = (params ?? {}) as Params;
+      if (method === 'thread/start') {
+        threadStarts.push(p);
+        threads.set('t1', { id: 't1', model: String(p.model ?? 'proxy-default') });
+        return {
+          thread: {
+            id: 't1',
+            cwd: home,
+            preview: 'p',
+            createdAt: 1,
+            updatedAt: 2,
+            status: { type: 'idle' },
+            historyMode: 'paginated',
+            model: String(p.model ?? 'proxy-default'),
+            turns: [],
+          },
+        };
+      }
+      if (method === 'thread/fork') {
+        threadForks.push(p);
+        return {
+          thread: {
+            id: 't2',
+            cwd: home,
+            preview: 'p',
+            createdAt: 1,
+            updatedAt: 2,
+            status: { type: 'idle' },
+            historyMode: 'paginated',
+            model: String(p.model ?? 'proxy-default'),
+            turns: [],
+          },
+        };
+      }
+      if (method === 'turn/start') {
+        turnStarts.push(p);
+        for (const fn of observers) {
+          fn({
+            method: 'item/completed',
+            params: {
+              threadId: p.threadId,
+              turnId: 'turn-1',
+              item: {
+                id: 'u1',
+                type: 'userMessage',
+                content: [{ type: 'text', text: 'hi' }],
+              },
+            },
+          });
+        }
+        return { threadId: p.threadId, turn: { id: 'turn-1', threadId: p.threadId } };
+      }
+      if (method === 'thread/read') {
+        return {
+          thread: {
+            id: String(p.threadId),
+            cwd: home,
+            preview: 'p',
+            createdAt: 1,
+            updatedAt: 2,
+            status: { type: 'idle' },
+            historyMode: 'paginated',
+            model: 'proxy-default',
+            turns: [],
+          },
+        };
+      }
+      if (method === 'thread/loaded/list') return { data: [...threads.keys()] };
+      if (method === 'thread/list') return { data: [] };
+      return {};
+    },
+    observe(fn) {
+      observers.add(fn);
+      return () => observers.delete(fn);
+    },
+    async close() {},
+  };
+
+  const assigned = new Map<string, string>();
+  // providers.models intentionally omitted
+  const adapter = createCodexAdapter({
+    home,
+    rpc,
+    connect: async () => rpc,
+    providers: {
+      list: () => [],
+      assigned: (id) => assigned.get(id),
+      remember: (id, p) => {
+        assigned.set(id, p);
+      },
+      resolve: async () => ({
+        profile: {
+          id: 'proxy-no-catalog',
+          label: 'No Catalog',
+          mode: 'proxy',
+          wireApi: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:19999/v1',
+          defaultModel: 'proxy-default',
+          hasCredentials: true,
+        },
+        apiKey: 'secret',
+      }),
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  const created = await adapter.create!(home, 'hi', [], {
+    provider: 'proxy-no-catalog',
+    model: 'proxy-default',
+    effort: 'high',
+  });
+  assert.equal(threadStarts[0].config, undefined);
+  assert.equal('effort' in turnStarts[0], false);
+
+  await adapter.send!(created.nativeId, 'follow up', [], { effort: 'high' });
+  assert.equal('effort' in turnStarts[1], false);
+
+  await adapter.fork!(created.nativeId, {
+    settings: { provider: 'proxy-no-catalog', effort: 'high' },
+  });
+  assert.equal(threadForks[0].config, undefined);
 });

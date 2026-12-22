@@ -97,23 +97,25 @@ export async function resolveClaudeProxySettings(
   settings: ReplySettings | undefined,
 ): Promise<ReplySettings | undefined> {
   const effectiveModel = settings?.model ?? defaultModel;
-  let effectiveEffort = settings?.effort;
-  if (effectiveEffort && providers?.models) {
-    const normalized = normalizeReplyEffortId(effectiveEffort);
-    if (!normalized) {
-      effectiveEffort = undefined;
-    } else {
+  let effectiveEffort: string | undefined;
+  const normalized = normalizeReplyEffortId(settings?.effort);
+  // Fail closed: without an authoritative proxy model catalog, never forward unverified effort.
+  if (normalized && providers?.models) {
+    try {
       const catalog = await providers.models(providerId, { currentModel: effectiveModel });
-      const model = findReplyModel(
-        catalog.models,
-        effectiveModel ??
-          catalog.current?.model ??
-          catalog.models.find((entry) => entry.isDefault)?.id,
-      );
-      effectiveEffort =
-        catalog.controls?.effort === true && model?.efforts.some((entry) => entry.id === normalized)
-          ? normalized
-          : undefined;
+      if (catalog.controls?.effort === true && catalog.models.length > 0) {
+        const model = findReplyModel(
+          catalog.models,
+          effectiveModel ??
+            catalog.current?.model ??
+            catalog.models.find((entry) => entry.isDefault)?.id,
+        );
+        if (model?.efforts.some((entry) => entry.id === normalized)) {
+          effectiveEffort = normalized;
+        }
+      }
+    } catch {
+      effectiveEffort = undefined;
     }
   }
   const { effort: _droppedEffort, ...rest } = settings ?? {};

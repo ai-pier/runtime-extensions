@@ -209,4 +209,129 @@ for await (const line of createInterface({ input: process.stdin })) {
   const forkPlainArgs = await readArgs(forkPlainReq);
   assert.equal(forkPlainArgs[forkPlainArgs.indexOf('--model') + 1], 'proxy-plain');
   assert.equal(forkPlainArgs.includes('--effort'), false);
+
+  // 7. P1-2: Cross-provider fork (native -> proxy-gw) without explicit model validates against target defaultModel
+  const nativeSeedId = randomUUID();
+  await writeFile(
+    join(project, nativeSeedId + '.jsonl'),
+    JSON.stringify({
+      type: 'user',
+      uuid: randomUUID(),
+      parentUuid: null,
+      sessionId: nativeSeedId,
+      cwd: dir,
+      timestamp: new Date().toISOString(),
+      message: { role: 'user', content: 'native seed' },
+    }) + '\n',
+  );
+  const crossForkReq = randomUUID();
+  await adapter.fork!(nativeSeedId, {
+    text: 'cross provider fork',
+    requestId: crossForkReq,
+    settings: { provider: 'proxy-gw', effort: 'high' },
+  });
+  const crossForkArgs = await readArgs(crossForkReq);
+  assert.equal(crossForkArgs[crossForkArgs.indexOf('--model') + 1], 'proxy-reasoner');
+  assert.equal(crossForkArgs[crossForkArgs.indexOf('--effort') + 1], 'high');
+});
+
+test('Claude proxy fails closed and omits --effort when providers.models is absent or rejects (P1-1)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-claude-proxy-fail-closed-'));
+  const profile = join(dir, 'profile');
+  const project = join(profile, 'projects', dir.replace(/[^a-zA-Z0-9]/g, '-'));
+  await mkdir(project, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const executable = join(dir, 'claude-fc-stub.mjs');
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+
+const args = process.argv.slice(2);
+if (args[0] === 'agents') { console.log('[]'); process.exit(0); }
+const isResume = args.includes('--resume');
+
+for await (const line of createInterface({ input: process.stdin })) {
+  const frame = JSON.parse(line);
+  const id = frame.session_id;
+  writeFileSync(join(${JSON.stringify(dir)}, frame.uuid + '.args.json'), JSON.stringify({ args }));
+  const row = {
+    type: 'user',
+    uuid: frame.uuid,
+    parentUuid: null,
+    sessionId: id,
+    cwd: process.cwd(),
+    timestamp: new Date().toISOString(),
+    isSidechain: false,
+    message: frame.message,
+  };
+  appendFileSync(join(${JSON.stringify(project)}, id + '.jsonl'), JSON.stringify(row) + '\\n');
+  console.log(JSON.stringify({ session_id: id, type: 'system', subtype: 'init' }));
+  console.log(JSON.stringify({ session_id: id, type: 'user', uuid: frame.uuid }));
+  console.log(JSON.stringify({ session_id: id, type: 'result', subtype: 'success', user_message_uuid: frame.uuid }));
+  if (!isResume) break;
+}
+`,
+    { mode: 0o700 },
+  );
+
+  const assigned = new Map<string, string>();
+  // providers.models intentionally omitted
+  const adapter = createClaudeCompatibleAdapter({
+    agent: 'claude',
+    profile,
+    executable,
+    permissionMode: 'dontAsk',
+    env: process.env,
+    inventory: async () => ({ sessions: new Map(), reportsStatus: true }),
+    providers: {
+      list: () => [],
+      assigned: (id) => assigned.get(id),
+      remember: (id, p) => {
+        assigned.set(id, p);
+      },
+      resolve: async () => ({
+        profile: {
+          id: 'proxy-no-catalog',
+          label: 'No Catalog',
+          mode: 'proxy',
+          wireApi: 'anthropic-messages',
+          baseUrl: 'http://127.0.0.1:19999',
+          defaultModel: 'proxy-default',
+          hasCredentials: true,
+        },
+        apiKey: 'secret',
+      }),
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  const req1 = randomUUID();
+  const created = await adapter.create!(
+    dir,
+    'create without catalog',
+    [],
+    { provider: 'proxy-no-catalog', model: 'proxy-default', effort: 'high' },
+    { requestId: req1 },
+  );
+  const args1: string[] = JSON.parse(await readFile(join(dir, req1 + '.args.json'), 'utf8')).args;
+  assert.equal(args1.includes('--effort'), false);
+
+  for (let i = 0; i < 40; i++) {
+    if ((await adapter.lookup!(created.nativeId)).activity?.state === 'idle') break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  const req2 = randomUUID();
+  await adapter.send!(
+    created.nativeId,
+    'send without catalog',
+    [],
+    { effort: '--injected' },
+    { requestId: req2 },
+  );
+  const args2: string[] = JSON.parse(await readFile(join(dir, req2 + '.args.json'), 'utf8')).args;
+  assert.equal(args2.includes('--effort'), false);
 });
