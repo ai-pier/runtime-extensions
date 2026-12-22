@@ -46,6 +46,7 @@ import { createHistory } from './history.ts';
 import { createCommands } from './commands.ts';
 import { createForkCapability } from './fork-capability.ts';
 import { createAgyModelCache, type AgyModelReadOptions } from './model-cache.ts';
+import { applyNativeDefaultCatalog, readNativeSettingsModel } from './native-settings.ts';
 import { reconcileSubmittedTurns } from './turns.ts';
 export type { AgyOptions } from './session.ts';
 export type { AgyRpc } from './transport.ts';
@@ -202,18 +203,21 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
   ): Promise<ReplyModels> {
     if (options.listModels) {
       const catalog = quota.annotateCatalog(await options.listModels());
-      if (fallbackSlug && !catalog.current) {
-        const current = currentSelection(catalog.models, fallbackSlug);
-        return { ...catalog, ...(current && { current }) };
+      if (fallbackSlug) {
+        if (!catalog.current) {
+          const current = currentSelection(catalog.models, fallbackSlug);
+          return { ...catalog, ...(current && { current }) };
+        }
+        return catalog;
       }
-      return catalog;
+      return applyNativeDefaultCatalog(catalog, await readNativeSettingsModel(profile));
     }
     const catalog = quota.annotateCatalog(await modelCache.read(readOptions));
     if (fallbackSlug) {
       const current = currentSelection(catalog.models, fallbackSlug);
       return { ...catalog, ...(current && { current }) };
     }
-    return catalog;
+    return applyNativeDefaultCatalog(catalog, await readNativeSettingsModel(profile));
   }
 
   const isClosed = () => closed;

@@ -19,6 +19,7 @@ import {
   type AcpSessionInitResult,
 } from './protocol.ts';
 import { readTranscriptSnapshot } from './store.ts';
+import { mergeNativeDefaultForCreate, readNativeSettingsModel } from './native-settings.ts';
 import { type AgyRpc } from './transport.ts';
 import { type TransportSlotManager } from './transport-slot.ts';
 
@@ -380,13 +381,17 @@ export function createCommands({
       if (settings?.permissionMode) entry.preferredMode = settings.permissionMode;
       entry.mcpAccess = mcpAccess;
       const acpCatalog = recordAcpModels(created, entry);
+      const effectiveCatalog = acpCatalog.models.length ? acpCatalog : catalog;
+      const effectiveSettings =
+        !settings?.model || !settings?.effort
+          ? mergeNativeDefaultForCreate(
+              effectiveCatalog,
+              settings,
+              await readNativeSettingsModel(profile),
+            )
+          : settings;
 
-      await applySessionSettings(
-        rpc,
-        entry,
-        acpCatalog.models.length ? acpCatalog : catalog,
-        settings,
-      );
+      await applySessionSettings(rpc, entry, effectiveCatalog, effectiveSettings);
 
       const receipt = await launchPromptTurn(
         rpc,
