@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
+import { channel } from 'node:diagnostics_channel';
 import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createAgyCliQuota, normalizeAgyQuota } from '../src/cli-quota.ts';
+import {
+  annotateAgyCatalogQuotaGroups,
+  parseAgyGroupDeclaredModels,
+  resolveAgyQuotaModelGroups,
+} from '../src/quota-model-groups.ts';
+import { parseModelsFromCli } from '../src/protocol.ts';
 import { createAgyAdapter } from '../src/index.ts';
 import { createAgyAppAdapter } from '../src/app.ts';
 import {
@@ -418,4 +425,382 @@ test('Agy identity fails closed on symlinks, standalone mismatch despite direct 
   } finally {
     await rm(fakeHome, { recursive: true, force: true });
   }
+});
+
+test('Agy CLI and Agy App dynamically bind dual quota groups from usage descriptions with strict isolation', async () => {
+  const cliModelsStdout = [
+    'Fetching available models...',
+    'alpha-pro-high\tAlpha Pro (High)',
+    'alpha-pro-medium\tAlpha Pro (Medium)',
+    'beta-flash-low\tBeta Flash (Low)',
+    'orch-alpha\tOrchestrator (Alpha)',
+    'partner-opus-high\tPartner Opus (High)',
+    'partner-opus-medium\tPartner Opus (Medium)',
+    'partner-sonnet-low\tPartner Sonnet (Low)',
+    'unlisted-local\tUnlisted Local',
+  ].join('\n');
+  const parsedCatalog = parseModelsFromCli(cliModelsStdout);
+
+  const dualUsage = {
+    conversation_id: '',
+    status: 'SUCCESS',
+    num_turns: 0,
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Primary Models',
+            description: 'Models within this group: Alpha Pro, Beta Flash, Orchestrator (Alpha)',
+            buckets: [
+              {
+                id: 'primary-weekly',
+                name: 'Weekly Limit Remaining',
+                window: 'weekly',
+                remaining_fraction: 0.78,
+                reset_time: '2026-12-28T03:30:29Z',
+              },
+            ],
+          },
+          {
+            name: 'Partner Models',
+            description: 'Models within this group: Partner Opus, Partner Sonnet',
+            buckets: [
+              {
+                id: 'partner-weekly',
+                name: 'Weekly Limit Remaining',
+                window: 'weekly',
+                remaining_fraction: 0.11,
+                reset_time: '2026-12-26T03:33:26Z',
+              },
+            ],
+          },
+        ],
+      },
+    },
+  };
+
+  assert.deepEqual(parseAgyGroupDeclaredModels(dualUsage.command.data.groups[0].description), [
+    'Alpha Pro',
+    'Beta Flash',
+    'Orchestrator (Alpha)',
+  ]);
+
+  // Ambiguous model listed in both groups fails closed and is excluded from both pools.
+  const ambiguousResolved = resolveAgyQuotaModelGroups(
+    [
+      { name: 'Group A', description: 'Models within this group: Alpha Pro' },
+      { name: 'Group B', description: 'Models within this group: Alpha Pro, Partner Opus' },
+    ],
+    parsedCatalog.models,
+  );
+  assert.equal(ambiguousResolved['Group A'], undefined);
+  assert.ok(ambiguousResolved['Group B']?.includes('partner-opus'));
+  assert.equal(ambiguousResolved['Group B']?.includes('alpha-pro'), false);
+
+  // 1. Agy CLI adapter dynamically populates modelMatch.modelIds and ReplyModel.quotaGroupRef.
+  const cli = createAgyAdapter({
+    profile: '/isolated/cli-dynamic-groups',
+    executable: 'agy-test',
+    watchFiles: false,
+    quotaScope: () => scope,
+    quotaCommand: async () => ({ stdout: JSON.stringify(dualUsage) }),
+    listModels: async () => parsedCatalog,
+  });
+  const cliQuota = await cli.readQuota!({ mode: 'refresh' });
+  assert.equal(cliQuota.kind, 'available');
+  if (cliQuota.kind !== 'available') throw new Error('expected available CLI quota');
+
+  const primaryWin = cliQuota.snapshot.windows.find(
+    (w) => w.id === 'Primary Models:primary-weekly',
+  )!;
+  const partnerWin = cliQuota.snapshot.windows.find(
+    (w) => w.id === 'Partner Models:partner-weekly',
+  )!;
+  assert.equal(primaryWin.modelMatch.kind, 'group');
+  assert.equal(partnerWin.modelMatch.kind, 'group');
+  if (primaryWin.modelMatch.kind === 'group' && partnerWin.modelMatch.kind === 'group') {
+    assert.ok(primaryWin.modelMatch.modelIds?.includes('alpha-pro'));
+    assert.ok(primaryWin.modelMatch.modelIds?.includes('alpha-pro-high'));
+    assert.ok(primaryWin.modelMatch.modelIds?.includes('beta-flash'));
+    assert.ok(primaryWin.modelMatch.modelIds?.includes('orch-alpha'));
+    assert.equal(primaryWin.modelMatch.modelIds?.includes('partner-opus'), false);
+    assert.equal(primaryWin.modelMatch.modelIds?.includes('unlisted-local'), false);
+
+    assert.ok(partnerWin.modelMatch.modelIds?.includes('partner-opus'));
+    assert.ok(partnerWin.modelMatch.modelIds?.includes('partner-sonnet'));
+    assert.equal(partnerWin.modelMatch.modelIds?.includes('alpha-pro'), false);
+    assert.equal(partnerWin.modelMatch.modelIds?.includes('unlisted-local'), false);
+  }
+
+  const annotatedCli = await cli.createModels!('/tmp');
+  assert.equal(
+    annotatedCli.models.find((m) => m.id === 'alpha-pro')?.quotaGroupRef,
+    'Primary Models',
+  );
+  assert.equal(
+    annotatedCli.models.find((m) => m.id === 'orch-alpha')?.quotaGroupRef,
+    'Primary Models',
+  );
+  assert.equal(
+    annotatedCli.models.find((m) => m.id === 'partner-opus')?.quotaGroupRef,
+    'Partner Models',
+  );
+  assert.equal(
+    annotatedCli.models.find((m) => m.id === 'unlisted-local')?.quotaGroupRef,
+    undefined,
+  );
+  await cli.close?.();
+
+  // 2. Agy App adapter also resolves dynamic groups without bleeding into tier models.
+  const app = createAgyAppAdapter({
+    profile: '/isolated/app-dynamic-groups',
+    executable: 'agy-test',
+    watchFiles: false,
+    allowCreate: true,
+    bridge: {
+      health: async () => ({ ok: true, canSend: true, canCreate: true }),
+      create: async () => ({ conversationId: 'conv-1' }),
+      send: async () => ({ conversationId: 'conv-1' }),
+    },
+    quotaScope: () => ({ quotaScopeId: 'app-scope', accountGeneration: 'app-gen' }),
+    quotaCommand: async () => ({ stdout: JSON.stringify(dualUsage) }),
+    listModels: async () => parsedCatalog,
+  });
+  const appQuota = await app.readQuota!({ mode: 'refresh' });
+  assert.equal(appQuota.kind, 'available');
+  if (appQuota.kind !== 'available') throw new Error('expected available App quota');
+
+  const appPartner = appQuota.snapshot.windows.find(
+    (w) => w.id === 'Partner Models:partner-weekly',
+  )!;
+  assert.equal(appPartner.modelMatch.kind, 'group');
+  if (appPartner.modelMatch.kind === 'group') {
+    assert.ok(appPartner.modelMatch.modelIds?.includes('partner-sonnet'));
+    assert.equal(appPartner.modelMatch.modelIds?.includes('alpha-pro'), false);
+    assert.equal(appPartner.modelMatch.modelIds?.includes('pro'), false);
+  }
+
+  const annotatedApp = await app.createModels!('/tmp');
+  assert.equal(
+    annotatedApp.models.find((m) => m.id === 'alpha-pro')?.quotaGroupRef,
+    'Primary Models',
+  );
+  assert.equal(
+    annotatedApp.models.find((m) => m.id === 'partner-sonnet')?.quotaGroupRef,
+    'Partner Models',
+  );
+  assert.equal(annotatedApp.models.find((m) => m.id === 'pro')?.quotaGroupRef, undefined);
+
+  // Explicit override takes precedence over description parsing.
+  const overridden = annotateAgyCatalogQuotaGroups(parsedCatalog, dualUsage.command.data.groups, {
+    'Custom Pool': ['unlisted-local'],
+  });
+  assert.equal(
+    overridden.models.find((m) => m.id === 'unlisted-local')?.quotaGroupRef,
+    'Custom Pool',
+  );
+  await app.close?.();
+});
+
+test('Agy enforces cross-group uniqueness across explicit+dynamic+aliases, clears descriptors on account switch, and emits diagnostics on model failure', async () => {
+  const modelsWithSharedAlias = [
+    {
+      id: 'alpha-pro',
+      name: 'Alpha Pro',
+      aliases: ['alpha-pro-high', 'shared-alias'],
+      efforts: [{ id: 'high', description: 'High' }],
+      acceptsImages: true,
+    },
+    {
+      id: 'partner-opus',
+      name: 'Partner Opus',
+      aliases: ['partner-opus-high', 'shared-alias'],
+      efforts: [{ id: 'high', description: 'High' }],
+      acceptsImages: true,
+    },
+    {
+      id: 'beta-flash',
+      name: 'Beta Flash',
+      aliases: ['beta-flash-low'],
+      efforts: [{ id: 'low', description: 'Low' }],
+      acceptsImages: true,
+    },
+  ];
+
+  // 1. Shared alias across two dynamic groups excludes BOTH conflicting models fail-closed.
+  const sharedAliasResolved = resolveAgyQuotaModelGroups(
+    [
+      { name: 'Primary Models', description: 'Models within this group: Alpha Pro, Beta Flash' },
+      { name: 'Partner Models', description: 'Models within this group: Partner Opus' },
+    ],
+    modelsWithSharedAlias,
+  );
+  assert.deepEqual(sharedAliasResolved['Primary Models'], ['beta-flash', 'beta-flash-low']);
+  assert.equal(sharedAliasResolved['Partner Models'], undefined);
+
+  // 2. Explicit group vs dynamic group conflict excludes the contested model from BOTH groups.
+  const cleanModels = modelsWithSharedAlias.map((m) => ({
+    ...m,
+    aliases: m.aliases.filter((a) => a !== 'shared-alias'),
+  }));
+  const explicitVsDynamic = resolveAgyQuotaModelGroups(
+    [
+      { name: 'Primary Models', description: 'Models within this group: Alpha Pro, Beta Flash' },
+      { name: 'Partner Models', description: 'Models within this group: Partner Opus' },
+    ],
+    cleanModels,
+    { 'Partner Models': ['alpha-pro-high', 'partner-opus'] },
+  );
+  assert.deepEqual(explicitVsDynamic['Primary Models'], ['beta-flash', 'beta-flash-low']);
+  assert.deepEqual(explicitVsDynamic['Partner Models'], ['partner-opus', 'partner-opus-high']);
+
+  const annotatedConflict = annotateAgyCatalogQuotaGroups(
+    { controls: { model: true, effort: true }, models: cleanModels },
+    [
+      { name: 'Primary Models', description: 'Models within this group: Alpha Pro, Beta Flash' },
+      { name: 'Partner Models', description: 'Models within this group: Partner Opus' },
+    ],
+    { 'Partner Models': ['alpha-pro-high', 'partner-opus'] },
+  );
+  assert.equal(
+    annotatedConflict.models.find((m) => m.id === 'alpha-pro')?.quotaGroupRef,
+    undefined,
+  );
+  assert.equal(
+    annotatedConflict.models.find((m) => m.id === 'beta-flash')?.quotaGroupRef,
+    'Primary Models',
+  );
+  assert.equal(
+    annotatedConflict.models.find((m) => m.id === 'partner-opus')?.quotaGroupRef,
+    'Partner Models',
+  );
+
+  // 3. Account switch clears prior account's groupDescriptors so annotateCatalog never leaks across accounts.
+  const scopeA = { quotaScopeId: 'scope-a', accountGeneration: 'gen-a' };
+  const scopeB = { quotaScopeId: 'scope-b', accountGeneration: 'gen-b' };
+  let activeScope = scopeA;
+  const usagePayload = {
+    conversation_id: '',
+    status: 'SUCCESS',
+    num_turns: 0,
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Primary Models',
+            description: 'Models within this group: Alpha Pro',
+            buckets: [
+              {
+                id: 'primary-weekly',
+                name: 'Weekly Limit Remaining',
+                window: 'weekly',
+                remaining_fraction: 0.78,
+              },
+            ],
+          },
+        ],
+      },
+    },
+  };
+  const cli = createAgyAdapter({
+    profile: '/isolated/cli-scope-switch',
+    executable: 'agy-test',
+    watchFiles: false,
+    quotaScope: () => activeScope,
+    quotaCommand: async () => ({ stdout: JSON.stringify(usagePayload) }),
+    listModels: async () => ({ controls: { model: true, effort: true }, models: cleanModels }),
+  });
+  assert.equal((await cli.readQuota!({ mode: 'refresh' })).kind, 'available');
+  const beforeSwitch = await cli.createModels!('/tmp');
+  assert.equal(
+    beforeSwitch.models.find((m) => m.id === 'alpha-pro')?.quotaGroupRef,
+    'Primary Models',
+  );
+  activeScope = scopeB;
+  const afterSwitch = await cli.createModels!('/tmp');
+  assert.equal(afterSwitch.models.find((m) => m.id === 'alpha-pro')?.quotaGroupRef, undefined);
+  await cli.close?.();
+
+  // 4. Model discovery failure during quota refresh emits diagnostic instead of silent swallow.
+  const events: Array<Record<string, unknown>> = [];
+  const onEvent = (msg: unknown) => events.push(msg as Record<string, unknown>);
+  channel('ai-pier.agy.quota').subscribe(onEvent);
+  try {
+    const quota = createAgyCliQuota({
+      profile: '/isolated/cli-diag',
+      executable: 'agy-test',
+      scope: () => scopeA,
+      execute: async () => ({ stdout: JSON.stringify(usagePayload) }),
+      resolveModels: async () => {
+        throw Object.assign(new Error('models unavailable'), { code: 'ENOENT' });
+      },
+    });
+    const res = await quota.read({ mode: 'refresh' });
+    assert.equal(res.kind, 'available');
+    assert.ok(events.some((e) => e.stage === 'models' && e.code === 'ENOENT'));
+  } finally {
+    channel('ai-pier.agy.quota').unsubscribe(onEvent);
+  }
+
+  // 5. Failed projection (e.g. duplicate window IDs) keeps prior snapshot and groupDescriptors atomically intact.
+  let nextUsage: unknown = usagePayload;
+  const atomicQuota = createAgyCliQuota({
+    profile: '/isolated/cli-atomic',
+    executable: 'agy-test',
+    scope: () => scopeA,
+    execute: async () => ({ stdout: JSON.stringify(nextUsage) }),
+    resolveModels: async () => cleanModels,
+  });
+  const initialRes = await atomicQuota.read({ mode: 'refresh' });
+  assert.equal(initialRes.kind, 'available');
+  assert.equal(
+    atomicQuota
+      .annotateCatalog({ controls: { model: true, effort: true }, models: cleanModels })
+      .models.find((m) => m.id === 'alpha-pro')?.quotaGroupRef,
+    'Primary Models',
+  );
+
+  nextUsage = {
+    conversation_id: '',
+    status: 'SUCCESS',
+    num_turns: 0,
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Corrupted Group',
+            description: 'Models within this group: Partner Opus',
+            buckets: [
+              { id: 'dup', name: 'A', window: 'weekly', remaining_fraction: 0.5 },
+              { id: 'dup', name: 'B', window: 'weekly', remaining_fraction: 0.2 },
+            ],
+          },
+        ],
+      },
+    },
+  };
+  assert.deepEqual(await atomicQuota.read({ mode: 'refresh' }), {
+    kind: 'failed',
+    code: 'protocol-error',
+  });
+  const cachedAfterFailure = await atomicQuota.read({ mode: 'cached' });
+  assert.equal(cachedAfterFailure.kind, 'available');
+  if (cachedAfterFailure.kind === 'available') {
+    assert.equal(cachedAfterFailure.snapshot.windows[0]?.id, 'Primary Models:primary-weekly');
+  }
+  const annotatedAfterFailure = atomicQuota.annotateCatalog({
+    controls: { model: true, effort: true },
+    models: cleanModels,
+  });
+  assert.equal(
+    annotatedAfterFailure.models.find((m) => m.id === 'alpha-pro')?.quotaGroupRef,
+    'Primary Models',
+  );
+  assert.equal(
+    annotatedAfterFailure.models.find((m) => m.id === 'partner-opus')?.quotaGroupRef,
+    undefined,
+  );
 });

@@ -98,12 +98,21 @@ export const rolloutRateLimitsSchema = z.object({
   spend_control_reached: z.boolean().nullish(),
 });
 export type RateLimitSnapshot = z.infer<typeof rateLimitSnapshotSchema>;
-export function meaningful(snapshot: RateLimitSnapshot): boolean {
+export function meaningful(
+  snapshot: RateLimitSnapshot,
+  options?: { allowRecovery?: boolean },
+): boolean {
+  const hasExplicitRecovery =
+    options?.allowRecovery === true &&
+    (snapshot.spendControlReached === false || snapshot.rateLimitReachedType === null);
   return !!(
     snapshot.primary ||
     snapshot.secondary ||
     snapshot.credits ||
     snapshot.individualLimit ||
-    snapshot.planType
+    snapshot.planType ||
+    snapshot.spendControlReached === true ||
+    snapshot.rateLimitReachedType ||
+    hasExplicitRecovery
   );
 }

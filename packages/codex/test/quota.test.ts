@@ -1225,3 +1225,441 @@ test('real loopback WebSocket transport isolates quota refresh via openObserver 
     await direct.close?.();
   }
 });
+
+test('Codex general pool binds to all models, custom buckets stay isolated, and credits=0 stays optional non-blocking', () => {
+  const snapshot = normalizeCodexQuota(
+    {
+      ordinaryUsageAllowed: true,
+      accountId: 'acct-general',
+      rateLimits: {
+        limitId: 'codex',
+        limitName: null,
+        normalModelSlug: null,
+        primary: { usedPercent: 83, windowDurationMins: 10080, resetsAt: 1798343262 },
+        secondary: null,
+        credits: { hasCredits: false, unlimited: false, balance: '0' },
+        individualLimit: {
+          unit: 'usd',
+          limit: '100',
+          used: '100',
+          remainingPercent: 0,
+          resetsAt: 1798343262,
+        },
+        spendControlReached: true,
+        planType: 'prolite',
+        rateLimitReachedType: null,
+      },
+      rateLimitsByLimitId: {
+        'model-specific': {
+          limitId: 'model-specific',
+          limitName: 'Specialized',
+          normalModelSlug: 'model-specialized',
+          primary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: 1798343262 },
+          secondary: null,
+          credits: null,
+          individualLimit: null,
+          spendControlReached: false,
+          planType: 'prolite',
+          rateLimitReachedType: null,
+        },
+        'opaque-bucket': {
+          limitId: 'opaque-bucket',
+          limitName: 'Opaque',
+          normalModelSlug: null,
+          primary: { usedPercent: 95, windowDurationMins: 10080, resetsAt: 1798343262 },
+          secondary: null,
+          credits: null,
+          individualLimit: null,
+          spendControlReached: false,
+          planType: 'prolite',
+          rateLimitReachedType: null,
+        },
+      },
+    },
+    scope,
+    observedAt,
+  )!;
+
+  const generalPrimary = snapshot.windows.find((w) => w.id === 'codex:primary')!;
+  assert.deepEqual(generalPrimary.modelMatch, { kind: 'all' });
+  assert.deepEqual(generalPrimary.metric, {
+    kind: 'percent',
+    usedPercent: 83,
+    remainingPercent: 17,
+  });
+
+  const credits = snapshot.windows.find((w) => w.id === 'codex:credits')!;
+  assert.deepEqual(credits.modelMatch, { kind: 'unknown' });
+  assert.equal(credits.upstreamActive, false);
+  assert.deepEqual(snapshot.extraUsage, {
+    enabled: false,
+    metric: { kind: 'amount', unit: 'credits', remaining: '0' },
+  });
+
+  const spend = snapshot.windows.find((w) => w.id === 'codex:spend')!;
+  assert.deepEqual(spend.modelMatch, { kind: 'all' });
+  assert.equal(spend.state, 'exhausted');
+
+  const modelSpecific = snapshot.windows.find((w) => w.id === 'model-specific:primary')!;
+  assert.deepEqual(modelSpecific.modelMatch, { kind: 'models', modelIds: ['model-specialized'] });
+
+  const opaqueBucket = snapshot.windows.find((w) => w.id === 'opaque-bucket:primary')!;
+  assert.deepEqual(opaqueBucket.modelMatch, { kind: 'unknown' });
+});
+
+test('Codex spendControlReached and rateLimitReachedType project exhaustion even without detail buckets', async () => {
+  const spendOnly = normalizeCodexQuota(
+    {
+      ordinaryUsageAllowed: false,
+      accountId: 'acct-spend',
+      rateLimits: {
+        limitId: 'codex',
+        limitName: null,
+        normalModelSlug: null,
+        primary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: 1798343262 },
+        secondary: null,
+        credits: null,
+        individualLimit: null,
+        spendControlReached: true,
+        planType: 'prolite',
+        rateLimitReachedType: null,
+      },
+      rateLimitsByLimitId: null,
+    },
+    scope,
+    observedAt,
+  )!;
+  const spendWin = spendOnly.windows.find((w) => w.id === 'codex:spend')!;
+  assert.ok(spendWin);
+  assert.deepEqual(spendWin.modelMatch, { kind: 'all' });
+  assert.equal(spendWin.state, 'exhausted');
+  assert.deepEqual(spendWin.metric, { kind: 'unknown' });
+
+  const limitOnly = normalizeCodexQuota(
+    {
+      ordinaryUsageAllowed: false,
+      accountId: 'acct-limit',
+      rateLimits: {
+        limitId: 'codex',
+        limitName: null,
+        normalModelSlug: null,
+        primary: null,
+        secondary: null,
+        credits: null,
+        individualLimit: null,
+        spendControlReached: false,
+        planType: null,
+        rateLimitReachedType: 'rate_limit_reached',
+      },
+      rateLimitsByLimitId: null,
+    },
+    scope,
+    observedAt,
+  )!;
+  const limitWin = limitOnly.windows.find((w) => w.id === 'codex:limit')!;
+  assert.ok(limitWin);
+  assert.deepEqual(limitWin.modelMatch, { kind: 'all' });
+  assert.equal(limitWin.state, 'exhausted');
+
+  // Sparse passive notifications with pure exhaustion signals are meaningful and recoverable.
+  let listener: (raw: unknown) => void = () => {};
+  const rpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return captureConfig;
+      if (method === 'account/read') return captureAccount;
+      return response();
+    },
+    observe(next) {
+      listener = next;
+      return () => {};
+    },
+  };
+  const quota = createCodexQuota(
+    async () => rpc,
+    () => scope,
+  );
+  assert.equal((await quota.read({ mode: 'refresh' })).kind, 'available');
+
+  listener({
+    method: 'account/rateLimits/updated',
+    params: {
+      rateLimits: {
+        limitId: 'codex',
+        spendControlReached: true,
+      },
+    },
+  });
+  const afterSpend = await quota.read({ mode: 'cached' });
+  assert.equal(afterSpend.kind, 'available');
+  if (afterSpend.kind === 'available') {
+    const win = afterSpend.snapshot.windows.find((w) => w.id === 'codex:spend');
+    assert.equal(win?.state, 'exhausted');
+    assert.deepEqual(win?.modelMatch, { kind: 'all' });
+  }
+
+  listener({
+    method: 'account/rateLimits/updated',
+    params: {
+      rateLimits: {
+        limitId: 'codex',
+        rateLimitReachedType: 'rate_limit_reached',
+      },
+    },
+  });
+  const afterLimit = await quota.read({ mode: 'cached' });
+  assert.equal(afterLimit.kind, 'available');
+  if (afterLimit.kind === 'available') {
+    assert.equal(
+      afterLimit.snapshot.windows.find((w) => w.id === 'codex:limit')?.state,
+      'exhausted',
+    );
+  }
+
+  // Healthy update clears synthetic limit/spend exhaustion markers cleanly.
+  listener({
+    method: 'account/rateLimits/updated',
+    params: {
+      rateLimits: {
+        limitId: 'codex',
+        primary: { usedPercent: 20, windowDurationMins: 10080, resetsAt: 1798343262 },
+        spendControlReached: false,
+        rateLimitReachedType: null,
+      },
+    },
+  });
+  const recovered = await quota.read({ mode: 'cached' });
+  assert.equal(recovered.kind, 'available');
+  if (recovered.kind === 'available') {
+    assert.equal(
+      recovered.snapshot.windows.find((w) => w.id === 'codex:limit'),
+      undefined,
+    );
+    assert.equal(
+      recovered.snapshot.windows.find((w) => w.id === 'codex:spend'),
+      undefined,
+    );
+  }
+
+  // Sparse recovery frames WITHOUT primary/secondary clear synthetic :spend and :limit windows and advance observedAt.
+  let clockMs = Date.parse('2026-12-22T02:00:00.000Z');
+  let sparseListener: (raw: unknown) => void = () => {};
+  const sparseRpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return captureConfig;
+      if (method === 'account/read') return captureAccount;
+      return response();
+    },
+    observe(next) {
+      sparseListener = next;
+      return () => {};
+    },
+  };
+  const sparseQuota = createCodexQuota(
+    async () => sparseRpc,
+    () => scope,
+    { now: () => clockMs },
+  );
+  assert.equal((await sparseQuota.read({ mode: 'refresh' })).kind, 'available');
+
+  clockMs += 10_000;
+  sparseListener({
+    method: 'account/rateLimits/updated',
+    params: { rateLimits: { limitId: 'codex', spendControlReached: true } },
+  });
+  sparseListener({
+    method: 'account/rateLimits/updated',
+    params: { rateLimits: { limitId: 'codex', rateLimitReachedType: 'rate_limit_reached' } },
+  });
+  const exhaustedCached = await sparseQuota.read({ mode: 'cached' });
+  assert.equal(exhaustedCached.kind, 'available');
+  if (exhaustedCached.kind === 'available') {
+    assert.equal(
+      exhaustedCached.snapshot.windows.find((w) => w.id === 'codex:spend')?.state,
+      'exhausted',
+    );
+    assert.equal(
+      exhaustedCached.snapshot.windows.find((w) => w.id === 'codex:limit')?.state,
+      'exhausted',
+    );
+  }
+
+  clockMs += 10_000;
+  sparseListener({
+    method: 'account/rateLimits/updated',
+    params: { rateLimits: { limitId: 'codex', spendControlReached: false } },
+  });
+  const afterSpendRecovery = await sparseQuota.read({ mode: 'cached' });
+  assert.equal(afterSpendRecovery.kind, 'available');
+  if (afterSpendRecovery.kind === 'available') {
+    assert.equal(afterSpendRecovery.snapshot.observedAt, new Date(clockMs).toISOString());
+    assert.equal(
+      afterSpendRecovery.snapshot.windows.find((w) => w.id === 'codex:spend'),
+      undefined,
+    );
+    assert.equal(
+      afterSpendRecovery.snapshot.windows.find((w) => w.id === 'codex:limit')?.state,
+      'exhausted',
+    );
+  }
+
+  clockMs += 10_000;
+  sparseListener({
+    method: 'account/rateLimits/updated',
+    params: { rateLimits: { limitId: 'codex', rateLimitReachedType: null } },
+  });
+  const afterLimitRecovery = await sparseQuota.read({ mode: 'cached' });
+  assert.equal(afterLimitRecovery.kind, 'available');
+  if (afterLimitRecovery.kind === 'available') {
+    assert.equal(afterLimitRecovery.snapshot.observedAt, new Date(clockMs).toISOString());
+    assert.equal(
+      afterLimitRecovery.snapshot.windows.find((w) => w.id === 'codex:limit'),
+      undefined,
+    );
+  }
+  sparseQuota.close();
+  quota.close();
+});
+
+test('Codex quota.attach re-mounts cleanly across RPC reconnect without duplicate listeners and invalidates on account change', async () => {
+  const scopeA = { quotaScopeId: 'scope-a', accountGeneration: 'gen-a' };
+  const scopeB = { quotaScopeId: 'scope-b', accountGeneration: 'gen-b' };
+  let activeHostScope = scopeA;
+  let accountId = 'acct-a';
+
+  let rpc1ObserveCalls = 0;
+  let rpc1Listener: (raw: unknown) => void = () => {};
+  const rpc1: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return captureConfig;
+      if (method === 'account/read') return captureAccount;
+      return {
+        ordinaryUsageAllowed: true,
+        rateLimits: {
+          ...limits,
+          primary: { usedPercent: 69, windowDurationMins: 10080, resetsAt: 1798343262 },
+          credits: { hasCredits: false, unlimited: false, balance: '0' },
+          planType: 'prolite',
+        },
+        rateLimitsByLimitId: null,
+        accountId,
+      };
+    },
+    observe(next) {
+      rpc1ObserveCalls++;
+      rpc1Listener = next;
+      return () => {};
+    },
+  };
+
+  let rpc2ObserveCalls = 0;
+  let rpc2Listener: (raw: unknown) => void = () => {};
+  const rpc2: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return captureConfig;
+      if (method === 'account/read') return captureAccount;
+      return {
+        ordinaryUsageAllowed: true,
+        rateLimits: {
+          ...limits,
+          primary: { usedPercent: 72, windowDurationMins: 10080, resetsAt: 1798343262 },
+          credits: { hasCredits: false, unlimited: false, balance: '0' },
+          planType: 'prolite',
+        },
+        rateLimitsByLimitId: null,
+        accountId,
+      };
+    },
+    observe(next) {
+      rpc2ObserveCalls++;
+      rpc2Listener = next;
+      return () => {};
+    },
+  };
+
+  let currentRpc = rpc1;
+  const quota = createCodexQuota(
+    async () => currentRpc,
+    (identity) => (identity === 'acct-b' ? scopeB : activeHostScope),
+  );
+
+  try {
+    // attach() is idempotent on the same RPC instance.
+    quota.attach(rpc1);
+    quota.attach(rpc1);
+    assert.equal(rpc1ObserveCalls, 1);
+
+    assert.equal((await quota.read({ mode: 'refresh' })).kind, 'available');
+    assert.deepEqual(quota.scope(), scopeA);
+
+    // Disconnect invalidates verified scope and cached baseline immediately.
+    rpc1Listener(null);
+    assert.equal(quota.scope(), undefined);
+    assert.deepEqual(await quota.read({ mode: 'cached' }), {
+      kind: 'unavailable',
+      reason: 'not-observed',
+    });
+
+    // Reconnect on rpc2 re-attaches observer and receives real-time updates after refresh.
+    currentRpc = rpc2;
+    quota.attach(rpc2);
+    assert.equal(rpc2ObserveCalls, 1);
+    assert.equal((await quota.read({ mode: 'refresh' })).kind, 'available');
+
+    rpc2Listener({
+      method: 'account/rateLimits/updated',
+      params: {
+        rateLimits: {
+          limitId: 'codex',
+          primary: { usedPercent: 83, windowDurationMins: 10080, resetsAt: 1798343262 },
+          credits: { hasCredits: false, unlimited: false, balance: '0' },
+        },
+      },
+    });
+    const updated = await quota.read({ mode: 'cached' });
+    assert.equal(updated.kind, 'available');
+    if (updated.kind === 'available') {
+      const primary = updated.snapshot.windows.find((w) => w.id === 'codex:primary')!;
+      assert.equal(primary.metric.kind, 'percent');
+      if (primary.metric.kind === 'percent') {
+        assert.equal(primary.metric.usedPercent, 83);
+        assert.equal(primary.metric.remainingPercent, 17);
+      }
+    }
+
+    // Account switch notification immediately invalidates old baseline (never returns stale account A data).
+    rpc2Listener({
+      method: 'account/updated',
+      params: {
+        authMode: 'chatgpt',
+        planType: 'pro',
+        reason: 'workspaceRoutingReady',
+        accountId: 'acct-b',
+      },
+    });
+    assert.equal(quota.scope(), undefined);
+    assert.deepEqual(await quota.read({ mode: 'cached' }), {
+      kind: 'unavailable',
+      reason: 'not-observed',
+    });
+
+    // Re-verify as account B, then test host scope drift + logout fail-closed.
+    accountId = 'acct-b';
+    activeHostScope = scopeB;
+    assert.equal((await quota.read({ mode: 'refresh' })).kind, 'available');
+    activeHostScope = scopeA;
+    assert.deepEqual(await quota.read({ mode: 'cached' }), {
+      kind: 'unavailable',
+      reason: 'not-observed',
+    });
+
+    activeHostScope = scopeB;
+    rpc2Listener({ method: 'account/logout', params: {} });
+    assert.equal(quota.scope(), undefined);
+    assert.deepEqual(await quota.read({ mode: 'cached' }), {
+      kind: 'unavailable',
+      reason: 'not-observed',
+    });
+  } finally {
+    quota.close();
+  }
+});

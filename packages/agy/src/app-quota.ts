@@ -1,4 +1,4 @@
-import type { LocalQuotaScope } from '@ai-pier/core';
+import type { LocalQuotaScope, ReplyModel } from '@ai-pier/core';
 import { createAgyCliQuota, type AgyQuotaCommand } from './cli-quota.ts';
 import { resolveAgyQuotaIdentity } from './quota-identity.ts';
 
@@ -13,6 +13,7 @@ export interface AgyAppQuotaOptions extends AgyAppQuotaHooks {
   profile: string;
   executable: string;
   env?: NodeJS.ProcessEnv;
+  resolveModels?: () => Promise<readonly ReplyModel[] | undefined>;
 }
 
 /**
@@ -31,11 +32,13 @@ export function createAgyAppQuota(options: AgyAppQuotaOptions) {
       resolveAgyQuotaIdentity({ profile: options.profile, kind: 'app', env: options.env }),
     ...(options.quotaCommand && { execute: options.quotaCommand }),
     ...(options.quotaModelGroups && { modelGroups: options.quotaModelGroups }),
+    ...(options.resolveModels && { resolveModels: options.resolveModels }),
   });
   return {
     quotaCapabilities: quota.capabilities,
     quotaScope: async () => quota.scope(),
     readQuota: quota.read,
     verifiedUnifiedScope: quota.verifiedUnifiedScope,
+    annotateCatalog: quota.annotateCatalog,
   };
 }

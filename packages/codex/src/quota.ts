@@ -29,6 +29,10 @@ import {
 
 export { normalizeCodexQuota, projectCodexQuotaHistory };
 
+export interface CodexQuotaOptions {
+  now?: () => number;
+}
+
 async function abortable<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
   let remove = () => {};
@@ -131,7 +135,9 @@ async function openDedicated(
 export function createCodexQuota(
   open: () => Promise<CodexRpc>,
   resolveScope?: (identity?: string) => LocalQuotaScope,
+  options?: CodexQuotaOptions,
 ) {
+  const now = options?.now ?? Date.now;
   let baseline: LocalQuotaSnapshot | undefined;
   let verified: LocalQuotaScope | undefined;
   let accountIdentity: string | undefined;
@@ -234,10 +240,21 @@ export function createCodexQuota(
         return;
       }
       const snapshot = parsed.data.rateLimits;
-      if (!meaningful(snapshot)) return;
-      const observedAt = new Date().toISOString();
+      if (!meaningful(snapshot, { allowRecovery: true })) return;
+      const observedAt = new Date(now()).toISOString();
       const incoming = projectQuotaWindows(snapshot, observedAt, 'event');
       const merged = new Map(baseline.windows.map((window) => [window.id, window]));
+      const bucketId = snapshot.limitId ?? 'default';
+      if (
+        snapshot.rateLimitReachedType === null ||
+        ((snapshot.primary || snapshot.secondary) && !snapshot.rateLimitReachedType)
+      ) {
+        merged.delete(bucketId + ':limit');
+      }
+      if (snapshot.spendControlReached === false && !snapshot.individualLimit) {
+        const existingSpend = merged.get(bucketId + ':spend');
+        if (existingSpend?.metric.kind === 'unknown') merged.delete(bucketId + ':spend');
+      }
       for (const window of incoming) merged.set(window.id, window);
       if (merged.size > 64) {
         eventFailure = true;
@@ -254,32 +271,37 @@ export function createCodexQuota(
       };
     });
   }
+  const currentVerifiedScope = () => {
+    if (closed || !verified || !resolveScope) return undefined;
+    const current = resolveScope();
+    return current.quotaScopeId === verified.quotaScopeId &&
+      current.accountGeneration === verified.accountGeneration
+      ? verified
+      : undefined;
+  };
   return {
     capabilities: { active: 'supported' as const, passive: true },
-    scope: () => {
-      if (closed || !verified || !resolveScope) return undefined;
-      const current = resolveScope();
-      return current.quotaScopeId === verified.quotaScopeId &&
-        current.accountGeneration === verified.accountGeneration
-        ? verified
-        : undefined;
+    attach(rpc: CodexRpc) {
+      observe(rpc);
     },
-    async read(options: QuotaReadOptions): Promise<LocalQuotaReadResult> {
-      if (options.mode === 'cached')
-        return eventFailure
-          ? { kind: 'failed', code: 'protocol-error' }
-          : baseline
-            ? { kind: 'available', snapshot: baseline }
-            : { kind: 'unavailable', reason: 'not-observed' };
-      if (options.signal?.aborted) throw options.signal.reason;
+    scope: currentVerifiedScope,
+    async read(readOptions: QuotaReadOptions): Promise<LocalQuotaReadResult> {
+      if (readOptions.mode === 'cached') {
+        if (eventFailure) return { kind: 'failed', code: 'protocol-error' };
+        if (!currentVerifiedScope()) return { kind: 'unavailable', reason: 'not-observed' };
+        return baseline
+          ? { kind: 'available', snapshot: baseline }
+          : { kind: 'unavailable', reason: 'not-observed' };
+      }
+      if (readOptions.signal?.aborted) throw readOptions.signal.reason;
       if (closed) {
         diagnose('upstream-error', 'open', 'codex_disconnected');
         return { kind: 'failed', code: 'upstream-error' };
       }
       const deadline = Date.now() + QUOTA_READ_TIMEOUT_MS;
       const timeoutSignal = AbortSignal.timeout(QUOTA_READ_TIMEOUT_MS);
-      const signal = options.signal
-        ? AbortSignal.any([options.signal, timeoutSignal, closeController.signal])
+      const signal = readOptions.signal
+        ? AbortSignal.any([readOptions.signal, timeoutSignal, closeController.signal])
         : AbortSignal.any([timeoutSignal, closeController.signal]);
       let stage: QuotaDiagnosticStage = 'open';
       const readOnce = async (): Promise<LocalQuotaReadResult> => {
@@ -376,7 +398,8 @@ export function createCodexQuota(
           }
           const scope = resolveScope(parsed.accountId);
           stage = 'rateLimits';
-          const snapshot = normalizeCodexQuota(raw, scope, new Date().toISOString());
+          const observedMs = now();
+          const snapshot = normalizeCodexQuota(raw, scope, new Date(observedMs).toISOString());
           if (closed) {
             diagnose('upstream-error', stage, 'codex_disconnected');
             return { kind: 'failed', code: 'upstream-error' };
@@ -406,7 +429,7 @@ export function createCodexQuota(
         try {
           return await readOnce();
         } catch (error) {
-          if (options.signal?.aborted) throw options.signal.reason;
+          if (readOptions.signal?.aborted) throw readOptions.signal.reason;
           if (closed) {
             diagnose('upstream-error', stage, 'codex_disconnected');
             return { kind: 'failed', code: 'upstream-error' };

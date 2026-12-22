@@ -640,6 +640,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     }
     observeInputs(rpc);
     observeApprovals(rpc);
+    quota.attach(rpc);
     if (listeners.size && observedRpc !== rpc) {
       stopObserving?.();
       observedRpc = rpc;
