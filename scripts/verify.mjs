@@ -50,7 +50,33 @@ if (help) {
   console.log(
     'All test runners are serial. Staging, caches and temporary files stay in this worktree.',
   );
+  console.log(
+    'Optional env overrides for local/intranet runs: PIER_VERIFY_REGISTRY=<http(s)://...>, PIER_VERIFY_STORE_DIR=<abs-path>.',
+  );
   process.exit(0);
+}
+
+const defaultRegistry = 'https://registry.npmjs.org';
+const rawRegistry = process.env.PIER_VERIFY_REGISTRY?.trim();
+let registry = defaultRegistry;
+if (rawRegistry) {
+  let parsed;
+  try {
+    parsed = new URL(rawRegistry);
+  } catch {
+    throw new Error('PIER_VERIFY_REGISTRY must be a valid http(s) URL.');
+  }
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    /[\r\n\s]/.test(rawRegistry)
+  ) {
+    throw new Error('PIER_VERIFY_REGISTRY must be a valid http(s) URL without whitespace.');
+  }
+  registry = parsed.href.replace(/\/+$/, '');
+}
+const rawStoreDir = process.env.PIER_VERIFY_STORE_DIR?.trim();
+if (rawStoreDir && (!isAbsolute(rawStoreDir) || /[\r\n]/.test(rawStoreDir))) {
+  throw new Error('PIER_VERIFY_STORE_DIR must be an absolute path.');
 }
 
 const common = await realpath(fileURLToPath(new URL('../', import.meta.url)));
@@ -106,13 +132,14 @@ try {
     text +
       '\nverifyDepsBeforeRun: false\nminimumReleaseAgeExclude:\n  - "@anthropic-ai/claude-agent-sdk*"\n',
   );
+  const storeDir = rawStoreDir || join(verification, 'pnpm-store');
   await writeFile(
     join(sandbox, '.npmrc'),
     [
-      ['store-dir', join(verification, 'pnpm-store')],
+      ['store-dir', storeDir],
       ['cache-dir', join(verification, 'pnpm-cache')],
       ['state-dir', join(verification, 'pnpm-state')],
-      ['registry', 'https://registry.npmjs.org'],
+      ['registry', registry],
     ]
       .map(([key, value]) => key + '=' + value)
       .join('\n') + '\n',
@@ -187,14 +214,14 @@ try {
           result.signal,
       );
   }
-  // Preserve exact lock versions while routing staged tarballs through the public registry.
-  // This is dependency provenance normalization at the verification boundary, not a runtime fallback.
+  // Preserve exact lock versions while routing staged tarballs through the selected registry
+  // (defaults to public npmjs; local runs may opt into PIER_VERIFY_REGISTRY / PIER_VERIFY_STORE_DIR).
   const lockfile = join(sandbox, 'pnpm-lock.yaml');
   if (existsSync(lockfile)) {
     const lock = await readFile(lockfile, 'utf8');
     await writeFile(
       lockfile,
-      lock.replace(/https:\/\/[^/\s]+\/([^\s,}]+\.tgz)/g, 'https://registry.npmjs.org/$1'),
+      lock.replace(/https?:\/\/[^/\s]+\/([^\s,}]+\.tgz)/g, (_, path) => `${registry}/${path}`),
     );
   }
   // Install is explicit and local. No subsequent package-manager run may implicitly reinstall.
@@ -202,11 +229,12 @@ try {
     localPnpm,
     'install',
     '--no-frozen-lockfile',
+    ...(rawStoreDir ? ['--prefer-offline'] : []),
     '--store-dir',
-    join(verification, 'pnpm-store'),
+    storeDir,
     '--config.cache-dir=' + join(verification, 'pnpm-cache'),
     '--config.state-dir=' + join(verification, 'pnpm-state'),
-    '--registry=https://registry.npmjs.org',
+    '--registry=' + registry,
   ]);
   node([join(sandbox, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', 'tsconfig.json']);
   const plugins = await readdir(join(sandbox, 'plugins'), { withFileTypes: true });
@@ -214,6 +242,7 @@ try {
     .filter((entry) => entry.isDirectory())
     .sort((a, b) => a.name.localeCompare(b.name))) {
     const directory = join(sandbox, 'plugins', plugin.name);
+    if ((await readdir(directory)).length === 0) continue;
     const manifest = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'));
     if (manifest.scripts?.build !== 'node build.mjs')
       throw new Error('Unknown Core plugin build entrypoint: ' + plugin.name);

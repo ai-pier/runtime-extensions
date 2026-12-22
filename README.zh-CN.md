@@ -132,7 +132,7 @@ npm test
 node scripts/verify.mjs --extension-repo /abs/path/to/custom-extension tests/custom.test.ts
 ```
 
-验证脚本默认串行运行全部扩展测试，隔离目录位于 `.verification/`；使用 `--include-core` 可额外选择 Core 测试。执行 `node scripts/verify.mjs --help` 查看完整参数。完整扩展协议规范见主仓库 [安装与编写运行时扩展](https://github.com/ai-pier/pier/blob/main/docs/runtime-extensions.md)。
+验证脚本默认串行运行全部扩展测试，隔离目录位于 `.verification/`，默认走公网 `https://registry.npmjs.org`；使用 `--include-core` 可额外选择 Core 测试。在慢网或内网开发机本地验证时，可通过 `PIER_VERIFY_STORE_DIR` 复用本机 pnpm store（自动开启 `--prefer-offline` 零下载复用），按需再配 `PIER_VERIFY_REGISTRY` 指定镜像源（例如 `PIER_VERIFY_STORE_DIR="$(pnpm store path)" node scripts/verify.mjs ...`）。执行 `node scripts/verify.mjs --help` 查看完整参数。完整扩展协议规范见主仓库 [安装与编写运行时扩展](https://github.com/ai-pier/pier/blob/main/docs/runtime-extensions.md)。
 
 ---
 

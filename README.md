@@ -132,7 +132,7 @@ To verify an additional external extension repository alongside this one:
 node scripts/verify.mjs --extension-repo /abs/path/to/custom-extension tests/custom.test.ts
 ```
 
-The verifier defaults to every extension test, stages inside `.verification/`, and runs serially. Use `--include-core` to additionally select Core tests. Run `node scripts/verify.mjs --help` for full options. See also the main repository's [Runtime Extensions Guide](https://github.com/ai-pier/pier/blob/main/docs/runtime-extensions.en.md).
+The verifier defaults to every extension test, stages inside `.verification/`, and runs serially against public `https://registry.npmjs.org`. Use `--include-core` to additionally select Core tests. For slow or intranet environments, you can reuse the local pnpm store (with `--prefer-offline`) and optionally override the registry via `PIER_VERIFY_STORE_DIR` and `PIER_VERIFY_REGISTRY` (e.g. `PIER_VERIFY_STORE_DIR="$(pnpm store path)" node scripts/verify.mjs ...`). Run `node scripts/verify.mjs --help` for full options. See also the main repository's [Runtime Extensions Guide](https://github.com/ai-pier/pier/blob/main/docs/runtime-extensions.en.md).
 
 ---
 
