@@ -18,6 +18,30 @@ function statusPriority(type: string): number {
   }
 }
 
+function preserveGroupMetadata(primary: Thread, samePathCandidates: readonly Thread[]): Thread {
+  let section = primary.section;
+  let projectId = primary.projectId;
+  // Resolve each group field independently by freshness (newest updatedAt, then later observation).
+  // A newer explicit `null` (ungrouped) blocks any older grouped snapshot from backfilling it.
+  if (section === undefined || projectId === undefined) {
+    const orderedByFreshness = samePathCandidates
+      .map((candidate, index) => ({ candidate, index }))
+      .sort((a, b) => b.candidate.updatedAt - a.candidate.updatedAt || b.index - a.index);
+    for (const { candidate } of orderedByFreshness) {
+      if (section === undefined && candidate.section !== undefined) section = candidate.section;
+      if (projectId === undefined && candidate.projectId !== undefined)
+        projectId = candidate.projectId;
+      if (section !== undefined && projectId !== undefined) break;
+    }
+  }
+  if (section === primary.section && projectId === primary.projectId) return primary;
+  return {
+    ...primary,
+    ...(section !== undefined && { section }),
+    ...(projectId !== undefined && { projectId }),
+  };
+}
+
 function pickPreferredThread(candidates: readonly Thread[]): Thread {
   let best = candidates[0];
   for (let i = 1; i < candidates.length; i++) {
@@ -44,10 +68,11 @@ function pickPreferredThread(candidates: readonly Thread[]): Thread {
       if (candidatePreview) best = candidate;
       continue;
     }
-    // Same updatedAt, status, and metadata completeness: prefer the later observation.
+    // Same updatedAt, status, and metadata completeness: prefer the later observation
+    // so an explicit `null` group clear on a later snapshot is never overridden.
     best = candidate;
   }
-  return best;
+  return preserveGroupMetadata(best, candidates);
 }
 
 function hasConflictingPaths(candidates: readonly Thread[]): boolean {
@@ -155,8 +180,12 @@ export async function reconcileListedThreads(
           updatedAt: Math.max(matched.updatedAt, authoritative.updatedAt),
           name: authoritative.name ?? matched.name,
           preview: authoritative.preview || matched.preview,
+          section: authoritative.section !== undefined ? authoritative.section : matched.section,
+          projectId:
+            authoritative.projectId !== undefined ? authoritative.projectId : matched.projectId,
         });
       } else {
+        // Conflicting-path candidates must never backfill group metadata onto an authoritative thread.
         result.push(authoritative);
       }
       continue;

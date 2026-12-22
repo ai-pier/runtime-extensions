@@ -1,6 +1,14 @@
 import { z } from 'zod';
 import { PierError } from '@ai-pier/core';
-import type { NativeSession } from '@ai-pier/core';
+import type { NativeSession, SessionNativeGroup } from '@ai-pier/core';
+
+export const threadSection = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    appearance: z.unknown().optional(),
+  })
+  .passthrough();
 
 export const thread = z.object({
   id: z.string(),
@@ -20,6 +28,8 @@ export const thread = z.object({
   source: z.union([z.string(), z.record(z.string(), z.unknown())]).nullish(),
   model: z.string().nullish(),
   reasoningEffort: z.string().nullish(),
+  section: threadSection.nullish(),
+  projectId: z.string().nullish(),
 });
 export const nativeModel = z.object({
   model: z.string(),
@@ -67,11 +77,16 @@ export function normalizeThreadUpdatedAt(
     : data.updatedAt;
 }
 
-export function summary(data: Thread, rolloutUpdatedAtSec?: number): NativeSession {
+export function summary(
+  data: Thread,
+  rolloutUpdatedAtSec?: number,
+  nativeGroups?: readonly SessionNativeGroup[],
+): NativeSession {
   return {
     nativeId: data.id,
     title: data.name || data.preview.slice(0, 180) || `Codex · ${data.id.slice(0, 8)}`,
     cwd: data.cwd,
     updatedAt: new Date(normalizeThreadUpdatedAt(data, rolloutUpdatedAtSec) * 1000).toISOString(),
+    ...(nativeGroups?.length && { nativeGroups }),
   };
 }
