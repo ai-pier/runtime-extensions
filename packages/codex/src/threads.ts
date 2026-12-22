@@ -18,13 +18,6 @@ function statusPriority(type: string): number {
   }
 }
 
-function groupMetadataScore(candidate: Thread): number {
-  return (
-    (candidate.section?.id && candidate.section.name.trim() ? 1 : 0) +
-    (candidate.projectId?.trim() ? 1 : 0)
-  );
-}
-
 function preserveGroupMetadata(primary: Thread, samePathCandidates: readonly Thread[]): Thread {
   let section = primary.section;
   let projectId = primary.projectId;
@@ -71,13 +64,8 @@ function pickPreferredThread(candidates: readonly Thread[]): Thread {
       if (candidatePreview) best = candidate;
       continue;
     }
-    const candidateGroupScore = groupMetadataScore(candidate);
-    const bestGroupScore = groupMetadataScore(best);
-    if (candidateGroupScore !== bestGroupScore) {
-      if (candidateGroupScore > bestGroupScore) best = candidate;
-      continue;
-    }
-    // Same updatedAt, status, and metadata completeness: prefer the later observation.
+    // Same updatedAt, status, and metadata completeness: prefer the later observation
+    // so an explicit `null` group clear on a later snapshot is never overridden.
     best = candidate;
   }
   return preserveGroupMetadata(best, candidates);

@@ -1,5 +1,5 @@
 import { channel } from 'node:diagnostics_channel';
-import { basename } from 'node:path';
+import { basename, resolve as resolvePath } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { normalizeNativeGroups, type SessionNativeGroup } from '@ai-pier/core';
 import type { Thread } from './protocol.ts';
@@ -14,6 +14,9 @@ const MAX_CACHE_ENTRIES = 512;
 const MAX_QUERY_IDS_PER_BATCH = 500;
 const QUERY_CHUNK_SIZE = 100;
 
+/** Per-home single-flight guard ensuring at most 1 active SQLite Worker per Codex home directory. */
+const activeQueriesByHome = new Map<string, Promise<void>>();
+
 interface ProjectLookupWorkerInput {
   home: string;
   dbFilename: string;
@@ -27,7 +30,7 @@ type ProjectLookupWorkerResult =
   | { ok: false; code: string };
 
 const PROJECT_LOOKUP_WORKER_SCRIPT = `
-import { constants, closeSync, fstatSync, openSync, realpathSync } from 'node:fs';
+import { constants, closeSync, fstatSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
@@ -65,8 +68,8 @@ try {
     process.exit(0);
   }
 
-  const st = fstatSync(fd);
-  if (!st.isFile()) {
+  const stBefore = fstatSync(fd);
+  if (!stBefore.isFile()) {
     reply({ ok: false, code: 'not_regular_file' });
     process.exit(0);
   }
@@ -78,10 +81,15 @@ try {
     process.exit(0);
   }
 
-  closeSync(fd);
-  fd = undefined;
-
+  // Keep fd open across DatabaseSync open so the verified inode cannot be recycled mid-open.
   db = new DatabaseSync(realTarget, { readOnly: true, timeout: busyTimeoutMs });
+
+  const stAfter = lstatSync(realTarget);
+  if (!stAfter.isFile() || stAfter.dev !== stBefore.dev || stAfter.ino !== stBefore.ino) {
+    reply({ ok: false, code: 'file_changed_toctou' });
+    process.exit(0);
+  }
+
   const found = [];
   for (let i = 0; i < ids.length; i += chunkSize) {
     const chunk = ids.slice(i, i + chunkSize);
@@ -103,14 +111,14 @@ try {
   const code = /locked|busy/i.test(message) ? 'db_busy' : 'query_failed';
   reply({ ok: false, code });
 } finally {
-  if (fd !== undefined) {
-    try {
-      closeSync(fd);
-    } catch {}
-  }
   if (db !== undefined) {
     try {
       db.close();
+    } catch {}
+  }
+  if (fd !== undefined) {
+    try {
+      closeSync(fd);
     } catch {}
   }
 }
@@ -130,6 +138,7 @@ function queryProjectsOffThread(
 ): Promise<ProjectLookupWorkerResult> {
   return new Promise((resolve) => {
     let settled = false;
+    diagnostics.publish({ stage: 'native-groups-worker-spawn', idCount: input.ids.length });
     const worker = new Worker(PROJECT_LOOKUP_WORKER_SCRIPT, {
       eval: true,
       workerData: input,
@@ -138,8 +147,12 @@ function queryProjectsOffThread(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      void worker.terminate().catch(() => {});
-      resolve(result);
+      void worker
+        .terminate()
+        .catch(() => {})
+        .finally(() => {
+          resolve(result);
+        });
     };
     const timer = setTimeout(() => {
       finish({ ok: false, code: 'timeout' });
@@ -204,11 +217,12 @@ interface CacheEntry {
 }
 
 /**
- * Off-main-thread, on-demand bounded resolver for Codex `thread.section` and
- * `thread.projectId` metadata backed by `${CODEX_HOME}/state_5.sqlite`.
+ * Off-main-thread, single-flight, on-demand bounded resolver for Codex `thread.section`
+ * and `thread.projectId` metadata backed by `${CODEX_HOME}/state_5.sqlite`.
  */
 export class CodexNativeGroupResolver {
   private readonly home: string;
+  private readonly homeKey: string;
   private readonly ttlMs: number;
   private readonly busyTimeoutMs: number;
   private readonly workerTimeoutMs: number;
@@ -218,6 +232,7 @@ export class CodexNativeGroupResolver {
 
   constructor(home: string, options: CodexNativeGroupResolverOptions = {}) {
     this.home = home;
+    this.homeKey = resolvePath(home);
     this.ttlMs = Math.max(0, options.ttlMs ?? DEFAULT_CACHE_TTL_MS);
     this.busyTimeoutMs = Math.max(10, options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS);
     this.workerTimeoutMs = Math.max(50, options.workerTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS);
@@ -232,7 +247,6 @@ export class CodexNativeGroupResolver {
       this.cache.delete(projectId);
       return { hit: false };
     }
-    // Refresh LRU order.
     this.cache.delete(projectId);
     this.cache.set(projectId, entry);
     return { hit: true, name: entry.name };
@@ -249,9 +263,7 @@ export class CodexNativeGroupResolver {
     this.cache.set(projectId, { name, expiresAt });
   }
 
-  private async ensureProjectsLoaded(projectIds: readonly string[]): Promise<void> {
-    if (projectIds.length === 0) return;
-    const current = this.now();
+  private collectMissing(projectIds: readonly string[], current: number): string[] {
     const missing: string[] = [];
     const seen = new Set<string>();
     for (const rawId of projectIds) {
@@ -263,35 +275,62 @@ export class CodexNativeGroupResolver {
         if (missing.length >= MAX_QUERY_IDS_PER_BATCH) break;
       }
     }
-    if (missing.length === 0) return;
+    return missing;
+  }
 
-    const result = await queryProjectsOffThread(
-      {
-        home: this.home,
-        dbFilename: STATE_DB_FILENAME,
-        ids: missing,
-        busyTimeoutMs: this.busyTimeoutMs,
-        chunkSize: QUERY_CHUNK_SIZE,
-      },
-      this.workerTimeoutMs,
-    );
+  private async ensureProjectsLoaded(projectIds: readonly string[]): Promise<void> {
+    if (projectIds.length === 0) return;
 
-    const expiresAt = this.now() + this.ttlMs;
-    if (!result.ok) {
-      diagnostics.publish({
-        stage: 'native-groups-db',
-        code: result.code,
-      });
-      // Short negative cache on missing/broken DB to avoid repeated worker churn per poll.
-      for (const id of missing) {
-        this.setCached(id, undefined, expiresAt);
+    // Single-flight coalescing per Codex home directory (max 1 concurrent Worker per DB path).
+    while (true) {
+      const missing = this.collectMissing(projectIds, this.now());
+      if (missing.length === 0) return;
+
+      const existingFlight = activeQueriesByHome.get(this.homeKey);
+      if (existingFlight) {
+        await existingFlight;
+        continue;
+      }
+
+      const flight = (async () => {
+        const result = await queryProjectsOffThread(
+          {
+            home: this.home,
+            dbFilename: STATE_DB_FILENAME,
+            ids: missing,
+            busyTimeoutMs: this.busyTimeoutMs,
+            chunkSize: QUERY_CHUNK_SIZE,
+          },
+          this.workerTimeoutMs,
+        );
+
+        const expiresAt = this.now() + this.ttlMs;
+        if (!result.ok) {
+          diagnostics.publish({
+            stage: 'native-groups-db',
+            code: result.code,
+          });
+          for (const id of missing) {
+            this.setCached(id, undefined, expiresAt);
+          }
+          return;
+        }
+
+        const foundMap = new Map(result.found);
+        for (const id of missing) {
+          this.setCached(id, foundMap.get(id), expiresAt);
+        }
+      })();
+
+      activeQueriesByHome.set(this.homeKey, flight);
+      try {
+        await flight;
+      } finally {
+        if (activeQueriesByHome.get(this.homeKey) === flight) {
+          activeQueriesByHome.delete(this.homeKey);
+        }
       }
       return;
-    }
-
-    const foundMap = new Map(result.found);
-    for (const id of missing) {
-      this.setCached(id, foundMap.get(id), expiresAt);
     }
   }
 

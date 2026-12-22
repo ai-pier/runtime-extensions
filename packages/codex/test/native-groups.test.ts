@@ -113,50 +113,75 @@ test('CodexNativeGroupResolver runs on-demand IN(...) lookup off main thread wit
     ins.run('proj_2', 'Billing Service', 1);
 
     let clock = 10_000;
-    const resolver = new CodexNativeGroupResolver(dir, { ttlMs: 5_000, now: () => clock });
-    const t1 = makeThread({
-      id: 'thr_1',
-      section: { id: 'sec_1', name: 'Matters Import' },
-      projectId: 'proj_1',
-      cwd: '/workspace/pier',
-    });
-    const t2 = makeThread({
-      id: 'thr_2',
-      projectId: 'proj_2',
-      cwd: '/workspace/billing',
-    });
-    const tPlain = makeThread({ id: 'thr_plain', cwd: '/workspace/plain' });
+    const spawns: Array<Record<string, unknown>> = [];
+    const onSpawn = (msg: unknown) => {
+      if (
+        msg &&
+        typeof msg === 'object' &&
+        (msg as { stage?: string }).stage === 'native-groups-worker-spawn'
+      ) {
+        spawns.push(msg as Record<string, unknown>);
+      }
+    };
+    subscribe('ai-pier.codex.observation', onSpawn);
+    try {
+      const resolver = new CodexNativeGroupResolver(dir, { ttlMs: 5_000, now: () => clock });
+      const t1 = makeThread({
+        id: 'thr_1',
+        section: { id: 'sec_1', name: 'Matters Import' },
+        projectId: 'proj_1',
+        cwd: '/workspace/pier',
+      });
+      const t2 = makeThread({
+        id: 'thr_2',
+        projectId: 'proj_2',
+        cwd: '/workspace/billing',
+      });
+      const tPlain = makeThread({ id: 'thr_plain', cwd: '/workspace/plain' });
 
-    const batch = await resolver.resolveBatch([t1, t2, tPlain]);
-    assert.deepEqual(batch.get('thr_1'), [
-      { id: 'section:sec_1', name: 'Matters Import', kind: 'section' },
-      { id: 'project:proj_1', name: 'AI Pier Core', kind: 'project' },
-    ]);
-    assert.deepEqual(batch.get('thr_2'), [
-      { id: 'project:proj_2', name: 'Billing Service', kind: 'project' },
-    ]);
-    assert.equal(batch.get('thr_plain'), undefined);
+      // P1-6: Concurrent cold-cache lookups coalesce into a single Worker (single-flight)!
+      const concurrentBatches = await Promise.all([
+        resolver.resolveBatch([t1, t2, tPlain]),
+        resolver.resolveBatch([t1, t2, tPlain]),
+        resolver.resolveBatch([t1, t2, tPlain]),
+        resolver.resolveBatch([t1, t2, tPlain]),
+      ]);
+      assert.equal(spawns.length, 1);
+      const batch = concurrentBatches[0];
+      assert.deepEqual(batch.get('thr_1'), [
+        { id: 'section:sec_1', name: 'Matters Import', kind: 'section' },
+        { id: 'project:proj_1', name: 'AI Pier Core', kind: 'project' },
+      ]);
+      assert.deepEqual(batch.get('thr_2'), [
+        { id: 'project:proj_2', name: 'Billing Service', kind: 'project' },
+      ]);
+      assert.equal(batch.get('thr_plain'), undefined);
 
-    // Update DB while cache is warm -> cached value remains until TTL expires.
-    db.prepare('UPDATE projects SET name = ? WHERE id = ?').run('AI Pier Renamed', 'proj_1');
-    clock += 1_000;
-    assert.deepEqual(await resolver.resolve(t1), batch.get('thr_1'));
+      // Update DB while cache is warm -> cached value remains until TTL expires.
+      db.prepare('UPDATE projects SET name = ? WHERE id = ?').run('AI Pier Renamed', 'proj_1');
+      clock += 1_000;
+      assert.deepEqual(await resolver.resolve(t1), batch.get('thr_1'));
+      assert.equal(spawns.length, 1);
 
-    // After TTL expires -> picks up updated project name.
-    clock += 5_000;
-    assert.deepEqual(await resolver.resolve(t1), [
-      { id: 'section:sec_1', name: 'Matters Import', kind: 'section' },
-      { id: 'project:proj_1', name: 'AI Pier Renamed', kind: 'project' },
-    ]);
-    db.close();
+      // After TTL expires -> picks up updated project name.
+      clock += 5_000;
+      assert.deepEqual(await resolver.resolve(t1), [
+        { id: 'section:sec_1', name: 'Matters Import', kind: 'section' },
+        { id: 'project:proj_1', name: 'AI Pier Renamed', kind: 'project' },
+      ]);
+      assert.equal(spawns.length, 2);
+      db.close();
 
-    const nativeSession = summary(t1, undefined, await resolver.resolve(t1));
-    assert.deepEqual(nativeSession.nativeGroups, [
-      { id: 'section:sec_1', name: 'Matters Import', kind: 'section' },
-      { id: 'project:proj_1', name: 'AI Pier Renamed', kind: 'project' },
-    ]);
-    const plainSession = summary(makeThread());
-    assert.equal('nativeGroups' in plainSession, false);
+      const nativeSession = summary(t1, undefined, await resolver.resolve(t1));
+      assert.deepEqual(nativeSession.nativeGroups, [
+        { id: 'section:sec_1', name: 'Matters Import', kind: 'section' },
+        { id: 'project:proj_1', name: 'AI Pier Renamed', kind: 'project' },
+      ]);
+      const plainSession = summary(makeThread());
+      assert.equal('nativeGroups' in plainSession, false);
+    } finally {
+      unsubscribe('ai-pier.codex.observation', onSpawn);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -290,4 +315,27 @@ test('reconcileListedThreads preserves undefined backfill while honoring explici
   assert.equal(reconciledSamePathCleared.length, 1);
   assert.equal(reconciledSamePathCleared[0].section, null);
   assert.equal(reconciledSamePathCleared[0].projectId, null);
+
+  // Case 5 (P2-1): same-path, IDENTICAL updatedAt where later observation explicitly sets null -> later null wins!
+  const sameTsGrouped = makeThread({
+    id: 'thr_same_ts',
+    path: '/rollouts/same-ts.jsonl',
+    updatedAt: 1_760_000_300,
+    section: { id: 'sec_3', name: 'Old Section' },
+    projectId: 'proj_3',
+  });
+  const sameTsCleared = makeThread({
+    id: 'thr_same_ts',
+    path: '/rollouts/same-ts.jsonl',
+    updatedAt: 1_760_000_300,
+    section: null,
+    projectId: null,
+  });
+  const reconciledSameTsCleared = await reconcileListedThreads(
+    [sameTsGrouped, sameTsCleared],
+    async () => undefined,
+  );
+  assert.equal(reconciledSameTsCleared.length, 1);
+  assert.equal(reconciledSameTsCleared[0].section, null);
+  assert.equal(reconciledSameTsCleared[0].projectId, null);
 });
