@@ -1,4 +1,14 @@
+import { stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { ActivityWaitItem } from '@ai-pier/core';
+import {
+  childWaitItems,
+  listActiveChildSummaries,
+  listChildSummaryState,
+  type ActiveChildSummary,
+  type StoredSession,
+} from './store.ts';
+import { readTranscriptWaitItems } from './wait-reader.ts';
 
 export { clearWaitReaderCache, readTranscriptWaitItems } from './wait-reader.ts';
 export {
@@ -131,4 +141,123 @@ export function reconcileWaitItems(
   }
 
   return order.map((key) => byKey.get(key)!);
+}
+
+export function groupChildrenByParent(
+  children: readonly ActiveChildSummary[],
+): Map<string, ActiveChildSummary[]> {
+  const groups = new Map<string, ActiveChildSummary[]>();
+  for (const child of children) {
+    const group = groups.get(child.parentId);
+    if (group) group.push(child);
+    else groups.set(child.parentId, [child]);
+  }
+  return groups;
+}
+
+export interface WaitDeepScanContext {
+  hasActiveWriter?: boolean;
+  hasManagedActiveTurn?: boolean;
+}
+
+/**
+ * Only sessions that the summary DB does not mark fully idle — or that are
+ * currently RUNNING, have an active native writer lock, have a managed active
+ * turn, or lack a DB row (RPC/managed sessions) — may hold transcript-only
+ * background waits. Fully idle sessions with no active writer or turn trust
+ * active DB children directly and never resurrect historical zombie tasks.
+ */
+export function shouldDeepScanWaits(
+  session: Pick<StoredSession, 'notFullyIdle' | 'nativeStatus'>,
+  context?: WaitDeepScanContext,
+): boolean {
+  return (
+    session.notFullyIdle !== false ||
+    session.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING' ||
+    Boolean(context?.hasActiveWriter) ||
+    Boolean(context?.hasManagedActiveTurn)
+  );
+}
+
+const TRANSCRIPT_NEWER_TOLERANCE_MS = 1000;
+
+async function isTranscriptNewerThanSummary(
+  profile: string,
+  nativeId: string,
+  updatedAt: string | undefined,
+  onError?: (stage: 'wait-children' | 'wait-transcript', error: unknown) => void,
+): Promise<boolean> {
+  const updatedAtMs = updatedAt ? Date.parse(updatedAt) : Number.NaN;
+  if (!Number.isFinite(updatedAtMs)) return false;
+  const filePath = join(
+    profile,
+    'brain',
+    nativeId,
+    '.system_generated',
+    'logs',
+    'transcript_full.jsonl',
+  );
+  try {
+    const info = await stat(filePath);
+    return info.isFile() && info.mtimeMs > updatedAtMs + TRANSCRIPT_NEWER_TOLERANCE_MS;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      onError?.('wait-transcript', error);
+    }
+    return false;
+  }
+}
+
+/**
+ * Single source of truth for resolving a session's `waiting` list across
+ * `list()`, `lookup()`, `read()`, and `readObserved()` in both `agy` CLI and
+ * `agy-app`.
+ */
+export async function resolveSessionWaitItems(
+  profile: string,
+  session: Pick<StoredSession, 'nativeId' | 'notFullyIdle' | 'nativeStatus'> & {
+    updatedAt?: string;
+  },
+  options?: {
+    activeChildren?: readonly ActiveChildSummary[];
+    hasActiveWriter?: boolean;
+    hasManagedActiveTurn?: boolean;
+    onError?: (stage: 'wait-children' | 'wait-transcript', error: unknown) => void;
+  },
+): Promise<ActivityWaitItem[]> {
+  const needsDeepScan =
+    shouldDeepScanWaits(session, {
+      hasActiveWriter: options?.hasActiveWriter,
+      hasManagedActiveTurn: options?.hasManagedActiveTurn,
+    }) ||
+    (await isTranscriptNewerThanSummary(
+      profile,
+      session.nativeId,
+      session.updatedAt,
+      options?.onError,
+    ));
+  if (!needsDeepScan) {
+    if (options?.activeChildren !== undefined) {
+      return childWaitItems(options.activeChildren);
+    }
+    const children = await listActiveChildSummaries(profile, session.nativeId).catch(
+      (error: unknown) => {
+        options?.onError?.('wait-children', error);
+        return [] as ActiveChildSummary[];
+      },
+    );
+    return childWaitItems(children);
+  }
+  const [authority, transcript] = await Promise.all([
+    listChildSummaryState(profile, session.nativeId).catch((error: unknown) => {
+      options?.onError?.('wait-children', error);
+      return undefined;
+    }),
+    readTranscriptWaitItems(profile, session.nativeId).catch((error: unknown) => {
+      options?.onError?.('wait-transcript', error);
+      return [] as ActivityWaitItem[];
+    }),
+  ]);
+  return reconcileWaitItems(authority, transcript);
 }

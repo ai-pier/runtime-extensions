@@ -1,10 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
-import { createClaudeCompatibleAdapter } from '../src/index.ts';
 import { scanClaudeWaitTail, scanClaudeWaits } from '../src/wait-tracker.ts';
 import type { ClaudeWaitRow } from '../src/wait-tracker.ts';
 
@@ -414,83 +409,88 @@ test('tail scanning ignores a partial final JSON line', () => {
   ]);
 });
 
-test('Claude adapter projects idle parent plus background waits in list, lookup and detail', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'pier-claude-wait-'));
-  const profile = join(root, 'profile');
-  const work = join(root, 'work');
-  await mkdir(join(profile, 'projects'), { recursive: true });
-  await mkdir(work, { recursive: true });
-  t.after(() => rm(root, { recursive: true, force: true }));
-
-  const oldConfigDir = process.env.CLAUDE_CONFIG_DIR;
-  process.env.CLAUDE_CONFIG_DIR = profile;
-  t.after(() => {
-    if (oldConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-    else process.env.CLAUDE_CONFIG_DIR = oldConfigDir;
-  });
-
-  const nativeId = randomUUID();
-  const project = join(profile, 'projects', work.replace(/[^a-zA-Z0-9]/g, '-'));
-  await mkdir(project, { recursive: true });
-  const rows = [
+test('teamName subagent rows are excluded even when isSidechain is false', () => {
+  const waits = scanClaudeWaits([
     {
-      type: 'user',
-      uuid: randomUUID(),
-      parentUuid: null,
-      timestamp: at,
-      cwd: work,
-      sessionId: nativeId,
-      message: { role: 'user', content: 'Review the patch in the background' },
+      ...assistantToolUse('toolu_team_agent', 'Agent', {
+        description: 'Teammate nested task',
+        run_in_background: true,
+      }),
+      isSidechain: false,
+      teamName: 'alpha-team',
     },
     {
-      type: 'assistant',
-      uuid: randomUUID(),
-      parentUuid: null,
+      type: 'system',
+      subtype: 'task_started',
       timestamp: at,
-      cwd: work,
-      sessionId: nativeId,
-      message: {
-        role: 'assistant',
-        model: 'fixture-model',
-        content: [
-          {
-            type: 'tool_use',
-            id: 'toolu_adapter_agent',
-            name: 'Agent',
-            input: { description: 'Review the patch', run_in_background: true },
-          },
-        ],
-      },
+      task_id: 'team-task-1',
+      task_type: 'local_bash',
+      description: 'Teammate shell',
+      isSidechain: false,
+      teamName: 'alpha-team',
+    },
+    {
+      ...assistantToolUse('toolu_main_agent', 'Agent', {
+        description: 'Main session task',
+        run_in_background: true,
+      }),
+      isSidechain: false,
+      teamName: '',
+    },
+  ]);
+  assert.deepEqual(waits, [
+    { kind: 'subagent', id: 'toolu_main_agent', label: 'Main session task', since: at },
+  ]);
+});
+
+test('task_started rekeys prior tool_use wait so task_notification leaves no orphan', () => {
+  const startedRows: ClaudeWaitRow[] = [
+    assistantToolUse('toolu_rekey_1', 'Agent', {
+      description: 'Audit module',
+      run_in_background: true,
+    }),
+    {
+      type: 'system',
+      subtype: 'task_started',
+      timestamp: later,
+      task_id: 'agent-native-1',
+      tool_use_id: 'toolu_rekey_1',
+      task_type: 'local_agent',
+      description: 'Audit module',
+      is_backgrounded: true,
     },
   ];
-  await writeFile(
-    join(project, nativeId + '.jsonl'),
-    rows.map((row) => JSON.stringify(row)).join('\n') + '\n',
-  );
-
-  const adapter = createClaudeCompatibleAdapter({
-    agent: 'claude',
-    profile,
-    executable: 'claude',
-    env: process.env,
-    permissionMode: 'manual',
-    extraArgs: [],
-    inventory: async () => ({ sessions: new Map(), reportsStatus: true }),
-  });
-
-  const listed = await adapter.list();
-  const row = listed.find((session) => session.nativeId === nativeId);
-  assert.ok(row);
-  assert.equal(row?.activity?.state, 'idle');
-  assert.deepEqual(row?.activity?.waiting, [
-    { kind: 'subagent', count: 1, id: 'toolu_adapter_agent', label: 'Review the patch', since: at },
+  assert.deepEqual(scanClaudeWaits(startedRows), [
+    { kind: 'subagent', id: 'agent-native-1', label: 'Audit module', since: at },
   ]);
 
-  const lookup = await adapter.lookup(nativeId);
-  assert.equal(lookup.activity?.state, 'idle');
-  assert.equal(lookup.activity?.waiting?.[0]?.id, 'toolu_adapter_agent');
+  assert.deepEqual(
+    scanClaudeWaits([
+      ...startedRows,
+      {
+        type: 'system',
+        subtype: 'task_notification',
+        timestamp: later,
+        task_id: 'agent-native-1',
+        tool_use_id: 'toolu_rekey_1',
+        status: 'completed',
+      },
+    ]),
+    [],
+  );
 
-  const detail = await adapter.read(nativeId);
-  assert.equal(detail.session.activity?.state, 'idle');
-  assert.equal(detail.session.activity?.waiting?.[0]?.label, 'Review the patch');
+  // Also works when task_notification carries only task_id (without tool_use_id).
+  assert.deepEqual(
+    scanClaudeWaits([
+      ...startedRows,
+      {
+        type: 'system',
+        subtype: 'task_notification',
+        timestamp: later,
+        task_id: 'agent-native-1',
+        status: 'completed',
+      },
+    ]),
+    [],
+  );
 });

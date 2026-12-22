@@ -15,7 +15,7 @@ import type { FullThread, Thread } from './protocol.ts';
 import type { RolloutFingerprint } from './rollout-scan.ts';
 
 export { inferCodexPermissionMode };
-export { isRolloutTool } from './legacy-tools.ts';
+export { isRolloutTool, rolloutToolSource } from './legacy-tools.ts';
 
 interface RolloutLocation {
   file: string;

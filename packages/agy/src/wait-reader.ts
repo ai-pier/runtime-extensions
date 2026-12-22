@@ -3,6 +3,11 @@ import { join } from 'node:path';
 import { LRUCache } from 'lru-cache';
 import type { ActivityWaitItem } from '@ai-pier/core';
 import {
+  capturePrefixFingerprint,
+  verifyPrefixFingerprint,
+  type PrefixFingerprint,
+} from './prefix-fingerprint.ts';
+import {
   createWaitScanner,
   type WaitScanResult,
   type WaitScanner,
@@ -29,12 +34,12 @@ import {
  */
 
 const READ_CHUNK_BYTES = 2 * 1024 * 1024;
-const FINGERPRINT_BYTES = 64;
 const EMPTY_BUFFER = Buffer.alloc(0);
 
 // Exact ASCII needles covering every state-mutating branch in `wait-tracker.ts`.
 // Any line lacking all active needles (and shaped like `{...}`) cannot mutate
 // wait state and advances only the scanner ordinal without UTF-8 decode/parse.
+const B_UNICODE_ESCAPE = Buffer.from('\\u');
 const B_TOOL_CALLS = Buffer.from('"tool_calls"');
 const B_TOOL_NAMES = [
   Buffer.from('invoke_subagent'),
@@ -56,10 +61,10 @@ const B_CHECKPOINT = Buffer.from('CHECKPOINT');
 interface WaitReaderEntry {
   dev: bigint;
   ino: bigint;
+  size: bigint;
   /** Byte offset immediately after the last `\n` committed into `scanner`. */
   completeOffset: number;
-  headFingerprint: Buffer;
-  tailFingerprint: Buffer;
+  prefix: PrefixFingerprint;
   scanner: WaitScanner;
   /** Parsed trailing line after `completeOffset` when file lacks a final `\n`. */
   trailingRow?: WaitTranscriptRow;
@@ -69,10 +74,10 @@ interface WaitReaderEntry {
   lastItems: ActivityWaitItem[];
 }
 
+export const AGY_WAIT_CACHE_MAX = 4096;
+
 const cache = new LRUCache<string, WaitReaderEntry>({
-  max: 16,
-  ttl: 120_000,
-  updateAgeOnGet: true,
+  max: AGY_WAIT_CACHE_MAX,
 });
 
 const fileQueues = new Map<string, Promise<void>>();
@@ -119,16 +124,22 @@ function hasAnyWaitToolName(buf: Buffer): boolean {
 
 function mayAffectWaitState(trimmed: Buffer, scanner: WaitScanner): boolean {
   if (scanner.expectsTaskListResult()) return true;
-  // Non-object JSON (or BOM/unusual framing) goes through JSON.parse so ordinal
-  // tracking stays 100% identical to full parsing.
+  // Non-object JSON (or BOM/unusual framing) and Unicode-escaped strings go
+  // through JSON.parse so wait detection and ordinal tracking stay 100%
+  // identical to full parsing.
   if (trimmed[0] !== 0x7b || trimmed[trimmed.length - 1] !== 0x7d) return true;
+  if (trimmed.indexOf(B_UNICODE_ESCAPE) !== -1) return true;
   if (trimmed.indexOf(B_TOOL_CALLS) !== -1 && hasAnyWaitToolName(trimmed)) return true;
   if (trimmed.indexOf(B_TASK_START) !== -1 && trimmed.indexOf(B_RUNNING) !== -1) return true;
   if (scanner.hasPendingInvokes() && trimmed.indexOf(B_SUBAGENT_CREATED) !== -1) return true;
   const openTasks = scanner.hasOpenTasks();
   const openSubagents = scanner.hasOpenSubagents();
   if (
-    (openTasks || openSubagents || scanner.hasOpenTimers()) &&
+    (openTasks ||
+      openSubagents ||
+      scanner.hasOpenTimers() ||
+      scanner.hasPendingInvokes() ||
+      scanner.hasPendingHints()) &&
     trimmed.indexOf(B_SYSTEM_MESSAGE) !== -1
   ) {
     return true;
@@ -160,50 +171,6 @@ function processCompleteLine(lineBuf: Buffer, scanner: WaitScanner): void {
   }
   const row = parseWaitRow(trimmed.toString('utf8'));
   if (row) scanner.ingest(row);
-}
-
-async function readSlice(
-  handle: FileHandle,
-  offset: number,
-  length: number,
-): Promise<Buffer | undefined> {
-  if (length <= 0) return EMPTY_BUFFER;
-  const out = Buffer.allocUnsafe(length);
-  let filled = 0;
-  while (filled < length) {
-    const { bytesRead } = await handle.read(out, filled, length - filled, offset + filled);
-    if (bytesRead === 0) return undefined;
-    filled += bytesRead;
-  }
-  return out;
-}
-
-async function verifyAppendPrefix(handle: FileHandle, entry: WaitReaderEntry): Promise<boolean> {
-  if (entry.completeOffset === 0) return true;
-  const head = await readSlice(handle, 0, entry.headFingerprint.length);
-  if (!head || !head.equals(entry.headFingerprint)) return false;
-  if (entry.completeOffset <= FINGERPRINT_BYTES) return true;
-  const tailOffset = entry.completeOffset - entry.tailFingerprint.length;
-  const tail = await readSlice(handle, tailOffset, entry.tailFingerprint.length);
-  return Boolean(tail && tail.equals(entry.tailFingerprint));
-}
-
-async function captureFingerprints(
-  handle: FileHandle,
-  completeOffset: number,
-): Promise<{ headFingerprint: Buffer; tailFingerprint: Buffer } | undefined> {
-  if (completeOffset <= 0) {
-    return { headFingerprint: EMPTY_BUFFER, tailFingerprint: EMPTY_BUFFER };
-  }
-  const len = Math.min(FINGERPRINT_BYTES, completeOffset);
-  const head = await readSlice(handle, 0, len);
-  if (!head) return undefined;
-  if (completeOffset <= FINGERPRINT_BYTES) {
-    return { headFingerprint: head, tailFingerprint: head };
-  }
-  const tail = await readSlice(handle, completeOffset - len, len);
-  if (!tail) return undefined;
-  return { headFingerprint: head, tailFingerprint: tail };
 }
 
 interface ScanRangeResult {
@@ -369,42 +336,40 @@ export async function readTranscriptWaitItems(
         cached !== undefined &&
         cached.dev === info.dev &&
         cached.ino === info.ino &&
-        size >= cached.completeOffset &&
-        (await verifyAppendPrefix(handle, cached));
+        cached.completeOffset > 0 &&
+        size > cached.completeOffset &&
+        info.size > cached.size &&
+        (await verifyPrefixFingerprint(handle, cached.prefix));
 
-      const scanner = canAppend ? cached.scanner : createWaitScanner({ sessionId: nativeId });
+      const workingScanner = canAppend
+        ? cached.scanner.clone()
+        : createWaitScanner({ sessionId: nativeId });
       const startOffset = canAppend ? cached.completeOffset : 0;
-      let scanned: ScanRangeResult;
-      try {
-        scanned = await scanFileRange(handle, startOffset, size, scanner);
-      } catch (error) {
-        cache.delete(filePath);
-        throw error;
-      }
-      const projected = projectEntry(scanner, scanned.trailingRow, nowMs);
+      const scanned = await scanFileRange(handle, startOffset, size, workingScanner);
+      const projected = projectEntry(workingScanner, scanned.trailingRow, nowMs);
 
       if (scanned.truncated) {
         cache.delete(filePath);
         return projected.items;
       }
 
-      const fingerprints =
+      const prefix =
         canAppend && scanned.completeOffset === cached.completeOffset
-          ? { headFingerprint: cached.headFingerprint, tailFingerprint: cached.tailFingerprint }
-          : await captureFingerprints(handle, scanned.completeOffset);
+          ? cached.prefix
+          : await capturePrefixFingerprint(handle, scanned.completeOffset);
 
-      if (!fingerprints) {
-        cache.delete(filePath);
+      const after = await handle.stat({ bigint: true });
+      if (!prefix || fileRevisionOf(after) !== revision) {
         return projected.items;
       }
 
       cache.set(filePath, {
         dev: info.dev,
         ino: info.ino,
+        size: info.size,
         completeOffset: scanned.completeOffset,
-        headFingerprint: fingerprints.headFingerprint,
-        tailFingerprint: fingerprints.tailFingerprint,
-        scanner,
+        prefix,
+        scanner: workingScanner,
         trailingRow: scanned.trailingRow,
         lastRevision: revision,
         lastScannedAt: nowMs,

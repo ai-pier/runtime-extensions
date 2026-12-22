@@ -1,12 +1,26 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { PierError } from '@ai-pier/core';
-import { findClaudeSession, readClaudeHistory, readClaudeTerminals } from '../src/history.ts';
+import {
+  clearClaudeSummaryCache,
+  findClaudeSession,
+  getClaudeCatalogCacheStats,
+  getClaudeSummaryCacheStats,
+  listClaudeSessions,
+  readClaudeHistory,
+  readClaudeTerminals,
+} from '../src/history.ts';
 import { fileContainsUtf8Token, transcriptEntries } from '../src/json-lines.ts';
+import { SUMMARY_CACHE_MAX, completeSummary } from '../src/summary-cache.ts';
+import {
+  WAIT_CACHE_MAX,
+  clearClaudeWaitCache,
+  getClaudeWaitCacheStats,
+} from '../src/wait-reader.ts';
 
 function record(
   sessionId: string,
@@ -213,8 +227,359 @@ test('summary revision cache returns fresh customTitle/updatedAt on change and w
   assert.equal(whileActive.waitItems?.[0]?.kind, 'timer');
   assert.equal(whileActive.waitItems?.[0]?.label, 'short timer');
 
-  // Wait past expiresAt without touching the file; cached waitTail entry must expire live!
+  // Wait past expiresAt without touching the file; cached wait entry must expire live
+  // across BOTH findClaudeSession and readClaudeHistory (even with warm snapshots cache)!
   await new Promise((resolve) => setTimeout(resolve, 350));
   const afterExpiry = await findClaudeSession(profile, id);
   assert.equal(afterExpiry.waitItems, undefined);
+  const afterExpiryRead = await readClaudeHistory(profile, id);
+  assert.deepEqual(afterExpiryRead.waiting, []);
+});
+
+test('listClaudeSessions populates summaryCache and incremental wait reader scans only appended bytes', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'pier-claude-list-cache-'));
+  const priorConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = profile;
+  t.after(async () => {
+    if (priorConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = priorConfigDir;
+    await rm(profile, { recursive: true, force: true });
+  });
+
+  clearClaudeSummaryCache();
+  clearClaudeWaitCache();
+
+  const project = join(profile, 'projects', 'demo');
+  await mkdir(project, { recursive: true });
+  const id = randomUUID();
+  const file = join(project, `${id}.jsonl`);
+
+  const u1 = randomUUID();
+  const a1 = randomUUID();
+  const bigLines = [
+    record(id, profile, u1, null, 'user', 'Cached title prompt'),
+    record(id, profile, a1, u1, 'assistant', [{ type: 'text', text: 'A'.repeat(200_000) }]),
+  ];
+  await writeFile(file, bigLines.join('\n') + '\n');
+
+  // 1. Cold listClaudeSessions populates both summaryCache and waitCache.
+  const firstList = await listClaudeSessions(profile);
+  assert.equal(firstList.sessions.length, 1);
+  assert.equal(firstList.sessions[0].title, 'Cached title prompt');
+  assert.equal(firstList.sessions[0].waitItems, undefined);
+
+  const afterFirstSummary = getClaudeSummaryCacheStats();
+  const afterFirstWait = getClaudeWaitCacheStats();
+  assert.equal(afterFirstSummary.misses, 1);
+  assert.equal(afterFirstWait.fullReads, 1);
+  const initialBytesRead = afterFirstWait.bytesRead;
+  assert.ok(initialBytesRead >= 200_000);
+
+  // 2. Second listClaudeSessions on unchanged file hits catalogCache, summaryCache, and waitCache with 0 bytes read.
+  const secondList = await listClaudeSessions(profile);
+  assert.equal(secondList.sessions[0].title, 'Cached title prompt');
+  const afterSecondCatalog = getClaudeCatalogCacheStats();
+  const afterSecondSummary = getClaudeSummaryCacheStats();
+  const afterSecondWait = getClaudeWaitCacheStats();
+  assert.equal(afterSecondCatalog.hits, 1);
+  assert.equal(afterSecondCatalog.misses, 1);
+  assert.equal(afterSecondSummary.hits, 1);
+  assert.equal(afterSecondSummary.misses, 1);
+  assert.equal(afterSecondWait.hits, 1);
+  assert.equal(afterSecondWait.bytesRead, initialBytesRead);
+
+  // 3. Pure append reads ONLY newly appended bytes incrementally (never re-scanning the 200 KiB prefix).
+  const a2 = randomUUID();
+  const appendedLine =
+    JSON.stringify({
+      sessionId: id,
+      cwd: profile,
+      timestamp: new Date().toISOString(),
+      isSidechain: false,
+      parentUuid: a1,
+      type: 'assistant',
+      uuid: a2,
+      message: {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_inc_bg',
+            name: 'Agent',
+            input: { description: 'Incremental background worker', run_in_background: true },
+          },
+        ],
+      },
+    }) + '\n';
+  await appendFile(file, appendedLine);
+
+  const afterAppendList = await listClaudeSessions(profile);
+  assert.equal(afterAppendList.sessions[0].waitItems?.length, 1);
+  assert.equal(afterAppendList.sessions[0].waitItems?.[0]?.id, 'toolu_inc_bg');
+
+  const afterAppendWait = getClaudeWaitCacheStats();
+  assert.equal(afterAppendWait.incrementalReads, 1);
+  assert.equal(afterAppendWait.fullReads, 1);
+  const deltaBytes = afterAppendWait.bytesRead - initialBytesRead;
+  assert.equal(deltaBytes, Buffer.byteLength(appendedLine));
+
+  // 4. Subsequent readClaudeHistory hits both summaryCache and waitCache in O(1).
+  const warmRead = await readClaudeHistory(profile, id);
+  assert.equal(warmRead.waiting.length, 1);
+  assert.equal(warmRead.waiting[0]?.id, 'toolu_inc_bg');
+  assert.equal(getClaudeWaitCacheStats().hits, 2);
+  assert.equal(getClaudeWaitCacheStats().bytesRead, afterAppendWait.bytesRead);
+});
+
+test('summaryCache tracks custom-title.json edits/deletes and never serves stale title across list, lookup, and read', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'pier-claude-sidecar-title-'));
+  const priorConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = profile;
+  t.after(async () => {
+    if (priorConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = priorConfigDir;
+    await rm(profile, { recursive: true, force: true });
+  });
+
+  clearClaudeSummaryCache();
+  clearClaudeWaitCache();
+
+  const project = join(profile, 'projects', 'demo');
+  const id = randomUUID();
+  const file = join(project, `${id}.jsonl`);
+  const sidecarDir = join(project, id);
+  const sidecarPath = join(sidecarDir, 'custom-title.json');
+  await mkdir(sidecarDir, { recursive: true });
+
+  const u1 = randomUUID();
+  const a1 = randomUUID();
+  await writeFile(
+    file,
+    [
+      record(id, profile, u1, null, 'user', 'Original prompt title'),
+      record(id, profile, a1, u1, 'assistant', [{ type: 'text', text: 'ok' }]),
+    ].join('\n') + '\n',
+  );
+
+  // 1. Seed summaryCache with the default prompt title.
+  assert.equal((await listClaudeSessions(profile)).sessions[0]?.title, 'Original prompt title');
+  assert.equal((await findClaudeSession(profile, id)).title, 'Original prompt title');
+  assert.equal((await readClaudeHistory(profile, id)).session.title, 'Original prompt title');
+
+  // 2. Create sidecar custom-title.json without modifying .jsonl at all.
+  await writeFile(sidecarPath, JSON.stringify({ customTitle: 'Sidecar Name V1' }));
+  assert.equal((await listClaudeSessions(profile)).sessions[0]?.title, 'Sidecar Name V1');
+  assert.equal((await findClaudeSession(profile, id)).title, 'Sidecar Name V1');
+  assert.equal((await readClaudeHistory(profile, id)).session.title, 'Sidecar Name V1');
+
+  // 3. Edit sidecar custom-title.json to a different title.
+  await writeFile(sidecarPath, JSON.stringify({ customTitle: 'Sidecar Name V2 Renamed' }));
+  assert.equal((await listClaudeSessions(profile)).sessions[0]?.title, 'Sidecar Name V2 Renamed');
+  assert.equal((await findClaudeSession(profile, id)).title, 'Sidecar Name V2 Renamed');
+  assert.equal((await readClaudeHistory(profile, id)).session.title, 'Sidecar Name V2 Renamed');
+
+  // 4. Delete custom-title.json: list, lookup, and read MUST revert to Original prompt title.
+  await rm(sidecarPath);
+  assert.equal((await listClaudeSessions(profile)).sessions[0]?.title, 'Original prompt title');
+  assert.equal((await findClaudeSession(profile, id)).title, 'Original prompt title');
+  assert.equal((await readClaudeHistory(profile, id)).session.title, 'Original prompt title');
+
+  // 5. Creating/deleting archived.json must invalidate catalogCache immediately even when .jsonl is untouched.
+  const hitsBeforeArchive = getClaudeCatalogCacheStats().hits;
+  assert.equal((await listClaudeSessions(profile)).sessions.length, 1);
+  assert.equal(getClaudeCatalogCacheStats().hits, hitsBeforeArchive + 1);
+  const archivedPath = join(sidecarDir, 'archived.json');
+  await writeFile(
+    archivedPath,
+    JSON.stringify({ archived: true, at: new Date(Date.now() + 60_000).toISOString() }),
+  );
+  const missesBeforeArchive = getClaudeCatalogCacheStats().misses;
+  await listClaudeSessions(profile);
+  assert.equal(getClaudeCatalogCacheStats().misses, missesBeforeArchive + 1);
+  const hitsWhileArchived = getClaudeCatalogCacheStats().hits;
+  await listClaudeSessions(profile);
+  assert.equal(getClaudeCatalogCacheStats().hits, hitsWhileArchived + 1);
+  await rm(archivedPath);
+  const missesBeforeUnarchive = getClaudeCatalogCacheStats().misses;
+  assert.equal((await listClaudeSessions(profile)).sessions.length, 1);
+  assert.equal(getClaudeCatalogCacheStats().misses, missesBeforeUnarchive + 1);
+});
+
+test('transcript-cache invalidates on same-length in-place overwrite and middle-overwrite-then-append', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'pier-claude-inplace-hist-'));
+  const priorConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = profile;
+  t.after(async () => {
+    if (priorConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = priorConfigDir;
+    await rm(profile, { recursive: true, force: true });
+  });
+
+  const project = join(profile, 'projects', 'demo');
+  await mkdir(project, { recursive: true });
+  const id = randomUUID();
+  const file = join(project, `${id}.jsonl`);
+
+  const u1 = randomUUID();
+  const a1 = randomUUID();
+  const a2 = randomUUID();
+  const ts = '2026-12-20T06:00:00.000Z';
+  const makeRow = (
+    uuid: string,
+    parentUuid: string | null,
+    type: 'user' | 'assistant',
+    content: unknown,
+  ) =>
+    JSON.stringify({
+      sessionId: id,
+      cwd: profile,
+      timestamp: ts,
+      isSidechain: false,
+      parentUuid,
+      type,
+      uuid,
+      message: {
+        role: type,
+        content,
+        ...(type === 'assistant' ? { stop_reason: 'end_turn' } : {}),
+      },
+    });
+
+  const head = makeRow(u1, null, 'user', 'H'.repeat(80));
+  const midA = makeRow(a1, u1, 'assistant', [{ type: 'text', text: 'alpha-reply-1111' }]);
+  const midB = makeRow(a1, u1, 'assistant', [{ type: 'text', text: 'bravo-reply-2222' }]);
+  const tail = makeRow(a2, a1, 'assistant', [{ type: 'text', text: 'T'.repeat(80) }]);
+  assert.equal(Buffer.byteLength(midA), Buffer.byteLength(midB));
+
+  await writeFile(file, `${head}\n${midA}\n${tail}\n`);
+  await utimes(file, 1_797_200_000, 1_797_200_000);
+  const st1 = await stat(file, { bigint: true });
+  const first = await readClaudeHistory(profile, id);
+  assert.equal(
+    first.messages.some((m) => m.text === 'alpha-reply-1111'),
+    true,
+  );
+
+  // 1. Same inode, exact same byte size, identical head & tail 64B, changed mtime + middle text.
+  await writeFile(file, `${head}\n${midB}\n${tail}\n`);
+  await utimes(file, 1_797_200_100, 1_797_200_100);
+  const st2 = await stat(file, { bigint: true });
+  assert.equal(st2.ino, st1.ino);
+  assert.equal(st2.size, st1.size);
+  const second = await readClaudeHistory(profile, id);
+  assert.equal(
+    second.messages.some((m) => m.text === 'bravo-reply-2222'),
+    true,
+  );
+  assert.equal(
+    second.messages.some((m) => m.text === 'alpha-reply-1111'),
+    false,
+  );
+
+  // 2. Middle equal-length overwrite FOLLOWED BY appended turn (size grows, prior head/tail 64B identical).
+  const a3 = randomUUID();
+  const extra = makeRow(a3, a2, 'assistant', [{ type: 'text', text: 'appended-turn' }]);
+  await writeFile(file, `${head}\n${midA}\n${tail}\n${extra}\n`);
+  const third = await readClaudeHistory(profile, id);
+  assert.equal(
+    third.messages.some((m) => m.text === 'alpha-reply-1111'),
+    true,
+  );
+  assert.equal(
+    third.messages.some((m) => m.text === 'bravo-reply-2222'),
+    false,
+  );
+  assert.equal(
+    third.messages.some((m) => m.text === 'appended-turn'),
+    true,
+  );
+});
+
+test('listClaudeSessions isolates a single corrupt transcript while readClaudeHistory rejects {bad} with 502', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'pier-claude-corrupt-catalog-'));
+  const priorConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = profile;
+  t.after(async () => {
+    if (priorConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = priorConfigDir;
+    await rm(profile, { recursive: true, force: true });
+  });
+
+  clearClaudeSummaryCache();
+  clearClaudeWaitCache();
+
+  const project = join(profile, 'projects', 'demo');
+  await mkdir(project, { recursive: true });
+  const healthyId = randomUUID();
+  const corruptId = randomUUID();
+  const badBracesId = randomUUID();
+
+  await writeFile(
+    join(project, `${healthyId}.jsonl`),
+    record(healthyId, profile, randomUUID(), null, 'user', 'Healthy session') + '\n',
+  );
+  await writeFile(
+    join(project, `${corruptId}.jsonl`),
+    [
+      record(corruptId, profile, randomUUID(), null, 'user', 'Corrupt mid session'),
+      '{bad',
+      record(corruptId, profile, randomUUID(), null, 'assistant', [
+        { type: 'text', text: 'after' },
+      ]),
+    ].join('\n') + '\n',
+  );
+  await writeFile(
+    join(project, `${badBracesId}.jsonl`),
+    [
+      record(badBracesId, profile, randomUUID(), null, 'user', 'Bad braces session'),
+      '{bad}',
+      record(badBracesId, profile, randomUUID(), null, 'assistant', [
+        { type: 'text', text: 'end' },
+      ]),
+    ].join('\n') + '\n',
+  );
+
+  // Catalog listing succeeds and still returns the healthy session alongside degraded corrupt rows.
+  const listed = await listClaudeSessions(profile);
+  const ids = new Set(listed.sessions.map((s) => s.nativeId));
+  assert.ok(ids.has(healthyId));
+  assert.ok(ids.has(corruptId));
+  assert.ok(ids.has(badBracesId));
+
+  // Single-session strict history reads still reject both corrupt files with 502 source_unavailable.
+  for (const id of [corruptId, badBracesId]) {
+    await assert.rejects(readClaudeHistory(profile, id), (err: unknown) => {
+      assert.ok(err instanceof PierError);
+      assert.equal(err.code, 'source_unavailable');
+      assert.equal(err.status, 502);
+      return true;
+    });
+  }
+});
+
+test('completeSummary prefers file cwd over stale SDK info and cache capacities support 4096+ sessions', async (t) => {
+  assert.ok(SUMMARY_CACHE_MAX >= 4096);
+  assert.ok(WAIT_CACHE_MAX >= 4096);
+
+  const dir = await mkdtemp(join(tmpdir(), 'pier-claude-summary-owner-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const id = randomUUID();
+  const file = join(dir, `${id}.jsonl`);
+  await writeFile(
+    file,
+    record(id, '/workspace/new-inode', randomUUID(), null, 'user', 'New title') + '\n',
+  );
+
+  const res = await completeSummary(
+    {
+      sessionId: id,
+      summary: 'Old',
+      lastModified: Date.now(),
+      cwd: '/workspace/stale-old-inode',
+    },
+    file,
+  );
+  assert.equal(res.fromFile, true);
+  assert.equal(res.session.cwd, '/workspace/new-inode');
+  assert.equal(res.session.title, 'New title');
 });

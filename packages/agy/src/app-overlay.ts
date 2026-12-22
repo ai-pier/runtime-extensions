@@ -176,5 +176,15 @@ export function createAppOverlay(profile: string) {
     return applyOverlay(nativeId, base);
   }
 
-  return { getOverlay, snapshotFor, activityFor, clear: () => overlays.clear() };
+  function hasActivePendingTurn(nativeId: string): boolean {
+    return activePendingTurn(nativeId) !== undefined;
+  }
+
+  return {
+    getOverlay,
+    hasActivePendingTurn,
+    snapshotFor,
+    activityFor,
+    clear: () => overlays.clear(),
+  };
 }

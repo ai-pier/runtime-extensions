@@ -168,3 +168,23 @@ export async function reconcileListedThreads(
 
   return result;
 }
+
+/**
+ * Merge Codex's authoritative state-DB scan (`useStateDbOnly: true`) with the
+ * filesystem reconcile scan. State-DB entries win on every shared thread ID so
+ * `reconcile` never reverts migrated `cwd` or authoritative `updatedAt` back to
+ * stale rollout-header values, while DB-only threads survive and unindexed
+ * disk-only threads are preserved without ping-ponging across scans.
+ */
+export async function mergeReconciledThreads(
+  indexedThreads: readonly Thread[],
+  diskThreads: readonly Thread[],
+  resolveAuthoritative: (nativeId: string) => Promise<Thread | undefined>,
+): Promise<Thread[]> {
+  const uniqueIndexed = await reconcileListedThreads(indexedThreads, resolveAuthoritative);
+  const indexedIds = new Set(indexedThreads.map((entry) => entry.id));
+  const unindexedDisk = diskThreads.filter((entry) => !indexedIds.has(entry.id));
+  if (unindexedDisk.length === 0) return uniqueIndexed;
+  const uniqueUnindexed = await reconcileListedThreads(unindexedDisk, resolveAuthoritative);
+  return [...uniqueIndexed, ...uniqueUnindexed];
+}

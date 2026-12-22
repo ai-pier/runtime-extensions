@@ -1,9 +1,14 @@
 import { type BigIntStats } from 'node:fs';
-import { open, stat as defaultStat } from 'node:fs/promises';
+import { open, stat as defaultStat, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { LRUCache } from 'lru-cache';
 import { PierError, type Message } from '@ai-pier/core';
 import type { StoredToolBody, TranscriptSnapshot } from '@ai-pier/adapter-acp/core';
+import {
+  capturePrefixFingerprint,
+  verifyPrefixFingerprint,
+  type PrefixFingerprint,
+} from './prefix-fingerprint.ts';
 import {
   buildSnapshotFromRows,
   type CachedTurnRange,
@@ -68,6 +73,9 @@ interface BuildState {
   size: number;
   dev: bigint;
   ino: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  prefix?: PrefixFingerprint;
   /** Unterminated trailing raw bytes carried across chunks and reads (UTF-8 safe). */
   pendingBytes: Buffer;
   /** A LF-terminated line failed to parse and a following line appeared. */
@@ -83,12 +91,14 @@ const buildStates = new LRUCache<string, BuildState>({
   updateAgeOnGet: true,
 });
 
-function createBuildState(dev: bigint, ino: bigint): BuildState {
+function createBuildState(dev: bigint, ino: bigint, mtimeNs: bigint, ctimeNs: bigint): BuildState {
   return {
     rows: [],
     size: 0,
     dev,
     ino,
+    mtimeNs,
+    ctimeNs,
     pendingBytes: EMPTY_BUFFER,
     badLine: false,
     messages: new Map(),
@@ -210,36 +220,31 @@ function finishPendingLine(state: BuildState): void {
   state.pendingBytes = EMPTY_BUFFER;
 }
 
-async function readRangeIntoState(
-  filePath: string,
+async function readHandleRangeIntoState(
+  handle: FileHandle,
   start: number,
   endExclusive: number,
   state: BuildState,
 ): Promise<boolean> {
   const remaining = endExclusive - start;
   if (remaining <= 0) return true;
-  const handle = await open(filePath, 'r');
-  try {
-    const chunkSize = Math.min(READ_CHUNK_BYTES, remaining);
-    const readBuf = Buffer.allocUnsafe(chunkSize);
-    let pos = start;
-    while (pos < endExclusive) {
-      const toRead = Math.min(chunkSize, endExclusive - pos);
-      const { bytesRead } = await handle.read(readBuf, 0, toRead, pos);
-      if (bytesRead === 0) {
-        finishPendingLine(state);
-        state.size = pos;
-        return false;
-      }
-      pos += bytesRead;
-      ingestBuffer(state, readBuf.subarray(0, bytesRead));
+  const chunkSize = Math.min(READ_CHUNK_BYTES, remaining);
+  const readBuf = Buffer.allocUnsafe(chunkSize);
+  let pos = start;
+  while (pos < endExclusive) {
+    const toRead = Math.min(chunkSize, endExclusive - pos);
+    const { bytesRead } = await handle.read(readBuf, 0, toRead, pos);
+    if (bytesRead === 0) {
+      finishPendingLine(state);
+      state.size = pos;
+      return false;
     }
-    finishPendingLine(state);
-    state.size = pos;
-    return true;
-  } finally {
-    await handle.close();
+    pos += bytesRead;
+    ingestBuffer(state, readBuf.subarray(0, bytesRead));
   }
+  finishPendingLine(state);
+  state.size = pos;
+  return true;
 }
 
 async function readRevision(
@@ -272,8 +277,18 @@ async function readRevision(
 
   const bytes = Number(info.size);
   let state = buildStates.get(filePath);
-  if (!state || state.dev !== info.dev || state.ino !== info.ino || bytes < state.size) {
-    state = createBuildState(info.dev, info.ino);
+  const sameSizeModified =
+    state !== undefined &&
+    bytes === state.size &&
+    (state.mtimeNs !== info.mtimeNs || state.ctimeNs !== info.ctimeNs);
+  if (
+    !state ||
+    state.dev !== info.dev ||
+    state.ino !== info.ino ||
+    bytes < state.size ||
+    sameSizeModified
+  ) {
+    state = createBuildState(info.dev, info.ino, info.mtimeNs, info.ctimeNs);
     buildStates.set(filePath, state);
   }
 
@@ -285,8 +300,29 @@ async function readRevision(
         ingestBuffer(state, buffer);
         finishPendingLine(state);
         state.size = bytes;
+        state.mtimeNs = info.mtimeNs;
+        state.ctimeNs = info.ctimeNs;
+        state.prefix = undefined;
       } else {
-        readComplete = await readRangeIntoState(filePath, state.size, bytes, state);
+        const handle = await open(filePath, 'r');
+        try {
+          if (state.size > 0) {
+            const prefixIntact =
+              state.prefix !== undefined && (await verifyPrefixFingerprint(handle, state.prefix));
+            if (!prefixIntact) {
+              state = createBuildState(info.dev, info.ino, info.mtimeNs, info.ctimeNs);
+              buildStates.set(filePath, state);
+            }
+          }
+          readComplete = await readHandleRangeIntoState(handle, state.size, bytes, state);
+          if (readComplete) {
+            state.mtimeNs = info.mtimeNs;
+            state.ctimeNs = info.ctimeNs;
+            state.prefix = await capturePrefixFingerprint(handle, state.size);
+          }
+        } finally {
+          await handle.close();
+        }
       }
     } catch (error) {
       buildStates.delete(filePath);
@@ -317,13 +353,16 @@ async function readRevision(
       throw error;
     },
   );
-  if (
-    readComplete &&
-    current &&
-    `${current.dev}:${current.ino}:${current.size}:${current.mtimeNs}:${current.ctimeNs}` ===
-      fileRevision
-  ) {
+  const currentFileRevision = current
+    ? `${current.dev}:${current.ino}:${current.size}:${current.mtimeNs}:${current.ctimeNs}`
+    : undefined;
+  if (readComplete && currentFileRevision === fileRevision) {
     snapshots.set(filePath, snapshot);
+  } else {
+    // Any concurrent mutation (including a rewrite followed by an append) could
+    // have altered bytes between parsing and prefix fingerprinting; drop the
+    // incremental build state so the next read rebuilds from a clean snapshot.
+    buildStates.delete(filePath);
   }
   return snapshot;
 }

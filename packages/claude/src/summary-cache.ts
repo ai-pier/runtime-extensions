@@ -1,0 +1,253 @@
+import { createHash } from 'node:crypto';
+import { readdir, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { LRUCache } from 'lru-cache';
+import type { SDKSessionInfo } from '@anthropic-ai/claude-agent-sdk';
+import { replyImageLimits, type NativeSession } from '@ai-pier/core';
+import { transcriptEntries } from './json-lines.ts';
+import { classifyMessage } from './synthetic-messages.ts';
+
+const NATIVE_START_INITIAL_CHUNK_BYTES = 64 * 1024;
+export const SUMMARY_CACHE_MAX = 4096;
+const CATALOG_CACHE_MAX = 16;
+
+export interface CachedClaudeSummary {
+  id: string;
+  revision: string;
+  customTitle?: string;
+  customTitleRevision: string;
+  session: NativeSession;
+}
+
+export interface SnapshotTranscriptFile {
+  path: string;
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  revision: string;
+}
+
+export interface ProjectsSnapshot {
+  digest: string;
+  filesById: Map<string, SnapshotTranscriptFile[]>;
+  customTitleByPath: Map<string, string>;
+}
+
+interface CachedCatalog {
+  digest: string;
+  listed: readonly SDKSessionInfo[];
+}
+
+export const summaryCache = new LRUCache<string, CachedClaudeSummary>({ max: SUMMARY_CACHE_MAX });
+export const catalogCache = new LRUCache<string, CachedCatalog>({ max: CATALOG_CACHE_MAX });
+export const summaryStats = { hits: 0, misses: 0 };
+export const catalogStats = { hits: 0, misses: 0 };
+
+export function getClaudeSummaryCacheStats(): Readonly<{ hits: number; misses: number }> {
+  return { ...summaryStats };
+}
+
+export function getClaudeCatalogCacheStats(): Readonly<{ hits: number; misses: number }> {
+  return { ...catalogStats };
+}
+
+export function clearClaudeSummaryCache(): void {
+  summaryCache.clear();
+  catalogCache.clear();
+  summaryStats.hits = 0;
+  summaryStats.misses = 0;
+  catalogStats.hits = 0;
+  catalogStats.misses = 0;
+}
+
+export function isAbsentError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    'code' in error &&
+    (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+  );
+}
+
+async function sidecarFileRevision(sidecarPath: string): Promise<string> {
+  try {
+    const info = await stat(sidecarPath, { bigint: true });
+    if (!info.isFile()) return '';
+    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  } catch (error) {
+    if (isAbsentError(error)) return '';
+    throw error;
+  }
+}
+
+export async function customTitleFileRevision(transcriptPath: string, id: string): Promise<string> {
+  return sidecarFileRevision(join(dirname(transcriptPath), id, 'custom-title.json'));
+}
+
+export function sdkProfileMatches(profile: string): boolean {
+  const sdkRoot = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+  return resolve(profile) === resolve(sdkRoot);
+}
+
+export function catalogCacheKey(profile: string): string {
+  return `${resolve(profile)}\0${process.env.CLAUDE_CONFIG_DIR ?? ''}\0${process.env.HOME ?? ''}`;
+}
+
+async function readDirSafe(path: string) {
+  try {
+    return await readdir(path, { withFileTypes: true });
+  } catch (error) {
+    if (isAbsentError(error)) return [];
+    throw error;
+  }
+}
+
+async function statTranscriptFile(path: string): Promise<SnapshotTranscriptFile | undefined> {
+  try {
+    const info = await stat(path, { bigint: true });
+    if (info.isFile() && info.size > 0n) {
+      const { dev, ino, size, mtimeNs, ctimeNs } = info;
+      return {
+        path,
+        dev,
+        ino,
+        size,
+        mtimeNs,
+        ctimeNs,
+        revision: `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`,
+      };
+    }
+  } catch (error) {
+    if (!isAbsentError(error)) throw error;
+  }
+}
+
+/**
+ * Stat-only snapshot of `<profile>/projects` covering every `.jsonl` transcript
+ * and every `<sessionId>/{custom-title,archived}.json` sidecar read by the SDK's
+ * `listSessions()`. Returns both the reusable owner map and a SHA-256 digest so
+ * idle catalog polls skip re-reading 128 KiB per transcript when nothing changed.
+ */
+export async function scanProjectsSnapshot(profile: string): Promise<ProjectsSnapshot> {
+  const root = join(profile, 'projects');
+  const projectDirs = (await readDirSafe(root))
+    .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+    .map((entry) => entry.name)
+    .sort();
+
+  const filesById = new Map<string, SnapshotTranscriptFile[]>();
+  const customTitleByPath = new Map<string, string>();
+  const digestRows: string[] = [];
+
+  const batchSize = 16;
+  for (let i = 0; i < projectDirs.length; i += batchSize) {
+    const batch = await Promise.all(
+      projectDirs.slice(i, i + batchSize).map(async (dirName) => {
+        const dirPath = join(root, dirName);
+        const entries = await readDirSafe(dirPath);
+        const subdirs = new Set<string>();
+        const jsonlFiles: { name: string; id: string; path: string }[] = [];
+        for (const entry of entries) {
+          if (entry.isDirectory() || entry.isSymbolicLink()) {
+            subdirs.add(entry.name);
+          }
+          if (entry.name.endsWith('.jsonl') && (entry.isFile() || entry.isSymbolicLink())) {
+            jsonlFiles.push({
+              name: entry.name,
+              id: entry.name.slice(0, -6),
+              path: join(dirPath, entry.name),
+            });
+          }
+        }
+        jsonlFiles.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        const rows = await Promise.all(
+          jsonlFiles.map(async (file) => {
+            const st = await statTranscriptFile(file.path);
+            if (!st) return undefined;
+            const hasSubdir = subdirs.has(file.id);
+            const [customTitleRev, archivedRev] = hasSubdir
+              ? await Promise.all([
+                  sidecarFileRevision(join(dirPath, file.id, 'custom-title.json')),
+                  sidecarFileRevision(join(dirPath, file.id, 'archived.json')),
+                ])
+              : ['', ''];
+            return { id: file.id, st, customTitleRev, archivedRev };
+          }),
+        );
+        return { dirName, rows };
+      }),
+    );
+
+    for (const { dirName, rows } of batch) {
+      digestRows.push(`D:${dirName}`);
+      for (const row of rows) {
+        if (!row) continue;
+        const bucket = filesById.get(row.id);
+        if (bucket) bucket.push(row.st);
+        else filesById.set(row.id, [row.st]);
+        customTitleByPath.set(row.st.path, row.customTitleRev);
+        digestRows.push(
+          `F:${dirName}/${row.id}:${row.st.revision}:${row.customTitleRev}:${row.archivedRev}`,
+        );
+      }
+    }
+  }
+
+  const digest = createHash('sha256').update(digestRows.join('\n')).digest('hex');
+  return { digest, filesById, customTitleByPath };
+}
+
+export function sdkInfoMatchesFile(
+  info: SDKSessionInfo,
+  file: { size: bigint; mtimeNs: bigint },
+): boolean {
+  if (info.fileSize !== undefined && BigInt(info.fileSize) !== file.size) return false;
+  const truncatedMs = Number(file.mtimeNs / 1_000_000n);
+  const roundedMs = Number((file.mtimeNs + 500_000n) / 1_000_000n);
+  return info.lastModified === truncatedMs || info.lastModified === roundedMs;
+}
+
+async function nativeStart(path: string, id: string) {
+  // Inline images can put the first complete user record past the SDK's metadata window.
+  const maxBytes = Math.ceil((replyImageLimits.totalBytes * 4) / 3) + 256 * 1024;
+  let cwd: string | undefined;
+  let title: string | undefined;
+  for await (const { entry: row } of transcriptEntries(
+    path,
+    maxBytes,
+    0,
+    NATIVE_START_INITIAL_CHUNK_BYTES,
+  )) {
+    if (row.sessionId !== id || row.isSidechain === true) continue;
+    if (!cwd && typeof row.cwd === 'string' && row.cwd) cwd = row.cwd;
+    if (!title && row.type === 'user') {
+      const prompt = classifyMessage(row).title;
+      if (prompt) title = Array.from(prompt.replace(/\s+/g, ' ')).slice(0, 120).join('');
+    }
+    if (cwd && title) break;
+  }
+  return { cwd, title };
+}
+
+export async function completeSummary(
+  info: SDKSessionInfo,
+  path: string,
+): Promise<{ session: NativeSession; fromFile: boolean }> {
+  // SDK firstPrompt has already lost flags such as origin and can even be a
+  // rewritten command. Only a named session can bypass native prompt selection.
+  const start =
+    !info.cwd || !info.customTitle ? await nativeStart(path, info.sessionId) : undefined;
+  return {
+    session: {
+      nativeId: info.sessionId,
+      title: info.customTitle || start?.title || '未命名会话',
+      cwd: start?.cwd || info.cwd || '',
+      updatedAt: new Date(info.lastModified).toISOString(),
+    },
+    // Cache whenever every persisted field was proven from `path` itself (and any
+    // sidecar revision is tracked by the caller alongside `info.customTitle`).
+    fromFile: Boolean(start !== undefined && (start.cwd || !info.cwd)),
+  };
+}

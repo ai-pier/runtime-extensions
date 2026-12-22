@@ -35,10 +35,8 @@ import { heldAgyAppWriters } from './locks.ts';
 import { parseModelsFromCli } from './protocol.ts';
 import {
   buildHistoryPage,
-  childWaitItems,
   formatPromptWithImagePaths,
   listActiveChildSummaries,
-  listChildSummaryState,
   listStoredSessions,
   lookupStoredSession,
   mapWithConcurrency,
@@ -48,7 +46,7 @@ import {
   type ActiveChildSummary,
   type StoredSession,
 } from './store.ts';
-import { readTranscriptWaitItems, reconcileWaitItems } from './wait-tracker.ts';
+import { groupChildrenByParent, resolveSessionWaitItems } from './wait-tracker.ts';
 import { projectAgySnapshot } from './progress.ts';
 import { observeAgyFiles } from './watch.ts';
 
@@ -109,7 +107,8 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
   const checkWriters = options.checkWriters ?? heldAgyAppWriters;
   const quota = createAgyAppQuota({ ...options, profile, executable, env });
   const listeners = new Set<(hint: NativeChange) => void>();
-  const { getOverlay, activityFor, snapshotFor, clear } = createAppOverlay(profile);
+  const { getOverlay, hasActivePendingTurn, activityFor, snapshotFor, clear } =
+    createAppOverlay(profile);
   const createdSessions = new Map<string, StoredSession>();
   const summarySignatures = new Map<string, string>();
   const waitSignatures = new Map<string, string>();
@@ -141,18 +140,6 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     ].join('\0');
   }
 
-  function groupChildrenByParent(
-    children: readonly ActiveChildSummary[],
-  ): Map<string, ActiveChildSummary[]> {
-    const groups = new Map<string, ActiveChildSummary[]>();
-    for (const child of children) {
-      const group = groups.get(child.parentId);
-      if (group) group.push(child);
-      else groups.set(child.parentId, [child]);
-    }
-    return groups;
-  }
-
   function waitSignatureFor(children: readonly ActiveChildSummary[]): string {
     return children
       .map((child) => `${child.id}:${child.status}:${child.notFullyIdle ? 1 : 0}`)
@@ -169,14 +156,19 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     }
   }
 
-  // Only the native summary knows which catalog rows may still have work.
-  // For those rows apply exactly the same receipt and child authority as a read.
-  async function waitingFor(nativeId: string): Promise<ActivityWaitItem[]> {
-    const [authority, transcript] = await Promise.all([
-      listChildSummaryState(profile, nativeId),
-      readTranscriptWaitItems(profile, nativeId),
-    ]);
-    return reconcileWaitItems(authority, transcript);
+  function waitingForSession(
+    session: StoredSession,
+    activeChildren?: readonly ActiveChildSummary[],
+  ): Promise<ActivityWaitItem[]> {
+    // Do NOT pass daemon-level `heldAgyAppWriters` as `hasActiveWriter`: while the
+    // Antigravity Desktop daemon is alive it marks every session, which would
+    // resurrect historical zombie tasks across idle chats. Rely on DB state,
+    // overlay pendingTurn, and transcript-newer-than-summary staleness detection.
+    return resolveSessionWaitItems(profile, session, {
+      hasManagedActiveTurn: hasActivePendingTurn(session.nativeId),
+      ...(activeChildren !== undefined && { activeChildren }),
+      onError: (stage, error) => diagnostics.publish({ stage, code: diagnosticCode(error) }),
+    });
   }
 
   function recordSummarySnapshot(
@@ -278,7 +270,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
       snapshotFor(nativeId),
       checkWriters(profile, [nativeId]),
       bridge.health(),
-      waitingFor(nativeId),
+      waitingForSession(session),
     ]);
     const activity = activityFor(session, writers, waiting);
     const access: Access = health?.canSend ? { mode: 'reply' } : readOnlyAccess;
@@ -335,10 +327,10 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
         merged.map((s) => s.nativeId),
       );
       return mapWithConcurrency(merged, 2, async (session): Promise<NativeSession> => {
-        const waiting =
-          session.notFullyIdle || session.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING'
-            ? await waitingFor(session.nativeId)
-            : childWaitItems(childrenByParent.get(session.nativeId) ?? []);
+        const waiting = await waitingForSession(
+          session,
+          childrenByParent.get(session.nativeId) ?? [],
+        );
         return {
           nativeId: session.nativeId,
           title: session.title,
@@ -356,7 +348,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
       const session = await requireSession(nativeId);
       const [writers, waiting] = await Promise.all([
         checkWriters(profile, [nativeId]),
-        waitingFor(nativeId),
+        waitingForSession(session),
       ]);
       return {
         nativeId: session.nativeId,

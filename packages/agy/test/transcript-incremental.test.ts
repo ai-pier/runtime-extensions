@@ -7,6 +7,7 @@ import {
   rename,
   rm,
   stat as realStat,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -321,5 +322,63 @@ test('buildStates retains more than 4 sessions across switches and preserves mes
     updated.messages[0],
     firstSession.firstMessage,
     'first session remains cached past 4 sibling sessions',
+  );
+});
+
+test('same-inode same-length overwrite and middle-overwrite-then-append invalidate buildStates', async (t) => {
+  const { profile, file } = await setupProfile();
+  t.after(() => rm(profile, { recursive: true, force: true }));
+
+  const head = userRow(0, 'H'.repeat(80));
+  const tail = plannerRow(2, 'T'.repeat(80));
+  const midA = plannerRow(1, 'alpha-payload-1111');
+  const midB = plannerRow(1, 'bravo-payload-2222');
+  assert.equal(Buffer.byteLength(midA), Buffer.byteLength(midB));
+
+  await writeFile(file, `${head}\n${midA}\n${tail}\n`);
+  await utimes(file, 1_797_100_000, 1_797_100_000);
+  const st1 = await realStat(file, { bigint: true });
+  const snap1 = await readTranscriptSnapshot(profile, nativeId);
+  assert.ok(snap1);
+  assert.equal(
+    snap1.messages.some((m) => m.text === 'alpha-payload-1111'),
+    true,
+  );
+
+  // 1. Same inode, exact same byte size, same head/tail 64B, different mtime + middle content.
+  await writeFile(file, `${head}\n${midB}\n${tail}\n`);
+  await utimes(file, 1_797_100_100, 1_797_100_100);
+  const st2 = await realStat(file, { bigint: true });
+  assert.equal(st2.ino, st1.ino);
+  assert.equal(st2.size, st1.size);
+  const snap2 = await readTranscriptSnapshot(profile, nativeId);
+  assert.ok(snap2);
+  assert.equal(
+    snap2.messages.some((m) => m.text === 'bravo-payload-2222'),
+    true,
+  );
+  assert.equal(
+    snap2.messages.some((m) => m.text === 'alpha-payload-1111'),
+    false,
+  );
+
+  // 2. Same inode middle equal-length overwrite PLUS appended line (size grows).
+  await writeFile(file, `${head}\n${midA}\n${tail}\n${plannerRow(3, 'tail-added')}\n`);
+  const st3 = await realStat(file, { bigint: true });
+  assert.equal(st3.ino, st2.ino);
+  assert.ok(st3.size > st2.size);
+  const snap3 = await readTranscriptSnapshot(profile, nativeId);
+  assert.ok(snap3);
+  assert.equal(
+    snap3.messages.some((m) => m.text === 'alpha-payload-1111'),
+    true,
+  );
+  assert.equal(
+    snap3.messages.some((m) => m.text === 'bravo-payload-2222'),
+    false,
+  );
+  assert.equal(
+    snap3.messages.some((m) => m.text === 'tail-added'),
+    true,
   );
 });

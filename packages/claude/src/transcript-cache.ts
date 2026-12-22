@@ -1,20 +1,27 @@
 import { channel } from 'node:diagnostics_channel';
+import { open } from 'node:fs/promises';
 import { LRUCache } from 'lru-cache';
 import { getSessionMessages } from '@anthropic-ai/claude-agent-sdk';
 import type { SessionMessage, SessionStoreEntry } from '@anthropic-ai/claude-agent-sdk';
 import { PierError } from '@ai-pier/core';
-import { readFileSlice, transcriptEntries, type TranscriptRecord } from './json-lines.ts';
+import { transcriptEntries, type TranscriptRecord } from './json-lines.ts';
+import {
+  capturePrefixFingerprint,
+  verifyPrefixFingerprint,
+  type PrefixFingerprint,
+} from './prefix-fingerprint.ts';
 import type { HistoryRow } from './turns.ts';
 import { object } from './tool-step.ts';
 
 const diagnostics = channel('ai-pier.claude.history');
-const FINGERPRINT_BYTES = 64;
 
 export interface TranscriptFileIdentity {
   path: string;
   dev: bigint;
   ino: bigint;
   size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
 }
 
 interface ParsedSegment {
@@ -27,10 +34,13 @@ interface ParsedTranscriptCache {
   id: string;
   dev: bigint;
   ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
   /** Exact byte offset immediately after the last complete LF-terminated JSON line. */
   completeOffset: number;
-  /** Tail bytes ending at completeOffset to verify the file was purely appended. */
-  tailFingerprint: Buffer;
+  /** Prefix fingerprint up to completeOffset to prove the file was purely appended. */
+  prefix: PrefixFingerprint;
   segments: ParsedSegment[];
 }
 
@@ -123,6 +133,19 @@ function cloneSegments(segments: readonly ParsedSegment[]): ParsedSegment[] {
   }));
 }
 
+function sameRevision(
+  stat: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint },
+  file: TranscriptFileIdentity,
+): boolean {
+  return (
+    stat.dev === file.dev &&
+    stat.ino === file.ino &&
+    stat.size === file.size &&
+    stat.mtimeNs === file.mtimeNs &&
+    stat.ctimeNs === file.ctimeNs
+  );
+}
+
 async function loadSegments(
   id: string,
   file: TranscriptFileIdentity,
@@ -132,20 +155,36 @@ async function loadSegments(
   let baseSegments: ParsedSegment[] | undefined;
   let startOffset = 0;
 
-  if (
-    cached &&
-    cached.id === id &&
-    cached.dev === file.dev &&
-    cached.ino === file.ino &&
-    cached.completeOffset > 0 &&
-    fileSize >= cached.completeOffset
-  ) {
-    const fpLen = cached.tailFingerprint.length;
-    const probe = await readFileSlice(file.path, cached.completeOffset - fpLen, fpLen);
-    if (probe.length === fpLen && probe.equals(cached.tailFingerprint)) {
+  if (cached && cached.id === id && cached.dev === file.dev && cached.ino === file.ino) {
+    if (
+      file.size === cached.size &&
+      file.mtimeNs === cached.mtimeNs &&
+      file.ctimeNs === cached.ctimeNs
+    ) {
       if (fileSize === cached.completeOffset) return cached.segments;
-      baseSegments = cached.segments;
-      startOffset = cached.completeOffset;
+      if (cached.completeOffset > 0 && fileSize > cached.completeOffset) {
+        baseSegments = cloneSegments(cached.segments);
+        startOffset = cached.completeOffset;
+      }
+    } else if (
+      file.size > cached.size &&
+      cached.completeOffset > 0 &&
+      fileSize > cached.completeOffset
+    ) {
+      const handle = await open(file.path, 'r');
+      try {
+        if (await verifyPrefixFingerprint(handle, cached.prefix)) {
+          baseSegments = cloneSegments(cached.segments);
+          startOffset = cached.completeOffset;
+        } else {
+          parsedCache.delete(file.path);
+        }
+      } finally {
+        await handle.close();
+      }
+    } else {
+      // Same-size in-place modification (mtimeNs/ctimeNs changed) or truncation: force cold read.
+      parsedCache.delete(file.path);
     }
   }
 
@@ -161,30 +200,37 @@ async function loadSegments(
     }
   }
 
-  const segments: ParsedSegment[] = baseSegments
-    ? baseSegments
-    : [{ entries: [], byId: new Map() }];
+  const segments: ParsedSegment[] = baseSegments ?? [{ entries: [], byId: new Map() }];
 
   if (completeRecords.length > 0) {
-    // Validate & apply complete records cleanly; if compact_boundary validation fails
-    // on an appended batch, drop the cache entry rather than leaving partial mutations.
     try {
       appendRecordsToSegments(segments, completeRecords);
     } catch (error) {
       parsedCache.delete(file.path);
       throw error;
     }
-    const fpLen = Math.min(FINGERPRINT_BYTES, completeOffset);
-    const tailFingerprint = await readFileSlice(file.path, completeOffset - fpLen, fpLen);
-    if (tailFingerprint.length === fpLen) {
-      parsedCache.set(file.path, {
-        id,
-        dev: file.dev,
-        ino: file.ino,
-        completeOffset,
-        tailFingerprint,
-        segments,
-      });
+    const handle = await open(file.path, 'r');
+    try {
+      const before = await handle.stat({ bigint: true });
+      if (sameRevision(before, file)) {
+        const prefix = await capturePrefixFingerprint(handle, completeOffset);
+        const after = await handle.stat({ bigint: true });
+        if (prefix && sameRevision(after, file)) {
+          parsedCache.set(file.path, {
+            id,
+            dev: file.dev,
+            ino: file.ino,
+            size: file.size,
+            mtimeNs: file.mtimeNs,
+            ctimeNs: file.ctimeNs,
+            completeOffset,
+            prefix,
+            segments,
+          });
+        }
+      }
+    } finally {
+      await handle.close();
     }
   }
 

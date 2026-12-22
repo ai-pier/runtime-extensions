@@ -1,14 +1,13 @@
 import { createHash } from 'node:crypto';
-import { open, readdir, stat } from 'node:fs/promises';
-import { fileContainsUtf8Token, transcriptEntries } from './json-lines.ts';
+import { readdir, stat } from 'node:fs/promises';
+import { fileContainsUtf8Token } from './json-lines.ts';
 import { channel } from 'node:diagnostics_channel';
 import { join } from 'node:path';
 import { LRUCache } from 'lru-cache';
 import { getSessionInfo, listSessions } from '@anthropic-ai/claude-agent-sdk';
-import type { SDKSessionInfo, SessionMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { SessionMessage } from '@anthropic-ai/claude-agent-sdk';
 import {
   PierError,
-  replyImageLimits,
   type ActivityWaitItem,
   type HistoryObservation,
   type HistoryObservationRequest,
@@ -21,17 +20,30 @@ import {
   type TurnSummary,
 } from '@ai-pier/core';
 import { imageFromRows } from './images.ts';
-import { classifyMessage } from './synthetic-messages.ts';
+import {
+  catalogCache,
+  catalogCacheKey,
+  catalogStats,
+  completeSummary,
+  customTitleFileRevision,
+  isAbsentError as absent,
+  scanProjectsSnapshot,
+  sdkInfoMatchesFile,
+  sdkProfileMatches,
+  summaryCache,
+  summaryStats,
+} from './summary-cache.ts';
 import { convertMessages } from './timeline.ts';
 import { readConversationRows } from './transcript-cache.ts';
 import { latestOpenTurn, projectTurns } from './turns.ts';
 import { object, string } from './tool-step.ts';
-import {
-  activeClaudeWaitItems,
-  scanClaudeWaits,
-  scanClaudeWaitTailEntries,
-  type ClaudeWaitEntry,
-} from './wait-tracker.ts';
+import { readWaitItems } from './wait-reader.ts';
+
+export {
+  clearClaudeSummaryCache,
+  getClaudeCatalogCacheStats,
+  getClaudeSummaryCacheStats,
+} from './summary-cache.ts';
 
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const diagnostics = channel('ai-pier.claude.history');
@@ -43,13 +55,6 @@ const conflict = () =>
     409,
   );
 
-function absent(error: unknown) {
-  return (
-    error instanceof Error &&
-    'code' in error &&
-    (error.code === 'ENOENT' || error.code === 'ENOTDIR')
-  );
-}
 async function directories(path: string) {
   try {
     return await readdir(path, { withFileTypes: true });
@@ -69,47 +74,21 @@ async function fileAt(path: string) {
     const info = await stat(path, { bigint: true });
     if (info.isFile() && info.size > 0n) {
       const { dev, ino, size, mtimeNs, ctimeNs } = info;
-      return { path, dev, ino, size, revision: `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}` };
+      return {
+        path,
+        dev,
+        ino,
+        size,
+        mtimeNs,
+        ctimeNs,
+        revision: `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`,
+      };
     }
   } catch (error) {
     if (!absent(error)) throw error;
   }
 }
 type TranscriptFile = NonNullable<Awaited<ReturnType<typeof fileAt>>>;
-
-const WAIT_TAIL_BYTES = 128 * 1024;
-const NATIVE_START_INITIAL_CHUNK_BYTES = 64 * 1024;
-
-const summaryCache = new LRUCache<string, { id: string; revision: string; session: NativeSession }>(
-  { max: 256 },
-);
-const waitTailCache = new LRUCache<
-  string,
-  { revision: string; entries: readonly ClaudeWaitEntry[] }
->({ max: 256 });
-
-async function readWaitTail(owner: TranscriptFile): Promise<ActivityWaitItem[]> {
-  const cached = waitTailCache.get(owner.path);
-  if (cached?.revision === owner.revision) {
-    return activeClaudeWaitItems(cached.entries);
-  }
-  const handle = await open(owner.path, 'r');
-  let raw: string;
-  try {
-    const length = Math.min(WAIT_TAIL_BYTES, Number(owner.size));
-    const buffer = Buffer.alloc(length);
-    const { bytesRead } = await handle.read(buffer, 0, length, Number(owner.size) - length);
-    raw = buffer.subarray(0, bytesRead).toString('utf8');
-  } finally {
-    await handle.close();
-  }
-  const entries = scanClaudeWaitTailEntries(raw);
-  const current = await fileAt(owner.path);
-  if (current?.revision === owner.revision) {
-    waitTailCache.set(owner.path, { revision: owner.revision, entries });
-  }
-  return activeClaudeWaitItems(entries);
-}
 
 // The SDK catalog chooses the latest UUID copy; its UUID reader stops at the first project
 // containing that filename. A physical location is not part of SDKSessionInfo. Check the local
@@ -144,67 +123,30 @@ function checkIdentity(original: TranscriptFile, current: TranscriptFile) {
   )
     throw conflict();
 }
-async function catalogPaths(profile: string, ids: Set<string>) {
-  const candidates = new Map<string, string[]>();
-  for (const dir of await projects(profile)) {
-    for (const entry of await directories(dir)) {
-      if (!entry.name.endsWith('.jsonl') || (!entry.isFile() && !entry.isSymbolicLink())) continue;
-      const id = entry.name.slice(0, -6);
-      if (!ids.has(id)) continue;
-      const path = join(dir, entry.name);
-      const files = candidates.get(id);
-      if (files) files.push(path);
-      else candidates.set(id, [path]);
-    }
-  }
-  return candidates;
-}
-
-async function nativeStart(path: string, id: string) {
-  // Inline images can put the first complete user record past the SDK's metadata window.
-  const maxBytes = Math.ceil((replyImageLimits.totalBytes * 4) / 3) + 256 * 1024;
-  let cwd: string | undefined;
-  let title: string | undefined;
-  for await (const { entry: row } of transcriptEntries(
-    path,
-    maxBytes,
-    0,
-    NATIVE_START_INITIAL_CHUNK_BYTES,
-  )) {
-    if (row.sessionId !== id || row.isSidechain === true) continue;
-    if (!cwd && typeof row.cwd === 'string' && row.cwd) cwd = row.cwd;
-    if (!title && row.type === 'user') {
-      const prompt = classifyMessage(row).title;
-      if (prompt) title = Array.from(prompt.replace(/\s+/g, ' ')).slice(0, 120).join('');
-    }
-    if (cwd && title) break;
-  }
-  return { cwd, title };
-}
-
-async function completeSummary(info: SDKSessionInfo, path: string): Promise<NativeSession> {
-  // SDK firstPrompt has already lost flags such as origin and can even be a
-  // rewritten command. Only a named session can bypass native prompt selection.
-  const start =
-    !info.cwd || !info.customTitle ? await nativeStart(path, info.sessionId) : undefined;
-  return {
-    nativeId: info.sessionId,
-    title: info.customTitle || start?.title || '未命名会话',
-    cwd: info.cwd || start?.cwd || '',
-    updatedAt: new Date(info.lastModified).toISOString(),
-  };
-}
-
 export interface ClaudeSessionFacts extends NativeSession {
   waitItems?: ActivityWaitItem[];
 }
 
 export async function listClaudeSessions(profile: string) {
-  const listed = await listSessions();
-  const ids = new Set(listed.map((info) => info.sessionId));
-  // Scan project directories once per catalog snapshot, not once per title.
-  // Bound open streams even for profiles with thousands of inline-image prompts.
-  const paths = await catalogPaths(profile, ids);
+  // Scan project directories once per catalog snapshot using stat-only metadata.
+  // When every transcript and sidecar stat matches the previous snapshot, skip the
+  // SDK's full-directory head+tail file read while still evaluating live wait expiry.
+  const canCacheCatalog = sdkProfileMatches(profile);
+  const cacheKey = canCacheCatalog ? catalogCacheKey(profile) : '';
+  const preSnapshot = await scanProjectsSnapshot(profile);
+  const cachedCatalog = canCacheCatalog ? catalogCache.get(cacheKey) : undefined;
+
+  let listed: readonly Awaited<ReturnType<typeof listSessions>>[number][];
+  const hitCatalog = Boolean(cachedCatalog && cachedCatalog.digest === preSnapshot.digest);
+  if (hitCatalog) {
+    catalogStats.hits += 1;
+    listed = cachedCatalog!.listed;
+  } else {
+    catalogStats.misses += 1;
+    listed = await listSessions();
+  }
+  const snapshot = hitCatalog ? preSnapshot : await scanProjectsSnapshot(profile);
+
   const owners = new Map<string, TranscriptFile>();
   const sessions: ClaudeSessionFacts[] = [];
   let ambiguous = false;
@@ -212,7 +154,7 @@ export async function listClaudeSessions(profile: string) {
   for (let i = 0; i < listed.length; i += batchSize) {
     const batch = await Promise.all(
       listed.slice(i, i + batchSize).map(async (info) => {
-        const files = await transcriptFiles(paths.get(info.sessionId) ?? []);
+        const files = snapshot.filesById.get(info.sessionId) ?? [];
         if (files.length > 1) {
           ambiguous = true;
           return;
@@ -220,16 +162,78 @@ export async function listClaudeSessions(profile: string) {
         if (!files.length) return;
         const owner = files[0];
         try {
+          const customTitleRevision =
+            snapshot.customTitleByPath.get(owner.path) ??
+            (await customTitleFileRevision(owner.path, info.sessionId));
           const cachedSummary = summaryCache.get(owner.path);
           const summaryMatches =
-            cachedSummary &&
+            cachedSummary !== undefined &&
             cachedSummary.id === info.sessionId &&
             cachedSummary.revision === owner.revision &&
+            cachedSummary.customTitleRevision === customTitleRevision &&
             cachedSummary.session.updatedAt === new Date(info.lastModified).toISOString() &&
-            (!info.customTitle || cachedSummary.session.title === info.customTitle);
+            (cachedSummary.customTitle ?? '') === (info.customTitle ?? '');
+          if (summaryMatches) summaryStats.hits += 1;
+          else summaryStats.misses += 1;
           const [session, waitItems] = await Promise.all([
-            summaryMatches ? cachedSummary.session : completeSummary(info, owner.path),
-            readWaitTail(owner),
+            summaryMatches
+              ? cachedSummary.session
+              : completeSummary(info, owner.path)
+                  .then(async ({ session: computed, fromFile }) => {
+                    const [current, afterCustomTitleRev] = await Promise.all([
+                      fileAt(owner.path),
+                      customTitleFileRevision(owner.path, info.sessionId),
+                    ]);
+                    // Only cache fields read directly from `owner.path` (not SDK `info.cwd`/title
+                    // which lack an inode) while confirming the revision stayed intact.
+                    if (
+                      fromFile &&
+                      current?.revision === owner.revision &&
+                      afterCustomTitleRev === customTitleRevision &&
+                      sdkInfoMatchesFile(info, owner) &&
+                      (summaryCache.get(owner.path)?.revision !== owner.revision ||
+                        summaryCache.get(owner.path)?.customTitleRevision !== customTitleRevision)
+                    ) {
+                      summaryCache.set(owner.path, {
+                        id: info.sessionId,
+                        revision: owner.revision,
+                        customTitle: info.customTitle,
+                        customTitleRevision,
+                        session: computed,
+                      });
+                    }
+                    return computed;
+                  })
+                  .catch((error) => {
+                    if (error instanceof PierError && error.code === 'source_unavailable') {
+                      diagnostics.publish({
+                        stage: 'session-scan',
+                        code: error.code,
+                        sessionId: info.sessionId,
+                      });
+                      return {
+                        nativeId: info.sessionId,
+                        title: info.customTitle || '未命名会话',
+                        cwd: info.cwd || '',
+                        updatedAt: new Date(info.lastModified).toISOString(),
+                      };
+                    }
+                    throw error;
+                  }),
+            readWaitItems(owner).catch((error) => {
+              if (absent(error)) throw error;
+              diagnostics.publish({
+                stage: 'wait-scan',
+                code:
+                  error instanceof PierError
+                    ? error.code
+                    : error instanceof Error
+                      ? error.name
+                      : 'unknown',
+                sessionId: info.sessionId,
+              });
+              return [] as ActivityWaitItem[];
+            }),
           ]);
           owners.set(info.sessionId, owner);
           return waitItems.length ? { ...session, waitItems } : session;
@@ -250,16 +254,19 @@ export async function listClaudeSessions(profile: string) {
     );
     for (const session of batch) if (session) sessions.push(session);
   }
-  const after = await catalogPaths(profile, ids);
+  const after = await scanProjectsSnapshot(profile);
   const vanished = new Set<string>();
   for (const [id, owner] of owners) {
-    const files = await transcriptFiles(after.get(id) ?? []);
+    const files = after.filesById.get(id) ?? [];
     if (!files.length) {
       vanished.add(id);
       continue;
     }
     if (files.length > 1) throw conflict();
     checkIdentity(owner, files[0]);
+  }
+  if (!hitCatalog && canCacheCatalog && after.digest === preSnapshot.digest) {
+    catalogCache.set(cacheKey, { digest: after.digest, listed });
   }
   return {
     sessions: sessions.filter((session) => !vanished.has(session.nativeId)),
@@ -268,16 +275,39 @@ export async function listClaudeSessions(profile: string) {
 }
 
 async function summary(id: string, file: TranscriptFile): Promise<NativeSession> {
+  const customTitleRevision = await customTitleFileRevision(file.path, id);
   const cached = summaryCache.get(file.path);
-  if (cached && cached.id === id && cached.revision === file.revision) return cached.session;
+  if (
+    cached &&
+    cached.id === id &&
+    cached.revision === file.revision &&
+    cached.customTitleRevision === customTitleRevision
+  ) {
+    summaryStats.hits += 1;
+    return cached.session;
+  }
+  summaryStats.misses += 1;
   const info = await getSessionInfo(id);
   if (!info) throw missing();
   if (info.sessionId !== id)
     throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
-  const session = await completeSummary(info, file.path);
-  const current = await fileAt(file.path);
-  if (current?.revision === file.revision) {
-    summaryCache.set(file.path, { id, revision: file.revision, session });
+  const { session } = await completeSummary(info, file.path);
+  const [current, afterCustomTitleRev] = await Promise.all([
+    fileAt(file.path),
+    customTitleFileRevision(file.path, id),
+  ]);
+  if (
+    current?.revision === file.revision &&
+    afterCustomTitleRev === customTitleRevision &&
+    sdkInfoMatchesFile(info, file)
+  ) {
+    summaryCache.set(file.path, {
+      id,
+      revision: file.revision,
+      customTitle: info.customTitle,
+      customTitleRevision,
+      session,
+    });
   }
   return session;
 }
@@ -297,7 +327,10 @@ export const findClaudeSession = (profile: string, id: string, newInputId?: stri
           throw new PierError('duplicate_request', '消息标识已使用。', 409);
       }
     }
-    const [session, waitItems] = await Promise.all([summary(id, original), readWaitTail(original)]);
+    const [session, waitItems] = await Promise.all([
+      summary(id, original),
+      readWaitItems(original),
+    ]);
     return waitItems.length ? { ...session, waitItems } : session;
   });
 
@@ -376,7 +409,6 @@ async function readSnapshot(id: string, file: TranscriptFile) {
     terminalEnds: projection.terminalEnds,
     lastReplyModel: lastModel(rows),
     openTurn: projection.openTurn,
-    waiting: scanClaudeWaits(rows),
   };
   // An append during the SDK read can change the branch selected by the next read.
   const current = await fileAt(file.path);
@@ -456,11 +488,9 @@ function historyPage(id: string, snapshot: Snapshot, count: number, before?: str
   };
 }
 
-interface HistoryProjection extends Pick<
-  Snapshot,
-  'messages' | 'openTurn' | 'lastReplyModel' | 'waiting'
-> {
+interface HistoryProjection extends Pick<Snapshot, 'messages' | 'openTurn' | 'lastReplyModel'> {
   session: NativeSession;
+  waiting: ActivityWaitItem[];
   turns: TurnSummary[];
   history?: TranscriptPage['history'];
   observation?: HistoryObservation;
@@ -472,11 +502,12 @@ export const readClaudeHistory = (
   selection?: number | HistoryObservationRequest,
 ) =>
   readOriginal(profile, id, async (_, original): Promise<HistoryProjection> => {
-    const [session, snapshot] = await Promise.all([
+    const [session, snapshot, waiting] = await Promise.all([
       summary(id, original),
       snapshotFor(id, original),
+      readWaitItems(original),
     ]);
-    const { openTurn, lastReplyModel, waiting } = snapshot;
+    const { openTurn, lastReplyModel } = snapshot;
     const state = { session, openTurn, lastReplyModel, waiting };
     if (typeof selection === 'number') return { ...state, ...historyPage(id, snapshot, selection) };
     const turns = snapshot.ranges.map(({ summary }) => summary);

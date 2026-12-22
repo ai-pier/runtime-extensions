@@ -140,7 +140,7 @@ export function projectLegacyTurn(
     // Only identical native call IDs permit combining RPC execution fields and persisted bodies.
     const nativeCall = !question && callById.get(item.id);
     const projected = nativeCall ? { ...item, ...nativeCall } : item;
-    if (nativeCall) markRolloutTool(projected);
+    if (nativeCall) markRolloutTool(projected, nativeCall);
     const slot = aligned ? facts.chat[chat - 1] : undefined;
     const identity = typeof item.sourceMessageId === 'string' ? item.sourceMessageId : item.id;
     const recorded =
@@ -159,7 +159,7 @@ export function projectLegacyTurn(
     const sourceMessageId = questionId ?? recorded?.id;
     const explicitPhase = validPhase(item.phase);
     const phase = explicitPhase ?? recorded?.phase;
-    items.push(
+    const finalItem =
       stamp || sourceMessageId || (phase !== undefined && !explicitPhase)
         ? {
             ...projected,
@@ -167,8 +167,9 @@ export function projectLegacyTurn(
             ...(sourceMessageId && { sourceMessageId }),
             ...(phase !== undefined && !explicitPhase && { phase }),
           }
-        : projected,
-    );
+        : projected;
+    if (nativeCall && finalItem !== projected) markRolloutTool(finalItem, nativeCall);
+    items.push(finalItem);
   }
   items.push(...missing.slice(index).map((call) => call.item));
   return { ...turn, items };

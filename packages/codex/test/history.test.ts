@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
@@ -1954,4 +1954,210 @@ test('Codex live-plan without local rollout never occludes final_answer, paginat
   if (cancelledPlan?.presentation?.kind === 'tool') {
     assert.equal(cancelledPlan.presentation.status, 'interrupted');
   }
+});
+
+test('Codex updatedAt converges across list, lookup, read, and readObserved via rollout mtime single source of truth', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-updated-at-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const sessionsDir = join(home, 'sessions');
+  await mkdir(sessionsDir, { recursive: true });
+
+  const rolloutPath = join(sessionsDir, 'rollout-2026-12-21-legacy-one.jsonl');
+  const mtimeSec = 1_797_890_400;
+  const staleReadSec = 1_797_886_800; // 1 hour earlier, matching app-server thread/read recency_at
+  const row = (type: string, payload: unknown) =>
+    JSON.stringify({ timestamp: new Date(mtimeSec * 1000).toISOString(), type, payload });
+  await writeFile(
+    rolloutPath,
+    [
+      row('session_meta', { id: 'legacy-one' }),
+      row('event_msg', { type: 'task_started', turn_id: 'turn-1' }),
+      row('event_msg', { type: 'user_message', message: 'ping' }),
+      row('event_msg', { type: 'agent_message', message: 'pong' }),
+      row('event_msg', { type: 'task_complete', turn_id: 'turn-1' }),
+    ].join('\n') + '\n',
+  );
+  await utimes(rolloutPath, mtimeSec, mtimeSec);
+
+  const legacyThread: FullThread = {
+    ...base,
+    id: 'legacy-one',
+    path: rolloutPath,
+    historyMode: 'legacy',
+    updatedAt: staleReadSec,
+    turns: [
+      {
+        id: 'turn-1',
+        status: 'completed',
+        items: [
+          { id: 'item-1', type: 'userMessage', content: [{ type: 'text', text: 'ping' }] },
+          { id: 'item-2', type: 'agentMessage', text: 'pong' },
+        ],
+      },
+    ],
+  };
+  const pathlessThread: FullThread = {
+    ...base,
+    id: 'paginated-no-file',
+    path: undefined,
+    historyMode: 'paginated',
+    updatedAt: 1_797_800_000,
+    turns: [],
+  };
+
+  const adapter = createCodexAdapter({
+    home,
+    rpc: {
+      async request(method, params) {
+        if (method === 'thread/list') {
+          return {
+            data: [
+              // Real Codex app-server thread/list reports rollout mtime for legacy threads.
+              { ...legacyThread, updatedAt: mtimeSec },
+              pathlessThread,
+            ],
+            nextCursor: null,
+          };
+        }
+        if (method === 'thread/read') {
+          // Real Codex app-server thread/read reports stale created_at/recency_at.
+          return {
+            thread: params.threadId === legacyThread.id ? legacyThread : pathlessThread,
+          };
+        }
+        const target = params.threadId === legacyThread.id ? legacyThread : pathlessThread;
+        const page = paginatedFixture(method, params, target);
+        if (page) return page;
+        throw new Error(`unexpected RPC: ${method}`);
+      },
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  const expectedLegacyIso = new Date(mtimeSec * 1000).toISOString();
+  const expectedPathlessIso = new Date(pathlessThread.updatedAt * 1000).toISOString();
+
+  const listed = await adapter.list();
+  const listedLegacy = listed.find((s) => s.nativeId === legacyThread.id);
+  const listedPathless = listed.find((s) => s.nativeId === pathlessThread.id);
+  assert.equal(listedLegacy?.updatedAt, expectedLegacyIso);
+  assert.equal(listedPathless?.updatedAt, expectedPathlessIso);
+
+  const lookedUp = await adapter.lookup(legacyThread.id);
+  assert.equal(lookedUp.updatedAt, expectedLegacyIso);
+
+  const readDetail = await adapter.read(legacyThread.id);
+  assert.equal(readDetail.session.updatedAt, expectedLegacyIso);
+
+  const observed = await adapter.readObserved!(legacyThread.id, {
+    changedTurns: [],
+    rewritten: false,
+  });
+  assert.equal(observed.detail.session.updatedAt, expectedLegacyIso);
+
+  // Pathless paginated thread retains its exact thread.updatedAt without modification.
+  assert.equal((await adapter.lookup(pathlessThread.id)).updatedAt, expectedPathlessIso);
+  assert.equal((await adapter.read(pathlessThread.id)).session.updatedAt, expectedPathlessIso);
+});
+
+test('Codex legacy full read and readObserved paginate via thread/turns/list without bulk thread/read', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-legacy-pages-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const sessionsDir = join(home, 'sessions');
+  await mkdir(sessionsDir, { recursive: true });
+
+  const rolloutPath = join(sessionsDir, 'rollout-2026-12-21-large-legacy.jsonl');
+  const row = (type: string, payload: unknown) =>
+    JSON.stringify({ timestamp: '2026-12-21T10:00:00.000Z', type, payload });
+  const rolloutRows = [row('session_meta', { id: 'large-legacy' })];
+  const turns: FullThread['turns'] = [];
+  for (let i = 0; i < 9; i++) {
+    const turnId = `turn-${i}`;
+    rolloutRows.push(
+      row('event_msg', { type: 'task_started', turn_id: turnId }),
+      row('event_msg', { type: 'user_message', message: `prompt ${i}` }),
+    );
+    if (i === 4) {
+      rolloutRows.push(
+        row('response_item', {
+          type: 'function_call',
+          call_id: 'call-mid',
+          name: 'exec_command',
+          arguments: '{"cmd":"pwd"}',
+        }),
+        row('response_item', {
+          type: 'function_call_output',
+          call_id: 'call-mid',
+          output: '/workspace',
+        }),
+      );
+    }
+    rolloutRows.push(
+      row('event_msg', { type: 'agent_message', message: `reply ${i}` }),
+      row('event_msg', { type: 'task_complete', turn_id: turnId }),
+    );
+    turns.push({
+      id: turnId,
+      status: 'completed',
+      items: [
+        { id: 'item-1', type: 'userMessage', content: [{ type: 'text', text: `prompt ${i}` }] },
+        { id: 'item-2', type: 'agentMessage', text: `reply ${i}` },
+      ],
+    });
+  }
+  await writeFile(rolloutPath, rolloutRows.join('\n') + '\n');
+
+  const legacyThread: FullThread = {
+    ...base,
+    id: 'large-legacy',
+    path: rolloutPath,
+    historyMode: 'legacy',
+    turns,
+  };
+
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const adapter = createCodexAdapter({
+    home,
+    rpc: {
+      async request(method, params) {
+        calls.push({ method, params });
+        if (method === 'thread/read') {
+          assert.equal(
+            params.includeTurns,
+            false,
+            'legacy full read/readObserved must never request bulk thread/read(includeTurns:true)',
+          );
+          const { turns: _omitted, ...header } = legacyThread;
+          return { thread: header };
+        }
+        if (method === 'thread/turns/list') {
+          assert.equal(params.itemsView, 'full');
+          assert.equal(params.sortDirection, 'asc');
+          assert.equal(params.limit, 4);
+          return paginatedFixture(method, params, legacyThread);
+        }
+        throw new Error(`unexpected RPC: ${method}`);
+      },
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  const detail = await adapter.read('large-legacy');
+  assert.equal(detail.turns?.length, 9);
+  assert.ok(detail.messages.some((m) => m.id === 'turn-4/call-mid'));
+  assert.equal(
+    calls.filter((c) => c.method === 'thread/turns/list').length,
+    3,
+    '9 turns with limit=4 must take 3 bounded pages',
+  );
+
+  calls.length = 0;
+  const observed = await adapter.readObserved!('large-legacy', {
+    changedTurns: [],
+    rewritten: false,
+  });
+  assert.equal(observed.history, undefined);
+  assert.equal(observed.detail.turns?.length, 9);
+  assert.ok(observed.detail.messages.some((m) => m.id === 'turn-4/call-mid'));
+  assert.equal(calls.filter((c) => c.method === 'thread/turns/list').length, 3);
 });

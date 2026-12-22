@@ -51,6 +51,7 @@ export interface WaitScanner {
   skipRow(): void;
   expectsTaskListResult(): boolean;
   hasPendingInvokes(): boolean;
+  hasPendingHints(): boolean;
   hasOpenTasks(): boolean;
   hasOpenSubagents(): boolean;
   hasOpenTimers(): boolean;
@@ -118,6 +119,11 @@ const TASK_START_RE = new RegExp(
 const SUBAGENT_CREATED_RE =
   /(?:^|\n)Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"/g;
 const SENDER_RE = /sender=([^\s,;)\]}]+)/g;
+const BULK_STOP_NOTICE_RE =
+  /^\[Notice\]\s+All your subagents and background tasks have been stopped\b/i;
+const BULK_STOP_PHRASE_RE = /^All your subagents and background tasks have been stopped\b/i;
+const OUTER_MESSAGE_HEADER_RE = /^\[Message\]\s+([^\r\n]*?)\bcontent=([\s\S]*)$/i;
+const HEADER_SENDER_RE = /(?:^|\s)sender=([^\s,;)\]}]+)/i;
 const TASK_TERMINAL_RE =
   /Task(?:\s+id)?\s+["']?([0-9A-Za-z][0-9A-Za-z._\-/]*?)["']?\s+(?:was\s+)?(?:finished|canceled|cancelled|failed|killed)\b/gi;
 const SCHEDULE_PROMPT_MATCH_PREFIX = 48;
@@ -129,14 +135,23 @@ const CONTEXT_FALSE_ID_RES = [
   /"running"\s*:\s*false[\s\S]{0,500}?"(?:conversationId|conversation_id|subagentId|id)"\s*:\s*"([0-9a-fA-F-]{36})"/g,
 ];
 
-function text(value: unknown): string {
-  return typeof value === 'string' ? value : '';
-}
+const text = (value: unknown): string => (typeof value === 'string' ? value : '');
+const isoSince = (raw: string | undefined): string | undefined =>
+  raw ? normalizeTimestamp(raw) || undefined : undefined;
 
-function isoSince(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  const normalized = normalizeTimestamp(raw);
-  return normalized || undefined;
+function isBulkStopSystemMessage(content: string): boolean {
+  let body = content.trimStart();
+  if (body.startsWith('<SYSTEM_MESSAGE>')) {
+    body = body.slice('<SYSTEM_MESSAGE>'.length).trimStart();
+  }
+  const messageMatch = OUTER_MESSAGE_HEADER_RE.exec(body);
+  if (messageMatch) {
+    const senderMatch = HEADER_SENDER_RE.exec(messageMatch[1]);
+    if (!senderMatch || senderMatch[1].toLowerCase() !== 'system') return false;
+    const messageBody = messageMatch[2].trimStart();
+    return BULK_STOP_NOTICE_RE.test(messageBody) || BULK_STOP_PHRASE_RE.test(messageBody);
+  }
+  return BULK_STOP_NOTICE_RE.test(body);
 }
 
 function argStringArray(args: Record<string, unknown>, ...keys: string[]): string[] {
@@ -152,19 +167,6 @@ function argStringArray(args: Record<string, unknown>, ...keys: string[]): strin
   return [];
 }
 
-function pruneRawHints(rawHints: PendingRawHint[], minOrdinal: number): void {
-  let write = 0;
-  for (let i = 0; i < rawHints.length; i++) {
-    const entry = rawHints[i];
-    if (entry.ordinal >= minOrdinal) rawHints[write++] = entry;
-  }
-  rawHints.length = write;
-}
-
-/**
- * Drop closed pending task starts that can no longer affect any open or future
- * task's hint pairing (strictly outside `TASK_HINT_ORDINAL_WINDOW`).
- */
 function pruneDeadTaskStarts(state: WaitScannerState): void {
   const starts = state.pendingTaskStarts;
   if (starts.length === 0) return;
@@ -191,7 +193,7 @@ function pruneDeadTaskStarts(state: WaitScannerState): void {
       ? remaining[0].ordinal - TASK_HINT_ORDINAL_WINDOW
       : state.ordinal - TASK_HINT_ORDINAL_WINDOW;
   if (state.pendingRawHints.length > HINT_PRUNE_THRESHOLD) {
-    pruneRawHints(state.pendingRawHints, minHintOrdinal);
+    state.pendingRawHints = state.pendingRawHints.filter((e) => e.ordinal >= minHintOrdinal);
   }
 }
 
@@ -315,7 +317,13 @@ function buildWaitScanner(state: WaitScannerState): WaitScanner {
         });
       } else if (name === 'schedule') {
         const prompt = clipLabel(text(args.Prompt), 200) ?? 'Scheduled task';
-        const duration = Number(args.DurationSeconds);
+        const rawDuration = args.DurationSeconds;
+        const duration =
+          typeof rawDuration === 'number'
+            ? rawDuration
+            : typeof rawDuration === 'string' && rawDuration.trim()
+              ? Number(rawDuration)
+              : Number.NaN;
         const parsedMs = row.created_at ? Date.parse(row.created_at) : Number.NaN;
         const timer: OpenTimer = {
           key: `schedule:${row.step_index ?? 'na'}-${state.scheduleSeq++}`,
@@ -399,9 +407,21 @@ function buildWaitScanner(state: WaitScannerState): WaitScanner {
       }
     }
 
-    if (
+    if (row.type === 'SYSTEM_MESSAGE' && isBulkStopSystemMessage(content)) {
+      state.tasks.clear();
+      state.subagents.clear();
+      state.openTimers.clear();
+      state.pendingInvokes.length = 0;
+      state.pendingTaskStarts.length = 0;
+      state.pendingRawHints.length = 0;
+      state.pendingTaskHints.length = 0;
+      state.taskListCallOrdinal = undefined;
+      state.lastScheduleTimer = undefined;
+      state.lastScheduleOrdinal = undefined;
+    } else if (
       (state.tasks.size > 0 || state.subagents.size > 0 || state.openTimers.size > 0) &&
-      (row.type === 'SYSTEM_MESSAGE' || content.includes('<SYSTEM_MESSAGE>'))
+      (row.type === 'SYSTEM_MESSAGE' ||
+        (row.type === 'USER_INPUT' && content.includes('<SYSTEM_MESSAGE>')))
     ) {
       if (state.tasks.size > 0 || state.subagents.size > 0) {
         for (const match of content.matchAll(SENDER_RE)) {
@@ -428,20 +448,13 @@ function buildWaitScanner(state: WaitScannerState): WaitScanner {
       for (const match of content.matchAll(TASK_TERMINAL_RE)) closeTask(match[1]);
     }
 
-    if (content.includes('CONTEXT_SUMMARY')) {
-      if (state.subagents.size > 0) {
-        for (const pattern of CONTEXT_FALSE_ID_RES) {
-          for (const match of content.matchAll(pattern)) state.subagents.delete(match[1]);
-        }
+    const isContextSummary = content.includes('CONTEXT_SUMMARY');
+    if (isContextSummary && state.subagents.size > 0) {
+      for (const pattern of CONTEXT_FALSE_ID_RES) {
+        for (const match of content.matchAll(pattern)) state.subagents.delete(match[1]);
       }
-      if (state.tasks.size > 0) {
-        const summaryTasks = parseContextSummaryTasks(content);
-        if (summaryTasks.length > 0) {
-          resolvePendingTaskLabels(state);
-          applyTaskLabelSnapshots(state.tasks, summaryTasks);
-        }
-      }
-    } else if (row.type === 'CHECKPOINT' && state.tasks.size > 0) {
+    }
+    if (state.tasks.size > 0 && (isContextSummary || row.type === 'CHECKPOINT')) {
       const summaryTasks = parseContextSummaryTasks(content);
       if (summaryTasks.length > 0) {
         resolvePendingTaskLabels(state);
@@ -549,6 +562,7 @@ function buildWaitScanner(state: WaitScannerState): WaitScanner {
     skipRow,
     expectsTaskListResult,
     hasPendingInvokes: () => state.pendingInvokes.length > 0,
+    hasPendingHints: () => state.pendingRawHints.length > 0 || state.pendingTaskHints.length > 0,
     hasOpenTasks: () => state.tasks.size > 0,
     hasOpenSubagents: () => state.subagents.size > 0,
     hasOpenTimers: () => state.openTimers.size > 0,

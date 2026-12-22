@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -383,5 +383,85 @@ test('readTranscriptWaitItems cold scan across >2 MiB chunk boundaries matches f
       { kind: 'subagent', id: openChild, label: 'Late Worker' },
       { kind: 'task', id: openTask, label: 'Run suite' },
     ],
+  );
+});
+
+test('readTranscriptWaitItems never skips \\uXXXX-escaped JSONL rows and handles same-length middle overwrites', async (t) => {
+  const { root, profile, sessionId, file } = await setupTranscript();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  clearWaitReaderCache();
+
+  const now = Date.parse('2026-12-20T05:00:00.000Z');
+  const taskId = `${sessionId}/task-77`;
+  // Escape "RUNNING" and "SYSTEM_MESSAGE" using JSON \uXXXX so literal ASCII needles are absent.
+  const escapedStart =
+    `{"step_index":1,"type":"GENERIC","status":"RUN\\u004eING","created_at":"${new Date(now).toISOString()}",` +
+    `"content":"Tool is running as a background task with task id: ${taskId}\\nTask Description: escaped job"}\n`;
+  await writeFile(file, escapedStart);
+  assert.deepEqual(
+    (await readTranscriptWaitItems(profile, sessionId, now + 1000)).map((w) => w.id),
+    [taskId],
+  );
+
+  const escapedClose =
+    `{"step_index":2,"type":"SYST\\u0045M_MESSAGE","created_at":"${new Date(now + 2000).toISOString()}",` +
+    `"content":"sender=${taskId}"}\n`;
+  await appendFile(file, escapedClose);
+  assert.deepEqual(await readTranscriptWaitItems(profile, sessionId, now + 3000), []);
+
+  // Same-inode, exact same byte length in-place overwrite with identical head/tail 64B must trigger cold rescan.
+  const head = JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'H'.repeat(80) });
+  const tail = JSON.stringify({ step_index: 9, type: 'PLANNER_RESPONSE', content: 'T'.repeat(80) });
+  const taskA = `${sessionId}/task-111`;
+  const taskB = `${sessionId}/task-222`;
+  const midA = JSON.stringify({
+    step_index: 1,
+    type: 'GENERIC',
+    status: 'RUNNING',
+    created_at: new Date(now).toISOString(),
+    content: `Tool is running as a background task with task id: ${taskA}\nTask Description: job a`,
+  });
+  const midB = JSON.stringify({
+    step_index: 1,
+    type: 'GENERIC',
+    status: 'RUNNING',
+    created_at: new Date(now).toISOString(),
+    content: `Tool is running as a background task with task id: ${taskB}\nTask Description: job b`,
+  });
+  assert.equal(Buffer.byteLength(midA), Buffer.byteLength(midB));
+
+  clearWaitReaderCache();
+  await writeFile(file, `${head}\n${midA}\n${tail}\n`);
+  await utimes(file, 1_797_000_000, 1_797_000_000);
+  const st1 = await stat(file, { bigint: true });
+  assert.deepEqual(
+    (await readTranscriptWaitItems(profile, sessionId, now)).map((w) => w.id),
+    [taskA],
+  );
+
+  await writeFile(file, `${head}\n${midB}\n${tail}\n`);
+  await utimes(file, 1_797_000_100, 1_797_000_100);
+  const st2 = await stat(file, { bigint: true });
+  assert.equal(st2.ino, st1.ino);
+  assert.equal(st2.size, st1.size);
+  assert.deepEqual(
+    (await readTranscriptWaitItems(profile, sessionId, now)).map((w) => w.id),
+    [taskB],
+  );
+
+  // Same-inode middle equal-length overwrite FOLLOWED BY an appended line (head & tail 64B of
+  // prior prefix remain identical while size grows) must fail SHA-256 prefix check and cold rescan.
+  const appended = JSON.stringify({
+    step_index: 10,
+    type: 'PLANNER_RESPONSE',
+    content: 'appended',
+  });
+  await writeFile(file, `${head}\n${midA}\n${tail}\n${appended}\n`);
+  const st3 = await stat(file, { bigint: true });
+  assert.equal(st3.ino, st2.ino);
+  assert.ok(st3.size > st2.size);
+  assert.deepEqual(
+    (await readTranscriptWaitItems(profile, sessionId, now)).map((w) => w.id),
+    [taskA],
   );
 });

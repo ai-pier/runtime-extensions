@@ -25,6 +25,7 @@ export interface CodexActivityObservation {
   activity: Activity;
   writerHeld: boolean;
   activeTurnId?: string;
+  rolloutUpdatedAtSec?: number;
 }
 const unknown: Activity = { state: 'unknown' };
 
@@ -39,6 +40,7 @@ export function nativeStatus(t: Thread): Activity | undefined {
 interface TailScan {
   fact?: TailFact;
   calls: CollabCall[];
+  rolloutUpdatedAtSec?: number;
 }
 
 function tailScan(raw: string): TailScan {
@@ -105,20 +107,30 @@ function observation(
   const fact = scan?.fact;
   const collabWaits = scanCollabWaits([...turnCalls, ...(scan?.calls ?? [])]);
   const waits = mergeThreadWaits(collabWaits, catalogWaits);
+  const rollout =
+    scan?.rolloutUpdatedAtSec !== undefined
+      ? { rolloutUpdatedAtSec: scan.rolloutUpdatedAtSec }
+      : {};
   const native = nativeStatus(t);
-  if (native) return { activity: withWaits(native, waits), writerHeld };
+  if (native) return { activity: withWaits(native, waits), writerHeld, ...rollout };
   if (fact && fact.state !== 'open')
-    return { activity: withWaits({ state: fact.state, since: fact.at }, waits), writerHeld };
+    return {
+      activity: withWaits({ state: fact.state, since: fact.at }, waits),
+      writerHeld,
+      ...rollout,
+    };
   if (writerHeld && freshOpenTurn(t, fact)) {
     return {
       activity: withWaits({ state: 'running', since: fact.at }, waits),
       writerHeld,
       activeTurnId: fact.turnId,
+      ...rollout,
     };
   }
   return {
     activity: withWaits(t.status.type === 'idle' ? { state: 'idle' } : unknown, waits),
     writerHeld,
+    ...rollout,
   };
 }
 
@@ -204,7 +216,7 @@ export class ActivityReader {
         }),
       );
       return {
-        ...summary(thread),
+        ...summary(thread, scan?.rolloutUpdatedAtSec),
         activity: observation(
           thread,
           scan,
@@ -229,7 +241,10 @@ export class ActivityReader {
         const length = Math.min(TAIL_BYTES, Number(st.size));
         const buf = Buffer.alloc(length);
         const { bytesRead } = await handle.read(buf, 0, length, Number(st.size) - length);
-        const scan = tailScan(buf.subarray(0, bytesRead).toString('utf8'));
+        const scan: TailScan = {
+          ...tailScan(buf.subarray(0, bytesRead).toString('utf8')),
+          rolloutUpdatedAtSec: Number(st.mtimeNs / 1_000_000_000n),
+        };
         this.cache.set(file, { revision, scan });
         return scan;
       } finally {

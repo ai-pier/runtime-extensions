@@ -37,7 +37,7 @@ import { readVisualization } from './visualization.ts';
 import { readNativeImage } from './images.ts';
 import { LegacyHistory } from './legacy.ts';
 import { history, liveInputs, readToolBody } from './messages.ts';
-import { reconcileListedThreads } from './threads.ts';
+import { mergeReconciledThreads, reconcileListedThreads } from './threads.ts';
 import { ActivityReader } from './activity.ts';
 import {
   resolveNativeRoute,
@@ -222,9 +222,6 @@ async function readTurns(
 
   const legacyMode = metadata.historyMode === 'legacy';
   const entireHistory = request === 'full' || (typeof request === 'object' && 'observe' in request);
-  // Legacy accepts full turn pages but has no lookup for a particular turn's items.
-  // Full historical reads keep the native bulk projection, including for observation.
-  if (legacyMode && entireHistory) return readThread(rpc, nativeId, fullThread, true);
 
   const method = 'thread/turns/list';
   const params = {
@@ -235,8 +232,9 @@ async function readTurns(
   let observation: HistoryObservation | undefined;
   let turns: FullThread['turns'];
   if (entireHistory || request === 'media') {
-    // Legacy media pages carry full items (including live imageView). A bulk
-    // thread/read can exceed the WS message limit and drop unrelated RPCs.
+    // Legacy turn pages carry full items (including live imageView). Always
+    // paginate via thread/turns/list so large legacy histories never exceed the
+    // WS message limit and drop unrelated RPCs on the shared connection.
     turns = await pageAll(
       rpc,
       method,
@@ -244,7 +242,11 @@ async function readTurns(
       turn,
       legacyMode ? 4 : undefined,
     );
-    if (typeof request === 'object') observation = planObservation(turns, request.observe);
+    // Legacy returns full items in every turn page and lacks per-turn item
+    // lookup or item-aware turn headers, so observation stays full-projection.
+    if (!legacyMode && typeof request === 'object' && 'observe' in request) {
+      observation = planObservation(turns, request.observe);
+    }
   } else {
     const latestOnly = request === 'control' || request === 'approval';
     const prefix = nativeId + '.';
@@ -266,6 +268,12 @@ async function readTurns(
         throw new PierError('codex_protocol', 'Codex 返回了无效的历史游标。', 502);
       history = page.nextCursor ? { before: prefix + page.nextCursor } : {};
     }
+  }
+  if (new Set(turns.map(({ id }) => id)).size !== turns.length) {
+    throw new PierError('codex_protocol', 'Codex 返回了重复的轮次。', 502);
+  }
+  if (params.itemsView === 'full' && turns.some((current) => current.itemsView !== 'full')) {
+    throw new PierError('codex_protocol', 'Codex 返回了未加载完整的历史轮次。', 502);
   }
   if (!legacyMode && request !== 'control') {
     const read = observation && new Set(observation.readTurns);
@@ -999,7 +1007,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           }
         : undefined;
     return {
-      session: { ...summary(t), activity: observed.activity },
+      session: { ...summary(t, observed.rolloutUpdatedAtSec), activity: observed.activity },
       access,
       canFork,
       messages,
@@ -1315,26 +1323,43 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         }
         throw error;
       }
-      const threads = await pageAll(
-        rpc,
-        'thread/list',
-        {
-          sortKey: 'updated_at',
-          modelProviders: [],
-          // Omit sourceKinds so Codex applies its native interactive-source default,
-          // matching Codex Desktop/CLI and excluding background `codex exec` runs.
-          ...(scan === 'indexed' && { useStateDbOnly: true }),
-        },
-        thread,
-      );
-      const uniqueThreads = await reconcileListedThreads(threads, async (nativeId) => {
+      const resolveAuthoritative = async (nativeId: string) => {
         try {
           return await readThread(rpc, nativeId, thread, false);
         } catch (error) {
           if (error instanceof PierError && error.code === 'session_not_found') return undefined;
           throw error;
         }
-      });
+      };
+      const baseListParams = {
+        sortKey: 'updated_at',
+        modelProviders: [],
+        // Omit sourceKinds so Codex applies its native interactive-source default,
+        // matching Codex Desktop/CLI and excluding background `codex exec` runs.
+      };
+      const uniqueThreads =
+        scan === 'reconcile'
+          ? await (async () => {
+              // Run the slower disk scan before the fast state-DB snapshot so any thread
+              // updated or loaded during the disk walk reflects the freshest state-DB view.
+              const diskThreads = await pageAll(rpc, 'thread/list', baseListParams, thread);
+              const indexedThreads = await pageAll(
+                rpc,
+                'thread/list',
+                { ...baseListParams, useStateDbOnly: true },
+                thread,
+              );
+              return mergeReconciledThreads(indexedThreads, diskThreads, resolveAuthoritative);
+            })()
+          : await reconcileListedThreads(
+              await pageAll(
+                rpc,
+                'thread/list',
+                { ...baseListParams, ...(scan === 'indexed' && { useStateDbOnly: true }) },
+                thread,
+              ),
+              resolveAuthoritative,
+            );
       if (proxyPool.size > 0) {
         const byId = new Map(uniqueThreads.map((item) => [item.id, item]));
         for (const [providerId, entry] of [...proxyPool.entries()]) {

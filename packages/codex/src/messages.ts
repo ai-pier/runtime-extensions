@@ -11,7 +11,7 @@ import {
 } from '@ai-pier/core';
 import { visualizationParts } from './visualization.ts';
 import { imagesOf } from './images.ts';
-import { isRolloutTool } from './legacy.ts';
+import { isRolloutTool, rolloutToolSource } from './legacy.ts';
 import { isCustomExec } from './legacy-tools.ts';
 import { isUpdatePlanTool, planExplanation, planSteps } from './plan.ts';
 import { asyncQuestions, questionReplies } from './questions.ts';
@@ -384,7 +384,20 @@ function bodyRevision(payload: string) {
 
 const terminal = (status: string) => ['completed', 'failed', 'interrupted'].includes(status);
 
-function deferTool(message: Message, item: Item, turn: Turn): Message {
+function projectedToolBody(item: Item, turnId: string, threadId: string): ToolBody | undefined {
+  const tool = display(item, { id: turnId, status: 'unknown', items: [] }, threadId).find(
+    ({ presentation }) => presentation?.kind === 'tool',
+  )?.presentation;
+  return tool?.kind === 'tool' ? toolBody(tool) : undefined;
+}
+
+function deferTool(
+  message: Message,
+  item: Item,
+  turn: Turn,
+  threadId: string,
+  historyMode: FullThread['historyMode'],
+): Message {
   const tool = message.presentation;
   if (
     tool?.kind !== 'tool' ||
@@ -392,10 +405,18 @@ function deferTool(message: Message, item: Item, turn: Turn): Message {
     !(terminal(turn.status) || terminal(tool.status))
   )
     return message;
-  const { command, input, output, changes, ...summary } = tool;
-  const payload = JSON.stringify({ command, input, output, changes });
+  const { command, input: _input, output: _output, changes, ...summary } = tool;
+  const inlinePayload = JSON.stringify(toolBody(tool));
   // Small records are cheaper to deliver inline than through an extra request.
-  if (Buffer.byteLength(payload) <= 1024) return message;
+  if (Buffer.byteLength(inlinePayload) <= 1024) return message;
+  // For merged legacy rollout tools, only defer when the canonical rollout record
+  // projects an identical tool body; if RPC added extra fields or output absent
+  // from rollout, keep the full body inline so on-demand reads never drop data.
+  const rolloutSource = historyMode === 'legacy' ? rolloutToolSource(item) : undefined;
+  if (rolloutSource && rolloutSource !== item) {
+    const rolloutBody = projectedToolBody(rolloutSource, turn.id, threadId);
+    if (!rolloutBody || JSON.stringify(rolloutBody) !== inlinePayload) return message;
+  }
   return {
     ...message,
     presentation: {
@@ -408,18 +429,14 @@ function deferTool(message: Message, item: Item, turn: Turn): Message {
       ...(changes?.length && {
         changes: changes.map(({ path, kind, movePath }) => ({ path, kind, movePath })),
       }),
-      bodyRef: { turnId: turn.id, itemId: item.id, revision: bodyRevision(payload) },
+      bodyRef: { turnId: turn.id, itemId: item.id, revision: bodyRevision(inlinePayload) },
     },
   };
 }
 
 export function readToolBody(item: Item, ref: ToolBodyRef, threadId: string): ToolBody {
-  const tool = display(item, { id: ref.turnId, status: 'unknown', items: [] }, threadId).find(
-    ({ presentation }) => presentation?.kind === 'tool',
-  )?.presentation;
-  if (tool?.kind !== 'tool' || item.id !== ref.itemId)
-    throw new PierError('tool_body_unavailable', '没有找到这条工具记录。', 404);
-  const body = toolBody(tool);
+  const body = item.id === ref.itemId ? projectedToolBody(item, ref.turnId, threadId) : undefined;
+  if (!body) throw new PierError('tool_body_unavailable', '没有找到这条工具记录。', 404);
   if (bodyRevision(JSON.stringify(body)) !== ref.revision)
     throw new PierError('tool_body_changed', '这条工具记录已更新，请刷新会话。', 409);
   return body;
@@ -454,7 +471,7 @@ export function history(t: FullThread, toolBodies?: 'on-demand'): Message[] {
         toolBodies === 'on-demand' &&
         ((t.historyMode === 'paginated' && !isRolloutTool(item)) ||
           (t.historyMode === 'legacy' && isRolloutTool(item)))
-          ? items.map((message) => deferTool(message, item, turn))
+          ? items.map((message) => deferTool(message, item, turn, t.id, t.historyMode))
           : items;
       return { item, messages };
     });

@@ -1,7 +1,31 @@
 import type { ActivityWaitItem, ActivityWaitKind } from '@ai-pier/core';
 import { parseTaskNotification } from './task-notification-xml.ts';
+import { object } from './tool-step.ts';
+import {
+  activeClaudeWaitItems,
+  booleanField,
+  clip,
+  cloneRecordMap,
+  cloneWaitMap,
+  isoSince,
+  kindForTaskType,
+  mergeRunIds,
+  normalizeToolName,
+  parseJsonRecord,
+  resultText,
+  runKey,
+  stringField,
+  textBlocks,
+  toolBlocks,
+  toWaitEntry,
+  type ClaudeWaitEntry,
+  type ClaudeWaitRow,
+  type ClaudeWaitScannerState,
+  type ToolCallFact,
+  type WaitState,
+} from './wait-fields.ts';
 
-export { parseTaskNotification };
+export { activeClaudeWaitItems, parseTaskNotification, type ClaudeWaitEntry, type ClaudeWaitRow };
 
 /**
  * Pure projection of Claude Code background execution into the cross-runtime
@@ -19,44 +43,6 @@ export { parseTaskNotification };
  * Ambient/housekeeping tasks and live-update watchers such as Monitor are not
  * activity and are excluded.
  */
-export interface ClaudeWaitRow {
-  type?: unknown;
-  subtype?: unknown;
-  timestamp?: unknown;
-  uuid?: unknown;
-  task_id?: unknown;
-  tool_use_id?: unknown;
-  status?: unknown;
-  description?: unknown;
-  subagent_type?: unknown;
-  task_type?: unknown;
-  is_backgrounded?: unknown;
-  ambient?: unknown;
-  skip_transcript?: unknown;
-  tasks?: unknown;
-  patch?: unknown;
-  message?: unknown;
-  content?: unknown;
-  origin?: unknown;
-  operation?: unknown;
-  toolUseResult?: unknown;
-}
-
-interface WaitState {
-  key: string;
-  id?: string;
-  kind: ActivityWaitKind;
-  label?: string;
-  since?: string;
-  background: boolean;
-  expiresAt?: number;
-}
-
-interface ToolCallFact {
-  key: string;
-  background: boolean;
-  kind: ActivityWaitKind;
-}
 
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'stopped', 'killed']);
 const ACTIVE_STATUSES = new Set(['pending', 'running', 'paused']);
@@ -70,123 +56,25 @@ const ACTIVE_STATUSES = new Set(['pending', 'running', 'paused']);
  */
 const BASH_TIMEOUT_GRACE_MS = 60_000;
 
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function stringField(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() ? value : undefined;
-}
-
-function booleanField(value: unknown): boolean {
-  return value === true;
-}
-
-function clip(value: string | undefined, max = 120): string | undefined {
-  if (!value) return undefined;
-  const trimmed = value.trim().replace(/\s+/g, ' ');
-  if (!trimmed) return undefined;
-  return trimmed.length > max ? trimmed.slice(0, max - 1) + '…' : trimmed;
-}
-
-function isoSince(value: unknown): string | undefined {
-  const raw = stringField(value);
-  if (!raw) return undefined;
-  const ms = Date.parse(raw);
-  return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
-}
-
-function kindForTaskType(taskType: string | undefined): ActivityWaitKind {
-  return taskType === 'local_agent' ? 'subagent' : 'task';
-}
-
-function normalizeToolName(value: unknown): string {
-  return (
-    stringField(value)
-      ?.toLowerCase()
-      .replace(/[-_\s]+/g, '') ?? ''
-  );
-}
-
-function textBlocks(message: unknown): string[] {
-  if (typeof message === 'string') return [message];
-  const content = record(message).content;
-  if (typeof content === 'string') return [content];
-  if (!Array.isArray(content)) return [];
-  const texts: string[] = [];
-  for (const block of content) {
-    const r = record(block);
-    if (r.type === 'text' && typeof r.text === 'string') texts.push(r.text);
+function finitePositiveNumber(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : undefined;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
   }
-  return texts;
+  return undefined;
 }
 
-function toolBlocks(message: unknown): Array<Record<string, unknown>> {
-  const content = record(message).content;
-  if (!Array.isArray(content)) return [];
-  return content
-    .map((block) => record(block))
-    .filter((block) => block.type === 'tool_use' || block.type === 'tool_result');
+export interface ClaudeWaitScanner {
+  ingest(row: ClaudeWaitRow): void;
+  clone(): ClaudeWaitScanner;
+  entries(): ClaudeWaitEntry[];
+  hasPendingToolResults(): boolean;
+  hasOpenWaits(): boolean;
 }
 
-function resultText(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return '';
-  return content
-    .map((block) => {
-      const r = record(block);
-      return typeof r.text === 'string' ? r.text : '';
-    })
-    .join('\n');
-}
-
-function parseJsonRecord(text: string): Record<string, unknown> | undefined {
-  try {
-    const value: unknown = JSON.parse(text);
-    return record(value);
-  } catch {
-    return undefined;
-  }
-}
-
-export interface ClaudeWaitEntry {
-  item: ActivityWaitItem;
-  expiresAt?: number;
-}
-
-export function activeClaudeWaitItems(
-  entries: readonly ClaudeWaitEntry[],
-  nowMs: number = Date.now(),
-): ActivityWaitItem[] {
-  const items: ActivityWaitItem[] = [];
-  for (const entry of entries) {
-    if (entry.expiresAt !== undefined && nowMs >= entry.expiresAt) continue;
-    items.push(entry.item);
-  }
-  return items;
-}
-
-/**
- * Reduce ordered Claude transcript rows to outstanding waits. `nowMs` is
- * injectable for duration-based wakeups and tests.
- */
-export function scanClaudeWaits(
-  rows: readonly ClaudeWaitRow[],
-  nowMs: number = Date.now(),
-): ActivityWaitItem[] {
-  return activeClaudeWaitItems(scanClaudeWaitEntries(rows), nowMs);
-}
-
-/** Reduce ordered Claude transcript rows to static wait entries with optional expiry timestamps. */
-export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWaitEntry[] {
-  const tasks = new Map<string, WaitState>();
-  const timers = new Map<string, WaitState>();
-  const byToolUse = new Map<string, string>();
-  const toolCalls = new Map<string, ToolCallFact>();
-  const cronByToolUse = new Map<string, string>();
-  const stopTargets = new Map<string, string>();
+function buildClaudeWaitScanner(state: ClaudeWaitScannerState): ClaudeWaitScanner {
+  const { tasks, timers, byToolUse, toolCalls, cronByToolUse, stopTargets, terminatedRuns } = state;
 
   const rememberTool = (toolUseId: string, fact: ToolCallFact) => {
     toolCalls.set(toolUseId, fact);
@@ -200,12 +88,19 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
     if (!existing) return;
     if (oldKey && oldKey !== newKey) tasks.delete(oldKey);
     const merged = tasks.get(newKey);
+    const activeRunIds = mergeRunIds(existing.activeRunIds, merged?.activeRunIds);
     tasks.set(newKey, {
       ...existing,
       key: newKey,
       id: nativeId,
+      ...(activeRunIds ? { activeRunIds } : {}),
       since: merged?.since ?? existing.since,
       label: existing.label ?? merged?.label,
+      ...(merged?.expiresAt !== undefined
+        ? { expiresAt: merged.expiresAt }
+        : existing.expiresAt !== undefined
+          ? { expiresAt: existing.expiresAt }
+          : {}),
     });
     byToolUse.set(toolUseId, newKey);
     const fact = toolCalls.get(toolUseId);
@@ -214,8 +109,8 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
 
   const removeByTaskId = (taskId: string) => {
     const key = `task:${taskId}`;
-    const state = tasks.get(key);
-    if (state?.id) tasks.delete(`task:${state.id}`);
+    const existing = tasks.get(key);
+    if (existing?.id) tasks.delete(`task:${existing.id}`);
     tasks.delete(key);
     for (const [toolUseId, mapped] of byToolUse) {
       if (mapped === key) {
@@ -235,9 +130,31 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
     toolCalls.delete(toolUseId);
   };
 
+  const terminateTask = (id?: string, toolUseId?: string, runId?: string) => {
+    const currentById = id ? tasks.get(`task:${id}`) : undefined;
+    const mappedKey = toolUseId ? byToolUse.get(toolUseId) : undefined;
+    const currentByTool = mappedKey ? tasks.get(mappedKey) : undefined;
+    const current = currentById ?? currentByTool;
+    const effectiveId = id ?? current?.id;
+    if (runId) {
+      if (effectiveId) terminatedRuns.add(runKey(effectiveId, runId));
+      if (current?.activeRunIds && current.activeRunIds.size > 0) {
+        current.activeRunIds.delete(runId);
+        if (current.activeRunIds.size > 0) return;
+      }
+    } else if (effectiveId && current?.activeRunIds) {
+      for (const activeRunId of current.activeRunIds) {
+        terminatedRuns.add(runKey(effectiveId, activeRunId));
+      }
+    }
+    if (id) removeByTaskId(id);
+    if (toolUseId) removeByToolUse(toolUseId);
+  };
+
   const upsertTask = (init: {
     id: string;
     toolUseId?: string;
+    runId?: string;
     kind: ActivityWaitKind;
     label?: string;
     since?: string;
@@ -245,17 +162,24 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
     ambient?: boolean;
   }) => {
     if (init.ambient) return;
+    if (init.runId && terminatedRuns.has(runKey(init.id, init.runId))) return;
+    if (init.toolUseId && byToolUse.has(init.toolUseId)) {
+      rekeyToolTask(init.toolUseId, init.id);
+    }
     const key = `task:${init.id}`;
     const existing = tasks.get(key);
-    const state: WaitState = {
+    const activeRunIds = mergeRunIds(existing?.activeRunIds, undefined, init.runId);
+    const next: WaitState = {
       key,
       id: init.id,
+      ...(activeRunIds ? { activeRunIds } : {}),
       kind: init.kind,
       background: init.background,
       since: existing?.since ?? init.since,
       label: existing?.label ?? init.label,
+      ...(existing?.expiresAt !== undefined ? { expiresAt: existing.expiresAt } : {}),
     };
-    tasks.set(key, state);
+    tasks.set(key, next);
     if (init.toolUseId) {
       byToolUse.set(init.toolUseId, key);
       toolCalls.set(init.toolUseId, { key, background: init.background, kind: init.kind });
@@ -265,15 +189,17 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
   const replaceLevelTasks = (value: unknown, since?: string) => {
     if (!Array.isArray(value)) return;
     tasks.clear();
-    for (const toolUseId of [...byToolUse.keys()]) byToolUse.delete(toolUseId);
+    byToolUse.clear();
     for (const entry of value) {
-      const r = record(entry);
+      const r = object(entry);
       const id = stringField(r.task_id);
       if (!id || booleanField(r.ambient)) continue;
-      const taskType = stringField(r.task_type);
+      const runId = stringField(r.run_id);
+      if (runId) terminatedRuns.delete(runKey(id, runId));
       upsertTask({
         id,
-        kind: kindForTaskType(taskType),
+        runId,
+        kind: kindForTaskType(stringField(r.task_type)),
         label: clip(stringField(r.description) ?? stringField(r.subagent_type)),
         since,
         background: true,
@@ -295,7 +221,9 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
     cronByToolUse.set(toolUseId, key);
   };
 
-  for (const row of rows) {
+  const ingest = (row: ClaudeWaitRow): void => {
+    // Match SDK main-conversation filtering: exclude sidechain and team subagent rows.
+    if (Boolean(row.isSidechain) || Boolean(row.teamName)) return;
     const since = isoSince(row.timestamp);
     const subtype = stringField(row.subtype);
 
@@ -306,12 +234,12 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
     if (row.type === 'system' && subtype === 'task_started') {
       const id = stringField(row.task_id);
       if (id) {
-        const taskType = stringField(row.task_type);
         const ambient = booleanField(row.ambient) || booleanField(row.skip_transcript);
         upsertTask({
           id,
           toolUseId: stringField(row.tool_use_id),
-          kind: kindForTaskType(taskType),
+          runId: stringField(row.run_id),
+          kind: kindForTaskType(stringField(row.task_type)),
           label: clip(stringField(row.description) ?? stringField(row.subagent_type)),
           since,
           background: row.is_backgrounded !== false,
@@ -322,39 +250,61 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
 
     if (row.type === 'system' && subtype === 'task_progress') {
       const id = stringField(row.task_id);
-      if (id && !booleanField(row.ambient)) {
+      const runId = stringField(row.run_id);
+      if (id && !booleanField(row.ambient) && !(runId && terminatedRuns.has(runKey(id, runId)))) {
         const existing = tasks.get(`task:${id}`);
         if (!existing) {
           upsertTask({
             id,
             toolUseId: stringField(row.tool_use_id),
+            runId,
             kind: kindForTaskType(stringField(row.task_type)),
             label: clip(stringField(row.description) ?? stringField(row.subagent_type)),
             since,
             background: true,
           });
-        } else if (!existing.label && stringField(row.description)) {
-          existing.label = clip(stringField(row.description));
+        } else {
+          // Only attach a progress run_id when the task had no run_id yet; never add a stale
+          // out-of-order run_id to a task already tracking distinct active runs.
+          if (runId && (!existing.activeRunIds || existing.activeRunIds.size === 0)) {
+            existing.activeRunIds = new Set([runId]);
+          }
+          if (!existing.label && stringField(row.description)) {
+            existing.label = clip(stringField(row.description));
+          }
         }
       }
     }
 
     if (row.type === 'system' && subtype === 'task_updated') {
       const id = stringField(row.task_id);
-      const patch = record(row.patch);
+      const runId = stringField(row.run_id);
+      const patch = object(row.patch);
       const status = stringField(patch.status)?.toLowerCase();
-      if (id && status && TERMINAL_STATUSES.has(status)) removeByTaskId(id);
-      if (id && status === 'running') {
-        const state = tasks.get(`task:${id}`);
-        if (state && ACTIVE_STATUSES.has(status)) state.background = true;
+      const current = id ? tasks.get(`task:${id}`) : undefined;
+      if (id && status && TERMINAL_STATUSES.has(status)) {
+        terminateTask(id, undefined, runId);
+      } else if (
+        id &&
+        status === 'running' &&
+        current &&
+        ACTIVE_STATUSES.has(status) &&
+        !(runId && terminatedRuns.has(runKey(id, runId)))
+      ) {
+        current.background = true;
+        if (runId) {
+          current.activeRunIds ??= new Set();
+          current.activeRunIds.add(runId);
+        }
       }
     }
 
     if (row.type === 'system' && subtype === 'task_notification') {
-      const id = stringField(row.task_id);
-      if (id) removeByTaskId(id);
-      const toolUseId = stringField(row.tool_use_id);
-      if (toolUseId) removeByToolUse(toolUseId);
+      terminateTask(
+        stringField(row.task_id),
+        stringField(row.tool_use_id),
+        stringField(row.run_id),
+      );
     }
 
     const blocks = toolBlocks(row.message);
@@ -362,15 +312,14 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
       (count, block) => count + (block.type === 'tool_result' ? 1 : 0),
       0,
     );
-    const rowToolMeta = toolResultCount === 1 ? record(row.toolUseResult) : {};
+    const rowToolMeta = toolResultCount === 1 ? object(row.toolUseResult) : {};
     for (const block of blocks) {
       if (block.type === 'tool_use') {
         const toolUseId = stringField(block.id);
         const name = normalizeToolName(block.name);
-        const input = record(block.input);
-        if (!toolUseId) continue;
+        const input = object(block.input);
+        if (!toolUseId || name === 'monitor') continue;
 
-        if (name === 'monitor') continue;
         if (name === 'croncreate') {
           addCron(toolUseId, input, since);
           continue;
@@ -384,7 +333,7 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
           continue;
         }
         if (name === 'schedulewakeup') {
-          const delay = Number(input.delaySeconds);
+          const delay = finitePositiveNumber(input.delaySeconds);
           const key = `timer:${toolUseId}`;
           const sinceMs = since ? Date.parse(since) : NaN;
           timers.set(key, {
@@ -394,19 +343,17 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
             label: clip(stringField(input.reason) ?? stringField(input.prompt)) ?? '定时唤醒',
             since,
             background: true,
-            ...(Number.isFinite(delay) && delay > 0 && Number.isFinite(sinceMs)
+            ...(delay !== undefined && Number.isFinite(sinceMs)
               ? { expiresAt: sinceMs + delay * 1000 }
               : {}),
           });
           continue;
         }
-
         if (name === 'taskstop' || name === 'killshell') {
           const targetId = stringField(input.task_id) ?? stringField(input.shell_id);
           if (targetId) stopTargets.set(toolUseId, targetId);
           continue;
         }
-
         if (name === 'agent' || name === 'task') {
           const background = booleanField(input.run_in_background);
           const key = `task:tool:${toolUseId}`;
@@ -425,20 +372,15 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
           rememberTool(toolUseId, { key, background, kind: 'subagent' });
           continue;
         }
-
         if (name === 'bash' && booleanField(input.run_in_background)) {
           const key = `task:tool:${toolUseId}`;
-          // A background Bash `timeout` is a hard native wall-clock bound
-          // ("limits how long the command may run in the background before it
-          // is stopped"). An orphan left without a terminal receipt (e.g. host
-          // reboot) therefore converges at this producer-owned deadline. When
-          // the model omitted `timeout` there is no explicit bound, so the task
-          // stays open and is only closed by a receipt/authoritative set; this
-          // never ages out genuinely long-lived or persistent commands.
-          const timeoutMs = Number(input.timeout);
+          // A background Bash `timeout` is a hard native wall-clock bound.
+          // Orphans left without a terminal receipt converge at this deadline;
+          // timeout-less commands stay open until a receipt or authoritative set.
+          const timeoutMs = finitePositiveNumber(input.timeout);
           const sinceMs = since ? Date.parse(since) : Number.NaN;
           const expiresAt =
-            Number.isFinite(timeoutMs) && timeoutMs > 0 && Number.isFinite(sinceMs)
+            timeoutMs !== undefined && Number.isFinite(sinceMs)
               ? sinceMs + timeoutMs + BASH_TIMEOUT_GRACE_MS
               : undefined;
           tasks.set(key, {
@@ -463,9 +405,7 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
         const stopId = stopTargets.get(toolUseId);
         if (stopId !== undefined) {
           stopTargets.delete(toolUseId);
-          if (!isError) {
-            removeByTaskId(stringField(rowToolMeta.task_id) ?? stopId);
-          }
+          if (!isError) removeByTaskId(stringField(rowToolMeta.task_id) ?? stopId);
         }
 
         const cronKey = cronByToolUse.get(toolUseId);
@@ -477,10 +417,10 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
             const output = parseJsonRecord(text);
             const cronId = stringField(rowToolMeta.id) ?? stringField(output?.id);
             if (cronId) {
-              const state = timers.get(cronKey);
-              if (state) {
-                state.id = cronId;
-                timers.set(`timer:${cronId}`, state);
+              const current = timers.get(cronKey);
+              if (current) {
+                current.id = cronId;
+                timers.set(`timer:${cronId}`, current);
                 timers.delete(cronKey);
               }
             }
@@ -500,8 +440,8 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
             removeByToolUse(toolUseId);
           } else if (asyncLaunched) {
             fact.background = true;
-            const state = tasks.get(fact.key);
-            if (state) state.background = true;
+            const current = tasks.get(fact.key);
+            if (current) current.background = true;
             if (nativeTaskId) rekeyToolTask(toolUseId, nativeTaskId);
           } else if (!fact.background) {
             removeByToolUse(toolUseId);
@@ -520,57 +460,92 @@ export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWai
     ) {
       notificationTexts.push(row.content);
     }
+    const originRunId = stringField(object(row.origin).runId) ?? stringField(row.run_id);
     for (const text of notificationTexts) {
       for (const notice of parseTaskNotification(text)) {
         const terminal = !notice.status || TERMINAL_STATUSES.has(notice.status);
         if (!terminal) continue;
-        if (notice.taskId) removeByTaskId(notice.taskId);
-        if (notice.toolUseId) removeByToolUse(notice.toolUseId);
+        terminateTask(notice.taskId, notice.toolUseId, originRunId);
       }
     }
-  }
+  };
 
-  const entries: ClaudeWaitEntry[] = [];
-  for (const state of tasks.values()) {
-    if (!state.id && !state.label) continue;
-    entries.push({
-      item: {
-        kind: state.kind,
-        ...(state.id && { id: state.id }),
-        ...(state.label && { label: state.label }),
-        ...(state.since && { since: state.since }),
-      },
-      ...(state.expiresAt !== undefined ? { expiresAt: state.expiresAt } : {}),
+  const clone = (): ClaudeWaitScanner =>
+    buildClaudeWaitScanner({
+      tasks: cloneWaitMap(tasks),
+      timers: cloneWaitMap(timers),
+      byToolUse: new Map(byToolUse),
+      toolCalls: cloneRecordMap(toolCalls),
+      cronByToolUse: new Map(cronByToolUse),
+      stopTargets: new Map(stopTargets),
+      terminatedRuns: new Set(terminatedRuns),
     });
-  }
-  for (const state of timers.values()) {
-    entries.push({
-      item: {
-        kind: 'timer',
-        ...(state.id && { id: state.id }),
-        ...(state.label && { label: state.label }),
-        ...(state.since && { since: state.since }),
-      },
-      ...(state.expiresAt !== undefined ? { expiresAt: state.expiresAt } : {}),
-    });
-  }
-  return entries;
+
+  const entries = (): ClaudeWaitEntry[] => {
+    const out: ClaudeWaitEntry[] = [];
+    for (const current of tasks.values()) {
+      if (current.id || current.label) out.push(toWaitEntry(current, current.kind));
+    }
+    for (const current of timers.values()) {
+      out.push(toWaitEntry(current, 'timer'));
+    }
+    return out;
+  };
+
+  return {
+    ingest,
+    clone,
+    entries,
+    hasPendingToolResults: () =>
+      stopTargets.size > 0 || cronByToolUse.size > 0 || toolCalls.size > 0,
+    hasOpenWaits: () => tasks.size > 0 || byToolUse.size > 0,
+  };
+}
+
+export function createClaudeWaitScanner(): ClaudeWaitScanner {
+  return buildClaudeWaitScanner({
+    tasks: new Map(),
+    timers: new Map(),
+    byToolUse: new Map(),
+    toolCalls: new Map(),
+    cronByToolUse: new Map(),
+    stopTargets: new Map(),
+    terminatedRuns: new Set(),
+  });
+}
+
+/**
+ * Reduce ordered Claude transcript rows to outstanding waits. `nowMs` is
+ * injectable for duration-based wakeups and tests.
+ */
+export function scanClaudeWaits(
+  rows: readonly ClaudeWaitRow[],
+  nowMs: number = Date.now(),
+): ActivityWaitItem[] {
+  return activeClaudeWaitItems(scanClaudeWaitEntries(rows), nowMs);
+}
+
+/** Reduce ordered Claude transcript rows to static wait entries with optional expiry timestamps. */
+export function scanClaudeWaitEntries(rows: readonly ClaudeWaitRow[]): ClaudeWaitEntry[] {
+  const scanner = createClaudeWaitScanner();
+  for (const row of rows) scanner.ingest(row);
+  return scanner.entries();
 }
 
 /** Scan a tail fragment whose final line may be partially flushed into static wait entries. */
 export function scanClaudeWaitTailEntries(raw: string): ClaudeWaitEntry[] {
+  const scanner = createClaudeWaitScanner();
   const complete = raw.slice(0, raw.lastIndexOf('\n') + 1);
-  const rows: ClaudeWaitRow[] = [];
   for (const line of complete.split('\n')) {
     if (!line.trim()) continue;
     try {
       const parsed: unknown = JSON.parse(line);
-      if (parsed && typeof parsed === 'object') rows.push(parsed as ClaudeWaitRow);
+      if (parsed && typeof parsed === 'object') scanner.ingest(parsed as ClaudeWaitRow);
     } catch {
       // Ignore a partially written final record.
     }
   }
-  return scanClaudeWaitEntries(rows);
+  return scanner.entries();
 }
 
 /** Scan a tail fragment whose final line may be partially flushed. */

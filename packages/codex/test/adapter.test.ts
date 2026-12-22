@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -181,9 +181,10 @@ test('an observation join that races the end of a turn releases only its observa
   });
   const adapter = createCodexAdapter({
     rpc: {
-      async request(method) {
+      async request(method, params) {
         controlMethods.push(method);
         if (method === 'thread/read') return { thread: current };
+        if (method === 'thread/turns/list') return paginatedFixture(method, params, current);
         if (method === 'thread/loaded/list') return { data: ['one'] };
         throw new Error(method);
       },
@@ -1208,6 +1209,8 @@ test('Codex list() reconciles duplicate thread IDs from rotated rollouts via aut
       }),
     ].join('\n') + '\n',
   );
+  await utimes(stalePath, 1_797_466_200, 1_797_466_200);
+  await utimes(rotatedPath, 1_797_465_900, 1_797_465_900);
 
   const readThreadIds: string[] = [];
   const rpc: CodexRpc = {
@@ -1502,4 +1505,62 @@ test('a fresh reader binds empty active outputs using exact item order across tw
     detail.messages.filter((m) => m.role === 'user').map((m) => m.sourceMessageId),
     ['client-u1', 'client-u1', 'client-u2', 'client-u2'],
   );
+});
+
+test('Codex reconcile list keeps authoritative state-DB cwd/updatedAt and DB-only threads while including unindexed disk threads', async () => {
+  const { adapter } = fixture((method, params) => {
+    if (method !== 'thread/list') throw new Error(`Unexpected RPC: ${method}`);
+    if (params.useStateDbOnly) {
+      return {
+        data: [
+          {
+            ...base,
+            id: 'migrated',
+            cwd: '/workspace/worktrees/feature-a',
+            updatedAt: 1_795_000_010,
+            preview: 'Migrated thread',
+          },
+          {
+            ...base,
+            id: 'db-only',
+            cwd: '/workspace/main',
+            updatedAt: 1_795_000_020,
+            preview: 'Paginated DB-only thread',
+          },
+        ],
+        nextCursor: null,
+      };
+    }
+    return {
+      data: [
+        {
+          ...base,
+          id: 'migrated',
+          cwd: '/workspace/original-stale',
+          updatedAt: 1_795_000_009,
+          preview: 'Migrated thread',
+        },
+        {
+          ...base,
+          id: 'disk-only',
+          cwd: '/workspace/legacy',
+          updatedAt: 1_794_000_000,
+          preview: 'Unindexed disk thread',
+        },
+      ],
+      nextCursor: null,
+    };
+  });
+
+  const indexed = await adapter.list(undefined, 'indexed');
+  const reconciled = await adapter.list(undefined, 'reconcile');
+  const indexedById = new Map(indexed.map((s) => [s.nativeId, s]));
+  const reconciledById = new Map(reconciled.map((s) => [s.nativeId, s]));
+
+  assert.deepEqual([...reconciledById.keys()].sort(), ['db-only', 'disk-only', 'migrated']);
+  // Shared entries must be byte-for-byte identical between indexed and reconcile scans.
+  assert.deepEqual(reconciledById.get('migrated'), indexedById.get('migrated'));
+  assert.deepEqual(reconciledById.get('db-only'), indexedById.get('db-only'));
+  assert.equal(reconciledById.get('migrated')?.cwd, '/workspace/worktrees/feature-a');
+  assert.equal(reconciledById.get('disk-only')?.cwd, '/workspace/legacy');
 });

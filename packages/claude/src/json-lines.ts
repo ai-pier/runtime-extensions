@@ -151,15 +151,3 @@ export async function fileContainsUtf8Token(path: string, token: string): Promis
     await handle.close();
   }
 }
-
-export async function readFileSlice(path: string, offset: number, length: number): Promise<Buffer> {
-  if (length <= 0) return Buffer.alloc(0);
-  const handle = await open(path, 'r');
-  const buffer = Buffer.allocUnsafe(length);
-  try {
-    const { bytesRead } = await handle.read(buffer, 0, length, offset);
-    return buffer.subarray(0, bytesRead);
-  } finally {
-    await handle.close();
-  }
-}

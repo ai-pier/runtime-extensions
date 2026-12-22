@@ -10,9 +10,13 @@ export function validPhase(value: unknown): MessagePhase | undefined {
   return value === 'commentary' || value === 'final_answer' ? value : undefined;
 }
 
-const rolloutTools = new WeakSet<LegacyItem>();
-export const isRolloutTool = (item: LegacyItem) => rolloutTools.has(item);
-export const markRolloutTool = (item: LegacyItem) => rolloutTools.add(item);
+const rolloutToolSources = new WeakMap<LegacyItem, LegacyItem>();
+export const isRolloutTool = (item: LegacyItem): boolean => rolloutToolSources.has(item);
+export const rolloutToolSource = (item: LegacyItem): LegacyItem | undefined =>
+  rolloutToolSources.get(item);
+export const markRolloutTool = (item: LegacyItem, source: LegacyItem = item): void => {
+  rolloutToolSources.set(item, source);
+};
 
 export function objectValue(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)

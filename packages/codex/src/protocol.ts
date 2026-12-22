@@ -58,11 +58,20 @@ export function decode<T>(schema: z.ZodType<T>, value: unknown, method: string):
   return result.data;
 }
 
-export function summary(data: Thread): NativeSession {
+export function normalizeThreadUpdatedAt(
+  data: Pick<Thread, 'updatedAt'>,
+  rolloutUpdatedAtSec?: number,
+): number {
+  return rolloutUpdatedAtSec !== undefined && Number.isFinite(rolloutUpdatedAtSec)
+    ? Math.max(data.updatedAt, rolloutUpdatedAtSec)
+    : data.updatedAt;
+}
+
+export function summary(data: Thread, rolloutUpdatedAtSec?: number): NativeSession {
   return {
     nativeId: data.id,
     title: data.name || data.preview.slice(0, 180) || `Codex · ${data.id.slice(0, 8)}`,
     cwd: data.cwd,
-    updatedAt: new Date(data.updatedAt * 1000).toISOString(),
+    updatedAt: new Date(normalizeThreadUpdatedAt(data, rolloutUpdatedAtSec) * 1000).toISOString(),
   };
 }

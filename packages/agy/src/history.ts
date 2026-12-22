@@ -1,6 +1,7 @@
 import { LRUCache } from 'lru-cache';
 import {
   PierError,
+  normalizeWaiting,
   type Access,
   type Activity,
   type ActivityWaitItem,
@@ -29,12 +30,11 @@ import {
 import { projectAgySnapshot } from './progress.ts';
 import {
   buildHistoryPage,
-  childWaitItems,
   buildSnapshotFromAcpUpdates,
   listActiveChildSummaries,
-  listChildSummaryState,
   listStoredSessions,
   lookupStoredSession,
+  mapWithConcurrency,
   mergeSnapshots,
   normalizeTimestamp,
   readStoredImage,
@@ -42,11 +42,10 @@ import {
   resolveStoredToolBody,
   slicePrefixSnapshot,
   type ActiveChildSummary,
-  type ChildSummaryState,
   type StoredSession,
   type TranscriptSnapshot,
 } from './store.ts';
-import { readTranscriptWaitItems, reconcileWaitItems } from './wait-tracker.ts';
+import { groupChildrenByParent, resolveSessionWaitItems } from './wait-tracker.ts';
 import { agyExecutablePresent } from './cli-presence.ts';
 import { type AgyRpc } from './transport.ts';
 
@@ -175,7 +174,7 @@ export function createHistory({
     writers: ReadonlySet<string>,
     waiting?: readonly ActivityWaitItem[],
   ): Promise<Activity> {
-    const waits = waiting && waiting.length ? waiting : undefined;
+    const waits = normalizeWaiting(waiting);
     const entry = managed.get(session.nativeId);
     pruneStaleApprovals(entry);
     if (entry?.pendingApprovals.size) {
@@ -208,36 +207,21 @@ export function createHistory({
     return { state: 'idle' };
   }
 
-  async function deepWaitingFor(nativeId: string): Promise<ActivityWaitItem[]> {
-    const [authority, transcript] = await Promise.all([
-      listChildSummaryState(profile, nativeId).catch((error: unknown) => {
+  function waitingForSession(
+    session: StoredSession,
+    hasActiveWriter: boolean,
+    activeChildren?: readonly ActiveChildSummary[],
+  ): Promise<ActivityWaitItem[]> {
+    return resolveSessionWaitItems(profile, session, {
+      hasActiveWriter,
+      hasManagedActiveTurn: Boolean(managed.get(session.nativeId)?.activeTurn),
+      ...(activeChildren !== undefined && { activeChildren }),
+      onError: (stage, error) =>
         diagnostics.publish({
-          stage: 'wait-children',
+          stage,
           code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
-        });
-        return undefined as ChildSummaryState | undefined;
-      }),
-      readTranscriptWaitItems(profile, nativeId).catch((error: unknown) => {
-        diagnostics.publish({
-          stage: 'wait-transcript',
-          code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
-        });
-        return [] as ActivityWaitItem[];
-      }),
-    ]);
-    return reconcileWaitItems(authority, transcript);
-  }
-
-  function groupChildrenByParent(
-    children: readonly ActiveChildSummary[],
-  ): Map<string, ActiveChildSummary[]> {
-    const groups = new Map<string, ActiveChildSummary[]>();
-    for (const child of children) {
-      const group = groups.get(child.parentId);
-      if (group) group.push(child);
-      else groups.set(child.parentId, [child]);
-    }
-    return groups;
+        }),
+    });
   }
 
   async function allChildGroups(): Promise<Map<string, ActiveChildSummary[]>> {
@@ -404,10 +388,11 @@ export function createHistory({
     selection?: DetailReadOptions | { observe: HistoryObservationRequest },
   ): Promise<NativeObservation> {
     const session = await resolveStoredOrRpcSession(nativeId);
+    const writersPromise = checkWriters(profile, [nativeId]);
     const [snapshot, writers, waiting] = await Promise.all([
       snapshotFor(session),
-      checkWriters(profile, [nativeId]),
-      deepWaitingFor(nativeId),
+      writersPromise,
+      writersPromise.then((active) => waitingForSession(session, active.has(session.nativeId))),
     ]);
     const [activity, access] = await Promise.all([
       activityFor(session, writers, waiting),
@@ -593,21 +578,20 @@ export function createHistory({
         ),
         allChildGroups(),
       ]);
-      return Promise.all(
-        all.map(
-          async (session): Promise<NativeSession> => ({
-            nativeId: session.nativeId,
-            title: session.title,
-            cwd: session.cwd,
-            updatedAt: session.updatedAt,
-            activity: await activityFor(
-              session,
-              writers,
-              childWaitItems(childrenByParent.get(session.nativeId) ?? []),
-            ),
-          }),
-        ),
-      );
+      return mapWithConcurrency(all, 2, async (session): Promise<NativeSession> => {
+        const waiting = await waitingForSession(
+          session,
+          writers.has(session.nativeId),
+          childrenByParent.get(session.nativeId) ?? [],
+        );
+        return {
+          nativeId: session.nativeId,
+          title: session.title,
+          cwd: session.cwd,
+          updatedAt: session.updatedAt,
+          activity: await activityFor(session, writers, waiting),
+        };
+      });
     },
     async locate(nativeId: string) {
       const session = await resolveStoredOrRpcSession(nativeId);
@@ -615,10 +599,8 @@ export function createHistory({
     },
     async lookup(nativeId: string) {
       const session = await resolveStoredOrRpcSession(nativeId);
-      const [writers, waiting] = await Promise.all([
-        checkWriters(profile, [nativeId]),
-        deepWaitingFor(nativeId),
-      ]);
+      const writers = await checkWriters(profile, [nativeId]);
+      const waiting = await waitingForSession(session, writers.has(session.nativeId));
       return {
         nativeId: session.nativeId,
         title: session.title,
