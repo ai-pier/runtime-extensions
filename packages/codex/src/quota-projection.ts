@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import type { LocalQuotaScope, LocalQuotaSnapshot, QuotaWindow } from '@ai-pier/core';
+import type {
+  LocalQuotaScope,
+  LocalQuotaSnapshot,
+  QuotaMetric,
+  QuotaModelMatch,
+  QuotaWindow,
+} from '@ai-pier/core';
 import {
   meaningful,
   rateLimitsResponseSchema,
@@ -8,6 +14,26 @@ import {
 } from './quota-schema.ts';
 import { rolloutProvenance } from './quota-attribution.ts';
 
+function isGeneralCodexLimitId(limitId: string | null | undefined): boolean {
+  const normalized = limitId?.trim().toLowerCase();
+  return !normalized || normalized === 'codex' || normalized === 'default';
+}
+
+export function resolveCodexModelMatch(snapshot: RateLimitSnapshot): QuotaModelMatch {
+  const slug = snapshot.normalModelSlug?.trim();
+  if (slug) return { kind: 'models', modelIds: [slug] };
+  if (isGeneralCodexLimitId(snapshot.limitId)) return { kind: 'all' };
+  return { kind: 'unknown' };
+}
+
+function projectCreditsMetric(credits: NonNullable<RateLimitSnapshot['credits']>): QuotaMetric {
+  if (credits.unlimited) return { kind: 'unlimited', unit: 'credits' };
+  if (credits.balance != null) {
+    return { kind: 'amount', unit: 'credits', remaining: credits.balance };
+  }
+  return { kind: 'unknown' };
+}
+
 export function projectQuotaWindows(
   snapshot: RateLimitSnapshot,
   observedAt: string,
@@ -15,9 +41,7 @@ export function projectQuotaWindows(
 ): QuotaWindow[] {
   const result: QuotaWindow[] = [];
   const id = snapshot.limitId ?? 'default';
-  const modelMatch = snapshot.normalModelSlug
-    ? { kind: 'models' as const, modelIds: [snapshot.normalModelSlug] }
-    : { kind: 'unknown' as const };
+  const modelMatch = resolveCodexModelMatch(snapshot);
   for (const position of ['primary', 'secondary'] as const) {
     const window = snapshot[position];
     if (!window) continue;
@@ -50,19 +74,19 @@ export function projectQuotaWindows(
       ...(snapshot.rateLimitReachedType ? { state: 'exhausted' as const } : {}),
     });
   }
-  if (snapshot.credits)
+  if (snapshot.credits) {
+    const creditsActive = snapshot.credits.hasCredits || snapshot.credits.unlimited;
     result.push({
       id: id + ':credits',
       label: 'Credits',
-      modelMatch,
+      // Optional add-on credits are never a primary per-model subscription gate.
+      modelMatch: { kind: 'unknown' },
       observedAt,
       source,
-      metric: snapshot.credits.unlimited
-        ? { kind: 'unlimited', unit: 'credits' }
-        : snapshot.credits.balance != null
-          ? { kind: 'amount', unit: 'credits', remaining: snapshot.credits.balance }
-          : { kind: 'unknown' },
+      upstreamActive: creditsActive,
+      metric: projectCreditsMetric(snapshot.credits),
     });
+  }
   if (snapshot.individualLimit) {
     const spend = snapshot.individualLimit;
     result.push({
@@ -72,6 +96,7 @@ export function projectQuotaWindows(
       observedAt,
       source,
       resetsAt: new Date(spend.resetsAt * 1000).toISOString(),
+      ...(snapshot.spendControlReached ? { state: 'exhausted' as const } : {}),
       metric:
         spend.limit === 'unlimited'
           ? {
@@ -109,7 +134,9 @@ export function normalizeCodexQuota(
     projectQuotaWindows(row, observedAt, 'active'),
   );
   if (projected.length > 64) throw new Error('Quota window limit exceeded');
-  const plan = response.rateLimits?.planType;
+  const primaryRow = response.rateLimits ?? rows.get('codex') ?? rows.get('default');
+  const plan = primaryRow?.planType;
+  const credits = primaryRow?.credits;
   return {
     version: 1,
     scope,
@@ -118,6 +145,53 @@ export function normalizeCodexQuota(
     completeness: 'complete',
     windows: projected,
     ...(plan ? { plan: { id: plan } } : {}),
+    ...(credits
+      ? {
+          extraUsage: {
+            enabled: credits.hasCredits || credits.unlimited,
+            metric: projectCreditsMetric(credits),
+          },
+        }
+      : {}),
+  };
+}
+
+export function rolloutRateLimitsToSnapshot(
+  r: z.infer<typeof rolloutRateLimitsSchema>,
+): RateLimitSnapshot {
+  const convert = (window: typeof r.primary) =>
+    window
+      ? {
+          usedPercent: window.used_percent,
+          windowDurationMins: window.window_minutes,
+          resetsAt: window.resets_at,
+        }
+      : window;
+  return {
+    limitId: r.limit_id,
+    limitName: r.limit_name,
+    normalModelSlug: r.normal_model_slug,
+    primary: convert(r.primary),
+    secondary: convert(r.secondary),
+    planType: r.plan_type,
+    credits: r.credits
+      ? {
+          hasCredits: r.credits.has_credits,
+          unlimited: r.credits.unlimited,
+          balance: r.credits.balance,
+        }
+      : r.credits,
+    individualLimit: r.individual_limit
+      ? {
+          unit: r.individual_limit.unit,
+          limit: r.individual_limit.limit,
+          used: r.individual_limit.used,
+          remainingPercent: r.individual_limit.remaining_percent,
+          resetsAt: r.individual_limit.resets_at,
+        }
+      : r.individual_limit,
+    rateLimitReachedType: r.rate_limit_reached_type,
+    spendControlReached: r.spend_control_reached,
   };
 }
 
@@ -145,41 +219,7 @@ export function projectCodexQuotaHistory(
       })
       .safeParse(row);
     if (!frame.success || !frame.data.payload.rate_limits) continue;
-    const r = frame.data.payload.rate_limits;
-    const convert = (window: typeof r.primary) =>
-      window
-        ? {
-            usedPercent: window.used_percent,
-            windowDurationMins: window.window_minutes,
-            resetsAt: window.resets_at,
-          }
-        : window;
-    const snapshot: RateLimitSnapshot = {
-      limitId: r.limit_id,
-      limitName: r.limit_name,
-      normalModelSlug: r.normal_model_slug,
-      primary: convert(r.primary),
-      secondary: convert(r.secondary),
-      planType: r.plan_type,
-      credits: r.credits
-        ? {
-            hasCredits: r.credits.has_credits,
-            unlimited: r.credits.unlimited,
-            balance: r.credits.balance,
-          }
-        : r.credits,
-      individualLimit: r.individual_limit
-        ? {
-            unit: r.individual_limit.unit,
-            limit: r.individual_limit.limit,
-            used: r.individual_limit.used,
-            remainingPercent: r.individual_limit.remaining_percent,
-            resetsAt: r.individual_limit.resets_at,
-          }
-        : r.individual_limit,
-      rateLimitReachedType: r.rate_limit_reached_type,
-      spendControlReached: r.spend_control_reached,
-    };
+    const snapshot = rolloutRateLimitsToSnapshot(frame.data.payload.rate_limits);
     if (!meaningful(snapshot)) continue;
     for (const window of projectQuotaWindows(
       snapshot,

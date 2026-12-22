@@ -26,8 +26,14 @@ import {
   projectCodexQuotaHistory,
   projectQuotaWindows,
 } from './quota-projection.ts';
+import { captureAuthFileSignature, createCodexRolloutQuotaReader } from './quota-rollout.ts';
 
 export { normalizeCodexQuota, projectCodexQuotaHistory };
+
+export interface CodexQuotaOptions {
+  home?: string;
+  now?: () => number;
+}
 
 async function abortable<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
@@ -131,9 +137,14 @@ async function openDedicated(
 export function createCodexQuota(
   open: () => Promise<CodexRpc>,
   resolveScope?: (identity?: string) => LocalQuotaScope,
+  options?: CodexQuotaOptions,
 ) {
+  const now = options?.now ?? Date.now;
+  const rolloutReader = options?.home ? createCodexRolloutQuotaReader(options.home) : undefined;
   let baseline: LocalQuotaSnapshot | undefined;
   let verified: LocalQuotaScope | undefined;
+  let verifiedAtMs = 0;
+  let authSignature: string | null | undefined;
   let accountIdentity: string | undefined;
   let notifiedAccountId: string | undefined;
   let notifiedAtSeq = 0;
@@ -148,12 +159,15 @@ export function createCodexQuota(
   const diagnose = publishQuotaDiagnostic;
   const invalidate = () => {
     verified = undefined;
+    verifiedAtMs = 0;
+    authSignature = undefined;
     baseline = undefined;
     accountIdentity = undefined;
     notifiedAccountId = undefined;
     notifiedAtSeq = 0;
     epoch++;
     eventFailure = false;
+    rolloutReader?.clear();
   };
   const handleAccountUpdated = (params: unknown) => {
     const updated = accountUpdatedSchema.safeParse(params);
@@ -235,7 +249,7 @@ export function createCodexQuota(
       }
       const snapshot = parsed.data.rateLimits;
       if (!meaningful(snapshot)) return;
-      const observedAt = new Date().toISOString();
+      const observedAt = new Date(now()).toISOString();
       const incoming = projectQuotaWindows(snapshot, observedAt, 'event');
       const merged = new Map(baseline.windows.map((window) => [window.id, window]));
       for (const window of incoming) merged.set(window.id, window);
@@ -254,32 +268,69 @@ export function createCodexQuota(
       };
     });
   }
+  const currentVerifiedScope = () => {
+    if (closed || !verified || !resolveScope) return undefined;
+    const current = resolveScope();
+    return current.quotaScopeId === verified.quotaScopeId &&
+      current.accountGeneration === verified.accountGeneration
+      ? verified
+      : undefined;
+  };
   return {
     capabilities: { active: 'supported' as const, passive: true },
-    scope: () => {
-      if (closed || !verified || !resolveScope) return undefined;
-      const current = resolveScope();
-      return current.quotaScopeId === verified.quotaScopeId &&
-        current.accountGeneration === verified.accountGeneration
-        ? verified
-        : undefined;
+    attach(rpc: CodexRpc) {
+      observe(rpc);
     },
-    async read(options: QuotaReadOptions): Promise<LocalQuotaReadResult> {
-      if (options.mode === 'cached')
-        return eventFailure
-          ? { kind: 'failed', code: 'protocol-error' }
-          : baseline
-            ? { kind: 'available', snapshot: baseline }
-            : { kind: 'unavailable', reason: 'not-observed' };
-      if (options.signal?.aborted) throw options.signal.reason;
+    scope: currentVerifiedScope,
+    async read(readOptions: QuotaReadOptions): Promise<LocalQuotaReadResult> {
+      if (readOptions.mode === 'cached') {
+        if (eventFailure) return { kind: 'failed', code: 'protocol-error' };
+        if (
+          !closed &&
+          baseline &&
+          verified &&
+          rolloutReader &&
+          options?.home &&
+          authSignature !== null &&
+          currentVerifiedScope()
+        ) {
+          const capturedEpoch = epoch;
+          const currentAuth = await captureAuthFileSignature(options.home);
+          if (currentAuth !== null && currentAuth === authSignature && capturedEpoch === epoch) {
+            const baselineMs = Date.parse(baseline.observedAt);
+            const latest = await rolloutReader.readLatestSince(
+              Number.isFinite(baselineMs) ? baselineMs : 0,
+              verifiedAtMs,
+            );
+            if (latest && capturedEpoch === epoch && baseline && currentVerifiedScope()) {
+              const incoming = projectQuotaWindows(latest.snapshot, latest.observedAt, 'history');
+              const merged = new Map(baseline.windows.map((window) => [window.id, window]));
+              for (const window of incoming) merged.set(window.id, window);
+              if (merged.size <= 64) {
+                baseline = {
+                  ...baseline,
+                  observedAt: latest.observedAt,
+                  completeness: 'partial',
+                  windows: [...merged.values()],
+                  ...(latest.snapshot.planType ? { plan: { id: latest.snapshot.planType } } : {}),
+                };
+              }
+            }
+          }
+        }
+        return baseline
+          ? { kind: 'available', snapshot: baseline }
+          : { kind: 'unavailable', reason: 'not-observed' };
+      }
+      if (readOptions.signal?.aborted) throw readOptions.signal.reason;
       if (closed) {
         diagnose('upstream-error', 'open', 'codex_disconnected');
         return { kind: 'failed', code: 'upstream-error' };
       }
       const deadline = Date.now() + QUOTA_READ_TIMEOUT_MS;
       const timeoutSignal = AbortSignal.timeout(QUOTA_READ_TIMEOUT_MS);
-      const signal = options.signal
-        ? AbortSignal.any([options.signal, timeoutSignal, closeController.signal])
+      const signal = readOptions.signal
+        ? AbortSignal.any([readOptions.signal, timeoutSignal, closeController.signal])
         : AbortSignal.any([timeoutSignal, closeController.signal]);
       let stage: QuotaDiagnosticStage = 'open';
       const readOnce = async (): Promise<LocalQuotaReadResult> => {
@@ -345,6 +396,9 @@ export function createCodexQuota(
             signal,
           );
           const parsed = rateLimitsResponseSchema.parse(raw);
+          const capturedAuth = options?.home
+            ? await captureAuthFileSignature(options.home)
+            : undefined;
           stage = 'scope';
           if (closed) {
             diagnose('upstream-error', stage, 'codex_disconnected');
@@ -376,7 +430,8 @@ export function createCodexQuota(
           }
           const scope = resolveScope(parsed.accountId);
           stage = 'rateLimits';
-          const snapshot = normalizeCodexQuota(raw, scope, new Date().toISOString());
+          const observedMs = now();
+          const snapshot = normalizeCodexQuota(raw, scope, new Date(observedMs).toISOString());
           if (closed) {
             diagnose('upstream-error', stage, 'codex_disconnected');
             return { kind: 'failed', code: 'upstream-error' };
@@ -388,6 +443,8 @@ export function createCodexQuota(
           if (seq >= latestCommittedSeq) {
             accountIdentity = parsed.accountId;
             verified = scope;
+            verifiedAtMs = observedMs;
+            authSignature = capturedAuth;
             baseline = snapshot;
             eventFailure = false;
             latestCommittedSeq = seq;
@@ -406,7 +463,7 @@ export function createCodexQuota(
         try {
           return await readOnce();
         } catch (error) {
-          if (options.signal?.aborted) throw options.signal.reason;
+          if (readOptions.signal?.aborted) throw readOptions.signal.reason;
           if (closed) {
             diagnose('upstream-error', stage, 'codex_disconnected');
             return { kind: 'failed', code: 'upstream-error' };

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { channel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -1223,5 +1223,242 @@ test('real loopback WebSocket transport isolates quota refresh via openObserver 
     );
   } finally {
     await direct.close?.();
+  }
+});
+
+test('Codex general pool binds to all models, custom buckets stay isolated, and credits=0 stays optional non-blocking', () => {
+  const snapshot = normalizeCodexQuota(
+    {
+      ordinaryUsageAllowed: true,
+      accountId: 'acct-general',
+      rateLimits: {
+        limitId: 'codex',
+        limitName: null,
+        normalModelSlug: null,
+        primary: { usedPercent: 83, windowDurationMins: 10080, resetsAt: 1798343262 },
+        secondary: null,
+        credits: { hasCredits: false, unlimited: false, balance: '0' },
+        individualLimit: {
+          unit: 'usd',
+          limit: '100',
+          used: '100',
+          remainingPercent: 0,
+          resetsAt: 1798343262,
+        },
+        spendControlReached: true,
+        planType: 'prolite',
+        rateLimitReachedType: null,
+      },
+      rateLimitsByLimitId: {
+        'model-specific': {
+          limitId: 'model-specific',
+          limitName: 'Specialized',
+          normalModelSlug: 'model-specialized',
+          primary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: 1798343262 },
+          secondary: null,
+          credits: null,
+          individualLimit: null,
+          spendControlReached: false,
+          planType: 'prolite',
+          rateLimitReachedType: null,
+        },
+        'opaque-bucket': {
+          limitId: 'opaque-bucket',
+          limitName: 'Opaque',
+          normalModelSlug: null,
+          primary: { usedPercent: 95, windowDurationMins: 10080, resetsAt: 1798343262 },
+          secondary: null,
+          credits: null,
+          individualLimit: null,
+          spendControlReached: false,
+          planType: 'prolite',
+          rateLimitReachedType: null,
+        },
+      },
+    },
+    scope,
+    observedAt,
+  )!;
+
+  const generalPrimary = snapshot.windows.find((w) => w.id === 'codex:primary')!;
+  assert.deepEqual(generalPrimary.modelMatch, { kind: 'all' });
+  assert.deepEqual(generalPrimary.metric, {
+    kind: 'percent',
+    usedPercent: 83,
+    remainingPercent: 17,
+  });
+
+  const credits = snapshot.windows.find((w) => w.id === 'codex:credits')!;
+  assert.deepEqual(credits.modelMatch, { kind: 'unknown' });
+  assert.equal(credits.upstreamActive, false);
+  assert.deepEqual(snapshot.extraUsage, {
+    enabled: false,
+    metric: { kind: 'amount', unit: 'credits', remaining: '0' },
+  });
+
+  const spend = snapshot.windows.find((w) => w.id === 'codex:spend')!;
+  assert.deepEqual(spend.modelMatch, { kind: 'all' });
+  assert.equal(spend.state, 'exhausted');
+
+  const modelSpecific = snapshot.windows.find((w) => w.id === 'model-specific:primary')!;
+  assert.deepEqual(modelSpecific.modelMatch, { kind: 'models', modelIds: ['model-specialized'] });
+
+  const opaqueBucket = snapshot.windows.find((w) => w.id === 'opaque-bucket:primary')!;
+  assert.deepEqual(opaqueBucket.modelMatch, { kind: 'unknown' });
+});
+
+test('Codex passive rollout reader updates cached quota after verification while enforcing security fences', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'codex-rollout-passive-'));
+  const dayDir = join(home, 'sessions', '2026', '12', '22');
+  await mkdir(dayDir, { recursive: true });
+  const authPath = join(home, 'auth.json');
+  await writeFile(authPath, JSON.stringify({ mode: 'chatgpt' }));
+
+  const baseMs = Date.parse('2026-12-22T02:00:00.000Z');
+  let nowMs = baseMs;
+  let listener: (raw: unknown) => void = () => {};
+  const rpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return captureConfig;
+      if (method === 'account/read') return captureAccount;
+      return {
+        ordinaryUsageAllowed: true,
+        rateLimits: {
+          ...limits,
+          primary: { usedPercent: 69, windowDurationMins: 10080, resetsAt: 1798343262 },
+          credits: { hasCredits: false, unlimited: false, balance: '0' },
+          planType: 'prolite',
+        },
+        rateLimitsByLimitId: null,
+        accountId: 'acct-rollout',
+      };
+    },
+    observe(next) {
+      listener = next;
+      return () => {};
+    },
+  };
+
+  const quota = createCodexQuota(
+    async () => rpc,
+    () => scope,
+    { home, now: () => nowMs },
+  );
+
+  const makeRolloutLine = (timestamp: string, usedPercent: number) =>
+    JSON.stringify({
+      type: 'event_msg',
+      timestamp,
+      payload: {
+        type: 'token_count',
+        rate_limits: {
+          limit_id: 'codex',
+          limit_name: null,
+          primary: { used_percent: usedPercent, window_minutes: 10080, resets_at: 1798343262 },
+          secondary: null,
+          credits: { has_credits: false, unlimited: false, balance: '0' },
+          plan_type: 'prolite',
+        },
+      },
+    });
+
+  try {
+    // 1. Before active verification, rollout files must NEVER fabricate cached quota.
+    const preFile = join(dayDir, 'rollout-pre.jsonl');
+    await writeFile(
+      preFile,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { model_provider: 'openai' } }),
+        makeRolloutLine('2026-12-22T01:55:00.000Z', 50),
+      ].join('\n') + '\n',
+    );
+    assert.deepEqual(await quota.read({ mode: 'cached' }), {
+      kind: 'unavailable',
+      reason: 'not-observed',
+    });
+
+    // 2. Establish verified baseline at 02:00:00Z with usedPercent=69.
+    const refreshed = await quota.read({ mode: 'refresh' });
+    assert.equal(refreshed.kind, 'available');
+
+    // Older rollout from 01:55:00Z must NOT overwrite baseline.
+    const afterRefreshCached = await quota.read({ mode: 'cached' });
+    assert.equal(afterRefreshCached.kind, 'available');
+    if (afterRefreshCached.kind === 'available') {
+      const p = afterRefreshCached.snapshot.windows.find((w) => w.id === 'codex:primary')!;
+      assert.equal(p.metric.kind, 'percent');
+      if (p.metric.kind === 'percent') assert.equal(p.metric.usedPercent, 69);
+    }
+
+    // 3. Proxy rollout with newer timestamp must be ignored.
+    await writeFile(
+      join(dayDir, 'rollout-proxy.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', payload: { model_provider: 'custom-proxy' } }),
+        makeRolloutLine('2026-12-22T02:05:00.000Z', 99),
+      ].join('\n') + '\n',
+    );
+
+    // 4. Symlink rollout escaping sessions dir must be rejected.
+    const outsideFile = join(home, 'outside.jsonl');
+    await writeFile(
+      outsideFile,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { model_provider: 'openai' } }),
+        makeRolloutLine('2026-12-22T02:06:00.000Z', 98),
+      ].join('\n') + '\n',
+    );
+    await symlink(outsideFile, join(dayDir, 'rollout-symlink.jsonl'));
+
+    // 5. Legitimate openai rollout newer than verifiedAtMs updates cached quota to 83% (17% remaining).
+    const activeRollout = join(dayDir, 'rollout-active.jsonl');
+    await writeFile(
+      activeRollout,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { model_provider: 'openai' } }),
+        makeRolloutLine('2026-12-22T02:04:00.000Z', 83),
+      ].join('\n') + '\n',
+    );
+    const updated = await quota.read({ mode: 'cached' });
+    assert.equal(updated.kind, 'available');
+    if (updated.kind === 'available') {
+      assert.equal(updated.snapshot.observedAt, '2026-12-22T02:04:00.000Z');
+      const primary = updated.snapshot.windows.find((w) => w.id === 'codex:primary')!;
+      assert.deepEqual(primary.modelMatch, { kind: 'all' });
+      assert.equal(primary.source, 'history');
+      assert.equal(primary.metric.kind, 'percent');
+      if (primary.metric.kind === 'percent') {
+        assert.equal(primary.metric.usedPercent, 83);
+        assert.equal(primary.metric.remainingPercent, 17);
+      }
+      const credits = updated.snapshot.windows.find((w) => w.id === 'codex:credits')!;
+      assert.deepEqual(credits.modelMatch, { kind: 'unknown' });
+      assert.equal(credits.upstreamActive, false);
+    }
+
+    // 6. Auth file mutation fails closed: further rollout appends are NOT ingested.
+    await writeFile(authPath, JSON.stringify({ mode: 'chatgpt', rotated: true }));
+    await writeFile(
+      activeRollout,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { model_provider: 'openai' } }),
+        makeRolloutLine('2026-12-22T02:08:00.000Z', 91),
+      ].join('\n') + '\n',
+    );
+    const afterAuthChange = await quota.read({ mode: 'cached' });
+    assert.equal(afterAuthChange.kind, 'available');
+    if (afterAuthChange.kind === 'available') {
+      assert.equal(afterAuthChange.snapshot.observedAt, '2026-12-22T02:04:00.000Z');
+    }
+
+    // 7. Account logout clears verified state and cached baseline completely.
+    listener({ method: 'account/logout', params: {} });
+    assert.deepEqual(await quota.read({ mode: 'cached' }), {
+      kind: 'unavailable',
+      reason: 'not-observed',
+    });
+  } finally {
+    quota.close();
+    await rm(home, { recursive: true, force: true });
   }
 });

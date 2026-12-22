@@ -4,6 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createAgyCliQuota, normalizeAgyQuota } from '../src/cli-quota.ts';
+import {
+  annotateAgyCatalogQuotaGroups,
+  parseAgyGroupDeclaredModels,
+  resolveAgyQuotaModelGroups,
+} from '../src/quota-model-groups.ts';
+import { parseModelsFromCli } from '../src/protocol.ts';
 import { createAgyAdapter } from '../src/index.ts';
 import { createAgyAppAdapter } from '../src/app.ts';
 import {
@@ -418,4 +424,180 @@ test('Agy identity fails closed on symlinks, standalone mismatch despite direct 
   } finally {
     await rm(fakeHome, { recursive: true, force: true });
   }
+});
+
+test('Agy CLI and Agy App dynamically bind dual quota groups from usage descriptions with strict isolation', async () => {
+  const cliModelsStdout = [
+    'Fetching available models...',
+    'alpha-pro-high\tAlpha Pro (High)',
+    'alpha-pro-medium\tAlpha Pro (Medium)',
+    'beta-flash-low\tBeta Flash (Low)',
+    'orch-alpha\tOrchestrator (Alpha)',
+    'partner-opus-high\tPartner Opus (High)',
+    'partner-opus-medium\tPartner Opus (Medium)',
+    'partner-sonnet-low\tPartner Sonnet (Low)',
+    'unlisted-local\tUnlisted Local',
+  ].join('\n');
+  const parsedCatalog = parseModelsFromCli(cliModelsStdout);
+
+  const dualUsage = {
+    conversation_id: '',
+    status: 'SUCCESS',
+    num_turns: 0,
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Primary Models',
+            description: 'Models within this group: Alpha Pro, Beta Flash, Orchestrator (Alpha)',
+            buckets: [
+              {
+                id: 'primary-weekly',
+                name: 'Weekly Limit Remaining',
+                window: 'weekly',
+                remaining_fraction: 0.78,
+                reset_time: '2026-12-28T03:30:29Z',
+              },
+            ],
+          },
+          {
+            name: 'Partner Models',
+            description: 'Models within this group: Partner Opus, Partner Sonnet',
+            buckets: [
+              {
+                id: 'partner-weekly',
+                name: 'Weekly Limit Remaining',
+                window: 'weekly',
+                remaining_fraction: 0.11,
+                reset_time: '2026-12-26T03:33:26Z',
+              },
+            ],
+          },
+        ],
+      },
+    },
+  };
+
+  assert.deepEqual(parseAgyGroupDeclaredModels(dualUsage.command.data.groups[0].description), [
+    'Alpha Pro',
+    'Beta Flash',
+    'Orchestrator (Alpha)',
+  ]);
+
+  // Ambiguous model listed in both groups fails closed and is excluded from both pools.
+  const ambiguousResolved = resolveAgyQuotaModelGroups(
+    [
+      { name: 'Group A', description: 'Models within this group: Alpha Pro' },
+      { name: 'Group B', description: 'Models within this group: Alpha Pro, Partner Opus' },
+    ],
+    parsedCatalog.models,
+  );
+  assert.equal(ambiguousResolved['Group A'], undefined);
+  assert.ok(ambiguousResolved['Group B']?.includes('partner-opus'));
+  assert.equal(ambiguousResolved['Group B']?.includes('alpha-pro'), false);
+
+  // 1. Agy CLI adapter dynamically populates modelMatch.modelIds and ReplyModel.quotaGroupRef.
+  const cli = createAgyAdapter({
+    profile: '/isolated/cli-dynamic-groups',
+    executable: 'agy-test',
+    watchFiles: false,
+    quotaScope: () => scope,
+    quotaCommand: async () => ({ stdout: JSON.stringify(dualUsage) }),
+    listModels: async () => parsedCatalog,
+  });
+  const cliQuota = await cli.readQuota!({ mode: 'refresh' });
+  assert.equal(cliQuota.kind, 'available');
+  if (cliQuota.kind !== 'available') throw new Error('expected available CLI quota');
+
+  const primaryWin = cliQuota.snapshot.windows.find(
+    (w) => w.id === 'Primary Models:primary-weekly',
+  )!;
+  const partnerWin = cliQuota.snapshot.windows.find(
+    (w) => w.id === 'Partner Models:partner-weekly',
+  )!;
+  assert.equal(primaryWin.modelMatch.kind, 'group');
+  assert.equal(partnerWin.modelMatch.kind, 'group');
+  if (primaryWin.modelMatch.kind === 'group' && partnerWin.modelMatch.kind === 'group') {
+    assert.ok(primaryWin.modelMatch.modelIds?.includes('alpha-pro'));
+    assert.ok(primaryWin.modelMatch.modelIds?.includes('alpha-pro-high'));
+    assert.ok(primaryWin.modelMatch.modelIds?.includes('beta-flash'));
+    assert.ok(primaryWin.modelMatch.modelIds?.includes('orch-alpha'));
+    assert.equal(primaryWin.modelMatch.modelIds?.includes('partner-opus'), false);
+    assert.equal(primaryWin.modelMatch.modelIds?.includes('unlisted-local'), false);
+
+    assert.ok(partnerWin.modelMatch.modelIds?.includes('partner-opus'));
+    assert.ok(partnerWin.modelMatch.modelIds?.includes('partner-sonnet'));
+    assert.equal(partnerWin.modelMatch.modelIds?.includes('alpha-pro'), false);
+    assert.equal(partnerWin.modelMatch.modelIds?.includes('unlisted-local'), false);
+  }
+
+  const annotatedCli = await cli.createModels!('/tmp');
+  assert.equal(
+    annotatedCli.models.find((m) => m.id === 'alpha-pro')?.quotaGroupRef,
+    'Primary Models',
+  );
+  assert.equal(
+    annotatedCli.models.find((m) => m.id === 'orch-alpha')?.quotaGroupRef,
+    'Primary Models',
+  );
+  assert.equal(
+    annotatedCli.models.find((m) => m.id === 'partner-opus')?.quotaGroupRef,
+    'Partner Models',
+  );
+  assert.equal(
+    annotatedCli.models.find((m) => m.id === 'unlisted-local')?.quotaGroupRef,
+    undefined,
+  );
+  await cli.close?.();
+
+  // 2. Agy App adapter also resolves dynamic groups without bleeding into tier models.
+  const app = createAgyAppAdapter({
+    profile: '/isolated/app-dynamic-groups',
+    executable: 'agy-test',
+    watchFiles: false,
+    allowCreate: true,
+    bridge: {
+      health: async () => ({ ok: true, canSend: true, canCreate: true }),
+      create: async () => ({ conversationId: 'conv-1' }),
+      send: async () => ({ conversationId: 'conv-1' }),
+    },
+    quotaScope: () => ({ quotaScopeId: 'app-scope', accountGeneration: 'app-gen' }),
+    quotaCommand: async () => ({ stdout: JSON.stringify(dualUsage) }),
+    listModels: async () => parsedCatalog,
+  });
+  const appQuota = await app.readQuota!({ mode: 'refresh' });
+  assert.equal(appQuota.kind, 'available');
+  if (appQuota.kind !== 'available') throw new Error('expected available App quota');
+
+  const appPartner = appQuota.snapshot.windows.find(
+    (w) => w.id === 'Partner Models:partner-weekly',
+  )!;
+  assert.equal(appPartner.modelMatch.kind, 'group');
+  if (appPartner.modelMatch.kind === 'group') {
+    assert.ok(appPartner.modelMatch.modelIds?.includes('partner-sonnet'));
+    assert.equal(appPartner.modelMatch.modelIds?.includes('alpha-pro'), false);
+    assert.equal(appPartner.modelMatch.modelIds?.includes('pro'), false);
+  }
+
+  const annotatedApp = await app.createModels!('/tmp');
+  assert.equal(
+    annotatedApp.models.find((m) => m.id === 'alpha-pro')?.quotaGroupRef,
+    'Primary Models',
+  );
+  assert.equal(
+    annotatedApp.models.find((m) => m.id === 'partner-sonnet')?.quotaGroupRef,
+    'Partner Models',
+  );
+  assert.equal(annotatedApp.models.find((m) => m.id === 'pro')?.quotaGroupRef, undefined);
+
+  // Explicit override takes precedence over description parsing.
+  const overridden = annotateAgyCatalogQuotaGroups(parsedCatalog, dualUsage.command.data.groups, {
+    'Custom Pool': ['unlisted-local'],
+  });
+  assert.equal(
+    overridden.models.find((m) => m.id === 'unlisted-local')?.quotaGroupRef,
+    'Custom Pool',
+  );
+  await app.close?.();
 });

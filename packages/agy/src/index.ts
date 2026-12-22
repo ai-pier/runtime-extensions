@@ -88,6 +88,10 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     accountIdentity: () => resolveAgyQuotaIdentity({ profile, kind: 'cli', env }),
     execute: options.quotaCommand,
     modelGroups: options.quotaModelGroups,
+    resolveModels: async () => {
+      if (options.listModels) return (await options.listModels()).models;
+      return (await modelCache.read({ refresh: false }).catch(() => modelCache.peek()))?.models;
+    },
   });
   const mcp = options.mcp;
   const checkWriters = options.checkWriters ?? heldAgyWriters;
@@ -188,14 +192,14 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     readOptions?: AgyModelReadOptions,
   ): Promise<ReplyModels> {
     if (options.listModels) {
-      const catalog = await options.listModels();
+      const catalog = quota.annotateCatalog(await options.listModels());
       if (fallbackSlug && !catalog.current) {
         const current = currentSelection(catalog.models, fallbackSlug);
         return { ...catalog, ...(current && { current }) };
       }
       return catalog;
     }
-    const catalog = await modelCache.read(readOptions);
+    const catalog = quota.annotateCatalog(await modelCache.read(readOptions));
     if (fallbackSlug) {
       const current = currentSelection(catalog.models, fallbackSlug);
       return { ...catalog, ...(current && { current }) };

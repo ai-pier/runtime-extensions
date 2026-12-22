@@ -7,8 +7,15 @@ import type {
   LocalQuotaSnapshot,
   QuotaModelMatch,
   QuotaReadOptions,
+  ReplyModel,
+  ReplyModels,
 } from '@ai-pier/core';
 import { agyUsageSchema } from './quota-schema.ts';
+import {
+  annotateAgyCatalogQuotaGroups,
+  resolveAgyQuotaModelGroups,
+  type AgyUsageGroupDescriptor,
+} from './quota-model-groups.ts';
 const execute = promisify(execFile);
 export interface AgyQuotaCommand {
   (
@@ -23,10 +30,16 @@ export function normalizeAgyQuota(
   observedAt: string,
   modelGroups: Readonly<Record<string, readonly string[]>> = {},
   label = 'Agy CLI',
+  catalogModels?: readonly ReplyModel[],
 ): LocalQuotaSnapshot {
   const usage = agyUsageSchema.parse(raw);
+  const resolvedGroups = resolveAgyQuotaModelGroups(
+    usage.command.data.groups,
+    catalogModels,
+    modelGroups,
+  );
   const windows = usage.command.data.groups.flatMap((group) => {
-    const modelIds = modelGroups[group.name];
+    const modelIds = resolvedGroups[group.name];
     const modelMatch: QuotaModelMatch = {
       kind: 'group',
       groupId: group.name,
@@ -70,8 +83,10 @@ export function createAgyCliQuota(options: {
   accountIdentity?: () => string | undefined;
   execute?: AgyQuotaCommand;
   modelGroups?: Readonly<Record<string, readonly string[]>>;
+  resolveModels?: () => Promise<readonly ReplyModel[] | undefined>;
 }) {
   let snapshot: LocalQuotaSnapshot | undefined;
+  let groupDescriptors: AgyUsageGroupDescriptor[] = [];
 
   const resolveCurrentScope = (): {
     scope: LocalQuotaScope | undefined;
@@ -82,12 +97,16 @@ export function createAgyCliQuota(options: {
     const current = options.scope(identity);
     if (snapshot && !sameScope(snapshot.scope, current)) {
       snapshot = undefined;
+      groupDescriptors = [];
     }
     return { scope: current, verifiedUnified: identity !== undefined };
   };
 
   return {
     capabilities: { active: 'supported' as const, passive: false },
+    annotateCatalog(catalog: ReplyModels): ReplyModels {
+      return annotateAgyCatalogQuotaGroups(catalog, groupDescriptors, options.modelGroups);
+    },
     verifiedUnifiedScope: () => {
       const resolved = resolveCurrentScope();
       return resolved.verifiedUnified ? resolved.scope : undefined;
@@ -130,17 +149,32 @@ export function createAgyCliQuota(options: {
         } catch {
           return { kind: 'failed', code: 'protocol-error' };
         }
+        const usage = agyUsageSchema.parse(raw);
+        let catalogModels: readonly ReplyModel[] | undefined;
+        if (options.resolveModels) {
+          try {
+            catalogModels = await options.resolveModels();
+          } catch {
+            catalogModels = undefined;
+          }
+        }
+        signal.throwIfAborted();
         // Re-check host scope after the async command completes to prevent cross-account races.
         const post = resolveCurrentScope();
         if (!post.scope || !sameScope(post.scope, scope)) {
           return { kind: 'unavailable', reason: 'scope-unverified' };
         }
+        groupDescriptors = usage.command.data.groups.map(({ name, description }) => ({
+          name,
+          ...(description ? { description } : {}),
+        }));
         snapshot = normalizeAgyQuota(
-          raw,
+          usage,
           post.scope,
           new Date().toISOString(),
           options.modelGroups,
           options.label ?? 'Agy CLI',
+          catalogModels,
         );
         return { kind: 'available', snapshot };
       } catch (error) {

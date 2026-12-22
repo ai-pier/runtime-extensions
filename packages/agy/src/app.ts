@@ -107,7 +107,13 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
       env.PIER_AGY_APP_ALLOW_CREATE === '1' ||
       existsSync(socketPath));
   const checkWriters = options.checkWriters ?? heldAgyAppWriters;
-  const quota = createAgyAppQuota({ ...options, profile, executable, env });
+  const quota = createAgyAppQuota({
+    ...options,
+    profile,
+    executable,
+    env,
+    resolveModels: async () => (await discoverModels(undefined, { refresh: false })).models,
+  });
   const listeners = new Set<(hint: NativeChange) => void>();
   const { getOverlay, hasActivePendingTurn, activityFor, snapshotFor, clear } =
     createAppOverlay(profile);
@@ -251,16 +257,10 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     fallbackSlug?: string,
     readOptions?: AgyModelReadOptions,
   ): Promise<ReplyModels> {
-    if (options.listModels) {
-      const cliCatalog = await options.listModels();
-      return mergeAppModels(cliCatalog, fallbackSlug);
-    }
-    try {
-      const cliCatalog = await modelCache.read(readOptions);
-      return mergeAppModels(cliCatalog, fallbackSlug);
-    } catch {
-      return mergeAppModels(undefined, fallbackSlug);
-    }
+    const cliCatalog = options.listModels
+      ? await options.listModels()
+      : await modelCache.read(readOptions).catch(() => undefined);
+    return quota.annotateCatalog(mergeAppModels(cliCatalog, fallbackSlug));
   }
 
   async function readDetail(

@@ -640,6 +640,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     }
     observeInputs(rpc);
     observeApprovals(rpc);
+    quota.attach(rpc);
     if (listeners.size && observedRpc !== rpc) {
       stopObserving?.();
       observedRpc = rpc;
@@ -649,7 +650,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     }
     return rpc;
   };
-  const quota = createCodexQuota(open, options.quotaScope);
+  const quota = createCodexQuota(open, options.quotaScope, { home: config.home });
   async function openForProvider(providerId?: string): Promise<{
     rpc: CodexRpc;
     providerId: string;
