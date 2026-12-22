@@ -2,6 +2,7 @@ import { open, realpath, stat } from 'node:fs/promises';
 import { basename, join, relative, sep } from 'node:path';
 import { normalizeWaiting, type Activity, type ActivityWaitItem } from '@ai-pier/core';
 import { summary, type FullThread, type Thread } from './protocol.ts';
+import { CodexNativeGroupResolver } from './native-groups.ts';
 import { heldCodexWriters } from './writer-locks.ts';
 import {
   childThreadWaitItems,
@@ -158,8 +159,14 @@ export async function rolloutFile(home: string, t: Thread) {
 export class ActivityReader {
   private readonly home: string;
   private readonly cache = new Map<string, { revision: string; scan: TailScan }>();
+  private readonly nativeGroups: CodexNativeGroupResolver;
   constructor(home: string) {
     this.home = home;
+    this.nativeGroups = new CodexNativeGroupResolver(home);
+  }
+
+  resolveNativeGroups(t: Thread) {
+    return this.nativeGroups.resolve(t);
   }
 
   async hasWriter(nativeId: string) {
@@ -216,7 +223,7 @@ export class ActivityReader {
         }),
       );
       return {
-        ...summary(thread, scan?.rolloutUpdatedAtSec),
+        ...summary(thread, scan?.rolloutUpdatedAtSec, this.nativeGroups.resolve(thread)),
         activity: observation(
           thread,
           scan,

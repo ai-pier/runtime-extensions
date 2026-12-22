@@ -18,6 +18,31 @@ function statusPriority(type: string): number {
   }
 }
 
+function groupMetadataScore(candidate: Thread): number {
+  return (
+    (candidate.section?.id && candidate.section.name.trim() ? 1 : 0) +
+    (candidate.projectId?.trim() ? 1 : 0)
+  );
+}
+
+function preserveGroupMetadata(primary: Thread, candidates: readonly Thread[]): Thread {
+  let section = primary.section;
+  let projectId = primary.projectId;
+  if (section == null || projectId == null) {
+    for (const candidate of candidates) {
+      if (section == null && candidate.section != null) section = candidate.section;
+      if (projectId == null && candidate.projectId != null) projectId = candidate.projectId;
+      if (section != null && projectId != null) break;
+    }
+  }
+  if (section === primary.section && projectId === primary.projectId) return primary;
+  return {
+    ...primary,
+    ...(section !== undefined && { section }),
+    ...(projectId !== undefined && { projectId }),
+  };
+}
+
 function pickPreferredThread(candidates: readonly Thread[]): Thread {
   let best = candidates[0];
   for (let i = 1; i < candidates.length; i++) {
@@ -44,10 +69,16 @@ function pickPreferredThread(candidates: readonly Thread[]): Thread {
       if (candidatePreview) best = candidate;
       continue;
     }
+    const candidateGroupScore = groupMetadataScore(candidate);
+    const bestGroupScore = groupMetadataScore(best);
+    if (candidateGroupScore !== bestGroupScore) {
+      if (candidateGroupScore > bestGroupScore) best = candidate;
+      continue;
+    }
     // Same updatedAt, status, and metadata completeness: prefer the later observation.
     best = candidate;
   }
-  return best;
+  return preserveGroupMetadata(best, candidates);
 }
 
 function hasConflictingPaths(candidates: readonly Thread[]): boolean {
@@ -149,15 +180,22 @@ export async function reconcileListedThreads(
       if (!authoritative || authoritative.ephemeral) continue;
       const matched = await findMatchingPathCandidate(candidates, authoritative.path);
       if (matched) {
-        result.push({
-          ...matched,
-          ...authoritative,
-          updatedAt: Math.max(matched.updatedAt, authoritative.updatedAt),
-          name: authoritative.name ?? matched.name,
-          preview: authoritative.preview || matched.preview,
-        });
+        result.push(
+          preserveGroupMetadata(
+            {
+              ...matched,
+              ...authoritative,
+              updatedAt: Math.max(matched.updatedAt, authoritative.updatedAt),
+              name: authoritative.name ?? matched.name,
+              preview: authoritative.preview || matched.preview,
+              section: authoritative.section ?? matched.section,
+              projectId: authoritative.projectId ?? matched.projectId,
+            },
+            candidates,
+          ),
+        );
       } else {
-        result.push(authoritative);
+        result.push(preserveGroupMetadata(authoritative, candidates));
       }
       continue;
     }

@@ -1008,7 +1008,10 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           }
         : undefined;
     return {
-      session: { ...summary(t, observed.rolloutUpdatedAtSec), activity: observed.activity },
+      session: {
+        ...summary(t, observed.rolloutUpdatedAtSec, activity.resolveNativeGroups(t)),
+        activity: observed.activity,
+      },
       access,
       canFork,
       messages,
