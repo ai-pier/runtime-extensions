@@ -203,10 +203,13 @@ export class ActivityReader {
       childrenByParent.set(thread.parentThreadId, siblings);
     }
     const candidates = records.filter(({ thread, scan }) => freshOpenTurn(thread, scan?.fact));
-    const held = await heldCodexWriters(
-      this.home,
-      candidates.map(({ thread }) => thread.id),
-    );
+    const [held, groupsById] = await Promise.all([
+      heldCodexWriters(
+        this.home,
+        candidates.map(({ thread }) => thread.id),
+      ),
+      this.nativeGroups.resolveBatch(threads),
+    ]);
     return records.map(({ thread, scan }) => {
       const children = childrenByParent.get(thread.id) ?? [];
       const catalogWaits = childThreadWaitItems(
@@ -223,7 +226,7 @@ export class ActivityReader {
         }),
       );
       return {
-        ...summary(thread, scan?.rolloutUpdatedAtSec, this.nativeGroups.resolve(thread)),
+        ...summary(thread, scan?.rolloutUpdatedAtSec, groupsById.get(thread.id)),
         activity: observation(
           thread,
           scan,

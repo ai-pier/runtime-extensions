@@ -971,11 +971,12 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     const projectTarget = read
       ? { ...source, turns: source.turns.filter(({ id }) => read.has(id)) }
       : source;
-    const [observed, legacyProjected, context, permissionMode] = await Promise.all([
+    const [observed, legacyProjected, context, permissionMode, nativeGroups] = await Promise.all([
       activity.observe(source),
       legacy.project(projectTarget),
       nativeRoute(rpc, source),
       rememberedPermissions.get(source.id) ?? legacy.readPermissionMode(source),
+      activity.resolveNativeGroups(source),
     ]);
     const t = projectObservedTurn(source, observed.activeTurnId);
     const projected = mergeLivePlans(projectObservedTurn(legacyProjected, observed.activeTurnId));
@@ -1009,7 +1010,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         : undefined;
     return {
       session: {
-        ...summary(t, observed.rolloutUpdatedAtSec, activity.resolveNativeGroups(t)),
+        ...summary(t, observed.rolloutUpdatedAtSec, nativeGroups),
         activity: observed.activity,
       },
       access,

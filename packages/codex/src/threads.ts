@@ -25,14 +25,16 @@ function groupMetadataScore(candidate: Thread): number {
   );
 }
 
-function preserveGroupMetadata(primary: Thread, candidates: readonly Thread[]): Thread {
+function preserveGroupMetadata(primary: Thread, samePathCandidates: readonly Thread[]): Thread {
   let section = primary.section;
   let projectId = primary.projectId;
-  if (section == null || projectId == null) {
-    for (const candidate of candidates) {
-      if (section == null && candidate.section != null) section = candidate.section;
-      if (projectId == null && candidate.projectId != null) projectId = candidate.projectId;
-      if (section != null && projectId != null) break;
+  // Distinguish explicit `null` (group explicitly cleared) from `undefined` (omitted by older/rollout scan).
+  if (section === undefined || projectId === undefined) {
+    for (const candidate of samePathCandidates) {
+      if (section === undefined && candidate.section !== undefined) section = candidate.section;
+      if (projectId === undefined && candidate.projectId !== undefined)
+        projectId = candidate.projectId;
+      if (section !== undefined && projectId !== undefined) break;
     }
   }
   if (section === primary.section && projectId === primary.projectId) return primary;
@@ -180,22 +182,19 @@ export async function reconcileListedThreads(
       if (!authoritative || authoritative.ephemeral) continue;
       const matched = await findMatchingPathCandidate(candidates, authoritative.path);
       if (matched) {
-        result.push(
-          preserveGroupMetadata(
-            {
-              ...matched,
-              ...authoritative,
-              updatedAt: Math.max(matched.updatedAt, authoritative.updatedAt),
-              name: authoritative.name ?? matched.name,
-              preview: authoritative.preview || matched.preview,
-              section: authoritative.section ?? matched.section,
-              projectId: authoritative.projectId ?? matched.projectId,
-            },
-            candidates,
-          ),
-        );
+        result.push({
+          ...matched,
+          ...authoritative,
+          updatedAt: Math.max(matched.updatedAt, authoritative.updatedAt),
+          name: authoritative.name ?? matched.name,
+          preview: authoritative.preview || matched.preview,
+          section: authoritative.section !== undefined ? authoritative.section : matched.section,
+          projectId:
+            authoritative.projectId !== undefined ? authoritative.projectId : matched.projectId,
+        });
       } else {
-        result.push(preserveGroupMetadata(authoritative, candidates));
+        // Conflicting-path candidates must never backfill group metadata onto an authoritative thread.
+        result.push(authoritative);
       }
       continue;
     }
