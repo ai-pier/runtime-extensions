@@ -1,57 +1,85 @@
-import { createHash } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { codexTurnEnd } from '@ai-pier/codex-runtime/protocol';
 import { z } from 'zod';
 import { PierError } from '@ai-pier/core';
 import type { Approval } from '@ai-pier/core';
 import type { CodexRpc } from './transport.ts';
 import type { FullThread } from './protocol.ts';
+import {
+  APPROVAL_METHODS,
+  approvalRequest,
+  cardFor,
+  requestThreadId,
+  requestTurnId,
+  type ParsedApprovalRequest,
+} from './approval-cards.ts';
 
-const baseRequest = z.object({
-  id: z.union([z.string(), z.number().int()]),
-  method: z.enum(['item/commandExecution/requestApproval', 'item/fileChange/requestApproval']),
-  params: z.looseObject({
-    threadId: z.string(),
-    turnId: z.string(),
-    itemId: z.string(),
-    startedAtMs: z.number(),
-    command: z.string().nullish(),
-    cwd: z.string().nullish(),
-    reason: z.string().nullish(),
-    grantRoot: z.string().nullish(),
-    availableDecisions: z.array(z.unknown()).nullish(),
-  }),
-});
+const approvalDiagnostics = channel('ai-pier.codex.approval');
+
+export interface ApprovalDiagnosticEvent {
+  stage: 'observe' | 'inspect' | 'decide' | 'detail';
+  outcome:
+    | 'parse_failed'
+    | 'missing_proxy_owner'
+    | 'empty_approval_cache'
+    | 'no_matching_approval'
+    | 'no_live_approval_cards';
+  threadId?: string;
+  providerId?: string;
+  method?: string;
+  hasCache?: boolean;
+  cacheSize?: number;
+}
+
+export function reportApprovalDiagnostic(event: ApprovalDiagnosticEvent) {
+  approvalDiagnostics.publish(event);
+}
+
 const resolved = z.object({
   method: z.literal('serverRequest/resolved'),
   params: z.object({ threadId: z.string(), requestId: z.union([z.string(), z.number()]) }),
 });
-const outstandingApprovals = new WeakMap<CodexRpc, Map<string | number, unknown>>();
+
+const outstandingApprovals = new WeakMap<CodexRpc, Map<string | number, ParsedApprovalRequest>>();
 
 export function observeApprovals(rpc: CodexRpc) {
   if (rpc.openObserver || !rpc.observe || !rpc.respond || outstandingApprovals.has(rpc)) return;
-  const approvals = new Map<string | number, z.infer<typeof baseRequest>>();
+  const approvals = new Map<string | number, ParsedApprovalRequest>();
   outstandingApprovals.set(rpc, approvals);
   rpc.observe((frame) => {
     if (frame === null) return approvals.clear();
     const { method, params } = frame as {
-      method: string;
+      method?: string;
       params?: { threadId?: string; requestId?: number | string };
     };
-    if (
-      method === 'item/commandExecution/requestApproval' ||
-      method === 'item/fileChange/requestApproval'
-    ) {
-      const parsed = baseRequest.safeParse(frame);
-      if (parsed.success) approvals.set(parsed.data.id, parsed.data);
+    if (typeof method === 'string' && APPROVAL_METHODS.has(method)) {
+      const parsed = approvalRequest.safeParse(frame);
+      if (parsed.success) {
+        approvals.set(parsed.data.id, parsed.data);
+      } else {
+        reportApprovalDiagnostic({
+          stage: 'observe',
+          outcome: 'parse_failed',
+          method,
+          ...(typeof params?.threadId === 'string' && { threadId: params.threadId }),
+        });
+      }
     } else if (method === 'serverRequest/resolved' && params?.requestId != null) {
-      if (approvals.get(params.requestId)?.params.threadId === params.threadId)
+      const existing = approvals.get(params.requestId);
+      if (existing && requestThreadId(existing) === params.threadId)
         approvals.delete(params.requestId);
-    } else if (approvals.size) {
+    } else if (approvals.size && typeof method === 'string') {
       const end = codexTurnEnd(method, params);
       if (end || method === 'thread/closed') {
-        for (const [id, { params: p }] of approvals)
-          if (p.threadId === params?.threadId && (!end || p.turnId === end.turnId))
+        for (const [id, entry] of approvals) {
+          const entryTurnId = requestTurnId(entry);
+          if (
+            requestThreadId(entry) === params?.threadId &&
+            (!end || !entryTurnId || entryTurnId === end.turnId)
+          ) {
             approvals.delete(id);
+          }
+        }
       }
     }
   });
@@ -65,80 +93,49 @@ export function waitingForApproval(t: FullThread) {
   );
 }
 
-function cardFor(frame: unknown, thread: FullThread) {
-  const parsed = baseRequest.safeParse(frame);
-  if (!parsed.success) return;
-  const { params: p, id, method } = parsed.data;
-  if (p.threadId !== thread.id) return;
-  const command = method === 'item/commandExecution/requestApproval';
-  const item = thread.turns
-    .find((turn) => turn.id === p.turnId)
-    ?.items.find((item) => item.id === p.itemId);
-  const changes = !command && Array.isArray(item?.changes) ? item.changes : [];
-  const description = [
-    p.cwd || thread.cwd,
-    command ? p.command : p.grantRoot ? '授权写入目录 ' + p.grantRoot : null,
-    ...changes.map((c) => [c?.path, c?.diff].filter((v) => typeof v === 'string').join('\n')),
-    p.reason,
-  ]
-    .filter(Boolean)
-    .join('\n');
-  // Unsupported permission amendments/network policies need the original native approval UI.
-  const understandable = command
-    ? !!p.command &&
-      (!p.kind || p.kind === 'command') &&
-      !p.additionalPermissions &&
-      !p.networkApprovalContext
-    : !!p.grantRoot || changes.length > 0;
-  const choices: Approval['choices'] = (['accept', 'decline'] as const).filter(
-    (d) =>
-      (d !== 'accept' || understandable) &&
-      (!p.availableDecisions || p.availableDecisions.includes(d)),
-  );
-  if (choices.length === 0) return;
-  const key = createHash('sha256')
-    .update(
-      JSON.stringify([
-        method,
-        p.threadId,
-        p.turnId,
-        p.itemId,
-        p.startedAtMs,
-        p.approvalId,
-        id,
-        description,
-        choices,
-      ]),
-    )
-    .digest('base64url');
-  const card: Approval = {
-    key,
-    title: command ? 'Codex 请求执行命令' : 'Codex 请求修改文件',
-    description,
-    choices,
-  };
-  return { id, card };
-}
-
 export async function liveApproval(
   rpc: CodexRpc,
   thread: FullThread,
   decision?: { key: string; choice: 'accept' | 'decline' },
+  providerId?: string,
 ): Promise<Approval[]> {
-  return liveRequests(
+  const existing = outstandingApprovals.get(rpc);
+  const responders = new Map<string, (choice: 'accept' | 'decline') => unknown>();
+  const cards = await liveRequests(
     rpc,
     thread,
-    cardFor,
+    (frame, currentThread) => {
+      const parsed = cardFor(frame, currentThread);
+      if (!parsed) return;
+      responders.set(parsed.card.key, parsed.respond);
+      return { id: parsed.id, card: parsed.card };
+    },
     decision && {
       key: decision.key,
       result(card) {
-        if (!card?.choices.includes(decision.choice))
+        const respond = card ? responders.get(card.key) : undefined;
+        if (!card || !card.choices.includes(decision.choice) || !respond)
           throw new PierError('approval_stale', '原生请求已结束、已改变，或不支持此操作。', 409);
-        return { decision: decision.choice };
+        return respond(decision.choice);
       },
     },
-    outstandingApprovals.get(rpc),
+    existing,
   );
+  if (!decision && cards.length === 0 && waitingForApproval(thread)) {
+    reportApprovalDiagnostic({
+      stage: 'inspect',
+      outcome: existing
+        ? existing.size === 0
+          ? 'empty_approval_cache'
+          : 'no_matching_approval'
+        : 'no_live_approval_cards',
+      threadId: thread.id,
+      ...(providerId && { providerId }),
+      hasCache: Boolean(existing),
+      cacheSize: existing?.size ?? 0,
+    });
+  }
+  return cards;
 }
 
 /** Only rejoin a verified, loaded owner. Capture outstanding server requests before its replay. */

@@ -216,6 +216,8 @@ test('Agy CLI full HTTP daemon flow: runtime discovery, create, stream, approval
   assert.equal(approvals.length, 1);
   const waiting = await client.read(publicId);
   assert.equal(waiting.session.activity.state, 'waiting-approval');
+  assert.equal(waiting.canFork, true);
+  assert.ok(waiting.interruptibleTurnId);
   assert.equal(waiting.session.activity.focus, undefined);
   await client.decide(publicId, approvals[0].key, 'accept', randomUUID());
   assert.deepEqual(decided, [

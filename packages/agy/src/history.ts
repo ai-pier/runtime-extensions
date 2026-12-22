@@ -242,8 +242,12 @@ export function createHistory({
     if (turn?.rpc === entry.rpc && !turn.questions.size) return turn;
   }
 
-  async function accessFor(session: StoredSession, writers: ReadonlySet<string>): Promise<Access> {
-    const cwd = await originalDirectory(session.cwd);
+  async function accessFor(
+    session: StoredSession,
+    writers: ReadonlySet<string>,
+    resolvedCwd?: string | null,
+  ): Promise<Access> {
+    const cwd = resolvedCwd === undefined ? await originalDirectory(session.cwd) : resolvedCwd;
     if (!cwd) {
       return { mode: 'read-only', reason: '原项目目录不可用，当前仅可查看历史。' };
     }
@@ -394,15 +398,21 @@ export function createHistory({
       writersPromise,
       writersPromise.then((active) => waitingForSession(session, active.has(session.nativeId))),
     ]);
+    const cwd = await originalDirectory(session.cwd);
     const [activity, access] = await Promise.all([
       activityFor(session, writers, waiting),
-      accessFor(session, writers),
+      accessFor(session, writers, cwd ?? null),
     ]);
     const entry = managed.get(nativeId);
     pruneStaleApprovals(entry);
     const approvals = entry
       ? [...entry.pendingApprovals.values()].map((pending) => pending.card)
       : [];
+    const hasHistory =
+      snapshot.messages.length > 0 ||
+      snapshot.ranges.length > 0 ||
+      Boolean(entry?.forked || entry?.activeTurn);
+    const canFork = Boolean(cwd) && hasHistory && entry?.rpc?.supportsFork !== false;
 
     const {
       page,
@@ -438,6 +448,7 @@ export function createHistory({
         activity: currentActivity,
       },
       access,
+      canFork,
       ...page,
       ...(snapshot.lastReplyModel && { lastReplyModel: snapshot.lastReplyModel }),
       ...(replySelection && { replySelection }),

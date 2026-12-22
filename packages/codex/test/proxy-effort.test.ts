@@ -238,7 +238,7 @@ test('Codex proxy replyModels preserves catalog efforts and current.effort while
   const adapter = createCodexAdapter({
     home,
     rpc: sharedRpc,
-    connect: async () => sharedRpc,
+    proxyRpc: async () => sharedRpc,
     providers,
   });
   t.after(() => adapter.close?.());
@@ -414,7 +414,7 @@ test('Codex proxy fails closed and drops effort when providers.models is absent 
   const adapter = createCodexAdapter({
     home,
     rpc,
-    connect: async () => rpc,
+    proxyRpc: async () => rpc,
     providers: {
       list: () => [],
       assigned: (id) => assigned.get(id),

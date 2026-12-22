@@ -55,7 +55,12 @@ import {
 } from './model-cache.ts';
 import { decode, fullThread, item, summary, thread, turn } from './protocol.ts';
 import type { FullThread, Thread as CodexThreadHeader } from './protocol.ts';
-import { liveApproval, observeApprovals, waitingForApproval } from './approvals.ts';
+import {
+  liveApproval,
+  observeApprovals,
+  reportApprovalDiagnostic,
+  waitingForApproval,
+} from './approvals.ts';
 import {
   codexLiveSwitchUnsupportedError,
   codexPermissionModes,
@@ -425,20 +430,19 @@ async function replyRoute(
 }
 
 /**
- * Fork spawns a fresh native thread from recorded history, so it requires a reachable
- * original directory and at least one history record. Read-only sessions only expose it
- * for stall states that Fork escapes: a reported runtime error or a live writer lock.
+ * Fork spawns a fresh native thread from recorded history without mutating the
+ * original thread, so any directly addressable thread with reachable directory
+ * and recorded history remains forkable—including approval/input waits,
+ * unconfirmed turns, detached owners, runtime errors, and live writer locks.
  */
 async function canForkThread(
   t: FullThread,
   context: NativeRoute,
   route: ReplyRoute,
-  writerHeld: boolean,
 ): Promise<boolean> {
   if (context.mode === 'read-only') return false;
   if (!acceptsDirectInput(t)) return false;
   if (route.mode === 'resume') return true;
-  if (route.mode === 'read-only' && t.status.type !== 'systemError' && !writerHeld) return false;
   if (!t.path && !t.turns.length) return false;
   return Boolean(await originalDirectory(t.cwd));
 }
@@ -574,6 +578,16 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     const assigned = providers?.assigned(t.id);
     const pooled = assigned && proxyPool.get(assigned);
     const managed = pooled && (await pooled.rpc) === rpc ? assigned : undefined;
+    if (
+      !options.resolveRoute &&
+      !managed &&
+      assigned &&
+      assigned !== nativeProviderId &&
+      t.modelProvider === assigned &&
+      providers?.list().some((profile) => profile.id === assigned && profile.mode === 'proxy')
+    ) {
+      return { mode: 'available' };
+    }
     const contextOptions: NativeContextOptions = {
       home: canonicalHome,
       ...(managed && { managedProvider: managed }),
@@ -877,6 +891,12 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     if (assigned && assigned !== nativeProviderId) {
       const pooled = proxyPool.get(assigned);
       if (!pooled) {
+        reportApprovalDiagnostic({
+          stage: decision ? 'decide' : 'inspect',
+          outcome: 'missing_proxy_owner',
+          threadId: id,
+          providerId: assigned,
+        });
         if (decision)
           throw new PierError('approval_stale', '该会话的原生审批已结束或执行实例已变更。', 409);
         return [];
@@ -889,7 +909,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           throw new PierError('approval_stale', '该会话的原生审批已结束或执行实例已变更。', 409);
         return [];
       }
-      return await liveApproval(rpc, t, decision);
+      return await liveApproval(rpc, t, decision, assigned);
     }
     // Only the original stdio process owns its pending requests. Socket observers can rejoin.
     const control = connection ? await connection : options.rpc;
@@ -904,7 +924,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           throw new PierError('approval_stale', '该会话的原生审批已结束或执行实例已变更。', 409);
         return [];
       }
-      return await liveApproval(rpc, t, decision);
+      return await liveApproval(rpc, t, decision, nativeProviderId);
     } finally {
       if (rpc !== control) await rpc.close?.();
     }
@@ -915,6 +935,13 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       t.status.type === 'active' &&
       (!assigned || assigned === nativeProviderId || (await proxyPool.get(assigned)?.rpc) === rpc)
     );
+  }
+
+  async function interruptibleTurn(rpc: CodexRpc, t: FullThread, route: ReplyRoute) {
+    if (!(await activeOwner(rpc, t))) return;
+    if (route.mode === 'steer') return route.turnId;
+    if (!acceptsDirectInput(t) || !(await owned(rpc, t.id))) return;
+    return t.turns.findLast((turn) => turn.status === 'inProgress')?.id;
   }
 
   async function deliveryTurn(rpc: CodexRpc, t: FullThread, route: ReplyRoute) {
@@ -990,18 +1017,40 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         ? context
         : await replyRoute(rpc, t, activity, observed.writerHeld);
     const access: Access = route.mode === 'read-only' ? route : { mode: 'reply' };
-    const [canFork, canReview, pendingQuestions, { steerableTurnId, queuedMessages }] =
-      await Promise.all([
-        canForkThread(t, context, route, observed.writerHeld),
-        context.mode === 'available' && waitingForApproval(t) ? owned(rpc, t.id) : false,
-        context.mode === 'available' ? questionsFor(rpc, projected, route) : [],
-        (async () => {
-          const turnId =
-            context.mode === 'available' ? await deliveryTurn(rpc, t, route) : undefined;
-          const queued = turnId ? await readQueue(rpc, t.id) : undefined;
-          return { steerableTurnId: turnId, queuedMessages: queued };
-        })(),
-      ]);
+    const assigned = providers?.assigned(t.id);
+    if (
+      waitingForApproval(t) &&
+      assigned &&
+      assigned !== nativeProviderId &&
+      !proxyPool.get(assigned)
+    ) {
+      reportApprovalDiagnostic({
+        stage: 'detail',
+        outcome: 'missing_proxy_owner',
+        threadId: t.id,
+        providerId: assigned,
+      });
+    }
+    const [
+      canFork,
+      canReview,
+      pendingQuestions,
+      interruptibleTurnId,
+      { steerableTurnId, queuedMessages },
+    ] = await Promise.all([
+      canForkThread(t, context, route),
+      (async () =>
+        context.mode === 'available' && waitingForApproval(t)
+          ? (await activeOwner(rpc, t)) && (await owned(rpc, t.id))
+          : false)(),
+      context.mode === 'available' ? questionsFor(rpc, projected, route) : [],
+      context.mode === 'available' ? interruptibleTurn(rpc, t, route) : undefined,
+      (async () => {
+        const turnId = context.mode === 'available' ? await deliveryTurn(rpc, t, route) : undefined;
+        const queued = turnId ? await readQueue(rpc, t.id) : undefined;
+        return { steerableTurnId: turnId, queuedMessages: queued };
+      })(),
+    ]);
     const replySelection: ReplySettings | undefined =
       t.model || permissionMode
         ? {
@@ -1026,7 +1075,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       ...(replySelection && { replySelection }),
       ...((route.mode === 'start' || route.mode === 'resume') && { canConfigureReply: true }),
       ...(route.mode === 'resume' && { resumesOnSend: true }),
-      ...(route.mode === 'steer' && { interruptibleTurnId: route.turnId }),
+      ...(interruptibleTurnId && { interruptibleTurnId }),
     };
   }
   return {
@@ -1493,7 +1542,8 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const t = await readTurns(rpc, nativeId, 'control');
       await requireContext(rpc, t);
       const route = await replyRoute(rpc, t, activity);
-      if (route.mode !== 'steer' || route.turnId !== turnId)
+      const activeTurnId = await interruptibleTurn(rpc, t, route);
+      if (!activeTurnId || activeTurnId !== turnId)
         throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
       const result = await rpc.request('turn/interrupt', { threadId: nativeId, turnId });
       if (!z.object({}).safeParse(result).success)
