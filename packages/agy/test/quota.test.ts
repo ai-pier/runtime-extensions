@@ -405,7 +405,7 @@ test('Agy identity fails closed on symlinks, standalone mismatch despite direct 
       watchFiles: false,
       quotaScope: () => ({ quotaScopeId: 'custom-scope', accountGeneration: 'gen-1' }),
       providers: {
-        assigned: (id) => (id === 'proxy-session' ? 'custom-proxy' : undefined),
+        assigned: (id: string) => (id === 'proxy-session' ? 'custom-proxy' : undefined),
         remember: async () => undefined,
       } as unknown as import('@ai-pier/core').SessionProviderResolver,
     });

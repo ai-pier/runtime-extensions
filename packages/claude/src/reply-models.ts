@@ -97,17 +97,23 @@ export function createReplyModelReader(
       const models = new Map<string, ReplyModel>();
       for (const row of reported) {
         if (!row.value || models.has(row.value)) continue;
+        const efforts =
+          controls.effort && row.supportsEffort
+            ? (row.supportedEffortLevels ?? []).map((id) => ({ id, description: '' }))
+            : [];
+        const effortKinds =
+          efforts.length > 0
+            ? Object.fromEntries(efforts.map(({ id }) => [id, 'standard' as const]))
+            : undefined;
         models.set(row.value, {
           id: row.value,
           name: row.displayName || row.value,
           description: row.description,
           ...(row.resolvedModel &&
             row.resolvedModel !== row.value && { aliases: [row.resolvedModel] }),
-          ...(row.value === 'default' && { isDefault: true }),
-          efforts:
-            controls.effort && row.supportsEffort
-              ? (row.supportedEffortLevels ?? []).map((id) => ({ id, description: '' }))
-              : [],
+          ...(row.value === 'default' && { isDefault: true, defaultSource: 'native' as const }),
+          efforts,
+          ...(effortKinds && { effortKinds }),
         });
       }
       const nativeDefault = models.get('default');

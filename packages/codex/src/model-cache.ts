@@ -43,6 +43,19 @@ const modelListPage = z.object({
   nextCursor: z.string().nullish(),
 });
 
+function classifyCodexEffortKinds(
+  efforts: readonly { id: string }[],
+): Record<string, 'standard' | 'auto-delegate' | 'persistent'> | undefined {
+  if (efforts.length === 0) return undefined;
+  const kinds: Record<string, 'standard' | 'auto-delegate' | 'persistent'> = {};
+  for (const { id } of efforts) {
+    if (id === 'ultra' || id === 'persistent') kinds[id] = 'persistent';
+    else if (id === 'auto') kinds[id] = 'auto-delegate';
+    else kinds[id] = 'standard';
+  }
+  return kinds;
+}
+
 export async function fetchCodexModelCatalog(rpc: CodexRpc): Promise<CodexModelCatalogBase> {
   const entries: Array<z.infer<typeof nativeModel>> = [];
   const cursors = new Set<string>();
@@ -70,14 +83,20 @@ export async function fetchCodexModelCatalog(rpc: CodexRpc): Promise<CodexModelC
   const models = new Map<string, ReplyModels['models'][number]>();
   for (const entry of entries) {
     if (entry.hidden || models.has(entry.model)) continue;
+    const efforts = entry.supportedReasoningEfforts.map((effort) => ({
+      id: effort.reasoningEffort,
+      description: effort.description,
+    }));
+    const effortKinds = classifyCodexEffortKinds(efforts);
     models.set(entry.model, {
       id: entry.model,
       name: entry.displayName,
-      efforts: entry.supportedReasoningEfforts.map((effort) => ({
-        id: effort.reasoningEffort,
-        description: effort.description,
-      })),
-      ...(entry.defaultReasoningEffort && { defaultEffort: entry.defaultReasoningEffort }),
+      efforts,
+      ...(effortKinds && { effortKinds }),
+      ...(entry.defaultReasoningEffort && {
+        defaultEffort: entry.defaultReasoningEffort,
+        defaultSource: 'native' as const,
+      }),
       acceptsImages: !entry.inputModalities || entry.inputModalities.includes('image'),
     });
   }
