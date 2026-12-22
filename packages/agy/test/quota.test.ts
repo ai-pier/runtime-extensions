@@ -559,7 +559,7 @@ test('Agy CLI and Agy App dynamically bind dual quota groups from usage descript
     watchFiles: false,
     allowCreate: true,
     bridge: {
-      health: async () => ({ ok: true, canSend: true, canCreate: true }),
+      health: async () => ({ ok: true, protocolVersion: 1, canSend: true, canCreate: true }),
       create: async () => ({ conversationId: 'conv-1' }),
       send: async () => ({ conversationId: 'conv-1' }),
     },
