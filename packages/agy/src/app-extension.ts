@@ -12,7 +12,7 @@ export default {
   protocolVersion: runtimeProtocolVersion,
   id: 'agy-app',
   label: 'Agy App',
-  create({ env, options: input, quotaScope }) {
+  create({ env, options: input, quotaScope, providers }) {
     const options = runtimeStringOptions(input, [
       'profile',
       'bridgeSocket',
@@ -27,10 +27,13 @@ export default {
       adapter: createAgyAppAdapter({
         profile: source,
         env,
+        ...(providers && { providers: providers(source) }),
         ...(options.bridgeSocket && { bridgeSocket: String(options.bridgeSocket) }),
         ...(options.sidecarId && { sidecarId: String(options.sidecarId) }),
         ...(options.executable && { executable: String(options.executable) }),
-        ...(quotaScope && { quotaScope: () => quotaScope(source) }),
+        ...(quotaScope && {
+          quotaScope: (accountIdentity?: string) => quotaScope(source, accountIdentity),
+        }),
       }),
     };
   },

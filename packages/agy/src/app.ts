@@ -60,6 +60,7 @@ import {
 } from './app-input.ts';
 import { createAppOverlay, emptySnapshot } from './app-overlay.ts';
 import { createAgyAppQuota, type AgyAppQuotaHooks } from './app-quota.ts';
+import { agyAppQuotaAttribution } from './quota-attribution.ts';
 export { resolveAppModelSlug } from './app-models.ts';
 const execFileAsync = promisify(execFile);
 const diagnostics = channel('ai-pier.agy-app.observation');
@@ -72,6 +73,7 @@ function diagnosticCode(error: unknown): string {
 }
 
 export interface AgyAppOptions extends AgyAppQuotaHooks {
+  providers?: import('@ai-pier/core').SessionProviderResolver;
   profile?: string;
   env?: NodeJS.ProcessEnv;
   executable?: string;
@@ -299,12 +301,17 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
 
   const adapter: Adapter = {
     agent: 'agy-app',
-    ...quota,
-    readQuotaAttribution: async () => ({
-      channel: 'unknown',
-      reason: 'missing-provenance',
-      observedAt: new Date().toISOString(),
-    }),
+    quotaCapabilities: quota.quotaCapabilities,
+    quotaScope: quota.quotaScope,
+    readQuota: quota.readQuota,
+    sessionProvider: (nativeId) => options.providers?.assigned(nativeId),
+    readQuotaAttribution: async (nativeId) => {
+      const assigned = options.providers?.assigned(nativeId);
+      if (assigned && assigned !== 'native') {
+        return { channel: 'unknown', reason: 'conflict', observedAt: new Date().toISOString() };
+      }
+      return agyAppQuotaAttribution(quota.verifiedUnifiedScope());
+    },
     supportsImageInput: true,
     async list() {
       const stored = (await listStoredSessions(profile)) ?? [];

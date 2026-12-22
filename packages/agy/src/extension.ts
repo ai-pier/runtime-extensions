@@ -23,7 +23,9 @@ export default {
       adapter: createAgyAdapter({
         profile: source,
         providers: providers?.(source),
-        quotaScope: quotaScope ? () => quotaScope(source) : undefined,
+        quotaScope: quotaScope
+          ? (accountIdentity?: string) => quotaScope(source, accountIdentity)
+          : undefined,
         executable: options.executable,
         env,
         mcp: sessionMcp(source),

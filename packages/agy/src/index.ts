@@ -1,5 +1,6 @@
 import { createAgyCliQuota } from './cli-quota.ts';
 import { agyQuotaAttribution } from './quota-attribution.ts';
+import { resolveAgyQuotaIdentity } from './quota-identity.ts';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -82,7 +83,9 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     profile,
     executable,
     env,
+    label: 'Agy CLI',
     scope: options.quotaScope,
+    accountIdentity: () => resolveAgyQuotaIdentity({ profile, kind: 'cli', env }),
     execute: options.quotaCommand,
     modelGroups: options.quotaModelGroups,
   });
