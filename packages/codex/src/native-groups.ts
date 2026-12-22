@@ -14,8 +14,13 @@ const MAX_CACHE_ENTRIES = 512;
 const MAX_QUERY_IDS_PER_BATCH = 500;
 const QUERY_CHUNK_SIZE = 100;
 
-/** Per-home single-flight guard ensuring at most 1 active SQLite Worker per Codex home directory. */
-const activeQueriesByHome = new Map<string, Promise<void>>();
+interface ActiveProjectFlight {
+  requestedIds: ReadonlySet<string>;
+  promise: Promise<ProjectLookupWorkerResult>;
+}
+
+/** Per-home single-flight guard sharing one Worker result across concurrent callers/instances. */
+const activeQueriesByHome = new Map<string, ActiveProjectFlight>();
 
 interface ProjectLookupWorkerInput {
   home: string;
@@ -149,7 +154,12 @@ function queryProjectsOffThread(
       clearTimeout(timer);
       void worker
         .terminate()
-        .catch(() => {})
+        .catch(() => {
+          diagnostics.publish({
+            stage: 'native-groups-worker-terminate',
+            code: 'terminate_failed',
+          });
+        })
         .finally(() => {
           resolve(result);
         });
@@ -278,53 +288,63 @@ export class CodexNativeGroupResolver {
     return missing;
   }
 
+  private applyLookupResult(
+    ids: Iterable<string>,
+    result: ProjectLookupWorkerResult,
+    publishDiagnostic: boolean,
+  ): void {
+    const expiresAt = this.now() + this.ttlMs;
+    if (!result.ok) {
+      if (publishDiagnostic) {
+        diagnostics.publish({
+          stage: 'native-groups-db',
+          code: result.code,
+        });
+      }
+      for (const id of ids) {
+        this.setCached(id, undefined, expiresAt);
+      }
+      return;
+    }
+
+    const foundMap = new Map(result.found);
+    for (const id of ids) {
+      this.setCached(id, foundMap.get(id), expiresAt);
+    }
+  }
+
   private async ensureProjectsLoaded(projectIds: readonly string[]): Promise<void> {
     if (projectIds.length === 0) return;
 
-    // Single-flight coalescing per Codex home directory (max 1 concurrent Worker per DB path).
+    // Cross-instance single-flight coalescing per Codex home directory:
+    // concurrent resolvers share the exact same Worker result instead of queuing a second Worker.
     while (true) {
       const missing = this.collectMissing(projectIds, this.now());
       if (missing.length === 0) return;
 
       const existingFlight = activeQueriesByHome.get(this.homeKey);
       if (existingFlight) {
-        await existingFlight;
+        const sharedResult = await existingFlight.promise;
+        this.applyLookupResult(existingFlight.requestedIds, sharedResult, false);
         continue;
       }
 
-      const flight = (async () => {
-        const result = await queryProjectsOffThread(
-          {
-            home: this.home,
-            dbFilename: STATE_DB_FILENAME,
-            ids: missing,
-            busyTimeoutMs: this.busyTimeoutMs,
-            chunkSize: QUERY_CHUNK_SIZE,
-          },
-          this.workerTimeoutMs,
-        );
-
-        const expiresAt = this.now() + this.ttlMs;
-        if (!result.ok) {
-          diagnostics.publish({
-            stage: 'native-groups-db',
-            code: result.code,
-          });
-          for (const id of missing) {
-            this.setCached(id, undefined, expiresAt);
-          }
-          return;
-        }
-
-        const foundMap = new Map(result.found);
-        for (const id of missing) {
-          this.setCached(id, foundMap.get(id), expiresAt);
-        }
-      })();
-
+      const requestedIds = new Set(missing);
+      const promise = queryProjectsOffThread(
+        {
+          home: this.home,
+          dbFilename: STATE_DB_FILENAME,
+          ids: missing,
+          busyTimeoutMs: this.busyTimeoutMs,
+          chunkSize: QUERY_CHUNK_SIZE,
+        },
+        this.workerTimeoutMs,
+      );
+      const flight: ActiveProjectFlight = { requestedIds, promise };
       activeQueriesByHome.set(this.homeKey, flight);
       try {
-        await flight;
+        const result = await promise;
+        this.applyLookupResult(missing, result, true);
       } finally {
         if (activeQueriesByHome.get(this.homeKey) === flight) {
           activeQueriesByHome.delete(this.homeKey);

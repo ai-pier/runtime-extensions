@@ -126,6 +126,7 @@ test('CodexNativeGroupResolver runs on-demand IN(...) lookup off main thread wit
     subscribe('ai-pier.codex.observation', onSpawn);
     try {
       const resolver = new CodexNativeGroupResolver(dir, { ttlMs: 5_000, now: () => clock });
+      const resolverB = new CodexNativeGroupResolver(dir, { ttlMs: 5_000, now: () => clock });
       const t1 = makeThread({
         id: 'thr_1',
         section: { id: 'sec_1', name: 'Matters Import' },
@@ -139,15 +140,17 @@ test('CodexNativeGroupResolver runs on-demand IN(...) lookup off main thread wit
       });
       const tPlain = makeThread({ id: 'thr_plain', cwd: '/workspace/plain' });
 
-      // P1-6: Concurrent cold-cache lookups coalesce into a single Worker (single-flight)!
+      // P1-6: Concurrent cold-cache lookups across TWO DISTINCT resolver instances coalesce into a single Worker!
       const concurrentBatches = await Promise.all([
         resolver.resolveBatch([t1, t2, tPlain]),
+        resolverB.resolveBatch([t1, t2, tPlain]),
         resolver.resolveBatch([t1, t2, tPlain]),
-        resolver.resolveBatch([t1, t2, tPlain]),
-        resolver.resolveBatch([t1, t2, tPlain]),
+        resolverB.resolveBatch([t1, t2, tPlain]),
       ]);
       assert.equal(spawns.length, 1);
       const batch = concurrentBatches[0];
+      assert.deepEqual(concurrentBatches[1].get('thr_1'), batch.get('thr_1'));
+      assert.deepEqual(concurrentBatches[1].get('thr_2'), batch.get('thr_2'));
       assert.deepEqual(batch.get('thr_1'), [
         { id: 'section:sec_1', name: 'Matters Import', kind: 'section' },
         { id: 'project:proj_1', name: 'AI Pier Core', kind: 'project' },
@@ -338,4 +341,34 @@ test('reconcileListedThreads preserves undefined backfill while honoring explici
   assert.equal(reconciledSameTsCleared.length, 1);
   assert.equal(reconciledSameTsCleared[0].section, null);
   assert.equal(reconciledSameTsCleared[0].projectId, null);
+
+  // Case 6 (P2-1): three same-path snapshots (older grouped < newer null < newest undefined) ->
+  // newer explicit `null` MUST block older grouped snapshot from backfilling!
+  const snapOlderGrouped = makeThread({
+    id: 'thr_three',
+    path: '/rollouts/three.jsonl',
+    updatedAt: 1_760_000_100,
+    section: { id: 'sec_old', name: 'Old Group' },
+    projectId: 'proj_old',
+  });
+  const snapNewerCleared = makeThread({
+    id: 'thr_three',
+    path: '/rollouts/three.jsonl',
+    updatedAt: 1_760_000_200,
+    section: null,
+    projectId: null,
+  });
+  const snapNewestOmitted = makeThread({
+    id: 'thr_three',
+    path: '/rollouts/three.jsonl',
+    updatedAt: 1_760_000_300,
+  });
+  const reconciledThree = await reconcileListedThreads(
+    [snapOlderGrouped, snapNewerCleared, snapNewestOmitted],
+    async () => undefined,
+  );
+  assert.equal(reconciledThree.length, 1);
+  assert.equal(reconciledThree[0].updatedAt, 1_760_000_300);
+  assert.equal(reconciledThree[0].section, null);
+  assert.equal(reconciledThree[0].projectId, null);
 });

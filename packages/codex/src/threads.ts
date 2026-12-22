@@ -21,9 +21,13 @@ function statusPriority(type: string): number {
 function preserveGroupMetadata(primary: Thread, samePathCandidates: readonly Thread[]): Thread {
   let section = primary.section;
   let projectId = primary.projectId;
-  // Distinguish explicit `null` (group explicitly cleared) from `undefined` (omitted by older/rollout scan).
+  // Resolve each group field independently by freshness (newest updatedAt, then later observation).
+  // A newer explicit `null` (ungrouped) blocks any older grouped snapshot from backfilling it.
   if (section === undefined || projectId === undefined) {
-    for (const candidate of samePathCandidates) {
+    const orderedByFreshness = samePathCandidates
+      .map((candidate, index) => ({ candidate, index }))
+      .sort((a, b) => b.candidate.updatedAt - a.candidate.updatedAt || b.index - a.index);
+    for (const { candidate } of orderedByFreshness) {
       if (section === undefined && candidate.section !== undefined) section = candidate.section;
       if (projectId === undefined && candidate.projectId !== undefined)
         projectId = candidate.projectId;
