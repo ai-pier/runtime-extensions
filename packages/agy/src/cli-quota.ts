@@ -72,44 +72,64 @@ export function createAgyCliQuota(options: {
   modelGroups?: Readonly<Record<string, readonly string[]>>;
 }) {
   let snapshot: LocalQuotaSnapshot | undefined;
-  const resolveVerifiedUnifiedScope = (): LocalQuotaScope | undefined => {
-    if (!options.scope) return undefined;
+  let snapshotFromVerifiedIdentity = false;
+  let everVerifiedIdentity = false;
+
+  const resolveCurrentScope = (): {
+    identity: string | undefined;
+    scope: LocalQuotaScope | undefined;
+    verifiedUnified: boolean;
+  } => {
+    if (!options.scope) return { identity: undefined, scope: undefined, verifiedUnified: false };
     const identity = options.accountIdentity?.();
-    if (!identity) return undefined;
     const current = options.scope(identity);
-    if (snapshot && !sameScope(snapshot.scope, current)) {
-      snapshot = undefined;
+    if (identity !== undefined) {
+      everVerifiedIdentity = true;
+      if (snapshot && (!sameScope(snapshot.scope, current) || !snapshotFromVerifiedIdentity)) {
+        snapshot = undefined;
+        snapshotFromVerifiedIdentity = false;
+      }
+      return { identity, scope: current, verifiedUnified: true };
     }
-    return current;
+    // Identity is absent or unparseable: drop any snapshot previously tied to a verified account.
+    if (snapshot && (snapshotFromVerifiedIdentity || !sameScope(snapshot.scope, current))) {
+      snapshot = undefined;
+      snapshotFromVerifiedIdentity = false;
+    }
+    return { identity: undefined, scope: current, verifiedUnified: false };
   };
+
   return {
     capabilities: { active: 'supported' as const, passive: false },
-    verifiedUnifiedScope: resolveVerifiedUnifiedScope,
+    verifiedUnifiedScope: () => {
+      const resolved = resolveCurrentScope();
+      return resolved.verifiedUnified ? resolved.scope : undefined;
+    },
     scope: () => {
-      const unified = resolveVerifiedUnifiedScope();
-      if (unified) return unified;
-      const current = options.scope?.(undefined);
-      if (snapshot && current && sameScope(current, snapshot.scope)) {
-        return snapshot.scope;
-      }
-      if (snapshot && current && !sameScope(current, snapshot.scope)) {
-        snapshot = undefined;
-      }
-      return undefined;
+      const resolved = resolveCurrentScope();
+      if (resolved.verifiedUnified) return resolved.scope;
+      // Once unified identity was observed and later lost (logout/unparseable), stay unverified.
+      if (everVerifiedIdentity) return undefined;
+      return snapshot && resolved.scope && sameScope(resolved.scope, snapshot.scope)
+        ? snapshot.scope
+        : undefined;
     },
     async read(input: QuotaReadOptions): Promise<LocalQuotaReadResult> {
-      const identity = options.accountIdentity?.();
+      const resolved = resolveCurrentScope();
       if (input.mode === 'cached') {
         if (!snapshot) return { kind: 'unavailable', reason: 'not-observed' };
-        const current = options.scope?.(identity);
-        if (current && !sameScope(current, snapshot.scope)) {
+        if (everVerifiedIdentity && !resolved.verifiedUnified) {
           snapshot = undefined;
+          snapshotFromVerifiedIdentity = false;
           return { kind: 'unavailable', reason: 'not-observed' };
         }
         return { kind: 'available', snapshot };
       }
       if (!options.scope) return { kind: 'unavailable', reason: 'scope-unverified' };
-      const scope = options.scope(identity);
+      if (everVerifiedIdentity && !resolved.verifiedUnified) {
+        return { kind: 'unavailable', reason: 'scope-unverified' };
+      }
+      const scope = resolved.scope;
       if (!scope) return { kind: 'unavailable', reason: 'scope-unverified' };
       const signal = input.signal
         ? AbortSignal.any([input.signal, AbortSignal.timeout(10000)])
@@ -131,13 +151,22 @@ export function createAgyCliQuota(options: {
         } catch {
           return { kind: 'failed', code: 'protocol-error' };
         }
+        // Re-check unified account identity after the async command completes to avoid cross-account races.
+        const post = resolveCurrentScope();
+        if (everVerifiedIdentity && !post.verifiedUnified) {
+          return { kind: 'unavailable', reason: 'scope-unverified' };
+        }
+        if (!post.scope || !sameScope(post.scope, scope)) {
+          return { kind: 'unavailable', reason: 'scope-unverified' };
+        }
         snapshot = normalizeAgyQuota(
           raw,
-          scope,
+          post.scope,
           new Date().toISOString(),
           options.modelGroups,
           options.label ?? 'Agy CLI',
         );
+        snapshotFromVerifiedIdentity = post.verifiedUnified;
         return { kind: 'available', snapshot };
       } catch (error) {
         if (input.signal?.aborted) throw input.signal.reason;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -172,14 +172,17 @@ test('parseAgyUnifiedAccountIdentity normalizes email, enforces unified=true and
   assert.equal(parseAgyUnifiedAccountIdentity('{broken-json'), undefined);
 });
 
-test('Agy CLI and Agy App resolve identical accountIdentity for unified login and wire App attribution', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'pier-agy-shared-identity-'));
-  const cliProfile = join(root, 'antigravity-cli');
-  const appProfile = join(root, 'antigravity');
+test('Agy CLI and Agy App resolve identical accountIdentity for unified login, wire App attribution, and detach on logout', async () => {
+  const fakeHome = await mkdtemp(join(tmpdir(), 'pier-agy-shared-identity-'));
+  const geminiRoot = join(fakeHome, '.gemini');
+  const cliProfile = join(geminiRoot, 'antigravity-cli');
+  const appProfile = join(geminiRoot, 'antigravity');
+  const env = { HOME: fakeHome };
   await mkdir(cliProfile, { recursive: true });
   await mkdir(appProfile, { recursive: true });
+  const cliTokenPath = join(cliProfile, UNIFIED_OAUTH_FILENAME);
   await writeFile(
-    join(cliProfile, UNIFIED_OAUTH_FILENAME),
+    cliTokenPath,
     JSON.stringify({
       token: 'secret-token-never-used',
       auth_method: 'consumer',
@@ -188,7 +191,7 @@ test('Agy CLI and Agy App resolve identical accountIdentity for unified login an
     }),
   );
   await writeFile(
-    join(root, APP_STANDALONE_OAUTH_FILENAME),
+    join(geminiRoot, APP_STANDALONE_OAUTH_FILENAME),
     JSON.stringify({
       token: 'secret-app-token',
       auth_method: 'consumer',
@@ -197,30 +200,33 @@ test('Agy CLI and Agy App resolve identical accountIdentity for unified login an
     }),
   );
   try {
-    const cliIdentity = resolveAgyQuotaIdentity({ profile: cliProfile, kind: 'cli' });
-    const appIdentity = resolveAgyQuotaIdentity({ profile: appProfile, kind: 'app' });
+    const cliIdentity = resolveAgyQuotaIdentity({ profile: cliProfile, kind: 'cli', env });
+    const appIdentity = resolveAgyQuotaIdentity({ profile: appProfile, kind: 'app', env });
     assert.equal(cliIdentity, 'antigravity:unified:devuser@example.com');
     assert.equal(appIdentity, cliIdentity);
 
     const seenIdentities: Array<{ who: string; identity?: string }> = [];
     const sharedScope = { quotaScopeId: 'shared-agy-pool', accountGeneration: 'gen-1' };
+    const detachedScope = { quotaScopeId: 'detached-pool', accountGeneration: 'gen-detached' };
     const cli = createAgyAdapter({
       profile: cliProfile,
       executable: 'agy-test',
+      env,
       watchFiles: false,
       quotaScope: (identity) => {
         seenIdentities.push({ who: 'cli', identity });
-        return sharedScope;
+        return identity ? sharedScope : detachedScope;
       },
       quotaCommand: async () => ({ stdout: JSON.stringify(raw) }),
     });
     const app = createAgyAppAdapter({
       profile: appProfile,
       executable: 'agy-test',
+      env,
       watchFiles: false,
       quotaScope: (identity) => {
         seenIdentities.push({ who: 'app', identity });
-        return sharedScope;
+        return identity ? sharedScope : detachedScope;
       },
       quotaCommand: async () => ({ stdout: JSON.stringify(raw) }),
     });
@@ -231,7 +237,7 @@ test('Agy CLI and Agy App resolve identical accountIdentity for unified login an
     assert.ok(seenIdentities.some((item) => item.who === 'cli' && item.identity === cliIdentity));
     assert.ok(seenIdentities.some((item) => item.who === 'app' && item.identity === appIdentity));
 
-    // App session attribution now binds to native subscription using the verified unified scope.
+    // App session attribution binds to native subscription using the verified unified scope.
     const attribution = await app.readQuotaAttribution?.('conv-1');
     assert.equal(attribution?.channel, 'native');
     if (attribution?.channel !== 'native') throw new Error('expected native attribution');
@@ -246,73 +252,122 @@ test('Agy CLI and Agy App resolve identical accountIdentity for unified login an
       assert.deepEqual(appRefresh.snapshot.scope, sharedScope);
     }
 
+    // P0-1: Logout / identity file removal immediately clears cached snapshot, returns undefined scope,
+    // notifies host with undefined identity to detach, and resets attribution to missing-provenance.
+    await unlink(cliTokenPath);
+    assert.equal(await app.quotaScope?.(), undefined);
+    assert.deepEqual(await app.readQuota?.({ mode: 'cached' }), {
+      kind: 'unavailable',
+      reason: 'not-observed',
+    });
+    assert.deepEqual(await app.readQuota?.({ mode: 'refresh' }), {
+      kind: 'unavailable',
+      reason: 'scope-unverified',
+    });
+    const afterLogoutAttr = await app.readQuotaAttribution?.('conv-1');
+    assert.equal(afterLogoutAttr?.channel, 'unknown');
+    if (afterLogoutAttr?.channel === 'unknown') {
+      assert.equal(afterLogoutAttr.reason, 'missing-provenance');
+    }
+    assert.ok(seenIdentities.some((item) => item.who === 'app' && item.identity === undefined));
+
     await cli.close?.();
     await app.close?.();
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rm(fakeHome, { recursive: true, force: true });
   }
 });
 
-test('Agy App isolates different accounts, honors custom PIER_AGY_HOME, and rejects external provider conflict', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'pier-agy-isolation-'));
-  const cliProfile = join(root, 'antigravity-cli');
-  const appProfile = join(root, 'antigravity');
-  const customCli = join(root, 'custom-cli');
+test('Agy identity fails closed on symlinks, standalone mismatch despite direct app token, custom profiles, and external provider conflict', async () => {
+  const fakeHome = await mkdtemp(join(tmpdir(), 'pier-agy-isolation-'));
+  const geminiRoot = join(fakeHome, '.gemini');
+  const cliProfile = join(geminiRoot, 'antigravity-cli');
+  const appProfile = join(geminiRoot, 'antigravity');
+  const customProfile = join(fakeHome, 'custom-cli');
+  const env = { HOME: fakeHome };
   await mkdir(cliProfile, { recursive: true });
   await mkdir(appProfile, { recursive: true });
-  await mkdir(customCli, { recursive: true });
+  await mkdir(customProfile, { recursive: true });
   try {
     // Missing token files fail closed to undefined.
-    assert.equal(resolveAgyQuotaIdentity({ profile: cliProfile, kind: 'cli' }), undefined);
-    assert.equal(resolveAgyQuotaIdentity({ profile: appProfile, kind: 'app' }), undefined);
+    assert.equal(resolveAgyQuotaIdentity({ profile: cliProfile, kind: 'cli', env }), undefined);
+    assert.equal(resolveAgyQuotaIdentity({ profile: appProfile, kind: 'app', env }), undefined);
     assert.equal(agyAppQuotaAttribution(undefined).channel, 'unknown');
 
-    // Different accounts between CLI and standalone App token fail closed (never merge).
+    // P1-1: Symlinks are strictly rejected (never followed).
+    const externalFile = join(fakeHome, 'real-token.json');
+    await writeFile(
+      externalFile,
+      JSON.stringify({ unified: true, id_token_email: 'symlink@example.com' }),
+    );
+    await symlink(externalFile, join(cliProfile, UNIFIED_OAUTH_FILENAME));
+    assert.equal(resolveAgyQuotaIdentity({ profile: cliProfile, kind: 'cli', env }), undefined);
+    await unlink(join(cliProfile, UNIFIED_OAUTH_FILENAME));
+
+    // P1-1: Custom profile directory not matching <HOME>/.gemini/antigravity-cli fails closed
+    // because `agy usage --json` always reads <HOME>/.gemini/antigravity-cli.
+    await writeFile(
+      join(customProfile, UNIFIED_OAUTH_FILENAME),
+      JSON.stringify({ unified: true, id_token_email: 'custom@example.com' }),
+    );
+    assert.equal(
+      resolveAgyQuotaIdentity({
+        profile: customProfile,
+        kind: 'cli',
+        env: { HOME: fakeHome, PIER_AGY_HOME: customProfile },
+      }),
+      undefined,
+    );
+    assert.equal(
+      resolveAgyQuotaIdentity({
+        profile: join(fakeHome, 'custom-app'),
+        kind: 'app',
+        env: { HOME: fakeHome, PIER_AGY_HOME: customProfile },
+      }),
+      undefined,
+    );
+
+    // P1-1: Even if direct app token matches CLI, a conflicting or unified=false standalone
+    // Desktop App token forces fail-closed undefined (never bypassed).
     await writeFile(
       join(cliProfile, UNIFIED_OAUTH_FILENAME),
       JSON.stringify({ unified: true, id_token_email: 'alice@example.com' }),
     );
     await writeFile(
-      join(root, APP_STANDALONE_OAUTH_FILENAME),
+      join(appProfile, UNIFIED_OAUTH_FILENAME),
+      JSON.stringify({ unified: true, id_token_email: 'alice@example.com' }),
+    );
+    await writeFile(
+      join(geminiRoot, APP_STANDALONE_OAUTH_FILENAME),
       JSON.stringify({ unified: true, id_token_email: 'bob@example.com' }),
     );
     assert.equal(
-      resolveAgyQuotaIdentity({ profile: cliProfile, kind: 'cli' }),
+      resolveAgyQuotaIdentity({ profile: cliProfile, kind: 'cli', env }),
       'antigravity:unified:alice@example.com',
     );
-    assert.equal(resolveAgyQuotaIdentity({ profile: appProfile, kind: 'app' }), undefined);
+    assert.equal(resolveAgyQuotaIdentity({ profile: appProfile, kind: 'app', env }), undefined);
 
-    // Direct token inside appProfile keeps distinct account identity isolated from CLI.
+    // Standalone token with unified:false also fails closed.
     await writeFile(
-      join(appProfile, UNIFIED_OAUTH_FILENAME),
-      JSON.stringify({ unified: true, id_token_email: 'bob@example.com' }),
+      join(geminiRoot, APP_STANDALONE_OAUTH_FILENAME),
+      JSON.stringify({ unified: false, id_token_email: 'alice@example.com' }),
+    );
+    assert.equal(resolveAgyQuotaIdentity({ profile: appProfile, kind: 'app', env }), undefined);
+
+    // Align standalone token with CLI -> now both agree and resolve.
+    await writeFile(
+      join(geminiRoot, APP_STANDALONE_OAUTH_FILENAME),
+      JSON.stringify({ unified: true, id_token_email: 'alice@example.com' }),
     );
     assert.equal(
-      resolveAgyQuotaIdentity({ profile: appProfile, kind: 'app' }),
-      'antigravity:unified:bob@example.com',
-    );
-
-    // Custom PIER_AGY_HOME is honored when appProfile has no local token file.
-    const secondRoot = join(root, 'custom-env-app');
-    const secondApp = join(secondRoot, 'antigravity');
-    await mkdir(secondApp, { recursive: true });
-    await writeFile(
-      join(customCli, UNIFIED_OAUTH_FILENAME),
-      JSON.stringify({ unified: true, id_token_email: 'custom@example.com' }),
-    );
-    assert.equal(
-      resolveAgyQuotaIdentity({
-        profile: secondApp,
-        kind: 'app',
-        env: { PIER_AGY_HOME: customCli },
-      }),
-      'antigravity:unified:custom@example.com',
+      resolveAgyQuotaIdentity({ profile: appProfile, kind: 'app', env }),
+      'antigravity:unified:alice@example.com',
     );
 
     // External custom provider assignment reports conflict instead of native subscription.
     const appWithExternalProvider = createAgyAppAdapter({
-      profile: secondApp,
-      env: { PIER_AGY_HOME: customCli },
+      profile: appProfile,
+      env,
       watchFiles: false,
       quotaScope: () => ({ quotaScopeId: 'custom-scope', accountGeneration: 'gen-1' }),
       providers: {
@@ -320,16 +375,13 @@ test('Agy App isolates different accounts, honors custom PIER_AGY_HOME, and reje
         remember: async () => undefined,
       } as unknown as import('@ai-pier/core').SessionProviderResolver,
     });
-    assert.deepEqual(
-      (await appWithExternalProvider.readQuotaAttribution?.('proxy-session'))?.channel,
-      'unknown',
-    );
     const conflict = await appWithExternalProvider.readQuotaAttribution?.('proxy-session');
+    assert.equal(conflict?.channel, 'unknown');
     if (conflict?.channel === 'unknown') assert.equal(conflict.reason, 'conflict');
     const nativeApp = await appWithExternalProvider.readQuotaAttribution?.('native-session');
     assert.equal(nativeApp?.channel, 'native');
     await appWithExternalProvider.close?.();
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rm(fakeHome, { recursive: true, force: true });
   }
 });
