@@ -218,6 +218,98 @@ test('Codex parses permissions, MCP elicitation, extended command/network approv
     },
   });
 
+  // Permissions with valid allowlisted special path kind ('project_roots') succeeds
+  emit({
+    id: 'perm-special-ok',
+    method: 'item/permissions/requestApproval',
+    params: {
+      threadId: 'one',
+      turnId: 'turn-active',
+      itemId: 'item-perm-special-ok',
+      cwd: '/workspace/app',
+      permissions: {
+        network: null,
+        fileSystem: {
+          read: null,
+          write: null,
+          entries: [
+            {
+              path: { type: 'special', value: { kind: 'project_roots', subpath: 'dist' } },
+              access: 'write',
+            },
+          ],
+        },
+      },
+    },
+  });
+  cards = await liveApproval(rpc, thread);
+  assert.equal(cards.length, 1);
+  assert.deepEqual(cards[0].choices, ['accept', 'decline']);
+  assert.match(cards[0].description, /write:project_roots\/dist/);
+  await liveApproval(rpc, thread, { key: cards[0].key, choice: 'accept' });
+  assert.deepEqual(responses.at(-1), {
+    id: 'perm-special-ok',
+    result: {
+      permissions: {
+        fileSystem: {
+          read: null,
+          write: null,
+          entries: [
+            {
+              path: { type: 'special', value: { kind: 'project_roots', subpath: 'dist' } },
+              access: 'write',
+            },
+          ],
+        },
+      },
+      scope: 'turn',
+    },
+  });
+
+  // Permissions with non-allowlisted special.value.kind ('unknown' / future kind) or unknown top-level param fail closed
+  for (const [id, params] of [
+    [
+      'perm-special-unknown',
+      {
+        threadId: 'one',
+        turnId: 'turn-active',
+        itemId: 'item-perm-special-unknown',
+        cwd: '/workspace/app',
+        permissions: {
+          network: null,
+          fileSystem: {
+            read: null,
+            write: null,
+            entries: [
+              {
+                path: { type: 'special', value: { kind: 'unknown', path: '/etc' } },
+                access: 'read',
+              },
+            ],
+          },
+        },
+      },
+    ],
+    [
+      'perm-top-unknown',
+      {
+        threadId: 'one',
+        turnId: 'turn-active',
+        itemId: 'item-perm-top-unknown',
+        cwd: '/workspace/app',
+        scopeOverride: 'session',
+        permissions: { network: { enabled: true }, fileSystem: null },
+      },
+    ],
+  ] as const) {
+    emit({ id, method: 'item/permissions/requestApproval', params });
+    cards = await liveApproval(rpc, thread);
+    assert.equal(cards.length, 1, id);
+    assert.deepEqual(cards[0].choices, ['decline'], id);
+    await liveApproval(rpc, thread, { key: cards[0].key, choice: 'decline' });
+    assert.deepEqual(responses.at(-1), { id, result: { permissions: {}, scope: 'turn' } });
+  }
+
   // Permissions with unrecognized extra key or unknown entry access fail closed on accept but stay visible with safe decline
   emit({
     id: 'perm-2',
@@ -357,6 +449,17 @@ test('Codex parses permissions, MCP elicitation, extended command/network approv
             type: 'fileChange',
             changes: [{ path: 'bin/run.sh', kind: { type: 'chmod', mode: '0777' }, diff: '' }],
           },
+          {
+            id: 'fc-bad-diff-item',
+            type: 'fileChange',
+            changes: [
+              {
+                path: 'src/a.ts',
+                kind: { type: 'update', move_path: 42 },
+                diff: { lines: ['+1'] },
+              },
+            ],
+          },
         ],
       },
     ],
@@ -386,6 +489,27 @@ test('Codex parses permissions, MCP elicitation, extended command/network approv
   assert.match(cards[0].description, /未知变更操作\(chmod\)：bin\/run\.sh/);
   await liveApproval(rpc, richFileThread, { key: cards[0].key, choice: 'decline' });
   assert.deepEqual(responses.at(-1), { id: 'fc-unknown', result: { decision: 'decline' } });
+
+  // Non-string diff/move_path or unknown top-level param on item/fileChange/requestApproval fail closed
+  for (const [id, params] of [
+    ['fc-bad-diff', { threadId: 'one', turnId: 'turn-active', itemId: 'fc-bad-diff-item' }],
+    [
+      'fc-top-unknown',
+      {
+        threadId: 'one',
+        turnId: 'turn-active',
+        itemId: 'fc-rich-item',
+        escalationPolicy: 'session',
+      },
+    ],
+  ] as const) {
+    emit({ id, method: 'item/fileChange/requestApproval', params });
+    cards = await liveApproval(rpc, richFileThread);
+    assert.equal(cards.length, 1, id);
+    assert.deepEqual(cards[0].choices, ['decline'], id);
+    await liveApproval(rpc, richFileThread, { key: cards[0].key, choice: 'decline' });
+    assert.deepEqual(responses.at(-1), { id, result: { decision: 'decline' } });
+  }
 
   // item/fileChange/requestApproval without grantRoot/changes and without startedAtMs still renders card
   emit({
@@ -474,6 +598,45 @@ test('Codex parses permissions, MCP elicitation, extended command/network approv
     id: 'legacy-patch-unknown',
     result: { decision: { denied: { rejection: 'Declined by user.' } } },
   });
+
+  // Legacy applyPatchApproval with non-string content/unified_diff/move_path or unknown top-level param fails closed
+  for (const [id, params] of [
+    [
+      'legacy-patch-bad-content',
+      {
+        conversationId: 'one',
+        callId: 'call-4',
+        fileChanges: { 'src/bin.dat': { type: 'add', content: { base64: 'AAAA' } } },
+      },
+    ],
+    [
+      'legacy-patch-bad-update',
+      {
+        conversationId: 'one',
+        callId: 'call-5',
+        fileChanges: { 'src/a.ts': { type: 'update', unified_diff: 123, move_path: ['b.ts'] } },
+      },
+    ],
+    [
+      'legacy-patch-top-unknown',
+      {
+        conversationId: 'one',
+        callId: 'call-6',
+        fileChanges: { 'src/a.ts': { type: 'add', content: 'ok' } },
+        extraGrant: '/etc',
+      },
+    ],
+  ] as const) {
+    emit({ id, method: 'applyPatchApproval', params });
+    cards = await liveApproval(rpc, thread);
+    assert.equal(cards.length, 1, id);
+    assert.deepEqual(cards[0].choices, ['decline'], id);
+    await liveApproval(rpc, thread, { key: cards[0].key, choice: 'decline' });
+    assert.deepEqual(responses.at(-1), {
+      id,
+      result: { decision: { denied: { rejection: 'Declined by user.' } } },
+    });
+  }
 });
 
 test('Codex reports structured diagnostics when proxyPool misses an approval owner or cache is empty, while keeping Fork open', async (t) => {

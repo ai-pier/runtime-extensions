@@ -175,6 +175,44 @@ test('Agy CLI exposes canFork during waiting-approval, waiting-input, and writer
   assert.equal((await legacyConnectAdapter.read(activeId)).canFork, false);
   assert.equal(legacyProbeConnects, 1);
 
+  // Cold-start with supportsFork: undefined (legacy CLI omitting sessionCapabilities) fails closed on BOTH read and fork
+  const undefinedForkRpc: AgyRpc = {
+    async request(method) {
+      throw new Error('Should not invoke ' + method + ' when supportsFork is undefined');
+    },
+  };
+  const undefinedFixedAdapter = createAgyAdapter({
+    profile,
+    rpc: undefinedForkRpc,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => undefinedFixedAdapter.close?.());
+  assert.equal((await undefinedFixedAdapter.read(activeId)).canFork, false);
+  await assert.rejects(undefinedFixedAdapter.fork!(activeId, {}), {
+    code: 'fork_unavailable',
+    status: 409,
+  });
+
+  let undefinedProbeConnects = 0;
+  const undefinedConnectAdapter = createAgyAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+    connectRpc: async () => {
+      undefinedProbeConnects += 1;
+      return undefinedForkRpc;
+    },
+  });
+  t.after(() => undefinedConnectAdapter.close?.());
+  assert.equal((await undefinedConnectAdapter.read(activeId)).canFork, false);
+  assert.equal((await undefinedConnectAdapter.read(activeId)).canFork, false);
+  assert.equal(undefinedProbeConnects, 1);
+  await assert.rejects(undefinedConnectAdapter.fork!(activeId, {}), {
+    code: 'fork_unavailable',
+    status: 409,
+  });
+
   // Cold-start with missing CLI binary fails closed without spawning
   const missingCliAdapter = createAgyAdapter({
     profile,

@@ -1,18 +1,17 @@
 import { z } from 'zod';
 
+const fileSystemSpecialPathSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('root') }).strict(),
+  z.object({ kind: z.literal('minimal') }).strict(),
+  z.object({ kind: z.literal('project_roots'), subpath: z.string().nullish() }).strict(),
+  z.object({ kind: z.literal('tmpdir') }).strict(),
+  z.object({ kind: z.literal('slash_tmp') }).strict(),
+]);
+
 const fileSystemPathSchema = z.union([
   z.object({ type: z.literal('path'), path: z.string() }).strict(),
   z.object({ type: z.literal('glob_pattern'), pattern: z.string() }).strict(),
-  z
-    .object({
-      type: z.literal('special'),
-      value: z.looseObject({
-        kind: z.string(),
-        path: z.string().optional(),
-        subpath: z.string().nullish(),
-      }),
-    })
-    .strict(),
+  z.object({ type: z.literal('special'), value: fileSystemSpecialPathSchema }).strict(),
 ]);
 
 const fileSystemEntrySchema = z
@@ -45,7 +44,6 @@ type FileSystemPath = z.infer<typeof fileSystemPathSchema>;
 const KNOWN_PROFILE_KEYS = new Set(['network', 'fileSystem']);
 const KNOWN_NETWORK_KEYS = new Set(['enabled']);
 const KNOWN_FS_KEYS = new Set(['read', 'write', 'globScanMaxDepth', 'entries']);
-const KNOWN_SPECIAL_PATH_KEYS = new Set(['kind', 'path', 'subpath']);
 
 export type PermissionFieldDescriptor =
   | { kind: 'network.enabled'; value: boolean; label: string }
@@ -73,9 +71,10 @@ function unknownNonNullKeys(
 function formatFileSystemPath(path: FileSystemPath): string {
   if (path.type === 'path') return path.path;
   if (path.type === 'glob_pattern') return `glob:${path.pattern}`;
-  const { kind, path: specialPath, subpath } = path.value;
-  const base = specialPath ? `${kind}:${specialPath}` : kind;
-  return subpath ? `${base}/${subpath}` : base;
+  const { value } = path;
+  return value.kind === 'project_roots' && value.subpath
+    ? `${value.kind}/${value.subpath}`
+    : value.kind;
 }
 
 /**
@@ -136,11 +135,6 @@ export function parsePermissionProfile(
           continue;
         }
         const entry = parsedEntry.data;
-        if (entry.path.type === 'special') {
-          unknownFields.push(
-            ...unknownNonNullKeys(entry.path.value, KNOWN_SPECIAL_PATH_KEYS, 'fileSystem.entries'),
-          );
-        }
         validEntries.push(entry);
         formatted.push(`${entry.access}:${formatFileSystemPath(entry.path)}`);
       }
@@ -242,9 +236,19 @@ const KNOWN_V2_CHANGE_KEYS = new Set(['path', 'kind', 'diff', 'move_path', 'move
 const KNOWN_V2_KIND_ADD_DELETE_KEYS = new Set(['type']);
 const KNOWN_V2_KIND_UPDATE_KEYS = new Set(['type', 'move_path', 'movePath']);
 
+function readOptionalStringField(
+  obj: Record<string, unknown>,
+  key: string,
+): { ok: boolean; value?: string } {
+  const raw = obj[key];
+  if (raw == null) return { ok: true };
+  if (typeof raw === 'string') return { ok: true, value: raw };
+  return { ok: false };
+}
+
 /**
  * Unified semantic interpreter for v2 `item.changes` (`FileUpdateChange[]`).
- * Preserves add/delete/update/move_path semantics and fails closed on unknown kinds/fields.
+ * Preserves add/delete/update/move_path semantics and fails closed on unknown kinds/fields or malformed field types.
  */
 export function interpretV2FileChanges(rawChanges: unknown): FileChangeInterpretation {
   if (!Array.isArray(rawChanges) || rawChanges.length === 0) {
@@ -263,15 +267,14 @@ export function interpretV2FileChanges(rawChanges: unknown): FileChangeInterpret
     const extraKeys = unknownNonNullKeys(entry, KNOWN_V2_CHANGE_KEYS);
     if (extraKeys.length > 0) complete = false;
 
-    const diff = typeof entry.diff === 'string' && entry.diff.length > 0 ? entry.diff : undefined;
+    const diffField = readOptionalStringField(entry, 'diff');
+    const entryMoveSnake = readOptionalStringField(entry, 'move_path');
+    const entryMoveCamel = readOptionalStringField(entry, 'movePath');
+    if (!diffField.ok || !entryMoveSnake.ok || !entryMoveCamel.ok) complete = false;
+    const diff = diffField.value && diffField.value.length > 0 ? diffField.value : undefined;
     const rawKind = entry.kind;
     let kindType: string | undefined;
-    let movePath: string | null | undefined =
-      typeof entry.move_path === 'string'
-        ? entry.move_path
-        : typeof entry.movePath === 'string'
-          ? entry.movePath
-          : undefined;
+    let movePath: string | undefined = entryMoveSnake.value ?? entryMoveCamel.value;
 
     if (typeof rawKind === 'string') {
       kindType = rawKind;
@@ -282,8 +285,10 @@ export function interpretV2FileChanges(rawChanges: unknown): FileChangeInterpret
         const allowed =
           kindType === 'update' ? KNOWN_V2_KIND_UPDATE_KEYS : KNOWN_V2_KIND_ADD_DELETE_KEYS;
         if (unknownNonNullKeys(kindObj, allowed).length > 0) complete = false;
-        if (typeof kindObj.move_path === 'string') movePath = kindObj.move_path;
-        else if (typeof kindObj.movePath === 'string') movePath = kindObj.movePath;
+        const kindMoveSnake = readOptionalStringField(kindObj, 'move_path');
+        const kindMoveCamel = readOptionalStringField(kindObj, 'movePath');
+        if (!kindMoveSnake.ok || !kindMoveCamel.ok) complete = false;
+        movePath = kindMoveSnake.value ?? kindMoveCamel.value ?? movePath;
       }
     }
 
@@ -309,7 +314,7 @@ const KNOWN_LEGACY_UPDATE_KEYS = new Set(['type', 'unified_diff', 'move_path']);
 
 /**
  * Unified semantic interpreter for legacy `applyPatchApproval` (`fileChanges` map).
- * Renders add/delete content and update unified_diff + move_path; fails closed on unknown kinds/fields.
+ * Renders add/delete content and update unified_diff + move_path; fails closed on unknown kinds/fields or malformed field types.
  */
 export function interpretLegacyPatchChanges(
   rawMap: Record<string, Record<string, unknown> | undefined> | null | undefined,
@@ -330,22 +335,21 @@ export function interpretLegacyPatchChanges(
     }
     if (entry.type === 'add' || entry.type === 'delete') {
       const extraKeys = unknownNonNullKeys(entry, KNOWN_LEGACY_ADD_DELETE_KEYS);
-      if (extraKeys.length > 0) complete = false;
+      const contentField = readOptionalStringField(entry, 'content');
+      if (extraKeys.length > 0 || !contentField.ok) complete = false;
       const content =
-        typeof entry.content === 'string' && entry.content.length > 0 ? entry.content : undefined;
+        contentField.value && contentField.value.length > 0 ? contentField.value : undefined;
       const line = formatNormalizedFileChange(entry.type, path, undefined, content);
       lines.push(
         extraKeys.length > 0 ? `${line}\n（含未识别字段：${extraKeys.join(', ')}）` : line,
       );
     } else if (entry.type === 'update') {
       const extraKeys = unknownNonNullKeys(entry, KNOWN_LEGACY_UPDATE_KEYS);
-      if (extraKeys.length > 0) complete = false;
-      const movePath = typeof entry.move_path === 'string' ? entry.move_path : undefined;
-      const diff =
-        typeof entry.unified_diff === 'string' && entry.unified_diff.length > 0
-          ? entry.unified_diff
-          : undefined;
-      const line = formatNormalizedFileChange('update', path, movePath, diff);
+      const moveField = readOptionalStringField(entry, 'move_path');
+      const diffField = readOptionalStringField(entry, 'unified_diff');
+      if (extraKeys.length > 0 || !moveField.ok || !diffField.ok) complete = false;
+      const diff = diffField.value && diffField.value.length > 0 ? diffField.value : undefined;
+      const line = formatNormalizedFileChange('update', path, moveField.value, diff);
       lines.push(
         extraKeys.length > 0 ? `${line}\n（含未识别字段：${extraKeys.join(', ')}）` : line,
       );

@@ -16,6 +16,7 @@ export function mockRpc(
     for (const listener of [...observers]) listener(frame);
   };
   const rpc: AgyRpc = {
+    supportsFork: true,
     async request(method, params = {}, options) {
       calls.push({ method, params });
       return handler(method, params, emit, options);

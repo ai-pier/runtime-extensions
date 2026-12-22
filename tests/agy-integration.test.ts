@@ -41,6 +41,7 @@ test('Agy CLI full HTTP daemon flow: runtime discovery, create, stream, approval
   const decided: Array<{ id: string | number; result: unknown }> = [];
 
   const rpc: AgyRpc = {
+    supportsFork: true,
     async request(method, params = {}) {
       if (method === 'session/new') {
         return { sessionId: sid, modes: { currentModeId: 'default', availableModes: [] } };

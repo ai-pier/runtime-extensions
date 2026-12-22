@@ -55,25 +55,25 @@ export function createForkCapability({
   runReadOnlyRpc,
 }: ForkCapabilityDeps) {
   let cached: boolean | undefined =
-    options.rpc?.supportsFork !== undefined ? options.rpc.supportsFork : undefined;
+    options.rpc !== undefined ? options.rpc.supportsFork === true : undefined;
   let inFlight: Promise<boolean> | undefined;
 
   function record(rpc?: Pick<AgyRpc, 'supportsFork'>) {
-    if (rpc?.supportsFork !== undefined) cached = rpc.supportsFork;
+    if (rpc) cached = rpc.supportsFork === true;
   }
 
   async function supportsFork(entry?: ManagedSession): Promise<boolean> {
-    if (entry?.rpc?.supportsFork !== undefined) {
-      cached = entry.rpc.supportsFork;
+    if (entry?.rpc) {
+      cached = entry.rpc.supportsFork === true;
       return cached;
     }
-    if (options.rpc !== undefined) return options.rpc.supportsFork !== false;
+    if (options.rpc !== undefined) return options.rpc.supportsFork === true;
     if (cached !== undefined) return cached;
     if (isClosed()) return false;
     if (!options.connectRpc && !(await agyExecutablePresent(executable, env))) return false;
     if (!inFlight) {
       inFlight = runReadOnlyRpc(false, async (rpc) => {
-        const supported = rpc.supportsFork !== false;
+        const supported = rpc.supportsFork === true;
         cached = supported;
         return supported;
       })
@@ -110,7 +110,7 @@ export function createForkCapability({
   }
 
   function reset() {
-    cached = options.rpc?.supportsFork !== undefined ? options.rpc.supportsFork : undefined;
+    cached = options.rpc !== undefined ? options.rpc.supportsFork === true : undefined;
     inFlight = undefined;
   }
 

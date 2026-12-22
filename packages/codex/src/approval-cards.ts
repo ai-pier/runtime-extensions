@@ -148,6 +148,30 @@ const KNOWN_FILE_CHANGE_PARAM_KEYS = new Set([
   'grantRoot',
   'availableDecisions',
 ]);
+const KNOWN_PERMISSIONS_PARAM_KEYS = new Set([
+  'threadId',
+  'turnId',
+  'itemId',
+  'environmentId',
+  'startedAtMs',
+  'cwd',
+  'reason',
+  'permissions',
+]);
+const KNOWN_LEGACY_PATCH_PARAM_KEYS = new Set([
+  'conversationId',
+  'threadId',
+  'callId',
+  'fileChanges',
+  'reason',
+  'grantRoot',
+]);
+
+function unknownParamKeysOf(params: Record<string, unknown>, known: ReadonlySet<string>): string[] {
+  return Object.entries(params)
+    .filter(([key, value]) => !known.has(key) && value != null)
+    .map(([key]) => key);
+}
 
 const UNSUPPORTED_ACCEPT_HINT =
   '该请求包含扩展权限、网络策略或未完全解析字段，Pier 暂不支持直接批准；可在此拒绝、中断当前轮次、Fork 新会话继续，或在原 Codex 客户端处理。';
@@ -244,9 +268,7 @@ export function cardFor(frame: unknown, thread: FullThread): ParsedCard | undefi
 
   if (req.method === 'item/fileChange/requestApproval') {
     const { params: p, id, method } = req;
-    const unknownParamKeys = Object.entries(p)
-      .filter(([key, value]) => !KNOWN_FILE_CHANGE_PARAM_KEYS.has(key) && value != null)
-      .map(([key]) => key);
+    const unknownParamKeys = unknownParamKeysOf(p, KNOWN_FILE_CHANGE_PARAM_KEYS);
     const item =
       p.turnId && p.itemId
         ? thread.turns
@@ -300,13 +322,15 @@ export function cardFor(frame: unknown, thread: FullThread): ParsedCard | undefi
 
   if (req.method === 'item/permissions/requestApproval') {
     const { params: p, id, method } = req;
+    const unknownParamKeys = unknownParamKeysOf(p, KNOWN_PERMISSIONS_PARAM_KEYS);
     const perm = parsePermissionProfile(p.permissions);
-    const granted = grantedPermissionsFrom(perm);
+    const granted = unknownParamKeys.length === 0 ? grantedPermissionsFrom(perm) : undefined;
     const canAccept = Boolean(granted);
     const choices: Approval['choices'] = canAccept ? ['accept', 'decline'] : ['decline'];
     const description = [
       p.cwd || thread.cwd,
       ...(perm.displayLines.length ? perm.displayLines : ['请求额外文件系统或网络权限']),
+      unknownParamKeys.length ? `包含未识别审批字段：${unknownParamKeys.join(', ')}` : null,
       p.reason,
       !canAccept ? UNSUPPORTED_ACCEPT_HINT : null,
     ]
@@ -395,13 +419,18 @@ export function cardFor(frame: unknown, thread: FullThread): ParsedCard | undefi
   }
 
   const { params: p, id, method } = req;
+  const unknownParamKeys = unknownParamKeysOf(p, KNOWN_LEGACY_PATCH_PARAM_KEYS);
   const interpreted = interpretLegacyPatchChanges(p.fileChanges);
-  const understandable = interpreted.complete && (Boolean(p.grantRoot) || interpreted.hasChanges);
+  const understandable =
+    unknownParamKeys.length === 0 &&
+    interpreted.complete &&
+    (Boolean(p.grantRoot) || interpreted.hasChanges);
   const choices: Approval['choices'] = understandable ? ['accept', 'decline'] : ['decline'];
   const description = [
     thread.cwd,
     p.grantRoot ? '授权写入目录 ' + p.grantRoot : null,
     ...interpreted.lines,
+    unknownParamKeys.length ? `包含未识别审批字段：${unknownParamKeys.join(', ')}` : null,
     p.reason,
     !interpreted.hasChanges && !p.grantRoot
       ? EMPTY_FILE_CHANGE_HINT

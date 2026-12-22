@@ -429,7 +429,7 @@ export function createCommands({
       const wantBypass = settings?.permissionMode === agyFullAccessModeId;
       const rpc = await openRpc(wantBypass);
       forkCapability.record(rpc);
-      if (rpc.supportsFork === false) {
+      if (rpc.supportsFork !== true) {
         throw new PierError(
           'fork_unavailable',
           '当前本机 Agy CLI 版本不支持原生 session/fork，请升级 agy CLI。',
