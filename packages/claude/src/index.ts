@@ -28,7 +28,7 @@ import {
 } from './activity.ts';
 import { createProfileReader } from './profile-reader.ts';
 import { trackTurns } from './turn-tracker.ts';
-import { providerResolver } from './provider.ts';
+import { providerResolver, resolveClaudeProxySettings } from './provider.ts';
 import { createWriters } from './writers.ts';
 import { forkClaude, resumeClaude, type ChildHandle } from './native.ts';
 import { createReplyModelReader, type ReplyModelReadOptions } from './reply-models.ts';
@@ -262,15 +262,15 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       try {
         if (!launchProvider.isProxy && (settings?.model || settings?.effort))
           validateReplySettings(await modelsFor(cwd), settings, !!images?.length);
-        assertOpen();
         const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
-          ? {
-              ...settings,
-              ...(settings?.model || launchProvider.defaultModel
-                ? { model: settings?.model ?? launchProvider.defaultModel }
-                : {}),
-            }
+          ? await resolveClaudeProxySettings(
+              providers,
+              launchProvider.providerId,
+              launchProvider.defaultModel,
+              settings,
+            )
           : settings;
+        assertOpen();
         const nativeId = randomUUID();
         if (options.quotaScope && !launchProvider.isProxy) await quota.account(cwd, nativeId);
         const access = creation?.pierMcp;
@@ -368,15 +368,15 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       try {
         if (!launchProvider.isProxy && (settings?.model || settings?.effort))
           validateReplySettings(await modelsFor(sourceSession.cwd), settings, !!images.length);
-        assertOpen();
         const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
-          ? {
-              ...settings,
-              ...(settings?.model || launchProvider.defaultModel
-                ? { model: settings?.model ?? launchProvider.defaultModel }
-                : {}),
-            }
+          ? await resolveClaudeProxySettings(
+              providers,
+              launchProvider.providerId,
+              launchProvider.defaultModel,
+              settings,
+            )
           : settings;
+        assertOpen();
         const inheritedMcp = pierMcp ?? mcp?.access(nativeId);
         if (inheritedMcp && !mcp)
           throw new PierError('pier_mcp_unavailable', '当前来源未配置 Pier MCP。', 409);
@@ -503,7 +503,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       if (access.mode === 'read-only') throw new PierError('read_only', access.reason, 409);
       const assigned = providers?.assigned(nativeId);
       if (assigned && assigned !== nativeProviderId) {
-        if (providers?.models) return providers.models(assigned);
+        if (providers?.models) {
+          return providers.models(assigned, { refresh: readOptions?.refresh });
+        }
         const profile = providers?.list().find((item) => item.id === assigned);
         if (profile && profile.mode === 'proxy') {
           const names = [

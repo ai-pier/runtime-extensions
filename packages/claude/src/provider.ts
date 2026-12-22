@@ -2,8 +2,11 @@ import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  findReplyModel,
   nativeProviderId,
+  normalizeReplyEffortId,
   PierError,
+  type ReplySettings,
   type ResolvedProvider,
   type SessionProviderResolver,
 } from '@ai-pier/core';
@@ -85,6 +88,43 @@ async function writeProviderSettingsFile(
       await rm(dir, { recursive: true, force: true });
     },
   };
+}
+
+export async function resolveClaudeProxySettings(
+  providers: SessionProviderResolver | undefined,
+  providerId: string,
+  defaultModel: string | undefined,
+  settings: ReplySettings | undefined,
+): Promise<ReplySettings | undefined> {
+  const effectiveModel = settings?.model ?? defaultModel;
+  let effectiveEffort: string | undefined;
+  const normalized = normalizeReplyEffortId(settings?.effort);
+  // Fail closed: without an authoritative proxy model catalog, never forward unverified effort.
+  if (normalized && providers?.models) {
+    try {
+      const catalog = await providers.models(providerId, { currentModel: effectiveModel });
+      if (catalog.controls?.effort === true && catalog.models.length > 0) {
+        const model = findReplyModel(
+          catalog.models,
+          effectiveModel ??
+            catalog.current?.model ??
+            catalog.models.find((entry) => entry.isDefault)?.id,
+        );
+        if (model?.efforts.some((entry) => entry.id === normalized)) {
+          effectiveEffort = normalized;
+        }
+      }
+    } catch {
+      effectiveEffort = undefined;
+    }
+  }
+  const { effort: _droppedEffort, ...rest } = settings ?? {};
+  const merged: ReplySettings = {
+    ...rest,
+    ...(effectiveModel && { model: effectiveModel }),
+    ...(effectiveEffort && { effort: effectiveEffort }),
+  };
+  return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
 export function providerResolver(env: NodeJS.ProcessEnv, providers?: SessionProviderResolver) {

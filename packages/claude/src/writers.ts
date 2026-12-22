@@ -20,7 +20,7 @@ import type { trackTurns } from './turn-tracker.ts';
 import type { createClaudeQuotaEvents } from './quota-events.ts';
 import type { createReplyModelReader } from './reply-models.ts';
 import { validatePermissionMode, type createPermissionReader } from './permissions.ts';
-import type { providerResolver } from './provider.ts';
+import { resolveClaudeProxySettings, type providerResolver } from './provider.ts';
 
 interface Dependencies {
   options: CompatibleOptions;
@@ -204,12 +204,12 @@ export function createWriters({
           ? { ...settings, permissionMode: effectivePermission }
           : settings;
       const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
-        ? {
-            ...baseSettings,
-            ...(baseSettings?.model || launchProvider.defaultModel
-              ? { model: baseSettings?.model ?? launchProvider.defaultModel }
-              : {}),
-          }
+        ? await resolveClaudeProxySettings(
+            providers,
+            launchProvider.providerId,
+            launchProvider.defaultModel,
+            baseSettings,
+          )
         : baseSettings;
       // Ownership can change while discovering models. Check it once, at the
       // point just before launching the original session.

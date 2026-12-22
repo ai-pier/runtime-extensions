@@ -1,5 +1,12 @@
 import { z } from 'zod';
-import { nativeProviderId, PierError, type ReplyModels } from '@ai-pier/core';
+import {
+  findReplyModel,
+  nativeProviderId,
+  normalizeReplyEffortId,
+  PierError,
+  type ReplyModels,
+  type SessionProviderResolver,
+} from '@ai-pier/core';
 import { decode, nativeModel, type FullThread } from './protocol.ts';
 import type { CodexRpc } from './transport.ts';
 
@@ -120,6 +127,60 @@ export function attachCodexCurrent(
       },
     }),
   };
+}
+
+export function attachProxyCurrent(
+  catalog: ReplyModels,
+  thread?: Pick<FullThread, 'model' | 'reasoningEffort'>,
+): ReplyModels {
+  const currentModel = catalog.current?.model ?? thread?.model ?? undefined;
+  if (!currentModel) return catalog;
+  const activeModel = findReplyModel(catalog.models, currentModel);
+  const candidateEffort = normalizeReplyEffortId(
+    catalog.current?.effort ?? thread?.reasoningEffort,
+  );
+  const validEffort =
+    catalog.controls?.effort === true &&
+    candidateEffort &&
+    activeModel?.efforts.some((entry) => entry.id === candidateEffort)
+      ? candidateEffort
+      : undefined;
+  const { effort: _droppedEffort, ...restCurrent } = catalog.current ?? {};
+  return {
+    ...catalog,
+    current: {
+      ...restCurrent,
+      model: currentModel,
+      ...(validEffort && { effort: validEffort }),
+    },
+  };
+}
+
+export async function resolveCodexProxyEffort(
+  providers: SessionProviderResolver | undefined,
+  providerId: string,
+  effectiveModel: string | undefined,
+  requestedEffort: string | undefined,
+): Promise<string | undefined> {
+  const normalized = normalizeReplyEffortId(requestedEffort);
+  if (!normalized) return undefined;
+  // Fail closed: without an authoritative proxy model catalog, never forward unverified effort.
+  if (!providers?.models) return undefined;
+  let catalog: ReplyModels;
+  try {
+    catalog = await providers.models(providerId, {
+      currentModel: effectiveModel,
+    });
+  } catch {
+    return undefined;
+  }
+  if (catalog.controls?.effort !== true || catalog.models.length === 0) return undefined;
+  const model = findReplyModel(
+    catalog.models,
+    effectiveModel ?? catalog.current?.model ?? catalog.models.find((m) => m.isDefault)?.id,
+  );
+  if (!model || !model.efforts.some((entry) => entry.id === normalized)) return undefined;
+  return normalized;
 }
 
 export function createCodexModelCache(options: CodexModelCacheOptions = {}): CodexModelCache {
