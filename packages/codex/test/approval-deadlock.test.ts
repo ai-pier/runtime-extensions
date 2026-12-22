@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -168,7 +168,7 @@ test('Codex parses permissions, MCP elicitation, extended command/network approv
   observeApprovals(rpc);
   const thread = { ...baseThread, historyMode: undefined };
 
-  // 1. item/permissions/requestApproval -> accept grants requested profile for turn, decline grants empty profile
+  // 1. item/permissions/requestApproval -> single source of truth: every granted field (including globScanMaxDepth) is displayed
   emit({
     id: 'perm-1',
     method: 'item/permissions/requestApproval',
@@ -182,7 +182,12 @@ test('Codex parses permissions, MCP elicitation, extended command/network approv
       reason: 'Need write access to build output and network fetch',
       permissions: {
         network: { enabled: true },
-        fileSystem: { read: ['/etc/hosts'], write: ['/workspace/dist'] },
+        fileSystem: {
+          read: ['/etc/hosts'],
+          write: ['/workspace/dist'],
+          globScanMaxDepth: 4,
+          entries: [{ path: { type: 'glob_pattern', pattern: '*.ts' }, access: 'read' }],
+        },
       },
     },
   });
@@ -192,20 +197,28 @@ test('Codex parses permissions, MCP elicitation, extended command/network approv
   assert.deepEqual(cards[0].choices, ['accept', 'decline']);
   assert.match(cards[0].description, /\/workspace\/app/);
   assert.match(cards[0].description, /申请网络访问权限/);
+  assert.match(cards[0].description, /\/etc\/hosts/);
   assert.match(cards[0].description, /\/workspace\/dist/);
+  assert.match(cards[0].description, /文件搜索最大深度：4/);
+  assert.match(cards[0].description, /read:glob:\*\.ts/);
   await liveApproval(rpc, thread, { key: cards[0].key, choice: 'accept' });
   assert.deepEqual(responses.at(-1), {
     id: 'perm-1',
     result: {
       permissions: {
         network: { enabled: true },
-        fileSystem: { read: ['/etc/hosts'], write: ['/workspace/dist'] },
+        fileSystem: {
+          read: ['/etc/hosts'],
+          write: ['/workspace/dist'],
+          globScanMaxDepth: 4,
+          entries: [{ path: { type: 'glob_pattern', pattern: '*.ts' }, access: 'read' }],
+        },
       },
       scope: 'turn',
     },
   });
 
-  // Permissions with unrecognized extra key fail closed on accept but stay visible with safe decline
+  // Permissions with unrecognized extra key or unknown entry access fail closed on accept but stay visible with safe decline
   emit({
     id: 'perm-2',
     method: 'item/permissions/requestApproval',
@@ -215,11 +228,20 @@ test('Codex parses permissions, MCP elicitation, extended command/network approv
       itemId: 'item-perm-2',
       cwd: '/workspace/app',
       reason: 'Future permission scope',
-      permissions: { network: null, fileSystem: null, hardwareAccess: true },
+      permissions: {
+        network: null,
+        fileSystem: {
+          read: null,
+          write: ['/tmp/ok'],
+          entries: [{ path: { type: 'path', path: '/dev/gpu' }, access: 'execute' }],
+        },
+        hardwareAccess: true,
+      },
     },
   });
   cards = await liveApproval(rpc, thread);
   assert.equal(cards.length, 1);
+  assert.match(cards[0].description, /hardwareAccess/);
   assert.deepEqual(cards[0].choices, ['decline']);
   await liveApproval(rpc, thread, { key: cards[0].key, choice: 'decline' });
   assert.deepEqual(responses.at(-1), {
@@ -309,7 +331,63 @@ test('Codex parses permissions, MCP elicitation, extended command/network approv
     params: { threadId: 'one', requestId: 'cmd-policy-only' },
   });
 
-  // 4. item/fileChange/requestApproval without grantRoot/changes and without startedAtMs still renders card
+  // 4. item/fileChange/requestApproval: semantic add/delete/update+move_path rendering and fail-closed unknown kind
+  const richFileThread = {
+    ...thread,
+    turns: [
+      {
+        id: 'turn-active',
+        status: 'inProgress',
+        items: [
+          {
+            id: 'fc-rich-item',
+            type: 'fileChange',
+            changes: [
+              { path: 'src/new.ts', kind: { type: 'add' }, diff: '+export const a = 1;' },
+              { path: 'src/old.ts', kind: { type: 'delete' }, diff: '-export const b = 2;' },
+              {
+                path: 'src/before.ts',
+                kind: { type: 'update', move_path: 'src/after.ts' },
+                diff: '@@ -1 +1 @@\n-old\n+new',
+              },
+            ],
+          },
+          {
+            id: 'fc-unknown-item',
+            type: 'fileChange',
+            changes: [{ path: 'bin/run.sh', kind: { type: 'chmod', mode: '0777' }, diff: '' }],
+          },
+        ],
+      },
+    ],
+  };
+  emit({
+    id: 'fc-rich',
+    method: 'item/fileChange/requestApproval',
+    params: { threadId: 'one', turnId: 'turn-active', itemId: 'fc-rich-item' },
+  });
+  cards = await liveApproval(rpc, richFileThread);
+  assert.equal(cards.length, 1);
+  assert.deepEqual(cards[0].choices, ['accept', 'decline']);
+  assert.match(cards[0].description, /新增文件：src\/new\.ts/);
+  assert.match(cards[0].description, /删除文件：src\/old\.ts/);
+  assert.match(cards[0].description, /更新并移动文件：src\/before\.ts -> src\/after\.ts/);
+  await liveApproval(rpc, richFileThread, { key: cards[0].key, choice: 'accept' });
+  assert.deepEqual(responses.at(-1), { id: 'fc-rich', result: { decision: 'accept' } });
+
+  emit({
+    id: 'fc-unknown',
+    method: 'item/fileChange/requestApproval',
+    params: { threadId: 'one', turnId: 'turn-active', itemId: 'fc-unknown-item' },
+  });
+  cards = await liveApproval(rpc, richFileThread);
+  assert.equal(cards.length, 1);
+  assert.deepEqual(cards[0].choices, ['decline']);
+  assert.match(cards[0].description, /未知变更操作\(chmod\)：bin\/run\.sh/);
+  await liveApproval(rpc, richFileThread, { key: cards[0].key, choice: 'decline' });
+  assert.deepEqual(responses.at(-1), { id: 'fc-unknown', result: { decision: 'decline' } });
+
+  // item/fileChange/requestApproval without grantRoot/changes and without startedAtMs still renders card
   emit({
     id: 'fc-empty',
     method: 'item/fileChange/requestApproval',
@@ -328,7 +406,7 @@ test('Codex parses permissions, MCP elicitation, extended command/network approv
   await liveApproval(rpc, thread, { key: cards[0].key, choice: 'decline' });
   assert.deepEqual(responses.at(-1), { id: 'fc-empty', result: { decision: 'decline' } });
 
-  // 5. Legacy execCommandApproval and applyPatchApproval
+  // 5. Legacy execCommandApproval and applyPatchApproval (add/delete/update+move_path + fail-closed unknown type)
   emit({
     id: 'legacy-exec',
     method: 'execCommandApproval',
@@ -353,17 +431,47 @@ test('Codex parses permissions, MCP elicitation, extended command/network approv
     params: {
       conversationId: 'one',
       callId: 'call-2',
-      fileChanges: { 'src/a.ts': { type: 'update', unified_diff: '+export const ok = true;' } },
-      reason: 'Update source file',
+      fileChanges: {
+        'src/added.ts': { type: 'add', content: 'export const added = true;' },
+        'src/removed.ts': { type: 'delete', content: 'export const old = 1;' },
+        'src/a.ts': {
+          type: 'update',
+          move_path: 'src/b.ts',
+          unified_diff: '+export const ok = true;',
+        },
+      },
+      reason: 'Update source files',
     },
   });
   cards = await liveApproval(rpc, thread);
   assert.equal(cards.length, 1);
-  assert.match(cards[0].description, /src\/a\.ts/);
+  assert.match(cards[0].description, /新增文件：src\/added\.ts/);
+  assert.match(cards[0].description, /export const added = true;/);
+  assert.match(cards[0].description, /删除文件：src\/removed\.ts/);
+  assert.match(cards[0].description, /更新并移动文件：src\/a\.ts -> src\/b\.ts/);
   assert.deepEqual(cards[0].choices, ['accept', 'decline']);
   await liveApproval(rpc, thread, { key: cards[0].key, choice: 'decline' });
   assert.deepEqual(responses.at(-1), {
     id: 'legacy-patch',
+    result: { decision: { denied: { rejection: 'Declined by user.' } } },
+  });
+
+  emit({
+    id: 'legacy-patch-unknown',
+    method: 'applyPatchApproval',
+    params: {
+      conversationId: 'one',
+      callId: 'call-3',
+      fileChanges: { 'link.txt': { type: 'symlink', target: '/etc/passwd' } },
+    },
+  });
+  cards = await liveApproval(rpc, thread);
+  assert.equal(cards.length, 1);
+  assert.deepEqual(cards[0].choices, ['decline']);
+  assert.match(cards[0].description, /未知变更操作\(symlink\)：link\.txt/);
+  await liveApproval(rpc, thread, { key: cards[0].key, choice: 'decline' });
+  assert.deepEqual(responses.at(-1), {
+    id: 'legacy-patch-unknown',
     result: { decision: { denied: { rejection: 'Declined by user.' } } },
   });
 });
@@ -488,8 +596,23 @@ test('Codex reports structured diagnostics when proxyPool misses an approval own
   const forked = await adapter.fork!('proxy-thread-1', {});
   assert.equal(forked.nativeId, 'proxy-forked-2');
 
-  // 2. Warm proxyPool with empty outstandingApprovals cache -> diagnostic emitted cleanly
+  // 2. Warm proxyPool with empty outstandingApprovals cache -> canReview=false (never blank drawer), canFork=true, diagnostic emitted
   events.length = 0;
+  const warmEmptyDetail = await adapter.read('proxy-thread-1');
+  assert.equal(warmEmptyDetail.canReview, false);
+  assert.equal(warmEmptyDetail.canFork, true);
+  assert.equal(warmEmptyDetail.interruptibleTurnId, 'turn-active');
+  assert.ok(
+    events.some(
+      (e) =>
+        e.stage === 'detail' &&
+        e.outcome === 'empty_approval_cache' &&
+        e.threadId === 'proxy-thread-1' &&
+        e.providerId === 'proxy-gw' &&
+        e.hasCache === true &&
+        e.cacheSize === 0,
+    ),
+  );
   assert.deepEqual(await adapter.inspectApprovals!('proxy-thread-1'), []);
   assert.ok(
     events.some(
@@ -503,3 +626,247 @@ test('Codex reports structured diagnostics when proxyPool misses an approval own
     ),
   );
 });
+
+test('Codex canReview aligns with actual displayable approvals across fresh instance, live arrival, and withdrawn request', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-codex-can-review-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const events: Array<Record<string, unknown>> = [];
+  const onDiag = (message: unknown) => {
+    events.push(message as Record<string, unknown>);
+  };
+  subscribe('ai-pier.codex.approval', onDiag);
+  t.after(() => unsubscribe('ai-pier.codex.approval', onDiag));
+
+  const waitingThread = { ...baseThread, cwd: dir };
+  let emit!: (frame: unknown) => void;
+  const rpc: CodexRpc = {
+    async request(method, params) {
+      if (method === 'thread/turns/list' || method === 'thread/items/list') {
+        return paginatedFixture(method, params, waitingThread);
+      }
+      if (method === 'thread/read') return { thread: waitingThread };
+      if (method === 'thread/loaded/list') return { data: ['one'], nextCursor: null };
+      throw new Error(`Unexpected RPC: ${method}`);
+    },
+    observe(listener) {
+      emit = listener;
+      return () => {};
+    },
+    async respond() {},
+  };
+
+  const adapter = createCodexAdapter({ home: dir, rpc });
+  t.after(() => adapter.close?.());
+
+  // 1. Fresh instance without observed approval frame -> canReview=false, canFork=true, interruptibleTurnId present
+  const fresh = await adapter.read('one');
+  assert.equal(fresh.canReview, false);
+  assert.equal(fresh.canFork, true);
+  assert.equal(fresh.interruptibleTurnId, 'turn-active');
+  assert.ok(events.some((e) => e.stage === 'detail' && e.outcome === 'empty_approval_cache'));
+
+  // 2. Live approval arrives -> canReview flips to true and inspectApprovals returns the card
+  emit({
+    id: 'req-live',
+    method: 'item/commandExecution/requestApproval',
+    params: { threadId: 'one', turnId: 'turn-active', itemId: 'c1', command: 'ls -la', cwd: dir },
+  });
+  const live = await adapter.read('one');
+  assert.equal(live.canReview, true);
+  assert.equal((await adapter.inspectApprovals!('one')).length, 1);
+
+  // 3. Request withdrawn via serverRequest/resolved -> canReview flips back to false while canFork stays true
+  events.length = 0;
+  emit({ method: 'serverRequest/resolved', params: { threadId: 'one', requestId: 'req-live' } });
+  const withdrawn = await adapter.read('one');
+  assert.equal(withdrawn.canReview, false);
+  assert.equal(withdrawn.canFork, true);
+  assert.equal(withdrawn.interruptibleTurnId, 'turn-active');
+  assert.ok(events.some((e) => e.stage === 'detail' && e.outcome === 'empty_approval_cache'));
+});
+
+test('Codex cold proxy nativeRoute supports history read, replyModels, permission config, and ordinary send while failing closed on removed/foreign providers', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-codex-cold-proxy-route-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const coldThread = {
+    ...baseThread,
+    id: 'proxy-cold-1',
+    cwd: dir,
+    path: join(dir, 'rollout.jsonl'),
+    modelProvider: 'proxy-gw',
+    model: 'proxy-gpt-5.4',
+    status: { type: 'notLoaded' },
+    turns: [
+      {
+        id: 't-1',
+        status: 'completed',
+        itemsView: 'full' as const,
+        items: [
+          { id: 'u-1', type: 'userMessage', content: [{ type: 'text', text: 'initial question' }] },
+          { id: 'a-1', type: 'agentMessage', text: 'initial answer' },
+        ],
+      },
+    ],
+  };
+
+  const nativeCalls: string[] = [];
+  const proxyCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const nativeRpc: CodexRpc = {
+    async request(method, params) {
+      nativeCalls.push(method);
+      if (method === 'thread/turns/list' || method === 'thread/items/list') {
+        return paginatedFixture(method, params, coldThread);
+      }
+      if (method === 'thread/read') return { thread: coldThread };
+      if (method === 'thread/loaded/list') return { data: [], nextCursor: null };
+      if (method === 'config/read') return { config: { model_provider: 'openai' } };
+      throw new Error(`Unexpected native RPC: ${method}`);
+    },
+    observe() {
+      return () => {};
+    },
+  };
+  const proxyRpc: CodexRpc = {
+    async request(method, params) {
+      proxyCalls.push({ method, params });
+      if (method === 'thread/turns/list' || method === 'thread/items/list') {
+        return paginatedFixture(method, params, coldThread);
+      }
+      if (method === 'thread/read') return { thread: coldThread };
+      if (method === 'thread/loaded/list') return { data: [], nextCursor: null };
+      if (method === 'config/read') return { config: { model_provider: 'proxy-gw' } };
+      if (method === 'thread/resume') {
+        return { thread: { ...coldThread, status: { type: 'idle' } } };
+      }
+      if (method === 'turn/start') return { turn: { id: 'turn-resumed-2' } };
+      throw new Error(`Unexpected proxy RPC: ${method}`);
+    },
+    observe() {
+      return () => {};
+    },
+  };
+
+  let providerListed = true;
+  const assigned = new Map<string, string>([['proxy-cold-1', 'proxy-gw']]);
+  const adapter = createCodexAdapter({
+    home: dir,
+    rpc: nativeRpc,
+    proxyRpc: () => proxyRpc,
+    providers: {
+      list: () =>
+        providerListed
+          ? [
+              {
+                id: 'proxy-gw',
+                label: 'Proxy GW',
+                mode: 'proxy',
+                wireApi: 'openai-responses',
+                baseUrl: 'http://127.0.0.1:19999/v1',
+                defaultModel: 'proxy-gpt-5.4',
+                hasCredentials: true,
+              },
+            ]
+          : [],
+      assigned: (id) => assigned.get(id),
+      remember: (id, p) => {
+        assigned.set(id, p);
+      },
+      models: async () => ({
+        controls: { model: true, effort: false },
+        models: [
+          {
+            id: 'proxy-gpt-5.4',
+            name: 'Proxy GPT 5.4',
+            isDefault: true,
+            efforts: [],
+            acceptsImages: true,
+          },
+        ],
+      }),
+      resolve: async () => ({
+        profile: {
+          id: 'proxy-gw',
+          label: 'Proxy GW',
+          mode: 'proxy',
+          wireApi: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:19999/v1',
+          defaultModel: 'proxy-gpt-5.4',
+          hasCredentials: true,
+        },
+        apiKey: 'test-key',
+      }),
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  // 1. Cold read, replyModels, and setPermissionMode succeed without spawning proxy RPC
+  const detail = await adapter.read('proxy-cold-1');
+  assert.equal(detail.access.mode, 'reply');
+  assert.equal(detail.canFork, true);
+  assert.equal(detail.resumesOnSend, true);
+  assert.equal(detail.canConfigureReply, true);
+  assert.deepEqual(
+    detail.messages.map((m) => m.text),
+    ['initial question', 'initial answer'],
+  );
+  const catalog = await adapter.replyModels!('proxy-cold-1');
+  assert.equal(catalog.models[0]?.id, 'proxy-gpt-5.4');
+  await adapter.setPermissionMode!('proxy-cold-1', 'read-only');
+  assert.equal((await adapter.read('proxy-cold-1')).replySelection?.permissionMode, 'read-only');
+  assert.equal(proxyCalls.length, 0);
+
+  // 2. Removed provider fails closed cleanly
+  providerListed = false;
+  const removed = await adapter.read('proxy-cold-1');
+  assert.equal(removed.access.mode, 'read-only');
+  assert.equal(removed.canFork, false);
+  await assert.rejects(adapter.replyModels!('proxy-cold-1'), {
+    code: 'native_context_unavailable',
+  });
+
+  // 3. Restored provider routes ordinary send() strictly to proxy RPC (never native)
+  providerListed = true;
+  const receipt = await adapter.send('proxy-cold-1', 'continue on proxy');
+  assert.equal(receipt.turnId, 'turn-resumed-2');
+  assert.ok(proxyCalls.some((c) => c.method === 'thread/resume'));
+  assert.ok(proxyCalls.some((c) => c.method === 'turn/start'));
+  assert.equal(nativeCalls.includes('turn/start'), false);
+});
+
+test(
+  'Codex fails closed on unwritable workspace for writable Fork while still permitting explicit read-only Fork',
+  { skip: process.getuid?.() === 0 || process.platform === 'win32' },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-codex-ro-cwd-'));
+    t.after(async () => {
+      await chmod(dir, 0o700).catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    });
+    await chmod(dir, 0o555);
+
+    const thread = { ...baseThread, cwd: dir, status: { type: 'idle' } };
+    const forked = { ...thread, id: 'forked-ro' };
+    const rpc: CodexRpc = {
+      async request(method, params) {
+        if (method === 'thread/turns/list' || method === 'thread/items/list') {
+          return paginatedFixture(method, params, thread);
+        }
+        if (method === 'thread/read') return { thread };
+        if (method === 'thread/loaded/list') return { data: ['one'], nextCursor: null };
+        if (method === 'thread/fork') return { thread: forked };
+        throw new Error(`Unexpected RPC: ${method}`);
+      },
+      observe() {
+        return () => {};
+      },
+    };
+    const adapter = createCodexAdapter({ rpc });
+    const detail = await adapter.read('one');
+    assert.equal(detail.canFork, false);
+    await assert.rejects(adapter.fork!('one', {}), { code: 'invalid_directory', status: 409 });
+    const roFork = await adapter.fork!('one', { settings: { permissionMode: 'read-only' } });
+    assert.equal(roFork.nativeId, 'forked-ro');
+  },
+);

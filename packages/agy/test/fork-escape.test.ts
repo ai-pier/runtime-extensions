@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -142,27 +142,105 @@ test('Agy CLI exposes canFork during waiting-approval, waiting-input, and writer
   assert.equal(waitingInput.canFork, true);
   assert.ok(waitingInput.interruptibleTurnId);
 
-  // 4. Legacy Agy CLI without fork support: fail-closed canFork = false
+  // 4. Cold-start legacy Agy CLI without calling send() first: fail-closed canFork = false
   const legacyRpc: AgyRpc = {
     supportsFork: false,
     async request(method) {
-      if (method === 'session/resume') {
-        return { sessionId: activeId, modes: { currentModeId: 'default', availableModes: [] } };
-      }
-      if (method === 'session/prompt') {
-        return new Promise(() => {});
-      }
-      return {};
+      throw new Error('Should not invoke ' + method + ' during cold-start read');
     },
   };
-  const legacyAdapter = createAgyAdapter({
+  const legacyFixedAdapter = createAgyAdapter({
     profile,
     rpc: legacyRpc,
     watchFiles: false,
     checkWriters: async () => new Set(),
   });
-  t.after(() => legacyAdapter.close?.());
-  await legacyAdapter.send(activeId, 'legacy turn');
-  const legacyDetail = await legacyAdapter.read(activeId);
-  assert.equal(legacyDetail.canFork, false);
+  t.after(() => legacyFixedAdapter.close?.());
+  const coldLegacyFixed = await legacyFixedAdapter.read(activeId);
+  assert.equal(coldLegacyFixed.canFork, false);
+
+  // Cold-start via connectRpc probing a legacy CLI (never calling send() first) caches supportsFork=false
+  let legacyProbeConnects = 0;
+  const legacyConnectAdapter = createAgyAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+    connectRpc: async () => {
+      legacyProbeConnects += 1;
+      return legacyRpc;
+    },
+  });
+  t.after(() => legacyConnectAdapter.close?.());
+  assert.equal((await legacyConnectAdapter.read(activeId)).canFork, false);
+  assert.equal((await legacyConnectAdapter.read(activeId)).canFork, false);
+  assert.equal(legacyProbeConnects, 1);
+
+  // Cold-start with missing CLI binary fails closed without spawning
+  const missingCliAdapter = createAgyAdapter({
+    profile,
+    executable: join(dir, 'absent-agy'),
+    env: { PATH: '' },
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => missingCliAdapter.close?.());
+  assert.equal((await missingCliAdapter.read(activeId)).canFork, false);
 });
+
+test(
+  'Agy CLI fails closed on unwritable workspace for writable Fork while still permitting read-only plan Fork',
+  { skip: process.getuid?.() === 0 || process.platform === 'win32' },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'agy-ro-cwd-'));
+    const work = join(dir, 'work');
+    const profile = join(dir, 'profile');
+    await mkdir(work, { recursive: true });
+    await mkdir(profile, { recursive: true });
+    t.after(async () => {
+      await chmod(work, 0o700).catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const sid = randomUUID();
+    const forkedId = randomUUID();
+    seedSummaryDb(profile, [
+      { id: sid, cwd: work, title: 'Read-only Dir', updatedAt: '2026-12-22 08:00:00+00:00' },
+    ]);
+    const logsDir = join(profile, 'brain', sid, '.system_generated', 'logs');
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(
+      join(logsDir, 'transcript_full.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-22T08:00:00Z',
+        content: '<USER_REQUEST>\nhello\n</USER_REQUEST>',
+      }) + '\n',
+    );
+    await chmod(work, 0o555);
+
+    const { rpc } = mockRpc((method) => {
+      if (method === 'session/fork') {
+        return { sessionId: forkedId, modes: { currentModeId: 'default', availableModes: [] } };
+      }
+      if (method === 'session/set_mode' || method === 'session/close') return {};
+      throw new Error('Unexpected RPC: ' + method);
+    });
+    const adapter = createAgyAdapter({
+      profile,
+      rpc,
+      watchFiles: false,
+      listModels: async () => sampleModels,
+      checkWriters: async () => new Set(),
+    });
+    t.after(() => adapter.close?.());
+
+    const detail = await adapter.read(sid);
+    assert.equal(detail.canFork, false);
+    await assert.rejects(adapter.fork!(sid, {}), { code: 'invalid_directory', status: 409 });
+    const planFork = await adapter.fork!(sid, { settings: { permissionMode: 'plan' } });
+    assert.equal(planFork.nativeId, forkedId);
+  },
+);

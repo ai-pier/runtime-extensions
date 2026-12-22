@@ -47,6 +47,7 @@ import {
 } from './store.ts';
 import { groupChildrenByParent, resolveSessionWaitItems } from './wait-tracker.ts';
 import { agyExecutablePresent } from './cli-presence.ts';
+import { resolveAgySessionAccess, type ForkCapability } from './fork-capability.ts';
 import { type AgyRpc } from './transport.ts';
 
 import type { AgyModelReadOptions } from './model-cache.ts';
@@ -56,7 +57,6 @@ import {
   type RunReadOnlyRpc,
   type RecordAcpModels,
   type ChangePublisher,
-  originalDirectory,
   diagnostics,
   reconcilePendingApprovals,
 } from './session.ts';
@@ -74,6 +74,7 @@ interface HistoryContext {
   discoverModels: (model?: string, readOptions?: AgyModelReadOptions) => Promise<ReplyModels>;
   currentModels: () => ReplyModels | undefined;
   publish: ChangePublisher;
+  forkCapability: ForkCapability;
 }
 
 export function createHistory({
@@ -88,6 +89,7 @@ export function createHistory({
   discoverModels,
   currentModels,
   publish,
+  forkCapability,
 }: HistoryContext) {
   const { mcp } = options;
   const replayReads = new Map<string, Promise<TranscriptSnapshot>>();
@@ -242,34 +244,10 @@ export function createHistory({
     if (turn?.rpc === entry.rpc && !turn.questions.size) return turn;
   }
 
-  async function accessFor(
-    session: StoredSession,
-    writers: ReadonlySet<string>,
-    resolvedCwd?: string | null,
-  ): Promise<Access> {
-    const cwd = resolvedCwd === undefined ? await originalDirectory(session.cwd) : resolvedCwd;
-    if (!cwd) {
-      return { mode: 'read-only', reason: '原项目目录不可用，当前仅可查看历史。' };
-    }
-    if (writers.has(session.nativeId)) {
-      return {
-        mode: 'read-only',
-        reasonCode: 'session_in_use',
-        reason: '原 Agy CLI 终端仍持有这段会话，请在那里继续或退出后续聊。',
-      };
-    }
+  async function accessFor(session: StoredSession, writers: ReadonlySet<string>): Promise<Access> {
     const entry = managed.get(session.nativeId);
     pruneStaleApprovals(entry);
-    if (entry?.pendingApprovals.size) {
-      return { mode: 'read-only', reason: 'Agy CLI 正在等待原生审批。' };
-    }
-    if (entry?.activeTurn?.questions.size) {
-      return { mode: 'read-only', reason: 'Agy CLI 正在等待回答。' };
-    }
-    if (entry?.activeTurn && !steerTarget(entry)) {
-      return { mode: 'read-only', reason: '原 Agy CLI 执行端已变更。' };
-    }
-    return { mode: 'reply' };
+    return resolveAgySessionAccess(session, writers, entry, Boolean(steerTarget(entry)));
   }
 
   async function loadReplaySnapshot(nativeId: string, cwd: string): Promise<TranscriptSnapshot> {
@@ -398,21 +376,20 @@ export function createHistory({
       writersPromise,
       writersPromise.then((active) => waitingForSession(session, active.has(session.nativeId))),
     ]);
-    const cwd = await originalDirectory(session.cwd);
-    const [activity, access] = await Promise.all([
-      activityFor(session, writers, waiting),
-      accessFor(session, writers, cwd ?? null),
-    ]);
     const entry = managed.get(nativeId);
     pruneStaleApprovals(entry);
-    const approvals = entry
-      ? [...entry.pendingApprovals.values()].map((pending) => pending.card)
-      : [];
     const hasHistory =
       snapshot.messages.length > 0 ||
       snapshot.ranges.length > 0 ||
       Boolean(entry?.forked || entry?.activeTurn);
-    const canFork = Boolean(cwd) && hasHistory && entry?.rpc?.supportsFork !== false;
+    const [activity, access, canFork] = await Promise.all([
+      activityFor(session, writers, waiting),
+      accessFor(session, writers),
+      forkCapability.canForkSession({ cwd: session.cwd, hasHistory, entry }),
+    ]);
+    const approvals = entry
+      ? [...entry.pendingApprovals.values()].map((pending) => pending.card)
+      : [];
 
     const {
       page,

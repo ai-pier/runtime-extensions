@@ -15,6 +15,8 @@ import {
 } from './approval-cards.ts';
 
 const approvalDiagnostics = channel('ai-pier.codex.approval');
+const DEFAULT_REPLAY_WAIT_MS = 2_000;
+const DETAIL_PROBE_WAIT_MS = 250;
 
 export interface ApprovalDiagnosticEvent {
   stage: 'observe' | 'inspect' | 'decide' | 'detail';
@@ -23,7 +25,8 @@ export interface ApprovalDiagnosticEvent {
     | 'missing_proxy_owner'
     | 'empty_approval_cache'
     | 'no_matching_approval'
-    | 'no_live_approval_cards';
+    | 'no_live_approval_cards'
+    | 'observer_probe_failed';
   threadId?: string;
   providerId?: string;
   method?: string;
@@ -93,11 +96,76 @@ export function waitingForApproval(t: FullThread) {
   );
 }
 
+/**
+ * Single source of truth for `detail.canReview`: only true when this adapter
+ * can actually present at least one live approval card. Stdio/proxy owners
+ * consult their in-memory observer cache directly; socket servers probe via
+ * a short-lived observer replay. Empty/withdrawn states emit a diagnostic and
+ * return `false` so the UI never opens a dead-end blank drawer.
+ */
+export async function canReviewApprovals(
+  rpc: CodexRpc,
+  thread: FullThread,
+  providerId?: string,
+): Promise<boolean> {
+  if (!waitingForApproval(thread)) return false;
+  const cached = outstandingApprovals.get(rpc);
+  if (cached) {
+    let count = 0;
+    for (const frame of cached.values()) {
+      if (cardFor(frame, thread)) count += 1;
+    }
+    if (count > 0) return true;
+    reportApprovalDiagnostic({
+      stage: 'detail',
+      outcome: cached.size === 0 ? 'empty_approval_cache' : 'no_matching_approval',
+      threadId: thread.id,
+      ...(providerId && { providerId }),
+      hasCache: true,
+      cacheSize: cached.size,
+    });
+    return false;
+  }
+  if (!rpc.openObserver) {
+    reportApprovalDiagnostic({
+      stage: 'detail',
+      outcome: 'no_live_approval_cards',
+      threadId: thread.id,
+      ...(providerId && { providerId }),
+      hasCache: false,
+      cacheSize: 0,
+    });
+    return false;
+  }
+  let observer: CodexRpc | undefined;
+  try {
+    observer = await rpc.openObserver(() => {});
+    const cards = await liveApproval(observer, thread, undefined, providerId, {
+      waitMs: DETAIL_PROBE_WAIT_MS,
+      stage: 'detail',
+    });
+    return cards.length > 0;
+  } catch {
+    reportApprovalDiagnostic({
+      stage: 'detail',
+      outcome: 'observer_probe_failed',
+      threadId: thread.id,
+      ...(providerId && { providerId }),
+      hasCache: false,
+      cacheSize: 0,
+    });
+    return false;
+  } finally {
+    if (observer && observer !== rpc) await observer.close?.().catch(() => {});
+  }
+}
+
 export async function liveApproval(
   rpc: CodexRpc,
   thread: FullThread,
   decision?: { key: string; choice: 'accept' | 'decline' },
   providerId?: string,
+  options?: { waitMs?: number; stage?: 'inspect' | 'detail' },
 ): Promise<Approval[]> {
   const existing = outstandingApprovals.get(rpc);
   const responders = new Map<string, (choice: 'accept' | 'decline') => unknown>();
@@ -120,10 +188,11 @@ export async function liveApproval(
       },
     },
     existing,
+    options?.waitMs,
   );
   if (!decision && cards.length === 0 && waitingForApproval(thread)) {
     reportApprovalDiagnostic({
-      stage: 'inspect',
+      stage: options?.stage ?? 'inspect',
       outcome: existing
         ? existing.size === 0
           ? 'empty_approval_cache'
@@ -145,6 +214,7 @@ export async function liveRequests<T extends { key: string }>(
   parse: (frame: unknown, thread: FullThread) => { id: string | number; card: T } | undefined,
   decision?: { key: string; result(card: T | undefined): unknown },
   existing?: Map<string | number, unknown>,
+  waitMs = DEFAULT_REPLAY_WAIT_MS,
 ): Promise<T[]> {
   if (!rpc.observe || !rpc.respond)
     throw new PierError('codex_protocol', '当前 Codex 连接无法处理原生请求。', 503);
@@ -188,7 +258,7 @@ export async function liveRequests<T extends { key: string }>(
         .object({ thread: z.object({ id: z.literal(thread.id) }) })
         .safeParse(receipt);
       if (!joined.success) throw new PierError('codex_identity', 'Codex 未确认加入目标会话。', 502);
-      timer = setTimeout(wake, 2_000);
+      timer = setTimeout(wake, waitMs);
       await signal;
     }
     if (closed) throw new PierError('codex_disconnected', '原生请求连接已关闭。', 503);

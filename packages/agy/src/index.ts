@@ -44,6 +44,7 @@ import {
 import { createEventHandler } from './events.ts';
 import { createHistory } from './history.ts';
 import { createCommands } from './commands.ts';
+import { createForkCapability } from './fork-capability.ts';
 import { createAgyModelCache, type AgyModelReadOptions } from './model-cache.ts';
 import { reconcileSubmittedTurns } from './turns.ts';
 export type { AgyOptions } from './session.ts';
@@ -236,6 +237,13 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     connect: (onClose) => connector({ profile, executable, env, skipPermissions: true }, onClose),
     onFrame: events.handleRpcFrame,
   });
+  const forkCapability = createForkCapability({
+    options,
+    executable,
+    env,
+    isClosed,
+    runReadOnlyRpc,
+  });
   const history = createHistory({
     options,
     profile,
@@ -248,6 +256,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     discoverModels,
     currentModels: () => modelCache.peek(),
     publish,
+    forkCapability,
   });
   const commands = createCommands({
     options,
@@ -262,6 +271,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     recordAcpModels,
     discoverModels,
     events,
+    forkCapability,
   });
   const create = commands.create;
   const fork = commands.fork;
@@ -510,6 +520,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       modelCache.clear();
       managed.clear();
       history.clear();
+      forkCapability.reset();
     },
   };
 }

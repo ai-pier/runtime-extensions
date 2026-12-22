@@ -521,6 +521,9 @@ test('fresh observers present a replayed native approval, and route only the mat
           listener = undefined;
         };
       },
+      async openObserver() {
+        return rpc;
+      },
       async respond(id, result) {
         sent.push({ id, result });
       },
@@ -562,6 +565,7 @@ test('fresh observers present a replayed native approval, and route only the mat
     code: 'approval_stale',
   });
   resolvedBeforeReplay = true;
+  assert.equal((await create().read('one')).canReview, false);
   assert.deepEqual(await create().inspectApprovals!('one'), []);
   assert.equal(sent.length, 1);
   assert.ok(reads >= 5);

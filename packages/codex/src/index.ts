@@ -3,10 +3,9 @@ import { codexQuotaAttribution } from './quota-attribution.ts';
 import { canonicalStoragePath } from './canonical-path.ts';
 import { channel } from 'node:diagnostics_channel';
 import { createHash } from 'node:crypto';
-import { realpath, stat } from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { PierError, nativeProviderId, validateReplySettings } from '@ai-pier/core';
 import type {
@@ -56,11 +55,22 @@ import {
 import { decode, fullThread, item, summary, thread, turn } from './protocol.ts';
 import type { FullThread, Thread as CodexThreadHeader } from './protocol.ts';
 import {
+  canReviewApprovals,
   liveApproval,
   observeApprovals,
   reportApprovalDiagnostic,
   waitingForApproval,
 } from './approvals.ts';
+import {
+  acceptsDirectInput,
+  canForkThread,
+  originalDirectory,
+  replyRoute as resolveReplyRoute,
+  resolveCodexNativeRoute,
+  resolveInterruptibleTurn,
+  writableDirectory,
+  type ReplyRoute,
+} from './escape-state.ts';
 import {
   codexLiveSwitchUnsupportedError,
   codexPermissionModes,
@@ -92,16 +102,6 @@ export interface CodexOptions {
 type ThreadHeader = z.infer<typeof thread>;
 type ThreadHistory = FullThread &
   Pick<TranscriptPage, 'history'> & { observation?: HistoryObservation };
-type ReplyRoute =
-  | { mode: 'start' }
-  | { mode: 'resume'; cwd: string }
-  | { mode: 'steer'; turnId: string }
-  | {
-      mode: 'read-only';
-      reason: string;
-      reasonCode?: Extract<Access, { mode: 'read-only' }>['reasonCode'];
-    };
-const notAttached = '这段会话尚未连接到当前共享 Codex 实例，只能查看历史。';
 
 async function readPage<T>(
   rpc: CodexRpc,
@@ -374,77 +374,8 @@ async function readQueue(rpc: CodexRpc, threadId: string) {
   }
 }
 
-async function originalDirectory(cwd: string) {
-  if (!isAbsolute(cwd)) return;
-  try {
-    const path = await realpath(cwd);
-    if ((await stat(path)).isDirectory()) return path;
-  } catch (error) {
-    if (
-      !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(
-        (error as NodeJS.ErrnoException).code ?? '',
-      )
-    )
-      throw error;
-  }
-}
-
-function acceptsDirectInput(t: FullThread) {
-  return (
-    !t.ephemeral &&
-    t.canAcceptDirectInput !== false &&
-    (!t.parentThreadId || t.canAcceptDirectInput === true)
-  );
-}
-
-async function replyRoute(
-  rpc: CodexRpc,
-  t: FullThread,
-  activity: ActivityReader,
-  writerHeld?: boolean,
-): Promise<ReplyRoute> {
-  if (!acceptsDirectInput(t)) {
-    return { mode: 'read-only', reason: '该会话的输入由原生父会话管理。' };
-  }
-  if (t.status.type === 'systemError')
-    return { mode: 'read-only', reason: 'Codex 原生会话报告运行错误。' };
-  if (t.status.type === 'notLoaded') {
-    const cwd = await originalDirectory(t.cwd);
-    if (!cwd) return { mode: 'read-only', reason: '原项目目录不可用，当前仅可查看历史。' };
-    if (!t.path && !t.turns.length)
-      return { mode: 'read-only', reason: '原生会话没有可恢复的历史记录。' };
-    if (writerHeld ?? (await activity.hasWriter(t.id)))
-      return { mode: 'read-only', reason: '原 Codex 客户端仍持有这段会话，请在那里继续。' };
-    return { mode: 'resume', cwd };
-  }
-  if (!['active', 'idle'].includes(t.status.type))
-    return { mode: 'read-only', reason: notAttached };
-  if (t.status.activeFlags?.length)
-    return { mode: 'read-only', reason: 'Codex 正在等待原生审批或用户输入。' };
-  if (!(await owned(rpc, t.id))) return { mode: 'read-only', reason: notAttached };
-  if (t.status.type === 'idle') return { mode: 'start' };
-  const current = t.turns.findLast((turn) => turn.status === 'inProgress');
-  return current
-    ? { mode: 'steer', turnId: current.id }
-    : { mode: 'read-only', reason: '当前执行轮次尚未确认，请稍后查看。' };
-}
-
-/**
- * Fork spawns a fresh native thread from recorded history without mutating the
- * original thread, so any directly addressable thread with reachable directory
- * and recorded history remains forkable—including approval/input waits,
- * unconfirmed turns, detached owners, runtime errors, and live writer locks.
- */
-async function canForkThread(
-  t: FullThread,
-  context: NativeRoute,
-  route: ReplyRoute,
-): Promise<boolean> {
-  if (context.mode === 'read-only') return false;
-  if (!acceptsDirectInput(t)) return false;
-  if (route.mode === 'resume') return true;
-  if (!t.path && !t.turns.length) return false;
-  return Boolean(await originalDirectory(t.cwd));
+function replyRoute(rpc: CodexRpc, t: FullThread, activity: ActivityReader, writerHeld?: boolean) {
+  return resolveReplyRoute(rpc, t, activity, owned, writerHeld);
 }
 
 export function createCodexAdapter(options: CodexOptions = {}): Adapter {
@@ -574,27 +505,15 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     return changed ? { ...t, turns } : t;
   }
   const canonicalHome = existsSync(config.home) ? realpathSync(config.home) : config.home;
-  async function nativeRoute(rpc: CodexRpc, t: ThreadHeader): Promise<NativeRoute> {
+  function nativeRoute(rpc: CodexRpc, t: ThreadHeader): Promise<NativeRoute> {
     const assigned = providers?.assigned(t.id);
-    const pooled = assigned && proxyPool.get(assigned);
-    const managed = pooled && (await pooled.rpc) === rpc ? assigned : undefined;
-    if (
-      !options.resolveRoute &&
-      !managed &&
-      assigned &&
-      assigned !== nativeProviderId &&
-      t.modelProvider === assigned &&
-      providers?.list().some((profile) => profile.id === assigned && profile.mode === 'proxy')
-    ) {
-      return { mode: 'available' };
-    }
-    const contextOptions: NativeContextOptions = {
-      home: canonicalHome,
-      ...(managed && { managedProvider: managed }),
-    };
-    return options.resolveRoute
-      ? options.resolveRoute(rpc, t, contextOptions)
-      : resolveNativeRoute(rpc, t, contextOptions);
+    const pooled = assigned ? proxyPool.get(assigned) : undefined;
+    return resolveCodexNativeRoute(rpc, t, {
+      canonicalHome,
+      providers,
+      pooledRpc: pooled?.rpc,
+      resolveRoute: options.resolveRoute,
+    });
   }
   async function requireContext(rpc: CodexRpc, t: ThreadHeader) {
     const route = await nativeRoute(rpc, t);
@@ -937,11 +856,8 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     );
   }
 
-  async function interruptibleTurn(rpc: CodexRpc, t: FullThread, route: ReplyRoute) {
-    if (!(await activeOwner(rpc, t))) return;
-    if (route.mode === 'steer') return route.turnId;
-    if (!acceptsDirectInput(t) || !(await owned(rpc, t.id))) return;
-    return t.turns.findLast((turn) => turn.status === 'inProgress')?.id;
+  function interruptibleTurn(rpc: CodexRpc, t: FullThread, route: ReplyRoute) {
+    return resolveInterruptibleTurn(rpc, t, route, activeOwner, owned);
   }
 
   async function deliveryTurn(rpc: CodexRpc, t: FullThread, route: ReplyRoute) {
@@ -1038,10 +954,13 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       interruptibleTurnId,
       { steerableTurnId, queuedMessages },
     ] = await Promise.all([
-      canForkThread(t, context, route),
+      canForkThread(t, context),
       (async () =>
-        context.mode === 'available' && waitingForApproval(t)
-          ? (await activeOwner(rpc, t)) && (await owned(rpc, t.id))
+        context.mode === 'available' &&
+        waitingForApproval(t) &&
+        (await activeOwner(rpc, t)) &&
+        (await owned(rpc, t.id))
+          ? canReviewApprovals(rpc, t, assigned ?? nativeProviderId)
           : false)(),
       context.mode === 'available' ? questionsFor(rpc, projected, route) : [],
       context.mode === 'available' ? interruptibleTurn(rpc, t, route) : undefined,
@@ -1247,9 +1166,18 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const sourceRpc = await readRpcFor(nativeId);
       const sourceThread = await readThread(sourceRpc, nativeId, thread, false);
       await requireContext(sourceRpc, sourceThread);
-      const cwd = await originalDirectory(sourceThread.cwd);
+      const readOnlyFork = forkOptions.settings?.permissionMode === 'read-only';
+      const cwd = readOnlyFork
+        ? await originalDirectory(sourceThread.cwd)
+        : await writableDirectory(sourceThread.cwd);
       if (!cwd)
-        throw new PierError('invalid_directory', '原会话的工作目录不可访问，无法 Fork。', 409);
+        throw new PierError(
+          'invalid_directory',
+          readOnlyFork
+            ? '原会话的工作目录不可访问，无法 Fork。'
+            : '原会话的工作目录不可访问或不可写，无法执行可写 Fork。',
+          409,
+        );
       const { text, images = [], settings, pierMcp, requestId } = forkOptions;
       const permission = codexPermissionSettings(settings?.permissionMode);
       const threadPermission = codexThreadPermissionSettings(settings?.permissionMode);
