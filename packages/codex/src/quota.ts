@@ -282,6 +282,7 @@ export function createCodexQuota(
   return {
     capabilities: { active: 'supported' as const, passive: true },
     attach(rpc: CodexRpc) {
+      if (!resolveScope) return;
       observe(rpc);
     },
     scope: currentVerifiedScope,
