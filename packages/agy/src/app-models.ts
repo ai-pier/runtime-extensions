@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import {
   PierError,
   validateReplySettings,
@@ -5,7 +7,32 @@ import {
   type ReplyModels,
   type ReplySettings,
 } from '@ai-pier/core';
-import { currentSelection, resolveAcpSelection } from './protocol.ts';
+import { createAgyModelCache, type AgyModelCache } from './model-cache.ts';
+import { currentSelection, parseModelsFromCli, resolveAcpSelection } from './protocol.ts';
+
+const execFileAsync = promisify(execFile);
+
+export function createAppModelCache(options: {
+  executable: string;
+  env?: NodeJS.ProcessEnv;
+  onError?: (error: unknown) => void;
+}): AgyModelCache {
+  return createAgyModelCache({
+    load: async () => {
+      try {
+        const { stdout } = await execFileAsync(options.executable, ['models'], {
+          env: options.env,
+          timeout: 15_000,
+          maxBuffer: 2 * 1024 * 1024,
+        });
+        return parseModelsFromCli(stdout);
+      } catch (error) {
+        options.onError?.(error);
+        throw error;
+      }
+    },
+  });
+}
 
 const agentApiTierModels: readonly ReplyModel[] = [
   {

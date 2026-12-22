@@ -30,6 +30,14 @@ function stripEffortSlug(normalizedSlug: string): string {
   return normalizedSlug.replace(EFFORT_SLUG_SUFFIX, '');
 }
 
+function modelTokens(model: ReplyModel): string[] {
+  const tokens = [model.id];
+  for (const alias of model.aliases ?? []) {
+    if (!tokens.includes(alias)) tokens.push(alias);
+  }
+  return tokens;
+}
+
 /**
  * Extract the official model family names listed in an `agy usage --json`
  * group description (e.g. `"Models within this group: Family A, Family B"`).
@@ -82,81 +90,181 @@ function modelMatchesDeclaredEntry(model: ReplyModel, declared: string): boolean
   return false;
 }
 
-function expandModelIds(models: readonly ReplyModel[]): string[] {
-  const withAliases: string[] = [];
-  const seen = new Set<string>();
-  for (const model of models) {
-    if (!seen.has(model.id)) {
-      seen.add(model.id);
-      withAliases.push(model.id);
-    }
-    for (const alias of model.aliases ?? []) {
-      if (!seen.has(alias)) {
-        seen.add(alias);
-        withAliases.push(alias);
-      }
+function modelMatchesExplicitId(model: ReplyModel, explicitId: string): boolean {
+  const lower = explicitId.trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    model.id.toLowerCase() === lower ||
+    Boolean(model.aliases?.some((alias) => alias.toLowerCase() === lower))
+  );
+}
+
+interface UnifiedGroupAssignments {
+  idsByGroup: Record<string, readonly string[]>;
+  groupByModelId: Map<string, string>;
+}
+
+/**
+ * Single source of truth for cross-group uniqueness across explicit overrides,
+ * dynamic `group.description` declarations, canonical model IDs, and all aliases.
+ * Any model or alias claimed by more than one group is fail-closed excluded from
+ * every group so quota pools can never bleed into each other.
+ */
+function resolveUnifiedGroupAssignments(
+  groups: readonly AgyUsageGroupDescriptor[],
+  models: readonly ReplyModel[],
+  explicitGroups: Readonly<Record<string, readonly string[]>>,
+): UnifiedGroupAssignments {
+  const groupNames: string[] = [];
+  const descriptorByName = new Map<string, AgyUsageGroupDescriptor>();
+  for (const group of groups) {
+    if (!descriptorByName.has(group.name)) {
+      groupNames.push(group.name);
+      descriptorByName.set(group.name, group);
     }
   }
-  if (withAliases.length <= MAX_MODEL_IDS_PER_WINDOW) return withAliases;
-  return [...new Set(models.map((model) => model.id))].slice(0, MAX_MODEL_IDS_PER_WINDOW);
+  for (const groupName of Object.keys(explicitGroups)) {
+    if (!descriptorByName.has(groupName)) {
+      groupNames.push(groupName);
+      descriptorByName.set(groupName, { name: groupName });
+    }
+  }
+
+  const candidatesByGroup = new Map<
+    string,
+    { rawIds: string[]; matchedModels: ReplyModel[]; isExplicit: boolean }
+  >();
+  const tokenOwners = new Map<string, Set<string>>();
+
+  const recordTokenOwner = (token: string, groupName: string) => {
+    const key = token.trim().toLowerCase();
+    if (!key) return;
+    let owners = tokenOwners.get(key);
+    if (!owners) {
+      owners = new Set();
+      tokenOwners.set(key, owners);
+    }
+    owners.add(groupName);
+  };
+
+  for (const groupName of groupNames) {
+    const explicit = explicitGroups[groupName];
+    const matchedModels: ReplyModel[] = [];
+    const rawIds: string[] = [];
+    const seenRaw = new Set<string>();
+
+    if (explicit) {
+      for (const entry of explicit) {
+        const trimmed = entry.trim();
+        if (!trimmed || seenRaw.has(trimmed)) continue;
+        seenRaw.add(trimmed);
+        rawIds.push(trimmed);
+        recordTokenOwner(trimmed, groupName);
+      }
+      for (const model of models) {
+        if (rawIds.some((id) => modelMatchesExplicitId(model, id))) {
+          matchedModels.push(model);
+          for (const token of modelTokens(model)) recordTokenOwner(token, groupName);
+        }
+      }
+      candidatesByGroup.set(groupName, { rawIds, matchedModels, isExplicit: true });
+    } else {
+      const declared = parseAgyGroupDeclaredModels(descriptorByName.get(groupName)?.description);
+      if (declared.length > 0 && models.length > 0) {
+        for (const model of models) {
+          if (declared.some((entry) => modelMatchesDeclaredEntry(model, entry))) {
+            matchedModels.push(model);
+            for (const token of modelTokens(model)) recordTokenOwner(token, groupName);
+          }
+        }
+      }
+      candidatesByGroup.set(groupName, { rawIds, matchedModels, isExplicit: false });
+    }
+  }
+
+  const conflictedTokens = new Set<string>();
+  for (const [token, owners] of tokenOwners) {
+    if (owners.size > 1) conflictedTokens.add(token);
+  }
+  const conflictedModels = new Set<string>();
+  for (const model of models) {
+    const tokens = modelTokens(model);
+    if (tokens.some((token) => conflictedTokens.has(token.trim().toLowerCase()))) {
+      conflictedModels.add(model.id);
+      for (const token of tokens) conflictedTokens.add(token.trim().toLowerCase());
+    }
+  }
+
+  const idsByGroup: Record<string, readonly string[]> = {};
+  const groupByModelId = new Map<string, string>();
+
+  for (const groupName of groupNames) {
+    const candidate = candidatesByGroup.get(groupName)!;
+    const cleanModels = candidate.matchedModels.filter((model) => !conflictedModels.has(model.id));
+    for (const model of cleanModels) {
+      groupByModelId.set(model.id, groupName);
+    }
+
+    const withAliases: string[] = [];
+    const canonicalOnly: string[] = [];
+    const seenFull = new Set<string>();
+    const seenCanonical = new Set<string>();
+
+    const pushFull = (id: string) => {
+      if (conflictedTokens.has(id.trim().toLowerCase()) || seenFull.has(id)) return;
+      seenFull.add(id);
+      withAliases.push(id);
+    };
+    const pushCanonical = (id: string) => {
+      if (conflictedTokens.has(id.trim().toLowerCase()) || seenCanonical.has(id)) return;
+      seenCanonical.add(id);
+      canonicalOnly.push(id);
+    };
+
+    if (candidate.isExplicit) {
+      for (const rawId of candidate.rawIds) {
+        pushFull(rawId);
+        pushCanonical(rawId);
+      }
+    }
+    for (const model of cleanModels) {
+      pushCanonical(model.id);
+      for (const token of modelTokens(model)) pushFull(token);
+    }
+
+    const finalIds =
+      withAliases.length <= MAX_MODEL_IDS_PER_WINDOW
+        ? withAliases
+        : canonicalOnly.slice(0, MAX_MODEL_IDS_PER_WINDOW);
+    if (finalIds.length > 0) idsByGroup[groupName] = finalIds;
+  }
+
+  return { idsByGroup, groupByModelId };
 }
 
 /**
  * Dynamically bind `agy usage --json` groups to live catalog models without
- * hardcoding any model names. Models matching multiple groups are excluded
- * (fail closed) to guarantee strict pool isolation.
+ * hardcoding any model names. Any model or alias claimed by more than one group
+ * (explicit or dynamic) is excluded fail-closed to guarantee strict pool isolation.
  */
 export function resolveAgyQuotaModelGroups(
   groups: readonly AgyUsageGroupDescriptor[],
   models: readonly ReplyModel[] = [],
   explicitGroups: Readonly<Record<string, readonly string[]>> = {},
 ): Readonly<Record<string, readonly string[]>> {
+  const { idsByGroup } = resolveUnifiedGroupAssignments(groups, models, explicitGroups);
   const resolved: Record<string, readonly string[]> = {};
-  const declaredByGroup = new Map<string, string[]>();
-
   for (const group of groups) {
-    const explicit = explicitGroups[group.name];
-    if (explicit) {
-      resolved[group.name] = [...new Set(explicit)];
-      continue;
-    }
-    const declared = parseAgyGroupDeclaredModels(group.description);
-    if (declared.length > 0) declaredByGroup.set(group.name, declared);
+    const ids = idsByGroup[group.name];
+    if (ids && ids.length > 0) resolved[group.name] = ids;
   }
-
-  if (models.length === 0 || declaredByGroup.size === 0) {
-    return resolved;
-  }
-
-  const matchedModelsByGroup = new Map<string, ReplyModel[]>();
-  for (const groupName of declaredByGroup.keys()) {
-    matchedModelsByGroup.set(groupName, []);
-  }
-
-  for (const model of models) {
-    const matchingGroups: string[] = [];
-    for (const [groupName, declaredEntries] of declaredByGroup) {
-      if (declaredEntries.some((entry) => modelMatchesDeclaredEntry(model, entry))) {
-        matchingGroups.push(groupName);
-      }
-    }
-    // Fail closed on ambiguous cross-group matches so pools can never bleed into each other.
-    if (matchingGroups.length === 1) {
-      matchedModelsByGroup.get(matchingGroups[0]!)!.push(model);
-    }
-  }
-
-  for (const [groupName, matchedModels] of matchedModelsByGroup) {
-    const ids = expandModelIds(matchedModels);
-    if (ids.length > 0) resolved[groupName] = ids;
-  }
-
   return resolved;
 }
 
 /**
  * Annotate a `ReplyModels` catalog with `quotaGroupRef` derived from the latest
  * observed `agy usage --json` group descriptors and any explicit overrides.
+ * Clears stale `quotaGroupRef` values when a model is unmatched or ambiguous.
  */
 export function annotateAgyCatalogQuotaGroups(
   catalog: ReplyModels,
@@ -164,38 +272,16 @@ export function annotateAgyCatalogQuotaGroups(
   explicitGroups: Readonly<Record<string, readonly string[]>> = {},
 ): ReplyModels {
   if (catalog.models.length === 0) return catalog;
-  const hasExplicit = Object.keys(explicitGroups).length > 0;
-  if (groups.length === 0 && !hasExplicit) return catalog;
-
-  const declaredByGroup = new Map<string, string[]>();
-  const explicitIdsByGroup = new Map<string, Set<string>>();
-  for (const [groupName, ids] of Object.entries(explicitGroups)) {
-    explicitIdsByGroup.set(groupName, new Set(ids));
-  }
-  for (const group of groups) {
-    if (explicitIdsByGroup.has(group.name)) continue;
-    const declared = parseAgyGroupDeclaredModels(group.description);
-    if (declared.length > 0) declaredByGroup.set(group.name, declared);
-  }
+  const { groupByModelId } = resolveUnifiedGroupAssignments(groups, catalog.models, explicitGroups);
 
   let changed = false;
   const models = catalog.models.map((model) => {
-    const hits: string[] = [];
-    for (const [groupName, explicitIds] of explicitIdsByGroup) {
-      if (explicitIds.has(model.id) || model.aliases?.some((alias) => explicitIds.has(alias))) {
-        hits.push(groupName);
-      }
-    }
-    for (const [groupName, declaredEntries] of declaredByGroup) {
-      if (declaredEntries.some((entry) => modelMatchesDeclaredEntry(model, entry))) {
-        hits.push(groupName);
-      }
-    }
-    if (hits.length === 1 && model.quotaGroupRef !== hits[0]) {
-      changed = true;
-      return { ...model, quotaGroupRef: hits[0]! };
-    }
-    return model;
+    const nextGroup = groupByModelId.get(model.id);
+    if (nextGroup === model.quotaGroupRef) return model;
+    changed = true;
+    if (nextGroup !== undefined) return { ...model, quotaGroupRef: nextGroup };
+    const { quotaGroupRef: _removed, ...rest } = model;
+    return rest;
   });
 
   return changed ? { ...catalog, models } : catalog;

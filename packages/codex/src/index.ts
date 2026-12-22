@@ -650,7 +650,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     }
     return rpc;
   };
-  const quota = createCodexQuota(open, options.quotaScope, { home: config.home });
+  const quota = createCodexQuota(open, options.quotaScope);
   async function openForProvider(providerId?: string): Promise<{
     rpc: CodexRpc;
     providerId: string;

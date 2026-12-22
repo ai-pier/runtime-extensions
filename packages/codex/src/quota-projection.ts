@@ -42,6 +42,8 @@ export function projectQuotaWindows(
   const result: QuotaWindow[] = [];
   const id = snapshot.limitId ?? 'default';
   const modelMatch = resolveCodexModelMatch(snapshot);
+  const rateLimitReached = Boolean(snapshot.rateLimitReachedType);
+  const spendReached = snapshot.spendControlReached === true;
   for (const position of ['primary', 'secondary'] as const) {
     const window = snapshot[position];
     if (!window) continue;
@@ -71,7 +73,18 @@ export function projectQuotaWindows(
         : {}),
       observedAt,
       source,
-      ...(snapshot.rateLimitReachedType ? { state: 'exhausted' as const } : {}),
+      ...(rateLimitReached ? { state: 'exhausted' as const } : {}),
+    });
+  }
+  if (rateLimitReached && !snapshot.primary && !snapshot.secondary) {
+    result.push({
+      id: id + ':limit',
+      label: (snapshot.limitName ?? id) + ' · Rate limit',
+      modelMatch,
+      observedAt,
+      source,
+      state: 'exhausted',
+      metric: { kind: 'unknown' },
     });
   }
   if (snapshot.credits) {
@@ -96,7 +109,7 @@ export function projectQuotaWindows(
       observedAt,
       source,
       resetsAt: new Date(spend.resetsAt * 1000).toISOString(),
-      ...(snapshot.spendControlReached ? { state: 'exhausted' as const } : {}),
+      ...(spendReached ? { state: 'exhausted' as const } : {}),
       metric:
         spend.limit === 'unlimited'
           ? {
@@ -112,6 +125,16 @@ export function projectQuotaWindows(
               limit: spend.limit,
               used: spend.used,
             },
+    });
+  } else if (spendReached) {
+    result.push({
+      id: id + ':spend',
+      label: 'Spend control',
+      modelMatch,
+      observedAt,
+      source,
+      state: 'exhausted',
+      metric: { kind: 'unknown' },
     });
   }
   return result;

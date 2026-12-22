@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { channel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -1307,17 +1307,150 @@ test('Codex general pool binds to all models, custom buckets stay isolated, and 
   assert.deepEqual(opaqueBucket.modelMatch, { kind: 'unknown' });
 });
 
-test('Codex passive rollout reader updates cached quota after verification while enforcing security fences', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'codex-rollout-passive-'));
-  const dayDir = join(home, 'sessions', '2026', '12', '22');
-  await mkdir(dayDir, { recursive: true });
-  const authPath = join(home, 'auth.json');
-  await writeFile(authPath, JSON.stringify({ mode: 'chatgpt' }));
+test('Codex spendControlReached and rateLimitReachedType project exhaustion even without detail buckets', async () => {
+  const spendOnly = normalizeCodexQuota(
+    {
+      ordinaryUsageAllowed: false,
+      accountId: 'acct-spend',
+      rateLimits: {
+        limitId: 'codex',
+        limitName: null,
+        normalModelSlug: null,
+        primary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: 1798343262 },
+        secondary: null,
+        credits: null,
+        individualLimit: null,
+        spendControlReached: true,
+        planType: 'prolite',
+        rateLimitReachedType: null,
+      },
+      rateLimitsByLimitId: null,
+    },
+    scope,
+    observedAt,
+  )!;
+  const spendWin = spendOnly.windows.find((w) => w.id === 'codex:spend')!;
+  assert.ok(spendWin);
+  assert.deepEqual(spendWin.modelMatch, { kind: 'all' });
+  assert.equal(spendWin.state, 'exhausted');
+  assert.deepEqual(spendWin.metric, { kind: 'unknown' });
 
-  const baseMs = Date.parse('2026-12-22T02:00:00.000Z');
-  let nowMs = baseMs;
+  const limitOnly = normalizeCodexQuota(
+    {
+      ordinaryUsageAllowed: false,
+      accountId: 'acct-limit',
+      rateLimits: {
+        limitId: 'codex',
+        limitName: null,
+        normalModelSlug: null,
+        primary: null,
+        secondary: null,
+        credits: null,
+        individualLimit: null,
+        spendControlReached: false,
+        planType: null,
+        rateLimitReachedType: 'rate_limit_reached',
+      },
+      rateLimitsByLimitId: null,
+    },
+    scope,
+    observedAt,
+  )!;
+  const limitWin = limitOnly.windows.find((w) => w.id === 'codex:limit')!;
+  assert.ok(limitWin);
+  assert.deepEqual(limitWin.modelMatch, { kind: 'all' });
+  assert.equal(limitWin.state, 'exhausted');
+
+  // Sparse passive notifications with pure exhaustion signals are meaningful and recoverable.
   let listener: (raw: unknown) => void = () => {};
   const rpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return captureConfig;
+      if (method === 'account/read') return captureAccount;
+      return response();
+    },
+    observe(next) {
+      listener = next;
+      return () => {};
+    },
+  };
+  const quota = createCodexQuota(
+    async () => rpc,
+    () => scope,
+  );
+  assert.equal((await quota.read({ mode: 'refresh' })).kind, 'available');
+
+  listener({
+    method: 'account/rateLimits/updated',
+    params: {
+      rateLimits: {
+        limitId: 'codex',
+        spendControlReached: true,
+      },
+    },
+  });
+  const afterSpend = await quota.read({ mode: 'cached' });
+  assert.equal(afterSpend.kind, 'available');
+  if (afterSpend.kind === 'available') {
+    const win = afterSpend.snapshot.windows.find((w) => w.id === 'codex:spend');
+    assert.equal(win?.state, 'exhausted');
+    assert.deepEqual(win?.modelMatch, { kind: 'all' });
+  }
+
+  listener({
+    method: 'account/rateLimits/updated',
+    params: {
+      rateLimits: {
+        limitId: 'codex',
+        rateLimitReachedType: 'rate_limit_reached',
+      },
+    },
+  });
+  const afterLimit = await quota.read({ mode: 'cached' });
+  assert.equal(afterLimit.kind, 'available');
+  if (afterLimit.kind === 'available') {
+    assert.equal(
+      afterLimit.snapshot.windows.find((w) => w.id === 'codex:limit')?.state,
+      'exhausted',
+    );
+  }
+
+  // Healthy update clears synthetic limit/spend exhaustion markers cleanly.
+  listener({
+    method: 'account/rateLimits/updated',
+    params: {
+      rateLimits: {
+        limitId: 'codex',
+        primary: { usedPercent: 20, windowDurationMins: 10080, resetsAt: 1798343262 },
+        spendControlReached: false,
+        rateLimitReachedType: null,
+      },
+    },
+  });
+  const recovered = await quota.read({ mode: 'cached' });
+  assert.equal(recovered.kind, 'available');
+  if (recovered.kind === 'available') {
+    assert.equal(
+      recovered.snapshot.windows.find((w) => w.id === 'codex:limit'),
+      undefined,
+    );
+    assert.equal(
+      recovered.snapshot.windows.find((w) => w.id === 'codex:spend'),
+      undefined,
+    );
+  }
+  quota.close();
+});
+
+test('Codex quota.attach re-mounts cleanly across RPC reconnect without duplicate listeners and invalidates on account change', async () => {
+  const scopeA = { quotaScopeId: 'scope-a', accountGeneration: 'gen-a' };
+  const scopeB = { quotaScopeId: 'scope-b', accountGeneration: 'gen-b' };
+  let activeHostScope = scopeA;
+  let accountId = 'acct-a';
+
+  let rpc1ObserveCalls = 0;
+  let rpc1Listener: (raw: unknown) => void = () => {};
+  const rpc1: CodexRpc = {
     async request(method) {
       if (method === 'config/read') return captureConfig;
       if (method === 'account/read') return captureAccount;
@@ -1330,135 +1463,125 @@ test('Codex passive rollout reader updates cached quota after verification while
           planType: 'prolite',
         },
         rateLimitsByLimitId: null,
-        accountId: 'acct-rollout',
+        accountId,
       };
     },
     observe(next) {
-      listener = next;
+      rpc1ObserveCalls++;
+      rpc1Listener = next;
       return () => {};
     },
   };
 
+  let rpc2ObserveCalls = 0;
+  let rpc2Listener: (raw: unknown) => void = () => {};
+  const rpc2: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return captureConfig;
+      if (method === 'account/read') return captureAccount;
+      return {
+        ordinaryUsageAllowed: true,
+        rateLimits: {
+          ...limits,
+          primary: { usedPercent: 72, windowDurationMins: 10080, resetsAt: 1798343262 },
+          credits: { hasCredits: false, unlimited: false, balance: '0' },
+          planType: 'prolite',
+        },
+        rateLimitsByLimitId: null,
+        accountId,
+      };
+    },
+    observe(next) {
+      rpc2ObserveCalls++;
+      rpc2Listener = next;
+      return () => {};
+    },
+  };
+
+  let currentRpc = rpc1;
   const quota = createCodexQuota(
-    async () => rpc,
-    () => scope,
-    { home, now: () => nowMs },
+    async () => currentRpc,
+    (identity) => (identity === 'acct-b' ? scopeB : activeHostScope),
   );
 
-  const makeRolloutLine = (timestamp: string, usedPercent: number) =>
-    JSON.stringify({
-      type: 'event_msg',
-      timestamp,
-      payload: {
-        type: 'token_count',
-        rate_limits: {
-          limit_id: 'codex',
-          limit_name: null,
-          primary: { used_percent: usedPercent, window_minutes: 10080, resets_at: 1798343262 },
-          secondary: null,
-          credits: { has_credits: false, unlimited: false, balance: '0' },
-          plan_type: 'prolite',
-        },
-      },
-    });
-
   try {
-    // 1. Before active verification, rollout files must NEVER fabricate cached quota.
-    const preFile = join(dayDir, 'rollout-pre.jsonl');
-    await writeFile(
-      preFile,
-      [
-        JSON.stringify({ type: 'session_meta', payload: { model_provider: 'openai' } }),
-        makeRolloutLine('2026-12-22T01:55:00.000Z', 50),
-      ].join('\n') + '\n',
-    );
+    // attach() is idempotent on the same RPC instance.
+    quota.attach(rpc1);
+    quota.attach(rpc1);
+    assert.equal(rpc1ObserveCalls, 1);
+
+    assert.equal((await quota.read({ mode: 'refresh' })).kind, 'available');
+    assert.deepEqual(quota.scope(), scopeA);
+
+    // Disconnect invalidates verified scope and cached baseline immediately.
+    rpc1Listener(null);
+    assert.equal(quota.scope(), undefined);
     assert.deepEqual(await quota.read({ mode: 'cached' }), {
       kind: 'unavailable',
       reason: 'not-observed',
     });
 
-    // 2. Establish verified baseline at 02:00:00Z with usedPercent=69.
-    const refreshed = await quota.read({ mode: 'refresh' });
-    assert.equal(refreshed.kind, 'available');
+    // Reconnect on rpc2 re-attaches observer and receives real-time updates after refresh.
+    currentRpc = rpc2;
+    quota.attach(rpc2);
+    assert.equal(rpc2ObserveCalls, 1);
+    assert.equal((await quota.read({ mode: 'refresh' })).kind, 'available');
 
-    // Older rollout from 01:55:00Z must NOT overwrite baseline.
-    const afterRefreshCached = await quota.read({ mode: 'cached' });
-    assert.equal(afterRefreshCached.kind, 'available');
-    if (afterRefreshCached.kind === 'available') {
-      const p = afterRefreshCached.snapshot.windows.find((w) => w.id === 'codex:primary')!;
-      assert.equal(p.metric.kind, 'percent');
-      if (p.metric.kind === 'percent') assert.equal(p.metric.usedPercent, 69);
-    }
-
-    // 3. Proxy rollout with newer timestamp must be ignored.
-    await writeFile(
-      join(dayDir, 'rollout-proxy.jsonl'),
-      [
-        JSON.stringify({ type: 'session_meta', payload: { model_provider: 'custom-proxy' } }),
-        makeRolloutLine('2026-12-22T02:05:00.000Z', 99),
-      ].join('\n') + '\n',
-    );
-
-    // 4. Symlink rollout escaping sessions dir must be rejected.
-    const outsideFile = join(home, 'outside.jsonl');
-    await writeFile(
-      outsideFile,
-      [
-        JSON.stringify({ type: 'session_meta', payload: { model_provider: 'openai' } }),
-        makeRolloutLine('2026-12-22T02:06:00.000Z', 98),
-      ].join('\n') + '\n',
-    );
-    await symlink(outsideFile, join(dayDir, 'rollout-symlink.jsonl'));
-
-    // 5. Legitimate openai rollout newer than verifiedAtMs updates cached quota to 83% (17% remaining).
-    const activeRollout = join(dayDir, 'rollout-active.jsonl');
-    await writeFile(
-      activeRollout,
-      [
-        JSON.stringify({ type: 'session_meta', payload: { model_provider: 'openai' } }),
-        makeRolloutLine('2026-12-22T02:04:00.000Z', 83),
-      ].join('\n') + '\n',
-    );
+    rpc2Listener({
+      method: 'account/rateLimits/updated',
+      params: {
+        rateLimits: {
+          limitId: 'codex',
+          primary: { usedPercent: 83, windowDurationMins: 10080, resetsAt: 1798343262 },
+          credits: { hasCredits: false, unlimited: false, balance: '0' },
+        },
+      },
+    });
     const updated = await quota.read({ mode: 'cached' });
     assert.equal(updated.kind, 'available');
     if (updated.kind === 'available') {
-      assert.equal(updated.snapshot.observedAt, '2026-12-22T02:04:00.000Z');
       const primary = updated.snapshot.windows.find((w) => w.id === 'codex:primary')!;
-      assert.deepEqual(primary.modelMatch, { kind: 'all' });
-      assert.equal(primary.source, 'history');
       assert.equal(primary.metric.kind, 'percent');
       if (primary.metric.kind === 'percent') {
         assert.equal(primary.metric.usedPercent, 83);
         assert.equal(primary.metric.remainingPercent, 17);
       }
-      const credits = updated.snapshot.windows.find((w) => w.id === 'codex:credits')!;
-      assert.deepEqual(credits.modelMatch, { kind: 'unknown' });
-      assert.equal(credits.upstreamActive, false);
     }
 
-    // 6. Auth file mutation fails closed: further rollout appends are NOT ingested.
-    await writeFile(authPath, JSON.stringify({ mode: 'chatgpt', rotated: true }));
-    await writeFile(
-      activeRollout,
-      [
-        JSON.stringify({ type: 'session_meta', payload: { model_provider: 'openai' } }),
-        makeRolloutLine('2026-12-22T02:08:00.000Z', 91),
-      ].join('\n') + '\n',
-    );
-    const afterAuthChange = await quota.read({ mode: 'cached' });
-    assert.equal(afterAuthChange.kind, 'available');
-    if (afterAuthChange.kind === 'available') {
-      assert.equal(afterAuthChange.snapshot.observedAt, '2026-12-22T02:04:00.000Z');
-    }
+    // Account switch notification immediately invalidates old baseline (never returns stale account A data).
+    rpc2Listener({
+      method: 'account/updated',
+      params: {
+        authMode: 'chatgpt',
+        planType: 'pro',
+        reason: 'workspaceRoutingReady',
+        accountId: 'acct-b',
+      },
+    });
+    assert.equal(quota.scope(), undefined);
+    assert.deepEqual(await quota.read({ mode: 'cached' }), {
+      kind: 'unavailable',
+      reason: 'not-observed',
+    });
 
-    // 7. Account logout clears verified state and cached baseline completely.
-    listener({ method: 'account/logout', params: {} });
+    // Re-verify as account B, then test host scope drift + logout fail-closed.
+    accountId = 'acct-b';
+    activeHostScope = scopeB;
+    assert.equal((await quota.read({ mode: 'refresh' })).kind, 'available');
+    activeHostScope = scopeA;
+    assert.deepEqual(await quota.read({ mode: 'cached' }), {
+      kind: 'unavailable',
+      reason: 'not-observed',
+    });
+
+    activeHostScope = scopeB;
+    rpc2Listener({ method: 'account/logout', params: {} });
+    assert.equal(quota.scope(), undefined);
     assert.deepEqual(await quota.read({ mode: 'cached' }), {
       kind: 'unavailable',
       reason: 'not-observed',
     });
   } finally {
     quota.close();
-    await rm(home, { recursive: true, force: true });
   }
 });

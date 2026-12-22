@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { channel } from 'node:diagnostics_channel';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import type {
@@ -17,6 +18,7 @@ import {
   type AgyUsageGroupDescriptor,
 } from './quota-model-groups.ts';
 const execute = promisify(execFile);
+const quotaDiagnostics = channel('ai-pier.agy.quota');
 export interface AgyQuotaCommand {
   (
     executable: string,
@@ -87,37 +89,56 @@ export function createAgyCliQuota(options: {
 }) {
   let snapshot: LocalQuotaSnapshot | undefined;
   let groupDescriptors: AgyUsageGroupDescriptor[] = [];
+  let groupDescriptorsScope: LocalQuotaScope | undefined;
+
+  const clearCachedObservations = () => {
+    snapshot = undefined;
+    groupDescriptors = [];
+    groupDescriptorsScope = undefined;
+  };
 
   const resolveCurrentScope = (): {
     scope: LocalQuotaScope | undefined;
     verifiedUnified: boolean;
   } => {
-    if (!options.scope) return { scope: undefined, verifiedUnified: false };
+    if (!options.scope) {
+      clearCachedObservations();
+      return { scope: undefined, verifiedUnified: false };
+    }
     const identity = options.accountIdentity?.();
     const current = options.scope(identity);
-    if (snapshot && !sameScope(snapshot.scope, current)) {
-      snapshot = undefined;
-      groupDescriptors = [];
+    if (
+      (snapshot && !sameScope(snapshot.scope, current)) ||
+      (groupDescriptorsScope && !sameScope(groupDescriptorsScope, current))
+    ) {
+      clearCachedObservations();
     }
     return { scope: current, verifiedUnified: identity !== undefined };
+  };
+
+  const currentScope = (): LocalQuotaScope | undefined => {
+    const resolved = resolveCurrentScope();
+    if (resolved.verifiedUnified) return resolved.scope;
+    return snapshot && resolved.scope && sameScope(resolved.scope, snapshot.scope)
+      ? snapshot.scope
+      : undefined;
   };
 
   return {
     capabilities: { active: 'supported' as const, passive: false },
     annotateCatalog(catalog: ReplyModels): ReplyModels {
-      return annotateAgyCatalogQuotaGroups(catalog, groupDescriptors, options.modelGroups);
+      const active = currentScope();
+      const scopedDescriptors =
+        active && groupDescriptorsScope && sameScope(active, groupDescriptorsScope)
+          ? groupDescriptors
+          : [];
+      return annotateAgyCatalogQuotaGroups(catalog, scopedDescriptors, options.modelGroups);
     },
     verifiedUnifiedScope: () => {
       const resolved = resolveCurrentScope();
       return resolved.verifiedUnified ? resolved.scope : undefined;
     },
-    scope: () => {
-      const resolved = resolveCurrentScope();
-      if (resolved.verifiedUnified) return resolved.scope;
-      return snapshot && resolved.scope && sameScope(resolved.scope, snapshot.scope)
-        ? snapshot.scope
-        : undefined;
-    },
+    scope: currentScope,
     async read(input: QuotaReadOptions): Promise<LocalQuotaReadResult> {
       const resolved = resolveCurrentScope();
       if (input.mode === 'cached') {
@@ -154,7 +175,11 @@ export function createAgyCliQuota(options: {
         if (options.resolveModels) {
           try {
             catalogModels = await options.resolveModels();
-          } catch {
+          } catch (error) {
+            quotaDiagnostics.publish({
+              stage: 'models',
+              code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+            });
             catalogModels = undefined;
           }
         }
@@ -168,6 +193,7 @@ export function createAgyCliQuota(options: {
           name,
           ...(description ? { description } : {}),
         }));
+        groupDescriptorsScope = post.scope;
         snapshot = normalizeAgyQuota(
           usage,
           post.scope,

@@ -26,12 +26,10 @@ import {
   projectCodexQuotaHistory,
   projectQuotaWindows,
 } from './quota-projection.ts';
-import { captureAuthFileSignature, createCodexRolloutQuotaReader } from './quota-rollout.ts';
 
 export { normalizeCodexQuota, projectCodexQuotaHistory };
 
 export interface CodexQuotaOptions {
-  home?: string;
   now?: () => number;
 }
 
@@ -140,11 +138,8 @@ export function createCodexQuota(
   options?: CodexQuotaOptions,
 ) {
   const now = options?.now ?? Date.now;
-  const rolloutReader = options?.home ? createCodexRolloutQuotaReader(options.home) : undefined;
   let baseline: LocalQuotaSnapshot | undefined;
   let verified: LocalQuotaScope | undefined;
-  let verifiedAtMs = 0;
-  let authSignature: string | null | undefined;
   let accountIdentity: string | undefined;
   let notifiedAccountId: string | undefined;
   let notifiedAtSeq = 0;
@@ -159,15 +154,12 @@ export function createCodexQuota(
   const diagnose = publishQuotaDiagnostic;
   const invalidate = () => {
     verified = undefined;
-    verifiedAtMs = 0;
-    authSignature = undefined;
     baseline = undefined;
     accountIdentity = undefined;
     notifiedAccountId = undefined;
     notifiedAtSeq = 0;
     epoch++;
     eventFailure = false;
-    rolloutReader?.clear();
   };
   const handleAccountUpdated = (params: unknown) => {
     const updated = accountUpdatedSchema.safeParse(params);
@@ -252,6 +244,14 @@ export function createCodexQuota(
       const observedAt = new Date(now()).toISOString();
       const incoming = projectQuotaWindows(snapshot, observedAt, 'event');
       const merged = new Map(baseline.windows.map((window) => [window.id, window]));
+      const bucketId = snapshot.limitId ?? 'default';
+      if ((snapshot.primary || snapshot.secondary) && !snapshot.rateLimitReachedType) {
+        merged.delete(bucketId + ':limit');
+      }
+      if (snapshot.spendControlReached === false && !snapshot.individualLimit) {
+        const existingSpend = merged.get(bucketId + ':spend');
+        if (existingSpend?.metric.kind === 'unknown') merged.delete(bucketId + ':spend');
+      }
       for (const window of incoming) merged.set(window.id, window);
       if (merged.size > 64) {
         eventFailure = true;
@@ -285,39 +285,7 @@ export function createCodexQuota(
     async read(readOptions: QuotaReadOptions): Promise<LocalQuotaReadResult> {
       if (readOptions.mode === 'cached') {
         if (eventFailure) return { kind: 'failed', code: 'protocol-error' };
-        if (
-          !closed &&
-          baseline &&
-          verified &&
-          rolloutReader &&
-          options?.home &&
-          authSignature !== null &&
-          currentVerifiedScope()
-        ) {
-          const capturedEpoch = epoch;
-          const currentAuth = await captureAuthFileSignature(options.home);
-          if (currentAuth !== null && currentAuth === authSignature && capturedEpoch === epoch) {
-            const baselineMs = Date.parse(baseline.observedAt);
-            const latest = await rolloutReader.readLatestSince(
-              Number.isFinite(baselineMs) ? baselineMs : 0,
-              verifiedAtMs,
-            );
-            if (latest && capturedEpoch === epoch && baseline && currentVerifiedScope()) {
-              const incoming = projectQuotaWindows(latest.snapshot, latest.observedAt, 'history');
-              const merged = new Map(baseline.windows.map((window) => [window.id, window]));
-              for (const window of incoming) merged.set(window.id, window);
-              if (merged.size <= 64) {
-                baseline = {
-                  ...baseline,
-                  observedAt: latest.observedAt,
-                  completeness: 'partial',
-                  windows: [...merged.values()],
-                  ...(latest.snapshot.planType ? { plan: { id: latest.snapshot.planType } } : {}),
-                };
-              }
-            }
-          }
-        }
+        if (!currentVerifiedScope()) return { kind: 'unavailable', reason: 'not-observed' };
         return baseline
           ? { kind: 'available', snapshot: baseline }
           : { kind: 'unavailable', reason: 'not-observed' };
@@ -396,9 +364,6 @@ export function createCodexQuota(
             signal,
           );
           const parsed = rateLimitsResponseSchema.parse(raw);
-          const capturedAuth = options?.home
-            ? await captureAuthFileSignature(options.home)
-            : undefined;
           stage = 'scope';
           if (closed) {
             diagnose('upstream-error', stage, 'codex_disconnected');
@@ -443,8 +408,6 @@ export function createCodexQuota(
           if (seq >= latestCommittedSeq) {
             accountIdentity = parsed.accountId;
             verified = scope;
-            verifiedAtMs = observedMs;
-            authSignature = capturedAuth;
             baseline = snapshot;
             eventFailure = false;
             latestCommittedSeq = seq;

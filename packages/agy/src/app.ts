@@ -1,10 +1,8 @@
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { promisify } from 'node:util';
 import {
   PierError,
   nativeIdPattern,
@@ -32,7 +30,6 @@ import {
   type AgyAppBridge,
 } from './app-bridge.ts';
 import { heldAgyAppWriters } from './locks.ts';
-import { parseModelsFromCli } from './protocol.ts';
 import {
   buildHistoryPage,
   formatPromptWithImagePaths,
@@ -50,8 +47,8 @@ import { groupChildrenByParent, resolveSessionWaitItems } from './wait-tracker.t
 import { projectAgySnapshot } from './progress.ts';
 import { observeAgyFiles } from './watch.ts';
 
-import { mergeAppModels, resolveAppModelSlug } from './app-models.ts';
-import { createAgyModelCache, type AgyModelReadOptions } from './model-cache.ts';
+import { createAppModelCache, mergeAppModels, resolveAppModelSlug } from './app-models.ts';
+import { type AgyModelReadOptions } from './model-cache.ts';
 import {
   saveUploadedImages,
   canonicalPath,
@@ -62,7 +59,6 @@ import { createAppOverlay, emptySnapshot } from './app-overlay.ts';
 import { createAgyAppQuota, type AgyAppQuotaHooks } from './app-quota.ts';
 import { agyAppQuotaAttribution } from './quota-attribution.ts';
 export { resolveAppModelSlug } from './app-models.ts';
-const execFileAsync = promisify(execFile);
 const diagnostics = channel('ai-pier.agy-app.observation');
 const readOnlyReason = '该会话由 Antigravity App 原生管理，启用 Pier Sidecar 后可支持续聊。';
 const readOnlyAccess: Access = { mode: 'read-only', reason: readOnlyReason };
@@ -123,20 +119,10 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
   let summaryInitialized = false;
   let reconcilingSummary = false;
   let summaryPending = false;
-  const modelCache = createAgyModelCache({
-    load: async () => {
-      try {
-        const { stdout } = await execFileAsync(executable, ['models'], {
-          env,
-          timeout: 15_000,
-          maxBuffer: 2 * 1024 * 1024,
-        });
-        return parseModelsFromCli(stdout);
-      } catch (error) {
-        diagnostics.publish({ stage: 'models', code: diagnosticCode(error) });
-        throw error;
-      }
-    },
+  const modelCache = createAppModelCache({
+    executable,
+    env,
+    onError: (error) => diagnostics.publish({ stage: 'models', code: diagnosticCode(error) }),
   });
 
   function summarySignature(session: StoredSession): string {
@@ -259,7 +245,10 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
   ): Promise<ReplyModels> {
     const cliCatalog = options.listModels
       ? await options.listModels()
-      : await modelCache.read(readOptions).catch(() => undefined);
+      : await modelCache.read(readOptions).catch((error) => {
+          diagnostics.publish({ stage: 'models', code: diagnosticCode(error) });
+          return undefined;
+        });
     return quota.annotateCatalog(mergeAppModels(cliCatalog, fallbackSlug));
   }
 

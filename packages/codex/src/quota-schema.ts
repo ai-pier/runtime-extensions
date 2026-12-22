@@ -104,6 +104,8 @@ export function meaningful(snapshot: RateLimitSnapshot): boolean {
     snapshot.secondary ||
     snapshot.credits ||
     snapshot.individualLimit ||
-    snapshot.planType
+    snapshot.planType ||
+    snapshot.spendControlReached === true ||
+    snapshot.rateLimitReachedType
   );
 }

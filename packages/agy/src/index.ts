@@ -90,7 +90,15 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     modelGroups: options.quotaModelGroups,
     resolveModels: async () => {
       if (options.listModels) return (await options.listModels()).models;
-      return (await modelCache.read({ refresh: false }).catch(() => modelCache.peek()))?.models;
+      try {
+        return (await modelCache.read({ refresh: false })).models;
+      } catch (error) {
+        diagnostics.publish({
+          stage: 'quota-models',
+          code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+        });
+        return modelCache.peek()?.models;
+      }
     },
   });
   const mcp = options.mcp;
