@@ -269,6 +269,11 @@ test('fresh adapter reads the native SDK branch and guards the exact session bef
   ]) {
     await writeFile(record, JSON.stringify({ ...registration, status }));
     assert.equal((await adapter().lookup(nativeId)).activity?.state, state);
+    if (status === 'waiting') {
+      const waitingDetail = await adapter().read(nativeId);
+      assert.equal(waitingDetail.access.mode, 'read-only');
+      assert.equal(waitingDetail.canFork, true);
+    }
   }
   await writeFile(record, JSON.stringify({ ...registration, startedAt: 2_000, status: 'busy' }));
   assert.equal((await adapter().lookup(nativeId)).activity?.state, 'unknown');

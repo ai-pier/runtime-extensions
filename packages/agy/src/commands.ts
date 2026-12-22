@@ -31,10 +31,10 @@ import {
   type RecordAcpModels,
   type ChangePublisher,
   asObject,
-  originalDirectory,
   validateModeId,
   clearIdleTimer,
 } from './session.ts';
+import type { ForkCapability } from './fork-capability.ts';
 import type { AgyHistory } from './history.ts';
 import type { createEventHandler } from './events.ts';
 import { textDigest, resolvePersistedTurnSpan } from './turns.ts';
@@ -76,6 +76,7 @@ interface CommandContext {
   recordAcpModels: RecordAcpModels;
   discoverModels: (model?: string) => Promise<ReplyModels>;
   events: ReturnType<typeof createEventHandler>;
+  forkCapability: ForkCapability;
 }
 
 export function createCommands({
@@ -91,6 +92,7 @@ export function createCommands({
   recordAcpModels,
   discoverModels,
   events: { replayUpdate, closePromptStream, finishPromptTurn },
+  forkCapability,
 }: CommandContext): Pick<Adapter, 'create' | 'fork' | 'send'> {
   const { mcp } = options;
   const { managed, getOrCreateManaged, scheduleIdleClose, unloadSession } = registry;
@@ -401,11 +403,18 @@ export function createCommands({
     },
     async fork(nativeId, forkOptions) {
       const sourceSession = await resolveStoredOrRpcSession(nativeId);
-      const cwd = await originalDirectory(sourceSession.cwd);
-      if (!cwd) {
-        throw new PierError('invalid_directory', '原会话的工作目录不可访问，无法 Fork。', 409);
-      }
       const { text, images = [], settings, pierMcp, requestId, onStream } = forkOptions;
+      const readOnlyFork = settings?.permissionMode === 'plan';
+      const cwd = await forkCapability.resolveForkDirectory(sourceSession.cwd, readOnlyFork);
+      if (!cwd) {
+        throw new PierError(
+          'invalid_directory',
+          readOnlyFork
+            ? '原会话的工作目录不可访问，无法 Fork。'
+            : '原会话的工作目录不可访问或不可写，无法执行可写 Fork。',
+          409,
+        );
+      }
       validateModeId(settings?.permissionMode);
       let catalog: ReplyModels | undefined;
       if (settings?.model || settings?.effort) {
@@ -419,7 +428,8 @@ export function createCommands({
       const mcpServers = toAcpMcpServers(inheritedMcp ? mcp!.servers(inheritedMcp) : undefined);
       const wantBypass = settings?.permissionMode === agyFullAccessModeId;
       const rpc = await openRpc(wantBypass);
-      if (rpc.supportsFork === false) {
+      forkCapability.record(rpc);
+      if (rpc.supportsFork !== true) {
         throw new PierError(
           'fork_unavailable',
           '当前本机 Agy CLI 版本不支持原生 session/fork，请升级 agy CLI。',

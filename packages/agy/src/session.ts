@@ -1,5 +1,6 @@
 import { channel } from 'node:diagnostics_channel';
-import { realpath, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, realpath, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import {
   PierError,
@@ -167,6 +168,28 @@ export async function originalDirectory(cwd: string): Promise<string | undefined
   } catch (error) {
     if (
       !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(
+        (error as NodeJS.ErrnoException).code ?? '',
+      )
+    ) {
+      throw error;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Distinct from directory existence: verifies write + traverse access so
+ * read-only workspaces fail closed for writable Fork advertisement/execution.
+ */
+export async function writableDirectory(cwd: string): Promise<string | undefined> {
+  const canonical = await originalDirectory(cwd);
+  if (!canonical) return undefined;
+  try {
+    await access(canonical, constants.W_OK | constants.X_OK);
+    return canonical;
+  } catch (error) {
+    if (
+      !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EROFS'].includes(
         (error as NodeJS.ErrnoException).code ?? '',
       )
     ) {
