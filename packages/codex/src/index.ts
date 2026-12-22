@@ -98,7 +98,14 @@ export interface CodexOptions {
     thread: CodexThreadHeader,
     options: NativeContextOptions,
   ): Promise<NativeRoute> | NativeRoute;
+  /** Maximum time to wait for the filesystem disk walk during reconcile before falling back to state-DB (default 8000ms). Set 0 to skip disk walks. */
+  diskReconcileBudgetMs?: number;
+  /** Cooldown before retrying a slow filesystem disk walk during reconcile (default 600000ms). */
+  diskReconcileCooldownMs?: number;
 }
+
+const DEFAULT_DISK_RECONCILE_BUDGET_MS = 8_000;
+const DEFAULT_DISK_RECONCILE_COOLDOWN_MS = 10 * 60_000;
 
 type ThreadHeader = z.infer<typeof thread>;
 type ThreadHistory = FullThread &
@@ -125,11 +132,13 @@ async function pageAll<T>(
   params: Record<string, unknown>,
   schema: z.ZodType<T>,
   limit = 100,
+  shouldStop?: () => boolean,
 ) {
   const entries: T[] = [];
   const cursors = new Set<string>();
   let cursor: string | null = null;
   do {
+    if (shouldStop?.()) break;
     const page: { data: T[]; nextCursor?: string | null } = await readPage(
       rpc,
       method,
@@ -145,7 +154,7 @@ async function pageAll<T>(
         throw new PierError('codex_protocol', 'Codex returned a repeated pagination cursor.', 502);
       cursors.add(cursor);
     }
-  } while (cursor !== null);
+  } while (cursor !== null && !shouldStop?.());
   return entries;
 }
 
@@ -395,6 +404,73 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   const rememberedPermissions = new Map<string, string>();
   const listeners = new Set<(hint: NativeChange) => void>();
   let adapterClosed = false;
+  const diskReconcileBudgetMs = options.diskReconcileBudgetMs ?? DEFAULT_DISK_RECONCILE_BUDGET_MS;
+  const diskReconcileCooldownMs = Math.max(
+    0,
+    options.diskReconcileCooldownMs ?? DEFAULT_DISK_RECONCILE_COOLDOWN_MS,
+  );
+  let diskReconcileCooldownUntil = 0;
+  let inFlightDiskWalk:
+    | { rpc: CodexRpc; promise: Promise<ThreadHeader[]>; abandoned: boolean }
+    | undefined;
+
+  async function readReconcileDiskThreads(
+    rpc: CodexRpc,
+    baseListParams: Record<string, unknown>,
+  ): Promise<{ threads: ThreadHeader[]; partial: boolean }> {
+    if (diskReconcileBudgetMs <= 0) return { threads: [], partial: true };
+    if (Date.now() < diskReconcileCooldownUntil) return { threads: [], partial: true };
+
+    let entry = inFlightDiskWalk?.rpc === rpc ? inFlightDiskWalk : undefined;
+    if (entry?.abandoned) return { threads: [], partial: true };
+    if (!entry) {
+      const created: { rpc: CodexRpc; promise: Promise<ThreadHeader[]>; abandoned: boolean } = {
+        rpc,
+        abandoned: false,
+        promise: Promise.resolve([]),
+      };
+      const pending = pageAll(
+        rpc,
+        'thread/list',
+        baseListParams,
+        thread,
+        100,
+        () => created.abandoned || adapterClosed,
+      );
+      created.promise = pending;
+      inFlightDiskWalk = created;
+      void pending.then(
+        () => {
+          if (inFlightDiskWalk === created) inFlightDiskWalk = undefined;
+        },
+        () => {
+          if (inFlightDiskWalk === created) inFlightDiskWalk = undefined;
+        },
+      );
+      entry = created;
+    }
+
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const budget = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        resolve(undefined);
+      }, diskReconcileBudgetMs);
+      timer.unref?.();
+    });
+    try {
+      const diskThreads = await Promise.race([entry.promise, budget]);
+      if (!timedOut && diskThreads && !entry.abandoned) {
+        return { threads: diskThreads, partial: false };
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    entry.abandoned = true;
+    diskReconcileCooldownUntil = Date.now() + diskReconcileCooldownMs;
+    return { threads: [], partial: true };
+  }
   let connection: Promise<CodexRpc> | undefined;
   let observedRpc: CodexRpc | undefined;
   let stopObserving: (() => void) | undefined;
@@ -1377,16 +1453,32 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const uniqueThreads =
         scan === 'reconcile'
           ? await (async () => {
-              // Run the slower disk scan before the fast state-DB snapshot so any thread
-              // updated or loaded during the disk walk reflects the freshest state-DB view.
-              const diskThreads = await pageAll(rpc, 'thread/list', baseListParams, thread);
+              // Run the bounded disk walk before the fast state-DB snapshot so any thread
+              // updated or loaded during the disk walk reflects the freshest state-DB view,
+              // while huge session directories fall back cleanly to state-DB instead of
+              // timing out the entire catalog source.
+              const diskResult = await readReconcileDiskThreads(rpc, baseListParams);
+              if (diskResult.partial) {
+                reportIssue?.(
+                  new PierError(
+                    'catalog_partial',
+                    '磁盘目录扫描耗时较长，本次对账已回退为索引库结果，未入库历史会话将保持保留。',
+                    504,
+                    'warning',
+                  ),
+                );
+              }
               const indexedThreads = await pageAll(
                 rpc,
                 'thread/list',
                 { ...baseListParams, useStateDbOnly: true },
                 thread,
               );
-              return mergeReconciledThreads(indexedThreads, diskThreads, resolveAuthoritative);
+              return mergeReconciledThreads(
+                indexedThreads,
+                diskResult.threads,
+                resolveAuthoritative,
+              );
             })()
           : await reconcileListedThreads(
               await pageAll(
@@ -1691,6 +1783,8 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     },
     async close() {
       adapterClosed = true;
+      inFlightDiskWalk = undefined;
+      diskReconcileCooldownUntil = 0;
       stopObserving?.();
       listeners.clear();
       livePlans.clear();

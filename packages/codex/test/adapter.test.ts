@@ -1568,3 +1568,184 @@ test('Codex reconcile list keeps authoritative state-DB cwd/updatedAt and DB-onl
   assert.equal(reconciledById.get('migrated')?.cwd, '/workspace/worktrees/feature-a');
   assert.equal(reconciledById.get('disk-only')?.cwd, '/workspace/legacy');
 });
+
+test('Codex reconcile falls back to state-DB with catalog_partial warning, stops extra pages, enforces post-settle cooldown, and recovers after cooldown', async () => {
+  let diskPage1Calls = 0;
+  let diskPage2Calls = 0;
+  let indexedCalls = 0;
+  let releaseFirstDisk!: (value: unknown) => void;
+  const adapter = createCodexAdapter({
+    diskReconcileBudgetMs: 30,
+    diskReconcileCooldownMs: 80,
+    rpc: {
+      async request(method, params) {
+        if (method !== 'thread/list') throw new Error(`Unexpected RPC: ${method}`);
+        if (params.useStateDbOnly) {
+          indexedCalls += 1;
+          return {
+            data: [{ ...base, id: 'db-1', cwd: '/workspace/db', preview: 'Indexed thread' }],
+            nextCursor: null,
+          };
+        }
+        if (params.cursor === 'page-2') {
+          diskPage2Calls += 1;
+          return { data: [], nextCursor: null };
+        }
+        diskPage1Calls += 1;
+        if (diskPage1Calls === 1) {
+          return new Promise((resolve) => {
+            releaseFirstDisk = resolve;
+          });
+        }
+        return {
+          data: [{ ...base, id: 'disk-only', cwd: '/workspace/legacy', preview: 'Disk thread' }],
+          nextCursor: null,
+        };
+      },
+    },
+  });
+
+  // 1. First reconcile hits disk budget, returns authoritative state-DB threads, and reports catalog_partial warning.
+  const issues1: PierError[] = [];
+  const first = await adapter.list((issue) => issues1.push(issue), 'reconcile');
+  assert.deepEqual(
+    first.map((s) => s.nativeId),
+    ['db-1'],
+  );
+  assert.equal(diskPage1Calls, 1);
+  assert.equal(indexedCalls, 1);
+  assert.equal(issues1.length, 1);
+  assert.equal(issues1[0].code, 'catalog_partial');
+  assert.equal(issues1[0].severity, 'warning');
+
+  // Release page 1 with a nextCursor after timeout: abandoned walk must NOT request page 2.
+  releaseFirstDisk({
+    data: [{ ...base, id: 'stale-disk', cwd: '/workspace/stale', preview: 'Stale thread' }],
+    nextCursor: 'page-2',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(diskPage2Calls, 0);
+
+  // 2. Second reconcile AFTER first walk settled, still inside cooldown: skips disk walk and still reports catalog_partial.
+  const issues2: PierError[] = [];
+  const second = await adapter.list((issue) => issues2.push(issue), 'reconcile');
+  assert.deepEqual(
+    second.map((s) => s.nativeId),
+    ['db-1'],
+  );
+  assert.equal(diskPage1Calls, 1);
+  assert.equal(indexedCalls, 2);
+  assert.equal(issues2.length, 1);
+  assert.equal(issues2[0].code, 'catalog_partial');
+
+  // 3. After cooldown expires, a fast disk walk succeeds completely with no catalog_partial warning.
+  await new Promise((resolve) => setTimeout(resolve, 85));
+  const issues3: PierError[] = [];
+  const third = await adapter.list((issue) => issues3.push(issue), 'reconcile');
+  assert.deepEqual(third.map((s) => s.nativeId).sort(), ['db-1', 'disk-only']);
+  assert.equal(diskPage1Calls, 2);
+  assert.equal(indexedCalls, 3);
+  assert.equal(issues3.length, 0);
+  await adapter.close?.();
+});
+
+test('Codex reconcile shares one in-flight disk walk across concurrent callers and handles fast errors, late rejections, and budget=0', async () => {
+  // Concurrent reconcile calls before budget expires must share a single disk walk.
+  let sharedDiskCalls = 0;
+  let releaseShared!: (value: unknown) => void;
+  const sharedAdapter = createCodexAdapter({
+    diskReconcileBudgetMs: 500,
+    rpc: {
+      async request(method, params) {
+        if (method !== 'thread/list') throw new Error(`Unexpected RPC: ${method}`);
+        if (params.useStateDbOnly) {
+          return { data: [{ ...base, id: 'db-shared' }], nextCursor: null };
+        }
+        sharedDiskCalls += 1;
+        return new Promise((resolve) => {
+          releaseShared = resolve;
+        });
+      },
+    },
+  });
+  const sharedIssues: PierError[] = [];
+  const p1 = sharedAdapter.list((issue) => sharedIssues.push(issue), 'reconcile');
+  const p2 = sharedAdapter.list((issue) => sharedIssues.push(issue), 'reconcile');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(sharedDiskCalls, 1);
+  releaseShared({ data: [{ ...base, id: 'disk-shared' }], nextCursor: null });
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.deepEqual(r1.map((s) => s.nativeId).sort(), ['db-shared', 'disk-shared']);
+  assert.deepEqual(r2.map((s) => s.nativeId).sort(), ['db-shared', 'disk-shared']);
+  assert.equal(sharedIssues.length, 0);
+  await sharedAdapter.close?.();
+
+  // Fast error before budget expires must still propagate.
+  const failingAdapter = createCodexAdapter({
+    diskReconcileBudgetMs: 500,
+    rpc: {
+      async request(method, params) {
+        if (method === 'thread/list' && !params.useStateDbOnly) {
+          throw new PierError('codex_disconnected', 'disconnected', 503);
+        }
+        return { data: [], nextCursor: null };
+      },
+    },
+  });
+  await assert.rejects(
+    () => failingAdapter.list(undefined, 'reconcile'),
+    (error: unknown) => error instanceof PierError && error.code === 'codex_disconnected',
+  );
+  await failingAdapter.close?.();
+
+  // Late rejection after budget timeout must not escape as an unhandled rejection.
+  let rejectLate!: (error: unknown) => void;
+  const lateFailAdapter = createCodexAdapter({
+    diskReconcileBudgetMs: 20,
+    diskReconcileCooldownMs: 60_000,
+    rpc: {
+      async request(method, params) {
+        if (method === 'thread/list' && params.useStateDbOnly) {
+          return { data: [{ ...base, id: 'db-live' }], nextCursor: null };
+        }
+        return new Promise((_resolve, reject) => {
+          rejectLate = reject;
+        });
+      },
+    },
+  });
+  const liveIssues: PierError[] = [];
+  const live = await lateFailAdapter.list((issue) => liveIssues.push(issue), 'reconcile');
+  assert.deepEqual(
+    live.map((s) => s.nativeId),
+    ['db-live'],
+  );
+  assert.equal(liveIssues[0]?.code, 'catalog_partial');
+  rejectLate(new Error('late disk failure'));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await lateFailAdapter.close?.();
+
+  // diskReconcileBudgetMs = 0 skips disk walk completely and reports catalog_partial warning.
+  let diskWalkCount = 0;
+  const indexedOnlyAdapter = createCodexAdapter({
+    diskReconcileBudgetMs: 0,
+    rpc: {
+      async request(method, params) {
+        if (method !== 'thread/list') throw new Error(`Unexpected RPC: ${method}`);
+        if (!params.useStateDbOnly) diskWalkCount += 1;
+        return { data: [{ ...base, id: 'db-fast' }], nextCursor: null };
+      },
+    },
+  });
+  const budgetZeroIssues: PierError[] = [];
+  const fast = await indexedOnlyAdapter.list((issue) => budgetZeroIssues.push(issue), 'reconcile');
+  assert.deepEqual(
+    fast.map((s) => s.nativeId),
+    ['db-fast'],
+  );
+  assert.equal(diskWalkCount, 0);
+  assert.equal(budgetZeroIssues.length, 1);
+  assert.equal(budgetZeroIssues[0].code, 'catalog_partial');
+  assert.equal(budgetZeroIssues[0].severity, 'warning');
+  await indexedOnlyAdapter.close?.();
+});
