@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { once } from 'node:events';
 import {
   access,
+  chmod,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   realpath,
   rm,
@@ -12,6 +15,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -23,7 +27,12 @@ import {
   type ProviderProfile,
   type SessionProviderResolver,
 } from '@ai-pier/core';
-import { prepareForkRollout, sanitizeCrossProviderRollout } from '../src/fork-rollout.ts';
+import {
+  FORK_ROLLOUT_DIAGNOSTICS_CHANNEL,
+  prepareForkRollout,
+  runWithForkRolloutCleanup,
+  sanitizeCrossProviderRollout,
+} from '../src/fork-rollout.ts';
 import { createCodexAdapter, type CodexRpc } from '../src/index.ts';
 
 function hasLocalCodex(): boolean {
@@ -475,7 +484,7 @@ test('prepareForkRollout enforces same-provider fast path, rollout-meta mismatch
     { code: 'rollout_too_large', status: 413 },
   );
 
-  // 4. Symlink escaping $CODEX_HOME/sessions -> fails closed with rollout_unavailable
+  // 4. Symlink escaping $CODEX_HOME/sessions -> fails closed with codex_fork_rollout_unavailable
   const outsideFile = join(dir, 'outside-secret.jsonl');
   await writeFile(outsideFile, originalContent, 'utf8');
   const escapeLink = join(sessionsDir, `rollout-2026-12-22-escape-id.jsonl`);
@@ -487,7 +496,7 @@ test('prepareForkRollout enforces same-provider fast path, rollout-meta mismatch
       sourceProviderId: 'proxy-a',
       target: { rpc: nativeRpc, providerId: nativeProviderId, isProxy: false },
     }),
-    { code: 'rollout_unavailable', status: 409 },
+    { code: 'codex_fork_rollout_unavailable', status: 409 },
   );
 
   // 5. Missing rollout on disk for cross-provider fork -> fails closed (never silently uses dirty threadId)
@@ -498,8 +507,637 @@ test('prepareForkRollout enforces same-provider fast path, rollout-meta mismatch
       sourceProviderId: 'proxy-a',
       target: { rpc: nativeRpc, providerId: nativeProviderId, isProxy: false },
     }),
-    { code: 'rollout_unavailable', status: 409 },
+    { code: 'codex_fork_rollout_unavailable', status: 409 },
   );
+});
+
+test('P1-1a: cross-provider fork without rollout path fails closed when turns exist and allows empty sessions', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-fork-p1-1a-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const nativeRpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return { config: { model_provider: 'openai' } };
+      throw new Error(`Unexpected native RPC: ${method}`);
+    },
+  };
+  const threadWithoutPath = {
+    id: 'mem-thread-1',
+    cwd: dir,
+    updatedAt: 1,
+    preview: 'hi',
+    status: { type: 'idle' },
+  };
+
+  // Direct prepareForkRollout: turns.length > 0 -> fail closed
+  await assert.rejects(
+    prepareForkRollout({
+      home: dir,
+      sourceThread: { ...threadWithoutPath, turns: [{ id: 'turn-1' }] },
+      sourceProviderId: 'proxy-a',
+      sourceHasExplicitProviderBinding: true,
+      target: { rpc: nativeRpc, providerId: nativeProviderId, isProxy: false },
+    }),
+    { code: 'codex_fork_rollout_unavailable', status: 409 },
+  );
+
+  // Direct prepareForkRollout: turns unknown and no sourceRpc -> fail closed
+  await assert.rejects(
+    prepareForkRollout({
+      home: dir,
+      sourceThread: threadWithoutPath,
+      sourceProviderId: 'proxy-a',
+      sourceHasExplicitProviderBinding: true,
+      target: { rpc: nativeRpc, providerId: nativeProviderId, isProxy: false },
+    }),
+    { code: 'codex_fork_rollout_unavailable', status: 409 },
+  );
+
+  // Direct prepareForkRollout: empty history (turns: []) -> allowed
+  const emptyPrepared = await prepareForkRollout({
+    home: dir,
+    sourceThread: { ...threadWithoutPath, turns: [] },
+    sourceProviderId: 'proxy-a',
+    sourceHasExplicitProviderBinding: true,
+    target: { rpc: nativeRpc, providerId: nativeProviderId, isProxy: false },
+  });
+  assert.equal(emptyPrepared.path, undefined);
+
+  // End-to-end through adapter.fork: non-empty turns without path refuses thread/fork
+  let forkCalled = false;
+  let turnsToReturn: Array<{ id: string; status: string; items: unknown[] }> = [
+    { id: 'turn-1', status: 'completed', items: [] },
+  ];
+  const rpc: CodexRpc = {
+    async request(method, params) {
+      const p = (params ?? {}) as Record<string, unknown>;
+      if (method === 'config/read') return { config: { model_provider: 'openai' } };
+      if (method === 'thread/read') {
+        return {
+          thread: {
+            ...threadWithoutPath,
+            ...(p.includeTurns ? { turns: turnsToReturn } : {}),
+          },
+        };
+      }
+      if (method === 'thread/fork') {
+        forkCalled = true;
+        return { thread: { ...threadWithoutPath, id: 'forked-empty-1' } };
+      }
+      throw new Error(`Unexpected RPC: ${method}`);
+    },
+  };
+  const profileA: ProviderProfile = {
+    id: 'proxy-a',
+    label: 'Proxy A',
+    mode: 'proxy',
+    wireApi: 'openai-responses',
+    baseUrl: 'http://127.0.0.1:19999/v1',
+    defaultModel: 'proxy-model',
+    hasCredentials: true,
+  };
+  const assigned = new Map<string, string>([[threadWithoutPath.id, 'proxy-a']]);
+  const adapter = createCodexAdapter({
+    home: dir,
+    rpc,
+    proxyRpc: async () => rpc,
+    providers: {
+      list: () => [profileA],
+      assigned: (id) => assigned.get(id),
+      remember: (id, p) => {
+        assigned.set(id, p);
+      },
+      resolve: async () => ({ profile: profileA, apiKey: 'k' }),
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  await assert.rejects(
+    adapter.fork!(threadWithoutPath.id, { settings: { provider: nativeProviderId } }),
+    { code: 'codex_fork_rollout_unavailable', status: 409 },
+  );
+  assert.equal(
+    forkCalled,
+    false,
+    'must never issue dirty thread/fork when history cannot be cleaned',
+  );
+
+  // Empty turns session without rollout path is allowed
+  turnsToReturn = [];
+  const okFork = await adapter.fork!(threadWithoutPath.id, {
+    settings: { provider: nativeProviderId },
+  });
+  assert.equal(okFork.nativeId, 'forked-empty-1');
+  assert.equal(forkCalled, true);
+});
+
+test('P1-1b: unbound session with rollout path fails closed when file is unreadable or missing model_provider header, and passes through when matching', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-fork-p1-1b-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const home = join(dir, 'codex-home');
+  const sessionsDir = join(home, 'sessions', '2026', '12', '22');
+  await mkdir(sessionsDir, { recursive: true });
+
+  const nativeRpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return { config: { model_provider: 'openai' } };
+      throw new Error(`Unexpected RPC: ${method}`);
+    },
+  };
+  const baseThread = {
+    id: 'unbound-1',
+    cwd: dir,
+    updatedAt: 1,
+    preview: 'hi',
+    status: { type: 'idle' },
+  };
+
+  // 1. Unreadable / missing rollout path when unbound -> fail closed
+  await assert.rejects(
+    prepareForkRollout({
+      home,
+      sourceThread: {
+        ...baseThread,
+        path: join(sessionsDir, 'rollout-2026-12-22-unbound-1.jsonl'),
+      },
+      sourceProviderId: nativeProviderId,
+      sourceHasExplicitProviderBinding: false,
+      target: { rpc: nativeRpc, providerId: nativeProviderId, isProxy: false },
+    }),
+    { code: 'codex_fork_rollout_unavailable', status: 409 },
+  );
+
+  // 2. Rollout exists but session_meta lacks model_provider -> fail closed
+  const noProviderPath = join(sessionsDir, 'rollout-2026-12-22-unbound-no-mp.jsonl');
+  await writeFile(
+    noProviderPath,
+    JSON.stringify({ type: 'session_meta', payload: { id: 'unbound-no-mp' } }) + '\n',
+    'utf8',
+  );
+  await assert.rejects(
+    prepareForkRollout({
+      home,
+      sourceThread: { ...baseThread, id: 'unbound-no-mp', path: noProviderPath },
+      sourceProviderId: nativeProviderId,
+      sourceHasExplicitProviderBinding: false,
+      target: { rpc: nativeRpc, providerId: nativeProviderId, isProxy: false },
+    }),
+    { code: 'codex_fork_rollout_unavailable', status: 409 },
+  );
+
+  // 3. Rollout exists with matching model_provider ('openai') -> same-provider fast path
+  const matchingPath = join(sessionsDir, 'rollout-2026-12-22-unbound-match.jsonl');
+  await writeFile(
+    matchingPath,
+    JSON.stringify({
+      type: 'session_meta',
+      payload: { id: 'unbound-match', model_provider: 'openai' },
+    }) + '\n',
+    'utf8',
+  );
+  const same = await prepareForkRollout({
+    home,
+    sourceThread: { ...baseThread, id: 'unbound-match', path: matchingPath },
+    sourceProviderId: nativeProviderId,
+    sourceHasExplicitProviderBinding: false,
+    target: { rpc: nativeRpc, providerId: nativeProviderId, isProxy: false },
+  });
+  assert.equal(same.path, undefined);
+});
+
+test('P1-3: rewrites every session_meta record and enforces strict compacted history/metadata validation and 1:1 alignment', () => {
+  const multiMetaJsonl = [
+    {
+      type: 'session_meta',
+      payload: {
+        id: 't-multi',
+        model_provider: 'proxy-a',
+        creator_account_id: 'acct-1',
+        creator_user_id: 'user-1',
+      },
+    },
+    {
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        id: 'msg-1',
+        role: 'user',
+        content: [{ type: 'input_text', text: 'hi' }],
+      },
+    },
+    {
+      type: 'session_meta',
+      payload: {
+        id: 't-multi',
+        model_provider: 'proxy-legacy',
+        creator_account_id: 'acct-2',
+        creator_user_id: 'user-2',
+      },
+    },
+    {
+      type: 'compacted',
+      payload: {
+        message: 'summary',
+        compaction_response_id: 'resp-old',
+        replacement_history: [
+          {
+            type: 'message',
+            id: 'm0',
+            role: 'user',
+            content: [{ type: 'input_text', text: 'u0' }],
+          },
+          { type: 'reasoning', id: 'r1', summary: [], encrypted_content: 'ENC' },
+          {
+            type: 'function_call',
+            id: 'fc2',
+            name: 'exec_command',
+            arguments: '{}',
+            call_id: 'c_dangling',
+          },
+          {
+            type: 'function_call',
+            id: 'fc3',
+            name: 'exec_command',
+            arguments: '{}',
+            call_id: 'c_ok',
+          },
+          { type: 'function_call_output', id: 'fco4', call_id: 'c_ok', output: 'ok' },
+        ],
+        replacement_history_metadata: [{ idx: 0 }, { idx: 1 }, { idx: 2 }, { idx: 3 }, { idx: 4 }],
+      },
+    },
+  ]
+    .map((line) => JSON.stringify(line))
+    .join('\n');
+
+  const out = sanitizeCrossProviderRollout(multiMetaJsonl, {
+    threadId: 't-multi',
+    targetModelProvider: 'openai',
+  })
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l) as { type: string; payload: Record<string, unknown> });
+
+  const metas = out.filter((r) => r.type === 'session_meta');
+  assert.equal(metas.length, 2);
+  for (const meta of metas) {
+    assert.equal(meta.payload.model_provider, 'openai');
+    assert.equal('creator_account_id' in meta.payload, false);
+    assert.equal('creator_user_id' in meta.payload, false);
+  }
+
+  const compacted = out.find((r) => r.type === 'compacted');
+  assert.ok(compacted);
+  const history = compacted.payload.replacement_history as Array<Record<string, unknown>>;
+  const metadata = compacted.payload.replacement_history_metadata as Array<{ idx: number }>;
+  assert.equal(history.length, 3);
+  assert.equal(metadata.length, 3);
+  assert.deepEqual(
+    metadata.map((m) => m.idx),
+    [0, 3, 4],
+  );
+
+  // Subsequent session_meta with mismatched thread id -> fail closed
+  const badSecondMeta = [
+    { type: 'session_meta', payload: { id: 't-multi', model_provider: 'proxy-a' } },
+    { type: 'session_meta', payload: { id: 'other-thread', model_provider: 'proxy-a' } },
+  ]
+    .map((l) => JSON.stringify(l))
+    .join('\n');
+  assert.throws(
+    () =>
+      sanitizeCrossProviderRollout(badSecondMeta, {
+        threadId: 't-multi',
+        targetModelProvider: 'openai',
+      }),
+    { code: 'codex_identity', status: 502 },
+  );
+
+  // Non-array replacement_history -> fail closed
+  const badHistory = [
+    { type: 'session_meta', payload: { id: 't1', model_provider: 'proxy-a' } },
+    { type: 'compacted', payload: { replacement_history: 'not-an-array' } },
+  ]
+    .map((l) => JSON.stringify(l))
+    .join('\n');
+  assert.throws(
+    () =>
+      sanitizeCrossProviderRollout(badHistory, { threadId: 't1', targetModelProvider: 'openai' }),
+    { code: 'codex_protocol', status: 502 },
+  );
+
+  // Non-array replacement_history_metadata -> fail closed
+  const badMetaType = [
+    { type: 'session_meta', payload: { id: 't1', model_provider: 'proxy-a' } },
+    {
+      type: 'compacted',
+      payload: { replacement_history: [], replacement_history_metadata: { bad: true } },
+    },
+  ]
+    .map((l) => JSON.stringify(l))
+    .join('\n');
+  assert.throws(
+    () =>
+      sanitizeCrossProviderRollout(badMetaType, { threadId: 't1', targetModelProvider: 'openai' }),
+    { code: 'codex_protocol', status: 502 },
+  );
+
+  // replacement_history_metadata without replacement_history -> fail closed
+  const orphanMeta = [
+    { type: 'session_meta', payload: { id: 't1', model_provider: 'proxy-a' } },
+    { type: 'compacted', payload: { replacement_history_metadata: [{ idx: 0 }] } },
+  ]
+    .map((l) => JSON.stringify(l))
+    .join('\n');
+  assert.throws(
+    () =>
+      sanitizeCrossProviderRollout(orphanMeta, { threadId: 't1', targetModelProvider: 'openai' }),
+    { code: 'codex_protocol', status: 502 },
+  );
+
+  // replacement_history_metadata length mismatch -> fail closed
+  const mismatchMeta = [
+    { type: 'session_meta', payload: { id: 't1', model_provider: 'proxy-a' } },
+    {
+      type: 'compacted',
+      payload: {
+        replacement_history: [{ type: 'message', role: 'user', content: [] }],
+        replacement_history_metadata: [{ idx: 0 }, { idx: 1 }],
+      },
+    },
+  ]
+    .map((l) => JSON.stringify(l))
+    .join('\n');
+  assert.throws(
+    () =>
+      sanitizeCrossProviderRollout(mismatchMeta, { threadId: 't1', targetModelProvider: 'openai' }),
+    { code: 'codex_protocol', status: 502 },
+  );
+});
+
+test('P1-2a: surfaces temp preparation, handle close, and cleanup failures without silent swallowing', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-fork-p1-2a-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const home = join(dir, 'codex-home');
+  const sessionsDir = join(home, 'sessions', '2026', '12', '22');
+  await mkdir(sessionsDir, { recursive: true });
+
+  const threadId = 'thread-err-1';
+  const rolloutPath = join(sessionsDir, `rollout-2026-12-22-${threadId}.jsonl`);
+  await writeFile(
+    rolloutPath,
+    makeRolloutLines(threadId, 'proxy-a')
+      .map((l) => JSON.stringify(l))
+      .join('\n') + '\n',
+    'utf8',
+  );
+
+  const events: Array<Record<string, unknown>> = [];
+  const onDiagnostic = (message: unknown) => {
+    events.push(message as Record<string, unknown>);
+  };
+  subscribe(FORK_ROLLOUT_DIAGNOSTICS_CHANNEL, onDiagnostic);
+  t.after(() => unsubscribe(FORK_ROLLOUT_DIAGNOSTICS_CHANNEL, onDiagnostic));
+
+  const nativeRpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return { config: { model_provider: 'openai' } };
+      throw new Error(`Unexpected RPC: ${method}`);
+    },
+  };
+  const sourceThread = {
+    id: threadId,
+    path: rolloutPath,
+    cwd: dir,
+    updatedAt: 1,
+    preview: 'hi',
+    status: { type: 'idle' },
+  };
+
+  // 1. Source handle close() failure is surfaced (not swallowed) and emits diagnostic
+  const closeErr = new Error('simulated source close EIO');
+  await assert.rejects(
+    prepareForkRollout({
+      home,
+      sourceThread,
+      sourceProviderId: 'proxy-a',
+      sourceHasExplicitProviderBinding: true,
+      target: { rpc: nativeRpc, providerId: nativeProviderId, isProxy: false },
+      fsOps: {
+        open: (async (
+          filePath: Parameters<typeof open>[0],
+          flags: Parameters<typeof open>[1],
+          mode?: Parameters<typeof open>[2],
+        ) => {
+          const realHandle = await open(filePath, flags, mode);
+          return new Proxy(realHandle, {
+            get(targetObj, prop, receiver) {
+              if (prop === 'close') {
+                return async () => {
+                  await targetObj.close();
+                  throw closeErr;
+                };
+              }
+              const val = Reflect.get(targetObj, prop, receiver);
+              return typeof val === 'function' ? val.bind(targetObj) : val;
+            },
+          }) as FileHandle;
+        }) as typeof open,
+      },
+    }),
+    (err: unknown) => err === closeErr,
+  );
+  assert.ok(events.some((e) => e.stage === 'close-source' && e.threadId === threadId));
+
+  // 2. Temp write failure + temp rm failure emits diagnostic and propagates AggregateError with both errors
+  events.length = 0;
+  let createdTempDir: string | undefined;
+  const writeErr = new Error('simulated temp write ENOSPC');
+  const rmErr = new Error('simulated temp rm EACCES');
+  await assert.rejects(
+    prepareForkRollout({
+      home,
+      sourceThread,
+      sourceProviderId: 'proxy-a',
+      sourceHasExplicitProviderBinding: true,
+      target: { rpc: nativeRpc, providerId: nativeProviderId, isProxy: false },
+      fsOps: {
+        mkdtemp: (async (prefix: string) => {
+          createdTempDir = await mkdtemp(prefix);
+          return createdTempDir;
+        }) as typeof mkdtemp,
+        open: (async (
+          filePath: Parameters<typeof open>[0],
+          flags: Parameters<typeof open>[1],
+          mode?: Parameters<typeof open>[2],
+        ) => {
+          const realHandle = await open(filePath, flags, mode);
+          if (String(filePath).includes('pier-codex-fork-')) {
+            return new Proxy(realHandle, {
+              get(targetObj, prop, receiver) {
+                if (prop === 'writeFile')
+                  return async () => {
+                    throw writeErr;
+                  };
+                const val = Reflect.get(targetObj, prop, receiver);
+                return typeof val === 'function' ? val.bind(targetObj) : val;
+              },
+            }) as FileHandle;
+          }
+          return realHandle;
+        }) as typeof open,
+        rm: (async () => {
+          throw rmErr;
+        }) as typeof rm,
+      },
+    }),
+    (err: unknown) =>
+      err instanceof AggregateError && err.errors.includes(writeErr) && err.errors.includes(rmErr),
+  );
+  assert.ok(events.some((e) => e.stage === 'remove-temp' && e.threadId === threadId));
+  if (createdTempDir) await rm(createdTempDir, { recursive: true, force: true });
+});
+
+test('P1-2b: preserves providers.remember and mcp.remember when cleanup fails after thread/fork succeeds, and surfaces combined error when both fail', async (t) => {
+  const events: Array<Record<string, unknown>> = [];
+  const onDiagnostic = (message: unknown) => {
+    events.push(message as Record<string, unknown>);
+  };
+  subscribe(FORK_ROLLOUT_DIAGNOSTICS_CHANNEL, onDiagnostic);
+  t.after(() => unsubscribe(FORK_ROLLOUT_DIAGNOSTICS_CHANNEL, onDiagnostic));
+
+  // 1. Direct runWithForkRolloutCleanup: action succeeds, cleanup throws -> result preserved + diagnostic emitted
+  const cleanupErr = new Error('simulated cleanup failure');
+  const persisted: string[] = [];
+  const result = await runWithForkRolloutCleanup(
+    {
+      path: '/tmp/simulated.jsonl',
+      cleanup: async () => {
+        throw cleanupErr;
+      },
+    },
+    'src-thread',
+    async () => {
+      persisted.push('mcp', 'provider');
+      return 'forked-ok-id';
+    },
+  );
+  assert.equal(result, 'forked-ok-id');
+  assert.deepEqual(persisted, ['mcp', 'provider']);
+  assert.ok(events.some((e) => e.stage === 'cleanup-temp' && e.threadId === 'src-thread'));
+
+  // 2. Direct runWithForkRolloutCleanup: both action and cleanup fail -> AggregateError surfaces both
+  events.length = 0;
+  const forkErr = new Error('simulated rpc failure');
+  await assert.rejects(
+    runWithForkRolloutCleanup(
+      {
+        path: '/tmp/simulated.jsonl',
+        cleanup: async () => {
+          throw cleanupErr;
+        },
+      },
+      'src-thread',
+      async () => {
+        throw forkErr;
+      },
+    ),
+    (err: unknown) =>
+      err instanceof AggregateError &&
+      err.errors.includes(forkErr) &&
+      err.errors.includes(cleanupErr),
+  );
+  assert.ok(events.some((e) => e.stage === 'cleanup-temp' && e.threadId === 'src-thread'));
+
+  // 3. Full adapter.fork integration (non-root POSIX): chmod 0500 on temp dir triggers real rm EACCES
+  //    after thread/fork succeeds; mcp.remember & providers.remember still commit and diagnostic fires.
+  if (process.getuid?.() !== 0 && process.platform !== 'win32') {
+    events.length = 0;
+    const dir = await mkdtemp(join(tmpdir(), 'pier-fork-p1-2b-'));
+    const home = join(dir, 'codex-home');
+    const sessionsDir = join(home, 'sessions', '2026', '12', '22');
+    await mkdir(sessionsDir, { recursive: true });
+    let lockedTempDir: string | undefined;
+    t.after(async () => {
+      if (lockedTempDir) {
+        await chmod(lockedTempDir, 0o700).catch(() => {});
+        await rm(lockedTempDir, { recursive: true, force: true }).catch(() => {});
+      }
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const threadId = 'proxy-persist-1';
+    const rolloutPath = join(sessionsDir, `rollout-2026-12-22-${threadId}.jsonl`);
+    await writeFile(
+      rolloutPath,
+      makeRolloutLines(threadId, 'proxy-a')
+        .map((l) => JSON.stringify(l))
+        .join('\n') + '\n',
+      'utf8',
+    );
+    const sourceThread = {
+      id: threadId,
+      path: rolloutPath,
+      cwd: dir,
+      updatedAt: 1,
+      preview: 'hi',
+      status: { type: 'idle' },
+      modelProvider: 'proxy-a',
+    };
+    const nativeRpc: CodexRpc = {
+      async request(method, params) {
+        const p = (params ?? {}) as Record<string, unknown>;
+        if (method === 'config/read') return { config: { model_provider: 'openai' } };
+        if (method === 'thread/read') return { thread: sourceThread };
+        if (method === 'thread/fork') {
+          assert.equal(typeof p.path, 'string');
+          lockedTempDir = dirname(p.path as string);
+          await chmod(lockedTempDir, 0o500);
+          return {
+            thread: { ...sourceThread, id: 'native-fork-persisted', modelProvider: 'openai' },
+          };
+        }
+        throw new Error(`Unexpected RPC: ${method}`);
+      },
+    };
+    const profileA: ProviderProfile = {
+      id: 'proxy-a',
+      label: 'Proxy A',
+      mode: 'proxy',
+      wireApi: 'openai-responses',
+      baseUrl: 'http://127.0.0.1:19999/v1',
+      defaultModel: 'proxy-model',
+      hasCredentials: true,
+    };
+    const assigned = new Map<string, string>([[threadId, 'proxy-a']]);
+    const mcpRemembered = new Map<string, string>();
+    const adapter = createCodexAdapter({
+      home,
+      rpc: nativeRpc,
+      proxyRpc: async () => nativeRpc,
+      mcp: {
+        access: (id) => (id === threadId ? 'read-write' : undefined),
+        servers: () => ({ pier_sessions: { command: 'pier-mcp', args: [] } }),
+        remember: (id, accessMode) => {
+          mcpRemembered.set(id, accessMode);
+        },
+      },
+      providers: {
+        list: () => [profileA],
+        assigned: (id) => assigned.get(id),
+        remember: (id, p) => {
+          assigned.set(id, p);
+        },
+        resolve: async () => ({ profile: profileA, apiKey: 'k' }),
+      },
+    });
+    t.after(() => adapter.close?.());
+
+    const forked = await adapter.fork!(threadId, { settings: { provider: nativeProviderId } });
+    assert.equal(forked.nativeId, 'native-fork-persisted');
+    assert.equal(assigned.get('native-fork-persisted'), nativeProviderId);
+    assert.equal(mcpRemembered.get('native-fork-persisted'), 'read-write');
+    assert.ok(events.some((e) => e.stage === 'cleanup-temp' && e.threadId === threadId));
+  }
 });
 
 test('adapter.fork cleans up sanitized temp file even when thread/fork RPC throws, and keeps same-provider fork path-free', async (t) => {

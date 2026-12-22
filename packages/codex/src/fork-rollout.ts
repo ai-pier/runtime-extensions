@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { constants } from 'node:fs';
 import { chmod, lstat, mkdtemp, open, realpath, rm } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
@@ -7,24 +8,25 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { PierError } from '@ai-pier/core';
 import { rolloutFile } from './activity.ts';
+import {
+  isPlainObject,
+  nonEmptyString,
+  parseRolloutJsonlLine,
+  sanitizeCrossProviderRollout,
+  type SanitizeRolloutOptions,
+} from './fork-rollout-sanitize.ts';
 import type { Thread } from './protocol.ts';
 import type { CodexRpc } from './transport.ts';
 
+export { sanitizeCrossProviderRollout, type SanitizeRolloutOptions };
+
 /** Bounded ceiling for reading a source rollout into memory during cross-provider fork. */
 export const MAX_FORK_ROLLOUT_BYTES = 64 * 1024 * 1024;
+export const FORK_ROLLOUT_DIAGNOSTICS_CHANNEL = 'ai-pier.codex.fork-rollout';
+
 const SESSION_META_PEEK_BYTES = 64 * 1024;
 const READ_CHUNK_BYTES = 2 * 1024 * 1024;
-
-const STRIPPED_RESPONSE_ITEM_FIELDS = [
-  'id',
-  'encrypted_content',
-  'encrypted_function_args',
-  'internal_chat_message_metadata_passthrough',
-] as const;
-
-const DROPPED_RESPONSE_ITEM_TYPES = new Set(['reasoning', 'compaction', 'context_compaction']);
-
-type ToolPairFamily = 'function' | 'custom' | 'tool_search';
+const diagnostics = channel(FORK_ROLLOUT_DIAGNOSTICS_CHANNEL);
 
 const targetProviderConfigSchema = z.object({
   config: z.object({
@@ -32,10 +34,27 @@ const targetProviderConfigSchema = z.object({
   }),
 });
 
+const threadTurnsProbeSchema = z.object({
+  thread: z.object({
+    id: z.string(),
+    turns: z.array(z.unknown()),
+  }),
+});
+
+export interface ForkRolloutFsOps {
+  mkdtemp?: typeof mkdtemp;
+  chmod?: typeof chmod;
+  open?: typeof open;
+  rm?: typeof rm;
+}
+
 export interface ForkRolloutContext {
   home: string;
-  sourceThread: Thread;
+  sourceThread: Thread & { turns?: ReadonlyArray<unknown> };
+  sourceRpc?: CodexRpc;
   sourceProviderId: string;
+  /** Whether the host explicitly recorded a provider binding for the source thread. */
+  sourceHasExplicitProviderBinding?: boolean;
   target: {
     rpc: CodexRpc;
     providerId: string;
@@ -43,271 +62,73 @@ export interface ForkRolloutContext {
   };
   /** Optional byte ceiling override (defaults to `MAX_FORK_ROLLOUT_BYTES`). */
   maxBytes?: number;
+  /** Optional filesystem hooks for deterministic failure testing. */
+  fsOps?: ForkRolloutFsOps;
 }
 
 export interface PreparedForkRollout {
   /** Temporary sanitized rollout path to pass to `thread/fork`, if cross-provider sanitization ran. */
   path?: string;
-  /** Must be invoked in a `finally` block right after `thread/fork` finishes. */
+  /** Must be invoked in a `finally` block after `thread/fork` and persistence finish. */
   cleanup: () => Promise<void>;
-}
-
-export interface SanitizeRolloutOptions {
-  threadId: string;
-  targetModelProvider: string;
 }
 
 const noopCleanup = async (): Promise<void> => {};
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+function errorCode(error: unknown): string {
+  if (error instanceof PierError) return error.code;
+  const errno = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (typeof errno === 'string' && errno) return errno;
+  return error instanceof Error ? error.name : 'unknown';
 }
 
-function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
+function reportCleanupFailure(stage: string, error: unknown, threadId?: string): void {
+  diagnostics.publish({
+    stage,
+    outcome: 'cleanup_failed',
+    ...(threadId && { threadId }),
+    code: errorCode(error),
+  });
 }
 
-function toolCallFamily(type: unknown): ToolPairFamily | undefined {
-  if (type === 'function_call' || type === 'local_shell_call') return 'function';
-  if (type === 'custom_tool_call') return 'custom';
-  if (type === 'tool_search_call') return 'tool_search';
-  return undefined;
-}
-
-function toolOutputFamily(type: unknown): ToolPairFamily | undefined {
-  if (type === 'function_call_output') return 'function';
-  if (type === 'custom_tool_call_output') return 'custom';
-  if (type === 'tool_search_output') return 'tool_search';
-  return undefined;
-}
-
-function stripUpstreamResponseFields(payload: Record<string, unknown>): Record<string, unknown> {
-  const cleaned: Record<string, unknown> = { ...payload };
-  for (const field of STRIPPED_RESPONSE_ITEM_FIELDS) {
-    delete cleaned[field];
-  }
-  return cleaned;
-}
-
-/**
- * Sanitizes an ordered sequence of Codex `ResponseItem` payloads for cross-provider replay:
- * - Drops upstream-encrypted / non-portable items (`reasoning`, `compaction`, `context_compaction`).
- * - Matches tool calls and tool outputs 1:1 in order by family and `call_id`, dropping dangling
- *   unpaired calls (e.g. from stalled approval waits) and orphan outputs.
- * - Strips foreign item `id`, `encrypted_content`, `encrypted_function_args`, and
- *   `internal_chat_message_metadata_passthrough`.
- */
-function sanitizeResponseItemSequence(items: ReadonlyArray<Record<string, unknown>>): {
-  keptIndices: number[];
-  sanitized: Record<string, unknown>[];
-} {
-  const pendingCalls: Record<ToolPairFamily, Map<string, number[]>> = {
-    function: new Map(),
-    custom: new Map(),
-    tool_search: new Map(),
-  };
-  const pairedIndices = new Set<number>();
-
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    const callFamily = toolCallFamily(item.type);
-    if (callFamily) {
-      const callId = nonEmptyString(item.call_id);
-      if (callId) {
-        const queue = pendingCalls[callFamily].get(callId);
-        if (queue) queue.push(i);
-        else pendingCalls[callFamily].set(callId, [i]);
-      }
-      continue;
-    }
-    const outputFamily = toolOutputFamily(item.type);
-    if (outputFamily) {
-      const callId = nonEmptyString(item.call_id);
-      if (!callId) continue;
-      const queue = pendingCalls[outputFamily].get(callId);
-      const callIndex = queue?.shift();
-      if (callIndex !== undefined) {
-        pairedIndices.add(callIndex);
-        pairedIndices.add(i);
-        if (queue && queue.length === 0) pendingCalls[outputFamily].delete(callId);
-      }
-    }
-  }
-
-  const keptIndices: number[] = [];
-  const sanitized: Record<string, unknown>[] = [];
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    const itemType = nonEmptyString(item.type);
-    if (itemType && DROPPED_RESPONSE_ITEM_TYPES.has(itemType)) continue;
-    if (toolCallFamily(item.type) || toolOutputFamily(item.type)) {
-      if (!pairedIndices.has(i)) continue;
-    }
-    keptIndices.push(i);
-    sanitized.push(stripUpstreamResponseFields(item));
-  }
-  return { keptIndices, sanitized };
-}
-
-function sanitizeCompactedPayload(payload: Record<string, unknown>): Record<string, unknown> {
-  const next: Record<string, unknown> = { ...payload };
-  delete next.compaction_response_id;
-  if (!Array.isArray(next.replacement_history)) return next;
-
-  const rawHistory = next.replacement_history;
-  const parsedHistory: Record<string, unknown>[] = [];
-  for (const entry of rawHistory) {
-    if (!isPlainObject(entry)) {
-      throw new PierError(
-        'codex_protocol',
-        'Codex rollout 的 compacted.replacement_history 包含无效记录，无法执行跨通道 Fork。',
-        502,
-      );
-    }
-    parsedHistory.push(entry);
-  }
-
-  const { keptIndices, sanitized } = sanitizeResponseItemSequence(parsedHistory);
-  const rawMetadata = Array.isArray(next.replacement_history_metadata)
-    ? next.replacement_history_metadata
-    : undefined;
-
-  if (sanitized.length === 0 && nonEmptyString(next.message)) {
-    delete next.replacement_history;
-    delete next.replacement_history_metadata;
-    return next;
-  }
-
-  next.replacement_history = sanitized;
-  if (rawMetadata && rawMetadata.length === parsedHistory.length) {
-    next.replacement_history_metadata = keptIndices.map((idx) => rawMetadata[idx]);
-  }
-  return next;
-}
-
-function parseJsonlLine(rawLine: string, lineNumber: number): Record<string, unknown> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawLine) as unknown;
-  } catch {
-    throw new PierError(
-      'codex_protocol',
-      `Codex rollout 第 ${lineNumber} 行不是有效 JSON，无法安全执行跨通道 Fork。`,
-      502,
-    );
-  }
-  if (!isPlainObject(parsed)) {
-    throw new PierError(
-      'codex_protocol',
-      `Codex rollout 第 ${lineNumber} 行不是有效 JSON 对象，无法安全执行跨通道 Fork。`,
-      502,
-    );
-  }
-  return parsed;
-}
-
-/**
- * Pure JSONL sanitizer for cross-provider Codex forks.
- * Strictly validates `session_meta` identity and every JSONL record, rewrites provider metadata
- * for the target provider, sanitizes all `response_item` and `compacted.replacement_history`
- * entries, and drops unpaired tool calls / orphan outputs.
- */
-export function sanitizeCrossProviderRollout(
-  rawJsonl: string,
-  options: SanitizeRolloutOptions,
-): string {
-  const lines = rawJsonl.split(/\r?\n/);
-  const records: Array<{ lineNumber: number; record: Record<string, unknown> }> = [];
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim();
-    if (!trimmed) continue;
-    records.push({ lineNumber: i + 1, record: parseJsonlLine(trimmed, i + 1) });
-  }
-  if (records.length === 0) {
-    throw new PierError('codex_protocol', 'Codex rollout 为空，无法执行跨通道 Fork。', 502);
-  }
-
-  const first = records[0].record;
-  if (
-    first.type !== 'session_meta' ||
-    !isPlainObject(first.payload) ||
-    first.payload.id !== options.threadId
-  ) {
-    throw new PierError('codex_identity', 'Codex rollout 首行会话标识与原会话不一致。', 502);
-  }
-
-  // Collect all top-level response_item payloads in order for cross-line tool call/output pairing.
-  const responseItemRecordIndices: number[] = [];
-  const responseItemPayloads: Record<string, unknown>[] = [];
-  for (let i = 1; i < records.length; i++) {
-    const rec = records[i].record;
-    if (rec.type !== 'response_item') continue;
-    if (!isPlainObject(rec.payload)) {
-      throw new PierError(
-        'codex_protocol',
-        `Codex rollout 第 ${records[i].lineNumber} 行 response_item 缺少有效 payload。`,
-        502,
-      );
-    }
-    responseItemRecordIndices.push(i);
-    responseItemPayloads.push(rec.payload);
-  }
-
-  const { keptIndices, sanitized } = sanitizeResponseItemSequence(responseItemPayloads);
-  const sanitizedByRecordIndex = new Map<number, Record<string, unknown>>();
-  for (let k = 0; k < keptIndices.length; k++) {
-    const recordIndex = responseItemRecordIndices[keptIndices[k]];
-    sanitizedByRecordIndex.set(recordIndex, sanitized[k]);
-  }
-
-  const outputLines: string[] = [];
-  for (let i = 0; i < records.length; i++) {
-    const rec = records[i].record;
-    if (i === 0) {
-      const metaPayload: Record<string, unknown> = {
-        ...(rec.payload as Record<string, unknown>),
-        model_provider: options.targetModelProvider,
-      };
-      delete metaPayload.creator_account_id;
-      delete metaPayload.creator_user_id;
-      outputLines.push(JSON.stringify({ ...rec, payload: metaPayload }));
-      continue;
-    }
-    if (rec.type === 'response_item') {
-      const cleanedPayload = sanitizedByRecordIndex.get(i);
-      if (!cleanedPayload) continue;
-      outputLines.push(JSON.stringify({ ...rec, payload: cleanedPayload }));
-      continue;
-    }
-    if (rec.type === 'compacted' && isPlainObject(rec.payload)) {
-      outputLines.push(JSON.stringify({ ...rec, payload: sanitizeCompactedPayload(rec.payload) }));
-      continue;
-    }
-    outputLines.push(JSON.stringify(rec));
-  }
-
-  return outputLines.join('\n') + '\n';
+function combineErrors(primary: unknown, secondary: readonly unknown[], message: string): unknown {
+  return secondary.length ? new AggregateError([primary, ...secondary], message) : primary;
 }
 
 function formatByteLimit(maxBytes: number): string {
   return maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / (1024 * 1024))} MiB` : `${maxBytes} B`;
 }
 
+function isMissingOrAccessErrno(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code ?? '';
+  return ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP', 'ENXIO'].includes(code);
+}
+
 async function openValidatedRollout(
   canonicalPath: string,
+  openFn: typeof open,
+  threadId: string,
 ): Promise<{ handle: FileHandle; size: number }> {
   const named = await lstat(canonicalPath);
   if (!named.isFile()) {
-    throw new PierError('rollout_unavailable', 'Codex 原会话 rollout 不是普通文件。', 409);
+    throw new PierError(
+      'codex_fork_rollout_unavailable',
+      'Codex 原会话 rollout 不是普通文件。',
+      409,
+    );
   }
-  const handle = await open(
+  const handle = await openFn(
     canonicalPath,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
   try {
     const st = await handle.stat();
     if (!st.isFile() || st.dev !== named.dev || st.ino !== named.ino) {
-      throw new PierError('rollout_unavailable', 'Codex 原会话 rollout 文件状态异常。', 409);
+      throw new PierError(
+        'codex_fork_rollout_unavailable',
+        'Codex 原会话 rollout 文件状态异常。',
+        409,
+      );
     }
     if (process.platform === 'linux') {
       const fdPath = await realpath(`/proc/self/fd/${handle.fd}`);
@@ -317,8 +138,18 @@ async function openValidatedRollout(
     }
     return { handle, size: st.size };
   } catch (error) {
-    await handle.close().catch(() => {});
-    throw error;
+    const cleanupErrors: unknown[] = [];
+    try {
+      await handle.close();
+    } catch (closeError) {
+      reportCleanupFailure('close-source', closeError, threadId);
+      cleanupErrors.push(closeError);
+    }
+    throw combineErrors(
+      error,
+      cleanupErrors,
+      'Failed to validate Codex rollout and close source handle.',
+    );
   }
 }
 
@@ -343,7 +174,7 @@ async function peekSessionMetaProvider(
   }
   const firstLine = (newlineIndex < 0 ? text : text.slice(0, newlineIndex)).trim();
   if (!firstLine) return undefined;
-  const record = parseJsonlLine(firstLine, 1);
+  const record = parseRolloutJsonlLine(firstLine, 1);
   if (
     record.type !== 'session_meta' ||
     !isPlainObject(record.payload) ||
@@ -388,54 +219,134 @@ async function resolveTargetCodexProvider(target: ForkRolloutContext['target']):
   return nonEmptyString(parsed.data.config.model_provider) ?? 'openai';
 }
 
-async function writeSanitizedTempFile(content: string): Promise<PreparedForkRollout> {
-  const tempDir = await mkdtemp(join(tmpdir(), 'pier-codex-fork-'));
+async function confirmEmptyTurnsWhenPathMissing(ctx: ForkRolloutContext): Promise<boolean> {
+  if (Array.isArray(ctx.sourceThread.turns)) {
+    return ctx.sourceThread.turns.length === 0;
+  }
+  if (!ctx.sourceRpc) return false;
+  const raw = await ctx.sourceRpc.request('thread/read', {
+    threadId: ctx.sourceThread.id,
+    includeTurns: true,
+  });
+  const parsed = threadTurnsProbeSchema.safeParse(raw);
+  if (!parsed.success || parsed.data.thread.id !== ctx.sourceThread.id) {
+    return false;
+  }
+  return parsed.data.thread.turns.length === 0;
+}
+
+async function writeSanitizedTempFile(
+  content: string,
+  threadId: string,
+  fsOps?: ForkRolloutFsOps,
+): Promise<PreparedForkRollout> {
+  const mkdtempFn = fsOps?.mkdtemp ?? mkdtemp;
+  const chmodFn = fsOps?.chmod ?? chmod;
+  const openFn = fsOps?.open ?? open;
+  const rmFn = fsOps?.rm ?? rm;
+
+  const tempDir = await mkdtempFn(join(tmpdir(), 'pier-codex-fork-'));
   let handle: FileHandle | undefined;
   try {
-    await chmod(tempDir, 0o700);
+    await chmodFn(tempDir, 0o700);
     const tempFile = join(tempDir, `rollout-${randomUUID()}.jsonl`);
-    handle = await open(
+    handle = await openFn(
       tempFile,
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
       0o600,
     );
     await handle.writeFile(content, 'utf8');
-    await handle.close();
+    const toClose = handle;
     handle = undefined;
+    await toClose.close();
     return {
       path: tempFile,
       cleanup: async () => {
-        await rm(tempDir, { recursive: true, force: true });
+        await rmFn(tempDir, { recursive: true, force: true });
       },
     };
   } catch (error) {
-    await handle?.close().catch(() => {});
-    await rm(tempDir, { recursive: true, force: true }).catch(() => {});
-    throw error;
+    const cleanupErrors: unknown[] = [];
+    if (handle) {
+      try {
+        await handle.close();
+      } catch (closeError) {
+        reportCleanupFailure('close-temp', closeError, threadId);
+        cleanupErrors.push(closeError);
+      }
+    }
+    try {
+      await rmFn(tempDir, { recursive: true, force: true });
+    } catch (rmError) {
+      reportCleanupFailure('remove-temp', rmError, threadId);
+      cleanupErrors.push(rmError);
+    }
+    throw combineErrors(
+      error,
+      cleanupErrors,
+      'Failed to write sanitized Codex fork rollout and clean up temporary files.',
+    );
   }
 }
 
-function isMissingOrAccessErrno(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException | undefined)?.code ?? '';
-  return ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP', 'ENXIO'].includes(code);
+/**
+ * Runs a fork + persistence action and guarantees temporary rollout cleanup in `finally`.
+ * - If `action` succeeds and `cleanup` fails: reports a structured diagnostic without discarding
+ *   the persisted fork state or turning a committed fork into a false failure.
+ * - If `action` fails and `cleanup` also fails: reports a diagnostic and throws `AggregateError`
+ *   so both errors remain observable.
+ */
+export async function runWithForkRolloutCleanup<T>(
+  prepared: PreparedForkRollout,
+  threadId: string,
+  action: () => Promise<T>,
+): Promise<T> {
+  let primaryError: unknown;
+  let hasPrimaryError = false;
+  try {
+    return await action();
+  } catch (error) {
+    primaryError = error;
+    hasPrimaryError = true;
+    throw error;
+  } finally {
+    try {
+      await prepared.cleanup();
+    } catch (cleanupError) {
+      reportCleanupFailure('cleanup-temp', cleanupError, threadId);
+      if (hasPrimaryError) {
+        throw new AggregateError(
+          [primaryError, cleanupError],
+          'Codex fork failed and temporary rollout cleanup also failed.',
+        );
+      }
+    }
+  }
 }
 
 /**
- * Determines whether a Codex fork crosses model providers using two authoritative sources:
- * 1. Pier provider binding (`sourceProviderId !== target.providerId`).
- * 2. The source rollout's `session_meta.payload.model_provider` (or thread header `modelProvider`)
- *    compared against the target Codex runtime's active `model_provider`.
- *
- * Same-provider forks return `{ cleanup: noop }` with zero temporary files and zero full rollout
- * reads. Cross-provider forks read the validated source rollout strictly read-only, sanitize it
- * into a `0600` temporary file inside a `0700` isolated directory, and return a cleanup callback.
+ * Determines whether a Codex fork crosses model providers using Pier provider bindings and
+ * the source rollout's `session_meta.payload.model_provider`. Fails closed whenever cross-provider
+ * sanitization is required or provider provenance cannot be safely established.
  */
 export async function prepareForkRollout(ctx: ForkRolloutContext): Promise<PreparedForkRollout> {
   const maxBytes = ctx.maxBytes ?? MAX_FORK_ROLLOUT_BYTES;
+  const openFn = ctx.fsOps?.open ?? open;
   const sameProvider = ctx.sourceProviderId === ctx.target.providerId;
+  const explicitBinding = ctx.sourceHasExplicitProviderBinding ?? false;
   const headerProvider = nonEmptyString(ctx.sourceThread.modelProvider);
 
   if (!ctx.sourceThread.path) {
+    if (!sameProvider) {
+      const emptyHistory = await confirmEmptyTurnsWhenPathMissing(ctx);
+      if (!emptyHistory) {
+        throw new PierError(
+          'codex_fork_rollout_unavailable',
+          '跨通道 Fork 需要清洗历史 rollout，但原会话缺少可访问的 rollout 路径。',
+          409,
+        );
+      }
+    }
     return { cleanup: noopCleanup };
   }
 
@@ -448,10 +359,10 @@ export async function prepareForkRollout(ctx: ForkRolloutContext): Promise<Prepa
   }
 
   if (!validatedPath) {
-    if (!sameProvider) {
+    if (!sameProvider || !explicitBinding) {
       throw new PierError(
-        'rollout_unavailable',
-        '跨通道 Fork 需要清洗原会话历史，但原 rollout 文件不存在或不在受控会话目录内。',
+        'codex_fork_rollout_unavailable',
+        '跨通道 Fork 需要核验并清洗原会话历史，但原 rollout 文件不存在或不在受控会话目录内。',
         409,
       );
     }
@@ -459,7 +370,7 @@ export async function prepareForkRollout(ctx: ForkRolloutContext): Promise<Prepa
       const targetCodexProvider = await resolveTargetCodexProvider(ctx.target);
       if (headerProvider !== targetCodexProvider) {
         throw new PierError(
-          'rollout_unavailable',
+          'codex_fork_rollout_unavailable',
           '原会话模型通道与目标不一致，且无法访问原 rollout 文件完成跨通道清洗。',
           409,
         );
@@ -470,49 +381,81 @@ export async function prepareForkRollout(ctx: ForkRolloutContext): Promise<Prepa
 
   let opened: { handle: FileHandle; size: number };
   try {
-    opened = await openValidatedRollout(validatedPath);
+    opened = await openValidatedRollout(validatedPath, openFn, ctx.sourceThread.id);
   } catch (error) {
-    if (error instanceof PierError) throw error;
+    if (error instanceof PierError || error instanceof AggregateError) throw error;
     if (isMissingOrAccessErrno(error)) {
-      throw new PierError('rollout_unavailable', '跨通道 Fork 无法读取原会话 rollout 文件。', 409);
+      throw new PierError(
+        'codex_fork_rollout_unavailable',
+        '跨通道 Fork 无法读取原会话 rollout 文件。',
+        409,
+      );
     }
     throw error;
   }
 
+  let sanitized: string | undefined;
+  let primaryError: unknown;
+  let hasPrimaryError = false;
   try {
-    const rolloutProvider =
-      (await peekSessionMetaProvider(opened.handle, opened.size, ctx.sourceThread.id)) ??
-      headerProvider;
+    const metaProvider = await peekSessionMetaProvider(
+      opened.handle,
+      opened.size,
+      ctx.sourceThread.id,
+    );
+    const rolloutProvider = metaProvider ?? headerProvider;
 
     let targetCodexProvider: string | undefined;
     let needsSanitize = !sameProvider;
-    if (!needsSanitize && rolloutProvider) {
-      targetCodexProvider = await resolveTargetCodexProvider(ctx.target);
-      if (rolloutProvider !== targetCodexProvider) {
-        needsSanitize = true;
+    if (!needsSanitize) {
+      if (!explicitBinding && !rolloutProvider) {
+        throw new PierError(
+          'codex_fork_rollout_unavailable',
+          '原会话缺少显式通道绑定且 rollout 首行未声明有效 model_provider，无法确认是否同通道。',
+          409,
+        );
+      }
+      if (rolloutProvider) {
+        targetCodexProvider = await resolveTargetCodexProvider(ctx.target);
+        if (rolloutProvider !== targetCodexProvider) needsSanitize = true;
       }
     }
 
-    if (!needsSanitize) {
-      return { cleanup: noopCleanup };
+    if (needsSanitize) {
+      if (opened.size > maxBytes) {
+        throw new PierError(
+          'rollout_too_large',
+          `Codex 原会话 rollout 体积超过跨通道 Fork 上限（${formatByteLimit(maxBytes)}）。`,
+          413,
+        );
+      }
+      targetCodexProvider ??= await resolveTargetCodexProvider(ctx.target);
+      const rawJsonl = await readBoundedUtf8(opened.handle, maxBytes);
+      sanitized = sanitizeCrossProviderRollout(rawJsonl, {
+        threadId: ctx.sourceThread.id,
+        targetModelProvider: targetCodexProvider,
+      });
     }
-
-    if (opened.size > maxBytes) {
-      throw new PierError(
-        'rollout_too_large',
-        `Codex 原会话 rollout 体积超过跨通道 Fork 上限（${formatByteLimit(maxBytes)}）。`,
-        413,
-      );
-    }
-
-    targetCodexProvider ??= await resolveTargetCodexProvider(ctx.target);
-    const rawJsonl = await readBoundedUtf8(opened.handle, maxBytes);
-    const sanitized = sanitizeCrossProviderRollout(rawJsonl, {
-      threadId: ctx.sourceThread.id,
-      targetModelProvider: targetCodexProvider,
-    });
-    return await writeSanitizedTempFile(sanitized);
+  } catch (error) {
+    primaryError = error;
+    hasPrimaryError = true;
+    throw error;
   } finally {
-    await opened.handle.close().catch(() => {});
+    try {
+      await opened.handle.close();
+    } catch (closeError) {
+      reportCleanupFailure('close-source', closeError, ctx.sourceThread.id);
+      if (hasPrimaryError) {
+        throw new AggregateError(
+          [primaryError, closeError],
+          'Failed to prepare Codex fork rollout and close source rollout handle.',
+        );
+      }
+      throw closeError;
+    }
   }
+
+  return sanitized
+    ? await writeSanitizedTempFile(sanitized, ctx.sourceThread.id, ctx.fsOps)
+    : { cleanup: noopCleanup };
 }

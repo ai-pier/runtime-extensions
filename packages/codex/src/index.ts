@@ -78,7 +78,7 @@ import {
   codexThreadPermissionSettings,
 } from './permissions.ts';
 import { answerAsync, asyncCards, liveQuestions, observeInputs } from './questions.ts';
-import { prepareForkRollout } from './fork-rollout.ts';
+import { prepareForkRollout, runWithForkRolloutCleanup } from './fork-rollout.ts';
 
 export type { CodexRpc } from './transport.ts';
 export type { CodexThreadHeader, NativeContextOptions, NativeRoute };
@@ -1186,7 +1186,8 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const { text, images = [], settings, pierMcp, requestId } = forkOptions;
       const permission = codexPermissionSettings(settings?.permissionMode);
       const threadPermission = codexThreadPermissionSettings(settings?.permissionMode);
-      const sourceProviderId = providers?.assigned(nativeId) ?? nativeProviderId;
+      const assignedProviderId = providers?.assigned(nativeId);
+      const sourceProviderId = assignedProviderId ?? nativeProviderId;
       const targetProviderId = settings?.provider ?? sourceProviderId;
       const target = await openForProvider(targetProviderId);
       const sameProvider = target.providerId === sourceProviderId;
@@ -1225,12 +1226,13 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const preparedRollout = await prepareForkRollout({
         home: config.home,
         sourceThread,
+        sourceRpc,
         sourceProviderId,
+        sourceHasExplicitProviderBinding: assignedProviderId !== undefined,
         target,
       });
-      let forked: { thread: ThreadHeader };
-      try {
-        forked = decode(
+      const forkedId = await runWithForkRolloutCleanup(preparedRollout, nativeId, async () => {
+        const forked = decode(
           z.object({ thread }),
           await target.rpc.request('thread/fork', {
             threadId: nativeId,
@@ -1244,19 +1246,18 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           }),
           'thread/fork',
         );
-      } finally {
-        await preparedRollout.cleanup();
-      }
-      if (forked.thread.id === nativeId)
-        throw new PierError('codex_identity', 'Codex Fork 未生成独立的新会话标识。', 502);
-      const forkedId = forked.thread.id;
-      if (inheritedMcp) mcp!.remember(forkedId, inheritedMcp, { requestId });
-      await providers?.remember(
-        forkedId,
-        target.providerId,
-        target.isProxy ? undefined : quota.scope(),
-      );
-      if (observedRpc === target.rpc) controlSubscriptions.add(forkedId);
+        if (forked.thread.id === nativeId)
+          throw new PierError('codex_identity', 'Codex Fork 未生成独立的新会话标识。', 502);
+        const nextId = forked.thread.id;
+        if (inheritedMcp) mcp!.remember(nextId, inheritedMcp, { requestId });
+        await providers?.remember(
+          nextId,
+          target.providerId,
+          target.isProxy ? undefined : quota.scope(),
+        );
+        if (observedRpc === target.rpc) controlSubscriptions.add(nextId);
+        return nextId;
+      });
 
       if (!text?.trim() && !images.length) {
         if (settings?.permissionMode) rememberedPermissions.set(forkedId, settings.permissionMode);
