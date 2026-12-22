@@ -78,12 +78,20 @@ function verifyRealDirSegments(baseDir: string, segments: readonly string[]): st
 
 /**
  * Atomically open and read a local unified OAuth file using a single file descriptor
- * with `O_NOFOLLOW` + `fstatSync`, eliminating symlink and stat-vs-read TOCTOU races.
+ * with `O_NOFOLLOW` + `fstatSync`, refusing silent fallback on POSIX platforms without
+ * `O_NOFOLLOW` and re-verifying parent directories + inode identity after open.
  */
-function readUnifiedTokenFile(filePath: string): ParsedUnifiedTokenFile {
+function readUnifiedTokenFile(
+  filePath: string,
+  reverifyParents?: () => boolean,
+): ParsedUnifiedTokenFile {
+  const noFollow = constants.O_NOFOLLOW;
+  if (process.platform !== 'win32' && typeof noFollow !== 'number') {
+    return { exists: true };
+  }
   let fd: number;
   try {
-    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+    const flags = typeof noFollow === 'number' ? constants.O_RDONLY | noFollow : constants.O_RDONLY;
     fd = openSync(filePath, flags);
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
@@ -94,6 +102,18 @@ function readUnifiedTokenFile(filePath: string): ParsedUnifiedTokenFile {
   try {
     const info = fstatSync(fd);
     if (!info.isFile() || info.size <= 0 || info.size > MAX_OAUTH_FILE_BYTES) {
+      return { exists: true };
+    }
+    if (reverifyParents && !reverifyParents()) {
+      return { exists: true };
+    }
+    const pathInfo = lstatSync(filePath);
+    if (
+      pathInfo.isSymbolicLink() ||
+      !pathInfo.isFile() ||
+      pathInfo.dev !== info.dev ||
+      pathInfo.ino !== info.ino
+    ) {
       return { exists: true };
     }
     const fields = parseUnifiedTokenFields(readFileSync(fd, 'utf8'));
@@ -166,20 +186,29 @@ export function resolveAgyQuotaIdentity(options: AgyQuotaIdentityOptions): strin
   const cliDir = verifyRealDirSegments(homes.canonicalHome, ['.gemini', 'antigravity-cli']);
   if (!cliDir) return undefined;
 
+  const verifyCliParents = () =>
+    Boolean(verifyRealDirSegments(homes.canonicalHome, ['.gemini', 'antigravity-cli']));
+  const verifyAppParents = () =>
+    Boolean(verifyRealDirSegments(homes.canonicalHome, ['.gemini', 'antigravity']));
+  const verifyGeminiParent = () => Boolean(verifyRealDirSegments(homes.canonicalHome, ['.gemini']));
+
   if (options.kind === 'cli') {
     if (!profileMatchesDefault(options.profile, homes, 'antigravity-cli')) return undefined;
-    return readUnifiedTokenFile(join(cliDir, UNIFIED_OAUTH_FILENAME)).identity;
+    return readUnifiedTokenFile(join(cliDir, UNIFIED_OAUTH_FILENAME), verifyCliParents).identity;
   }
 
   if (!profileMatchesDefault(options.profile, homes, 'antigravity')) return undefined;
   const appDir = verifyRealDirSegments(homes.canonicalHome, ['.gemini', 'antigravity']);
   if (!appDir) return undefined;
 
-  const cliToken = readUnifiedTokenFile(join(cliDir, UNIFIED_OAUTH_FILENAME));
+  const cliToken = readUnifiedTokenFile(join(cliDir, UNIFIED_OAUTH_FILENAME), verifyCliParents);
   if (!cliToken.identity) return undefined;
 
   // If the app profile itself contains a unified token file, it must agree with CLI login.
-  const directAppToken = readUnifiedTokenFile(join(appDir, UNIFIED_OAUTH_FILENAME));
+  const directAppToken = readUnifiedTokenFile(
+    join(appDir, UNIFIED_OAUTH_FILENAME),
+    verifyAppParents,
+  );
   if (directAppToken.exists) {
     if (directAppToken.unifiedFalse || directAppToken.identity !== cliToken.identity) {
       return undefined;
@@ -187,7 +216,10 @@ export function resolveAgyQuotaIdentity(options: AgyQuotaIdentityOptions): strin
   }
 
   // Always verify sibling standalone Desktop App unified token when present (never bypassed).
-  const standaloneAppToken = readUnifiedTokenFile(join(geminiDir, APP_STANDALONE_OAUTH_FILENAME));
+  const standaloneAppToken = readUnifiedTokenFile(
+    join(geminiDir, APP_STANDALONE_OAUTH_FILENAME),
+    verifyGeminiParent,
+  );
   if (standaloneAppToken.exists) {
     if (standaloneAppToken.unifiedFalse || standaloneAppToken.identity !== cliToken.identity) {
       return undefined;
