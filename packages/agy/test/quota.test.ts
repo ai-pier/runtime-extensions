@@ -743,4 +743,64 @@ test('Agy enforces cross-group uniqueness across explicit+dynamic+aliases, clear
   } finally {
     channel('ai-pier.agy.quota').unsubscribe(onEvent);
   }
+
+  // 5. Failed projection (e.g. duplicate window IDs) keeps prior snapshot and groupDescriptors atomically intact.
+  let nextUsage: unknown = usagePayload;
+  const atomicQuota = createAgyCliQuota({
+    profile: '/isolated/cli-atomic',
+    executable: 'agy-test',
+    scope: () => scopeA,
+    execute: async () => ({ stdout: JSON.stringify(nextUsage) }),
+    resolveModels: async () => cleanModels,
+  });
+  const initialRes = await atomicQuota.read({ mode: 'refresh' });
+  assert.equal(initialRes.kind, 'available');
+  assert.equal(
+    atomicQuota
+      .annotateCatalog({ controls: { model: true, effort: true }, models: cleanModels })
+      .models.find((m) => m.id === 'alpha-pro')?.quotaGroupRef,
+    'Primary Models',
+  );
+
+  nextUsage = {
+    conversation_id: '',
+    status: 'SUCCESS',
+    num_turns: 0,
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Corrupted Group',
+            description: 'Models within this group: Partner Opus',
+            buckets: [
+              { id: 'dup', name: 'A', window: 'weekly', remaining_fraction: 0.5 },
+              { id: 'dup', name: 'B', window: 'weekly', remaining_fraction: 0.2 },
+            ],
+          },
+        ],
+      },
+    },
+  };
+  assert.deepEqual(await atomicQuota.read({ mode: 'refresh' }), {
+    kind: 'failed',
+    code: 'protocol-error',
+  });
+  const cachedAfterFailure = await atomicQuota.read({ mode: 'cached' });
+  assert.equal(cachedAfterFailure.kind, 'available');
+  if (cachedAfterFailure.kind === 'available') {
+    assert.equal(cachedAfterFailure.snapshot.windows[0]?.id, 'Primary Models:primary-weekly');
+  }
+  const annotatedAfterFailure = atomicQuota.annotateCatalog({
+    controls: { model: true, effort: true },
+    models: cleanModels,
+  });
+  assert.equal(
+    annotatedAfterFailure.models.find((m) => m.id === 'alpha-pro')?.quotaGroupRef,
+    'Primary Models',
+  );
+  assert.equal(
+    annotatedAfterFailure.models.find((m) => m.id === 'partner-opus')?.quotaGroupRef,
+    undefined,
+  );
 });

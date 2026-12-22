@@ -1439,6 +1439,84 @@ test('Codex spendControlReached and rateLimitReachedType project exhaustion even
       undefined,
     );
   }
+
+  // Sparse recovery frames WITHOUT primary/secondary clear synthetic :spend and :limit windows and advance observedAt.
+  let clockMs = Date.parse('2026-12-22T02:00:00.000Z');
+  let sparseListener: (raw: unknown) => void = () => {};
+  const sparseRpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return captureConfig;
+      if (method === 'account/read') return captureAccount;
+      return response();
+    },
+    observe(next) {
+      sparseListener = next;
+      return () => {};
+    },
+  };
+  const sparseQuota = createCodexQuota(
+    async () => sparseRpc,
+    () => scope,
+    { now: () => clockMs },
+  );
+  assert.equal((await sparseQuota.read({ mode: 'refresh' })).kind, 'available');
+
+  clockMs += 10_000;
+  sparseListener({
+    method: 'account/rateLimits/updated',
+    params: { rateLimits: { limitId: 'codex', spendControlReached: true } },
+  });
+  sparseListener({
+    method: 'account/rateLimits/updated',
+    params: { rateLimits: { limitId: 'codex', rateLimitReachedType: 'rate_limit_reached' } },
+  });
+  const exhaustedCached = await sparseQuota.read({ mode: 'cached' });
+  assert.equal(exhaustedCached.kind, 'available');
+  if (exhaustedCached.kind === 'available') {
+    assert.equal(
+      exhaustedCached.snapshot.windows.find((w) => w.id === 'codex:spend')?.state,
+      'exhausted',
+    );
+    assert.equal(
+      exhaustedCached.snapshot.windows.find((w) => w.id === 'codex:limit')?.state,
+      'exhausted',
+    );
+  }
+
+  clockMs += 10_000;
+  sparseListener({
+    method: 'account/rateLimits/updated',
+    params: { rateLimits: { limitId: 'codex', spendControlReached: false } },
+  });
+  const afterSpendRecovery = await sparseQuota.read({ mode: 'cached' });
+  assert.equal(afterSpendRecovery.kind, 'available');
+  if (afterSpendRecovery.kind === 'available') {
+    assert.equal(afterSpendRecovery.snapshot.observedAt, new Date(clockMs).toISOString());
+    assert.equal(
+      afterSpendRecovery.snapshot.windows.find((w) => w.id === 'codex:spend'),
+      undefined,
+    );
+    assert.equal(
+      afterSpendRecovery.snapshot.windows.find((w) => w.id === 'codex:limit')?.state,
+      'exhausted',
+    );
+  }
+
+  clockMs += 10_000;
+  sparseListener({
+    method: 'account/rateLimits/updated',
+    params: { rateLimits: { limitId: 'codex', rateLimitReachedType: null } },
+  });
+  const afterLimitRecovery = await sparseQuota.read({ mode: 'cached' });
+  assert.equal(afterLimitRecovery.kind, 'available');
+  if (afterLimitRecovery.kind === 'available') {
+    assert.equal(afterLimitRecovery.snapshot.observedAt, new Date(clockMs).toISOString());
+    assert.equal(
+      afterLimitRecovery.snapshot.windows.find((w) => w.id === 'codex:limit'),
+      undefined,
+    );
+  }
+  sparseQuota.close();
   quota.close();
 });
 

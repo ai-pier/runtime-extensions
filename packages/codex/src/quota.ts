@@ -240,12 +240,15 @@ export function createCodexQuota(
         return;
       }
       const snapshot = parsed.data.rateLimits;
-      if (!meaningful(snapshot)) return;
+      if (!meaningful(snapshot, { allowRecovery: true })) return;
       const observedAt = new Date(now()).toISOString();
       const incoming = projectQuotaWindows(snapshot, observedAt, 'event');
       const merged = new Map(baseline.windows.map((window) => [window.id, window]));
       const bucketId = snapshot.limitId ?? 'default';
-      if ((snapshot.primary || snapshot.secondary) && !snapshot.rateLimitReachedType) {
+      if (
+        snapshot.rateLimitReachedType === null ||
+        ((snapshot.primary || snapshot.secondary) && !snapshot.rateLimitReachedType)
+      ) {
         merged.delete(bucketId + ':limit');
       }
       if (snapshot.spendControlReached === false && !snapshot.individualLimit) {

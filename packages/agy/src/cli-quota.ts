@@ -189,12 +189,7 @@ export function createAgyCliQuota(options: {
         if (!post.scope || !sameScope(post.scope, scope)) {
           return { kind: 'unavailable', reason: 'scope-unverified' };
         }
-        groupDescriptors = usage.command.data.groups.map(({ name, description }) => ({
-          name,
-          ...(description ? { description } : {}),
-        }));
-        groupDescriptorsScope = post.scope;
-        snapshot = normalizeAgyQuota(
+        const nextSnapshot = normalizeAgyQuota(
           usage,
           post.scope,
           new Date().toISOString(),
@@ -202,6 +197,13 @@ export function createAgyCliQuota(options: {
           options.label ?? 'Agy CLI',
           catalogModels,
         );
+        const nextDescriptors = usage.command.data.groups.map(({ name, description }) => ({
+          name,
+          ...(description ? { description } : {}),
+        }));
+        snapshot = nextSnapshot;
+        groupDescriptors = nextDescriptors;
+        groupDescriptorsScope = post.scope;
         return { kind: 'available', snapshot };
       } catch (error) {
         if (input.signal?.aborted) throw input.signal.reason;
