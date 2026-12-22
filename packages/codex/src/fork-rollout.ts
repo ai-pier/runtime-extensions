@@ -403,21 +403,25 @@ export async function prepareForkRollout(ctx: ForkRolloutContext): Promise<Prepa
       opened.size,
       ctx.sourceThread.id,
     );
-    const rolloutProvider = metaProvider ?? headerProvider;
 
     let targetCodexProvider: string | undefined;
     let needsSanitize = !sameProvider;
     if (!needsSanitize) {
-      if (!explicitBinding && !rolloutProvider) {
+      if (!explicitBinding && !metaProvider) {
         throw new PierError(
           'codex_fork_rollout_unavailable',
           '原会话缺少显式通道绑定且 rollout 首行未声明有效 model_provider，无法确认是否同通道。',
           409,
         );
       }
-      if (rolloutProvider) {
-        targetCodexProvider = await resolveTargetCodexProvider(ctx.target);
-        if (rolloutProvider !== targetCodexProvider) needsSanitize = true;
+      if (metaProvider && headerProvider && metaProvider !== headerProvider) {
+        needsSanitize = true;
+      } else {
+        const declaredProvider = metaProvider ?? headerProvider;
+        if (declaredProvider) {
+          targetCodexProvider = await resolveTargetCodexProvider(ctx.target);
+          if (declaredProvider !== targetCodexProvider) needsSanitize = true;
+        }
       }
     }
 

@@ -684,6 +684,24 @@ test('P1-1b: unbound session with rollout path fails closed when file is unreada
     { code: 'codex_fork_rollout_unavailable', status: 409 },
   );
 
+  // 2b. Unbound + rollout session_meta lacks model_provider, EVEN WHEN sourceThread.modelProvider
+  //     matches target ('openai') -> still fails closed (must not fall back to headerProvider)
+  await assert.rejects(
+    prepareForkRollout({
+      home,
+      sourceThread: {
+        ...baseThread,
+        id: 'unbound-no-mp',
+        path: noProviderPath,
+        modelProvider: 'openai',
+      },
+      sourceProviderId: nativeProviderId,
+      sourceHasExplicitProviderBinding: false,
+      target: { rpc: nativeRpc, providerId: nativeProviderId, isProxy: false },
+    }),
+    { code: 'codex_fork_rollout_unavailable', status: 409 },
+  );
+
   // 3. Rollout exists with matching model_provider ('openai') -> same-provider fast path
   const matchingPath = join(sessionsDir, 'rollout-2026-12-22-unbound-match.jsonl');
   await writeFile(
@@ -702,6 +720,23 @@ test('P1-1b: unbound session with rollout path fails closed when file is unreada
     target: { rpc: nativeRpc, providerId: nativeProviderId, isProxy: false },
   });
   assert.equal(same.path, undefined);
+
+  // 4. Conflict between rollout session_meta.model_provider ('openai') and sourceThread.modelProvider ('proxy-a')
+  //    -> must NOT pass through as noopCleanup; sanitizes instead
+  const conflicted = await prepareForkRollout({
+    home,
+    sourceThread: {
+      ...baseThread,
+      id: 'unbound-match',
+      path: matchingPath,
+      modelProvider: 'proxy-a',
+    },
+    sourceProviderId: nativeProviderId,
+    sourceHasExplicitProviderBinding: false,
+    target: { rpc: nativeRpc, providerId: nativeProviderId, isProxy: false },
+  });
+  assert.ok(conflicted.path, 'header/meta provider conflict must trigger sanitization');
+  await conflicted.cleanup();
 });
 
 test('P1-3: rewrites every session_meta record and enforces strict compacted history/metadata validation and 1:1 alignment', () => {
@@ -1059,8 +1094,8 @@ test('P1-2b: preserves providers.remember and mcp.remember when cleanup fails af
     let lockedTempDir: string | undefined;
     t.after(async () => {
       if (lockedTempDir) {
-        await chmod(lockedTempDir, 0o700).catch(() => {});
-        await rm(lockedTempDir, { recursive: true, force: true }).catch(() => {});
+        await chmod(lockedTempDir, 0o700);
+        await rm(lockedTempDir, { recursive: true, force: true });
       }
       await rm(dir, { recursive: true, force: true });
     });
