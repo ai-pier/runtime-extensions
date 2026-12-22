@@ -78,6 +78,7 @@ import {
   codexThreadPermissionSettings,
 } from './permissions.ts';
 import { answerAsync, asyncCards, liveQuestions, observeInputs } from './questions.ts';
+import { prepareForkRollout } from './fork-rollout.ts';
 
 export type { CodexRpc } from './transport.ts';
 export type { CodexThreadHeader, NativeContextOptions, NativeRoute };
@@ -1221,19 +1222,31 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
               ...(effectiveEffort && { model_reasoning_effort: effectiveEffort }),
             }
           : undefined;
-      const forked = decode(
-        z.object({ thread }),
-        await target.rpc.request('thread/fork', {
-          threadId: nativeId,
-          cwd,
-          excludeTurns: true,
-          ...threadPermission,
-          ...(target.isProxy && { modelProvider: target.providerId }),
-          ...(effectiveModel && { model: effectiveModel }),
-          ...(forkConfig && { config: forkConfig }),
-        }),
-        'thread/fork',
-      );
+      const preparedRollout = await prepareForkRollout({
+        home: config.home,
+        sourceThread,
+        sourceProviderId,
+        target,
+      });
+      let forked: { thread: ThreadHeader };
+      try {
+        forked = decode(
+          z.object({ thread }),
+          await target.rpc.request('thread/fork', {
+            threadId: nativeId,
+            ...(preparedRollout.path && { path: preparedRollout.path }),
+            cwd,
+            excludeTurns: true,
+            ...threadPermission,
+            ...(target.isProxy && { modelProvider: target.providerId }),
+            ...(effectiveModel && { model: effectiveModel }),
+            ...(forkConfig && { config: forkConfig }),
+          }),
+          'thread/fork',
+        );
+      } finally {
+        await preparedRollout.cleanup();
+      }
       if (forked.thread.id === nativeId)
         throw new PierError('codex_identity', 'Codex Fork 未生成独立的新会话标识。', 502);
       const forkedId = forked.thread.id;
