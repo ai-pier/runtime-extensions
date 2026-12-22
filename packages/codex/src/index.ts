@@ -47,7 +47,12 @@ import {
 } from './native-context.ts';
 import { connectCodex } from './transport.ts';
 import type { CodexRpc } from './transport.ts';
-import { createCodexModelCache, type CodexModelReadOptions } from './model-cache.ts';
+import {
+  attachProxyCurrent,
+  createCodexModelCache,
+  resolveCodexProxyEffort,
+  type CodexModelReadOptions,
+} from './model-cache.ts';
 import { decode, fullThread, item, summary, thread, turn } from './protocol.ts';
 import type { FullThread, Thread as CodexThreadHeader } from './protocol.ts';
 import { liveApproval, observeApprovals, waitingForApproval } from './approvals.ts';
@@ -1091,6 +1096,14 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         );
       const effectiveModel =
         settings?.model ?? (target.isProxy ? target.profile?.defaultModel : undefined);
+      const effectiveEffort = target.isProxy
+        ? await resolveCodexProxyEffort(
+            providers,
+            target.providerId,
+            effectiveModel,
+            settings?.effort,
+          )
+        : settings?.effort;
       const rpc = target.rpc;
       const started = decode(
         z.object({ thread }),
@@ -1129,7 +1142,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
             threadId: nativeId,
             ...permission,
             ...(effectiveModel && { model: effectiveModel }),
-            ...(settings?.effort && { effort: settings.effort }),
+            ...(effectiveEffort && { effort: effectiveEffort }),
             input: [
               ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
               ...images.map((i) => ({
@@ -1195,6 +1208,14 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         );
       const effectiveModel =
         settings?.model ?? (target.isProxy ? target.profile?.defaultModel : undefined);
+      const effectiveEffort = target.isProxy
+        ? await resolveCodexProxyEffort(
+            providers,
+            target.providerId,
+            effectiveModel,
+            settings?.effort,
+          )
+        : settings?.effort;
       const inheritedMcp = pierMcp ?? mcp?.access(nativeId);
       if (inheritedMcp && !mcp)
         throw new PierError('pier_mcp_unavailable', '当前 Codex 来源未配置 Pier MCP。', 409);
@@ -1234,7 +1255,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           threadId: forkedId,
           ...permission,
           ...(effectiveModel && { model: effectiveModel }),
-          ...(settings?.effort && { effort: settings.effort }),
+          ...(effectiveEffort && { effort: effectiveEffort }),
           ...(requestId && { clientUserMessageId: requestId }),
           input: [
             ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
@@ -1478,8 +1499,14 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         );
       }
       if (assigned !== nativeProviderId) {
-        if (providers?.models)
-          return providers.models(assigned, { currentModel: t.model ?? undefined });
+        if (providers?.models) {
+          const catalog = await providers.models(assigned, {
+            refresh: readOptions?.refresh,
+            currentModel: t.model ?? undefined,
+            currentEffort: t.reasoningEffort ?? undefined,
+          });
+          return attachProxyCurrent(catalog, t);
+        }
         const profile = providers?.list().find((item) => item.id === assigned);
         if (profile && profile.mode === 'proxy') {
           const names = [
@@ -1599,6 +1626,14 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       }
       const effectiveModel =
         settings?.model ?? (target.isProxy ? target.profile?.defaultModel : undefined);
+      const effectiveEffort = target.isProxy
+        ? await resolveCodexProxyEffort(
+            providers,
+            target.providerId,
+            effectiveModel ?? t.model ?? undefined,
+            settings?.effort,
+          )
+        : settings?.effort;
       if (route.mode === 'resume') {
         // The native server acquires the original thread's writer lock. Only an explicit send can claim it.
         const access = mcp?.access(nativeId);
@@ -1631,7 +1666,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           ...params,
           ...permission,
           ...(effectiveModel && { model: effectiveModel }),
-          ...(settings?.effort && { effort: settings.effort }),
+          ...(effectiveEffort && { effort: effectiveEffort }),
         }),
         method,
       );

@@ -2,8 +2,11 @@ import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  findReplyModel,
   nativeProviderId,
+  normalizeReplyEffortId,
   PierError,
+  type ReplySettings,
   type ResolvedProvider,
   type SessionProviderResolver,
 } from '@ai-pier/core';
@@ -85,6 +88,41 @@ async function writeProviderSettingsFile(
       await rm(dir, { recursive: true, force: true });
     },
   };
+}
+
+export async function resolveClaudeProxySettings(
+  providers: SessionProviderResolver | undefined,
+  providerId: string,
+  defaultModel: string | undefined,
+  settings: ReplySettings | undefined,
+): Promise<ReplySettings | undefined> {
+  const effectiveModel = settings?.model ?? defaultModel;
+  let effectiveEffort = settings?.effort;
+  if (effectiveEffort && providers?.models) {
+    const normalized = normalizeReplyEffortId(effectiveEffort);
+    if (!normalized) {
+      effectiveEffort = undefined;
+    } else {
+      const catalog = await providers.models(providerId, { currentModel: effectiveModel });
+      const model = findReplyModel(
+        catalog.models,
+        effectiveModel ??
+          catalog.current?.model ??
+          catalog.models.find((entry) => entry.isDefault)?.id,
+      );
+      effectiveEffort =
+        catalog.controls?.effort === true && model?.efforts.some((entry) => entry.id === normalized)
+          ? normalized
+          : undefined;
+    }
+  }
+  const { effort: _droppedEffort, ...rest } = settings ?? {};
+  const merged: ReplySettings = {
+    ...rest,
+    ...(effectiveModel && { model: effectiveModel }),
+    ...(effectiveEffort && { effort: effectiveEffort }),
+  };
+  return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
 export function providerResolver(env: NodeJS.ProcessEnv, providers?: SessionProviderResolver) {
