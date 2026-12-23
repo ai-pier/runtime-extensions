@@ -1790,3 +1790,925 @@ test(
     );
   },
 );
+
+test('sanitizeCrossProviderRollout downgrades paginated rollouts to legacy and projects item_completed events', () => {
+  const threadId = '01a2a106-e0fd-7920-bd44-029eeb440e95';
+  const ts = '2026-12-23T09:00:00.000Z';
+  const paginatedRecords: Record<string, unknown>[] = [
+    {
+      timestamp: ts,
+      ordinal: 0,
+      type: 'session_meta',
+      payload: {
+        id: threadId,
+        session_id: threadId,
+        cwd: '/tmp/workspace',
+        model_provider: 'custom-proxy',
+        history_mode: 'paginated',
+        context_window: { window_id: 'win-src-1' },
+        creator_account_id: 'acct_proxy',
+        creator_user_id: 'user_proxy',
+      },
+    },
+    {
+      timestamp: ts,
+      ordinal: 1,
+      type: 'event_msg',
+      payload: { type: 'task_started', turn_id: 'turn-p1' },
+    },
+    {
+      timestamp: ts,
+      ordinal: 2,
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        thread_id: threadId,
+        turn_id: 'turn-p1',
+        item: {
+          type: 'UserMessage',
+          id: 'um_src_1',
+          client_id: 'client-p1',
+          content: [
+            { type: 'text', text: '你好 ', text_elements: [] },
+            {
+              type: 'text',
+              text: '@file.ts check',
+              text_elements: [{ byte_range: { start: 0, end: 8 }, placeholder: '@file.ts' }],
+            },
+            { type: 'image', image_url: 'data:image/png;base64,AAAA' },
+            { type: 'local_image', path: '/tmp/sample.png' },
+            { type: 'audio', audio_url: 'data:audio/wav;base64,BBBB' },
+            { type: 'local_audio', path: '/tmp/sample.wav' },
+          ],
+        },
+      },
+    },
+    {
+      timestamp: ts,
+      ordinal: 3,
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        thread_id: threadId,
+        turn_id: 'turn-p1',
+        item: {
+          type: 'CommandExecution',
+          id: 'call_exec_1',
+          command: ['echo', 'ok'],
+        },
+      },
+    },
+    {
+      timestamp: ts,
+      ordinal: 4,
+      type: 'response_item',
+      payload: {
+        type: 'function_call',
+        id: 'fc_1',
+        call_id: 'call_exec_1',
+        name: 'exec_command',
+        arguments: '{"cmd":"echo ok"}',
+        encrypted_content: 'ENC_FC',
+      },
+    },
+    {
+      timestamp: ts,
+      ordinal: 5,
+      type: 'response_item',
+      payload: {
+        type: 'function_call_output',
+        id: 'fco_1',
+        call_id: 'call_exec_1',
+        output: 'ok\n',
+      },
+    },
+    {
+      timestamp: ts,
+      ordinal: 6,
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        thread_id: threadId,
+        turn_id: 'turn-p1',
+        item: {
+          type: 'Reasoning',
+          id: 'rs_src_1',
+          summary_text: ['step one', 'step two'],
+          raw_content: ['private raw thought'],
+        },
+      },
+    },
+    {
+      timestamp: ts,
+      ordinal: 7,
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        thread_id: threadId,
+        turn_id: 'turn-p1',
+        item: {
+          type: 'Reasoning',
+          id: 'rs_src_empty',
+          summary_text: [],
+          raw_content: [],
+        },
+      },
+    },
+    {
+      timestamp: ts,
+      ordinal: 8,
+      type: 'response_item',
+      payload: {
+        type: 'reasoning',
+        id: 'rs_src_1',
+        summary: [{ type: 'summary_text', text: 'step one' }],
+        encrypted_content: 'ENC_REASONING',
+      },
+    },
+    {
+      timestamp: ts,
+      ordinal: 9,
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        thread_id: threadId,
+        turn_id: 'turn-p1',
+        item: {
+          type: 'AgentMessage',
+          id: 'msg_src_1',
+          content: [
+            { type: 'Text', text: 'All ' },
+            { type: 'text', text: 'good.' },
+          ],
+          phase: 'final_answer',
+          memory_citation: null,
+        },
+      },
+    },
+    {
+      timestamp: ts,
+      ordinal: 10,
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        thread_id: threadId,
+        turn_id: 'turn-p1',
+        item: {
+          type: 'Plan',
+          id: 'plan_src_1',
+          text: '1. Verify fix',
+        },
+      },
+    },
+    {
+      timestamp: ts,
+      ordinal: 11,
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        thread_id: threadId,
+        turn_id: 'turn-p1',
+        item: { type: 'ContextCompaction', id: 'cc_1' },
+      },
+    },
+    {
+      timestamp: ts,
+      ordinal: 12,
+      type: 'event_msg',
+      payload: { type: 'task_complete', turn_id: 'turn-p1', last_agent_message: 'All good.' },
+    },
+  ];
+
+  const output = sanitizeCrossProviderRollout(
+    paginatedRecords.map((r) => JSON.stringify(r)).join('\n') + '\n',
+    {
+      threadId,
+      targetModelProvider: 'openai',
+      sourceHistoryMode: 'paginated',
+    },
+  );
+  const parsed = output
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l) as Record<string, unknown>);
+
+  // Every line must have ordinal stripped
+  for (const rec of parsed) {
+    assert.equal('ordinal' in rec, false, 'downgraded rollout must not retain paginated ordinal');
+  }
+
+  // session_meta downgraded to legacy without context_window or foreign creator ids
+  const meta = parsed[0].payload as Record<string, unknown>;
+  assert.equal(meta.id, threadId);
+  assert.equal(meta.model_provider, 'openai');
+  assert.equal(meta.history_mode, 'legacy');
+  assert.equal('context_window' in meta, false);
+  assert.equal('creator_account_id' in meta, false);
+  assert.equal('creator_user_id' in meta, false);
+
+  const events = parsed
+    .filter((r) => r.type === 'event_msg')
+    .map((r) => r.payload as Record<string, unknown>);
+
+  // No raw item_completed records remain after downgrade
+  assert.equal(
+    events.some((e) => e.type === 'item_completed'),
+    false,
+    'item_completed records must be projected or dropped',
+  );
+
+  // UserMessage projected with UTF-8 byte-shifted text_elements and media arrays
+  const userEvent = events.find((e) => e.type === 'user_message');
+  assert.ok(userEvent);
+  assert.equal(userEvent.client_id, 'client-p1');
+  assert.equal(userEvent.message, '你好 @file.ts check');
+  assert.deepEqual(userEvent.images, ['data:image/png;base64,AAAA']);
+  assert.deepEqual(userEvent.local_images, ['/tmp/sample.png']);
+  assert.deepEqual(userEvent.audio, ['data:audio/wav;base64,BBBB']);
+  assert.deepEqual(userEvent.local_audio, ['/tmp/sample.wav']);
+  const shiftedPrefixBytes = Buffer.byteLength('你好 ', 'utf8');
+  assert.deepEqual(userEvent.text_elements, [
+    {
+      byte_range: { start: shiftedPrefixBytes, end: shiftedPrefixBytes + 8 },
+      placeholder: '@file.ts',
+    },
+  ]);
+
+  // Reasoning projected without id or raw_content; empty reasoning omitted
+  const reasoningEvents = events.filter((e) => e.type === 'agent_reasoning');
+  assert.equal(reasoningEvents.length, 1);
+  assert.deepEqual(reasoningEvents[0], { type: 'agent_reasoning', text: 'step one\nstep two' });
+
+  // AgentMessage and Plan projected without foreign ids
+  const agentEvents = events.filter((e) => e.type === 'agent_message');
+  assert.equal(agentEvents.length, 2);
+  assert.deepEqual(agentEvents[0], {
+    type: 'agent_message',
+    message: 'All good.',
+    phase: 'final_answer',
+    memory_citation: null,
+  });
+  assert.deepEqual(agentEvents[1], {
+    type: 'agent_message',
+    message: '1. Verify fix',
+    phase: null,
+    memory_citation: null,
+  });
+
+  // Paired tool call response items remain cleanly sanitized
+  const serialized = JSON.stringify(parsed);
+  assert.equal(serialized.includes('ENC_REASONING'), false);
+  assert.equal(serialized.includes('ENC_FC'), false);
+  assert.equal(serialized.includes('rs_src_1'), false);
+  assert.equal(serialized.includes('msg_src_1'), false);
+  assert.equal(serialized.includes('private raw thought'), false);
+  assert.ok(serialized.includes('call_exec_1'));
+});
+
+test('adapter.fork succeeds for paginated cross-provider fork against strict stale-path guard', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-fork-paginated-contract-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const home = join(dir, 'codex-home');
+  const sessionsDir = join(home, 'sessions', '2026', '12', '23');
+  await mkdir(sessionsDir, { recursive: true });
+
+  const threadId = '01a2a106-e0fd-7920-bd44-029eeb440e95';
+  const canonicalPath = join(sessionsDir, `rollout-2026-12-23T11-51-52-${threadId}.jsonl`);
+  const ts = '2026-12-23T09:00:00.000Z';
+  const originalContent =
+    [
+      {
+        timestamp: ts,
+        ordinal: 0,
+        type: 'session_meta',
+        payload: {
+          id: threadId,
+          session_id: threadId,
+          cwd: dir,
+          model_provider: 'proxy-a',
+          history_mode: 'paginated',
+          context_window: { window_id: 'win-1' },
+        },
+      },
+      {
+        timestamp: ts,
+        ordinal: 1,
+        type: 'event_msg',
+        payload: { type: 'task_started', turn_id: 'turn-1' },
+      },
+      {
+        timestamp: ts,
+        ordinal: 2,
+        type: 'event_msg',
+        payload: {
+          type: 'item_completed',
+          thread_id: threadId,
+          turn_id: 'turn-1',
+          item: {
+            type: 'UserMessage',
+            id: 'um-1',
+            content: [{ type: 'text', text: 'paginated prompt', text_elements: [] }],
+          },
+        },
+      },
+      {
+        timestamp: ts,
+        ordinal: 3,
+        type: 'response_item',
+        payload: {
+          type: 'reasoning',
+          id: 'rs_proxy_paginated',
+          summary: [{ type: 'summary_text', text: 'hidden reasoning' }],
+          encrypted_content: 'ENC_PAGINATED_SECRET',
+        },
+      },
+      {
+        timestamp: ts,
+        ordinal: 4,
+        type: 'event_msg',
+        payload: {
+          type: 'item_completed',
+          thread_id: threadId,
+          turn_id: 'turn-1',
+          item: {
+            type: 'AgentMessage',
+            id: 'msg_proxy_paginated',
+            content: [{ type: 'Text', text: 'paginated reply' }],
+            phase: 'final_answer',
+          },
+        },
+      },
+      {
+        timestamp: ts,
+        ordinal: 5,
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          id: 'msg_proxy_paginated',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: 'paginated reply' }],
+        },
+      },
+      {
+        timestamp: ts,
+        ordinal: 6,
+        type: 'event_msg',
+        payload: {
+          type: 'task_complete',
+          turn_id: 'turn-1',
+          last_agent_message: 'paginated reply',
+        },
+      },
+    ]
+      .map((line) => JSON.stringify(line))
+      .join('\n') + '\n';
+  await writeFile(canonicalPath, originalContent, 'utf8');
+
+  const sourceThread = {
+    id: threadId,
+    path: canonicalPath,
+    cwd: dir,
+    updatedAt: 1,
+    preview: 'paginated prompt',
+    historyMode: 'paginated' as const,
+    status: { type: 'idle' },
+    modelProvider: 'proxy-a',
+  };
+
+  // Indexed paginated threads table mirroring codex-cli 0.177.4 SQLite guard
+  const indexedPaginatedPaths = new Map<string, string>([[threadId, canonicalPath]]);
+  let observedForkPath: string | undefined;
+  let observedForkLines: Record<string, unknown>[] = [];
+  const sameProviderForkCalls: Array<Record<string, unknown>> = [];
+
+  const strictPaginatedForkGuard = async (p: Record<string, unknown>) => {
+    const requestedPath = typeof p.path === 'string' && p.path.length > 0 ? p.path : undefined;
+    if (requestedPath) {
+      const raw = await readFile(requestedPath, 'utf8');
+      const lines = raw
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const meta = lines[0]?.payload as Record<string, unknown> | undefined;
+      const metaId = typeof meta?.id === 'string' ? meta.id : '';
+      if (meta?.history_mode === 'paginated') {
+        const currentPath = indexedPaginatedPaths.get(metaId);
+        if (currentPath && currentPath !== requestedPath) {
+          throw new Error(
+            `Codex thread/fork failed (-32600): cannot resume paginated thread ${metaId} with stale path: requested ${requestedPath}, current ${currentPath}; omit path and resume by thread id`,
+          );
+        }
+        if (!currentPath) {
+          throw new Error(
+            `Codex thread/fork failed (-32600): no rollout found for thread id ${metaId}`,
+          );
+        }
+      }
+      observedForkPath = requestedPath;
+      observedForkLines = lines;
+    }
+    return {
+      thread: {
+        ...sourceThread,
+        id: '01a2a106-e0fd-7920-bd44-00000000fork',
+        historyMode: requestedPath ? ('legacy' as const) : ('paginated' as const),
+        modelProvider: 'openai',
+      },
+    };
+  };
+
+  const nativeRpc: CodexRpc = {
+    async request(method, params) {
+      const p = (params ?? {}) as Record<string, unknown>;
+      if (method === 'config/read') return { config: { model_provider: 'openai' } };
+      if (method === 'thread/read') return { thread: sourceThread };
+      if (method === 'thread/fork') return strictPaginatedForkGuard(p);
+      throw new Error(`Unexpected native RPC: ${method}`);
+    },
+  };
+
+  const proxyRpc: CodexRpc = {
+    async request(method, params) {
+      const p = (params ?? {}) as Record<string, unknown>;
+      if (method === 'config/read') return { config: { model_provider: 'proxy-a' } };
+      if (method === 'thread/read') return { thread: sourceThread };
+      if (method === 'thread/fork') {
+        sameProviderForkCalls.push(p);
+        return {
+          thread: {
+            ...sourceThread,
+            id: '01a2a106-e0fd-7920-bd44-00000000same',
+            modelProvider: 'proxy-a',
+          },
+        };
+      }
+      throw new Error(`Unexpected proxy RPC: ${method}`);
+    },
+  };
+
+  const profileA: ProviderProfile = {
+    id: 'proxy-a',
+    label: 'Proxy A',
+    mode: 'proxy',
+    wireApi: 'openai-responses',
+    baseUrl: 'http://127.0.0.1:19999/v1',
+    defaultModel: 'proxy-model',
+    hasCredentials: true,
+  };
+  const assigned = new Map<string, string>([[threadId, 'proxy-a']]);
+  const providers: SessionProviderResolver = {
+    list: () => [profileA],
+    assigned: (id) => assigned.get(id),
+    remember: (id, p) => {
+      assigned.set(id, p);
+    },
+    resolve: async () => ({ profile: profileA, apiKey: 'k' }),
+  };
+
+  const adapter = createCodexAdapter({
+    home,
+    rpc: nativeRpc,
+    proxyRpc: async () => proxyRpc,
+    providers,
+  });
+  t.after(() => adapter.close?.());
+
+  // 1. Promptless cross-provider fork succeeds against strict stale-path guard
+  const forked = await adapter.fork!(threadId, {
+    settings: { provider: nativeProviderId },
+  });
+  assert.equal(forked.nativeId, '01a2a106-e0fd-7920-bd44-00000000fork');
+  assert.notEqual(forked.nativeId, threadId);
+  assert.ok(observedForkPath, 'cross-provider fork must pass sanitized rollout path');
+
+  // Verify temp rollout downgraded cleanly and stripped encrypted content
+  const forkedMeta = observedForkLines[0]?.payload as Record<string, unknown>;
+  assert.equal(forkedMeta.history_mode, 'legacy');
+  assert.equal(forkedMeta.model_provider, 'openai');
+  assert.equal('context_window' in forkedMeta, false);
+  assert.equal(JSON.stringify(observedForkLines).includes('ENC_PAGINATED_SECRET'), false);
+  assert.ok(
+    observedForkLines.some(
+      (line) =>
+        line.type === 'event_msg' &&
+        (line.payload as Record<string, unknown>)?.type === 'user_message' &&
+        (line.payload as Record<string, unknown>)?.message === 'paginated prompt',
+    ),
+  );
+  assert.ok(
+    observedForkLines.some(
+      (line) =>
+        line.type === 'event_msg' &&
+        (line.payload as Record<string, unknown>)?.type === 'agent_message' &&
+        (line.payload as Record<string, unknown>)?.message === 'paginated reply',
+    ),
+  );
+
+  // Temp file & dir cleaned up and canonical rollout untouched
+  await assert.rejects(access(observedForkPath));
+  await assert.rejects(access(dirname(observedForkPath)));
+  assert.equal(await readFile(canonicalPath, 'utf8'), originalContent);
+
+  // 2. Same-provider fork remains path-free
+  const same = await adapter.fork!(threadId, { settings: { provider: 'proxy-a' } });
+  assert.equal(same.nativeId, '01a2a106-e0fd-7920-bd44-00000000same');
+  assert.equal(sameProviderForkCalls.length, 1);
+  assert.equal('path' in sameProviderForkCalls[0], false);
+});
+
+test(
+  'real codex-cli E2E: paginated thread cross-provider fork (promptless + prompted) avoids stale-path rejection, preserves turns/preview, cleans up, and leaves no ghost threads',
+  { skip: !hasLocalCodex(), timeout: 60_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pier-codex-paginated-e2e-'));
+    const home = join(dir, 'codex-home');
+    await mkdir(home, { recursive: true });
+
+    const pngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const localPng = join(dir, 'fixture.png');
+    await writeFile(localPng, Buffer.from(pngBase64, 'base64'));
+
+    const captured: CapturedResponsesRequest[] = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        if (!req.url?.includes('/responses') || req.method !== 'POST') {
+          res.writeHead(404);
+          res.end('{}');
+          return;
+        }
+        const body = JSON.parse(raw) as CapturedResponsesRequest['body'];
+        const idx = captured.length + 1;
+        captured.push({ url: req.url, body });
+
+        const hasToolOutput = (body.input ?? []).some((i) => i.type === 'function_call_output');
+        const output =
+          idx === 1 && !hasToolOutput
+            ? [
+                {
+                  type: 'function_call',
+                  id: 'fc_paginated_proxy_1',
+                  call_id: 'call_paginated_exec_1',
+                  name: 'exec_command',
+                  arguments: JSON.stringify({ cmd: 'echo paginated-tool-ok' }),
+                },
+              ]
+            : idx <= 2
+              ? [
+                  {
+                    type: 'reasoning',
+                    id: `rs_paginated_proxy_${idx}`,
+                    summary: [{ type: 'summary_text', text: 'paginated proxy thought' }],
+                    encrypted_content: 'ENC_PAGINATED_PROXY_SECRET',
+                  },
+                  {
+                    type: 'message',
+                    id: `msg_paginated_proxy_${idx}`,
+                    role: 'assistant',
+                    status: 'completed',
+                    phase: 'final_answer',
+                    content: [{ type: 'output_text', text: 'paginated proxy answer' }],
+                  },
+                ]
+              : [
+                  {
+                    type: 'message',
+                    id: `msg_paginated_target_${idx}`,
+                    role: 'assistant',
+                    status: 'completed',
+                    phase: 'final_answer',
+                    content: [{ type: 'output_text', text: `paginated target reply ${idx}` }],
+                  },
+                ];
+
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const writeEvent = (event: Record<string, unknown>) => {
+          res.write(`event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`);
+        };
+        writeEvent({
+          type: 'response.created',
+          response: { id: `resp_pag_${idx}`, status: 'in_progress', output: [] },
+        });
+        output.forEach((item, outputIndex) => {
+          writeEvent({ type: 'response.output_item.added', output_index: outputIndex, item });
+          writeEvent({ type: 'response.output_item.done', output_index: outputIndex, item });
+        });
+        writeEvent({
+          type: 'response.completed',
+          response: {
+            id: `resp_pag_${idx}`,
+            status: 'completed',
+            output,
+            usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+          },
+        });
+        res.end();
+      });
+    });
+
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+
+    await writeFile(
+      join(home, 'config.toml'),
+      [
+        'model_provider = "target-native"',
+        'model = "gpt-5.4"',
+        'approval_policy = "never"',
+        'sandbox_mode = "read-only"',
+        '[model_providers.target-native]',
+        'name = "Target Native"',
+        `base_url = "http://127.0.0.1:${addr.port}/v1"`,
+        'wire_api = "responses"',
+        'requires_openai_auth = false',
+        'supports_websockets = false',
+        'request_max_retries = 0',
+        'stream_max_retries = 0',
+      ].join('\n'),
+    );
+
+    const proxyArgs = [
+      '-c',
+      'model_provider="custom-proxy"',
+      '-c',
+      'model="proxy-gpt"',
+      '-c',
+      'model_providers.custom-proxy.name="Custom Proxy"',
+      '-c',
+      `model_providers.custom-proxy.base_url="http://127.0.0.1:${addr.port}/v1"`,
+      '-c',
+      'model_providers.custom-proxy.wire_api="responses"',
+      '-c',
+      'model_providers.custom-proxy.requires_openai_auth=false',
+      '-c',
+      'model_providers.custom-proxy.supports_websockets=false',
+      '-c',
+      'model_providers.custom-proxy.request_max_retries=0',
+      '-c',
+      'model_providers.custom-proxy.stream_max_retries=0',
+    ];
+
+    const canonicalHome = await realpath(home);
+    const proxyServer = startStdioAppServer(
+      dir,
+      { CODEX_HOME: canonicalHome, RUST_LOG: 'warn' },
+      proxyArgs,
+    );
+    const nativeServer = startStdioAppServer(dir, { CODEX_HOME: canonicalHome, RUST_LOG: 'warn' });
+    let restartedNativeServer: ReturnType<typeof startStdioAppServer> | undefined;
+
+    t.after(async () => {
+      await proxyServer.rpc.close?.();
+      await nativeServer.rpc.close?.();
+      await restartedNativeServer?.rpc.close?.();
+      server.closeAllConnections();
+      await new Promise<void>((r) => server.close(() => r()));
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    await proxyServer.init();
+    await nativeServer.init();
+
+    // 1. Start a real PAGINATED thread on custom-proxy (default historyMode in codex-cli)
+    const started = (await proxyServer.rpc.request('thread/start', {
+      cwd: dir,
+      modelProvider: 'custom-proxy',
+      model: 'proxy-gpt',
+    })) as { thread: { id: string; historyMode?: string } };
+    const srcId = started.thread.id;
+    assert.equal(started.thread.historyMode, 'paginated');
+
+    const t1 = (await proxyServer.rpc.request('turn/start', {
+      threadId: srcId,
+      input: [
+        { type: 'text', text: 'paginated proxy prompt with media', text_elements: [] },
+        { type: 'image', url: `data:image/png;base64,${pngBase64}` },
+        { type: 'localImage', path: localPng },
+      ],
+    })) as { turn: { id: string } };
+    await proxyServer.waitTurnCompleted(srcId, t1.turn.id);
+
+    // Ensure nativeServer also sees the indexed paginated thread in SQLite before forking
+    const srcRead = (await nativeServer.rpc.request('thread/read', {
+      threadId: srcId,
+      includeTurns: false,
+    })) as { thread: { id: string; path: string; historyMode?: string } };
+    assert.ok(srcRead.thread.path);
+    assert.equal(srcRead.thread.historyMode, 'paginated');
+
+    // Augment rollout with dangling tool call + compaction hazard (matching real cross-provider stress)
+    const ts = new Date().toISOString();
+    const baseRaw = (await readFile(srcRead.thread.path, 'utf8')).trimEnd();
+    const augmentedRaw =
+      baseRaw +
+      '\n' +
+      [
+        {
+          timestamp: ts,
+          ordinal: 998,
+          type: 'response_item',
+          payload: {
+            type: 'compaction',
+            id: 'cmp_paginated_proxy',
+            encrypted_content: 'ENC_PAGINATED_COMPACTION',
+          },
+        },
+        {
+          timestamp: ts,
+          ordinal: 999,
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            id: 'fc_paginated_dangling',
+            call_id: 'call_paginated_dangling',
+            name: 'exec_command',
+            arguments: '{"cmd":"cat /etc/hostname"}',
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') +
+      '\n';
+    await writeFile(srcRead.thread.path, augmentedRaw, 'utf8');
+
+    const observedForkPaths: string[] = [];
+    const spiedNativeRpc: CodexRpc = {
+      ...nativeServer.rpc,
+      async request(method, params) {
+        if (method === 'thread/fork' && params && typeof params.path === 'string') {
+          observedForkPaths.push(params.path);
+        }
+        return nativeServer.rpc.request(method, params);
+      },
+    };
+
+    const proxyProfile: ProviderProfile = {
+      id: 'custom-proxy',
+      label: 'Custom Proxy',
+      mode: 'proxy',
+      wireApi: 'openai-responses',
+      baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+      defaultModel: 'proxy-gpt',
+      hasCredentials: true,
+    };
+    const assigned = new Map<string, string>([[srcId, 'custom-proxy']]);
+    const providers: SessionProviderResolver = {
+      list: () => [proxyProfile],
+      assigned: (id) => assigned.get(id),
+      remember: (id, p) => {
+        assigned.set(id, p);
+      },
+      resolve: async () => ({ profile: proxyProfile, apiKey: 'test-key' }),
+    };
+
+    const adapter = createCodexAdapter({
+      home: canonicalHome,
+      rpc: spiedNativeRpc,
+      proxyRpc: async () => proxyServer.rpc,
+      providers,
+    });
+    t.after(() => adapter.close?.());
+
+    // 2. Promptless cross-provider fork (custom-proxy -> native, no initial message)
+    const promptless = await adapter.fork!(srcId, {
+      settings: { provider: nativeProviderId },
+    });
+    assert.ok(promptless.nativeId);
+    assert.equal(promptless.turnId, undefined);
+    assert.notEqual(promptless.nativeId, srcId);
+    assert.equal(observedForkPaths.length, 1);
+    await assert.rejects(access(observedForkPaths[0]));
+    await assert.rejects(access(dirname(observedForkPaths[0])));
+
+    // Promptless forked thread immediately has preview, turns, and appears cleanly in thread/list
+    const promptlessRead = (await nativeServer.rpc.request('thread/read', {
+      threadId: promptless.nativeId,
+      includeTurns: true,
+    })) as {
+      thread: {
+        id: string;
+        path: string;
+        preview: string;
+        modelProvider: string;
+        turns: Array<{ items: Array<{ type: string; text?: string }> }>;
+      };
+    };
+    assert.equal(promptlessRead.thread.modelProvider, 'target-native');
+    assert.ok(promptlessRead.thread.path.startsWith(join(canonicalHome, 'sessions')));
+    assert.equal(promptlessRead.thread.preview, 'paginated proxy prompt with media');
+    assert.equal(promptlessRead.thread.turns.length, 1);
+    assert.ok(promptlessRead.thread.turns[0].items.some((i) => i.type === 'userMessage'));
+    assert.ok(
+      promptlessRead.thread.turns[0].items.some(
+        (i) => i.type === 'agentMessage' && i.text === 'paginated proxy answer',
+      ),
+    );
+
+    // 3. Prompted cross-provider fork (custom-proxy -> native, with initial message)
+    const reqCountBeforePrompted = captured.length;
+    const prompted = await adapter.fork!(srcId, {
+      text: 'continue paginated fork on native',
+      settings: { provider: nativeProviderId },
+    });
+    assert.ok(prompted.nativeId && prompted.turnId);
+    assert.notEqual(prompted.nativeId, srcId);
+    assert.notEqual(prompted.nativeId, promptless.nativeId);
+    assert.equal(observedForkPaths.length, 2);
+    await assert.rejects(access(observedForkPaths[1]));
+    await assert.rejects(access(dirname(observedForkPaths[1])));
+
+    const promptedDone = await nativeServer.waitTurnCompleted(prompted.nativeId, prompted.turnId);
+    assert.equal(promptedDone.status, 'completed');
+
+    const promptedReq = captured[reqCountBeforePrompted];
+    assert.ok(promptedReq);
+    const promptedSerialized = JSON.stringify(promptedReq.body.input ?? []);
+    for (const forbidden of [
+      'ENC_PAGINATED_PROXY_SECRET',
+      'ENC_PAGINATED_COMPACTION',
+      'rs_paginated_proxy_2',
+      'msg_paginated_proxy_2',
+      'fc_paginated_proxy_1',
+      'cmp_paginated_proxy',
+      'fc_paginated_dangling',
+      'call_paginated_dangling',
+    ]) {
+      assert.equal(
+        promptedSerialized.includes(forbidden),
+        false,
+        `prompted fork POST /v1/responses must not leak ${forbidden}`,
+      );
+    }
+    assert.ok(promptedSerialized.includes('paginated proxy prompt with media'));
+    assert.ok(promptedSerialized.includes('paginated proxy answer'));
+    assert.ok(promptedSerialized.includes('call_paginated_exec_1'));
+    assert.ok(promptedSerialized.includes('continue paginated fork on native'));
+
+    // 4. Restart native app-server to verify persistence, thread/list cleanliness, and follow-up turn on promptless fork
+    await nativeServer.rpc.close?.();
+    restartedNativeServer = startStdioAppServer(dir, {
+      CODEX_HOME: canonicalHome,
+      RUST_LOG: 'warn',
+    });
+    await restartedNativeServer.init();
+
+    const listedAfterRestart = (await restartedNativeServer.rpc.request('thread/list', {
+      limit: 100,
+      modelProviders: ['target-native', 'custom-proxy'],
+    })) as {
+      data: Array<{ id: string; path?: string | null; preview: string; modelProvider: string }>;
+    };
+
+    const listedIds = new Set(listedAfterRestart.data.map((entry) => entry.id));
+    assert.deepEqual(listedIds, new Set([srcId, promptless.nativeId, prompted.nativeId]));
+    assert.ok(
+      listedAfterRestart.data.every(
+        (entry) =>
+          entry.path?.startsWith(join(canonicalHome, 'sessions')) &&
+          !entry.path.includes('pier-codex-fork-'),
+      ),
+      'thread/list must contain only canonical threads without temp/ghost residue',
+    );
+
+    // Send a follow-up turn on the promptless forked thread after restart
+    const reqCountBeforeFollowUp = captured.length;
+    await restartedNativeServer.rpc.request('thread/resume', {
+      threadId: promptless.nativeId,
+      cwd: dir,
+    });
+    const followUp = (await restartedNativeServer.rpc.request('turn/start', {
+      threadId: promptless.nativeId,
+      input: [{ type: 'text', text: 'follow up after restart on promptless fork' }],
+    })) as { turn: { id: string } };
+    const followUpDone = await restartedNativeServer.waitTurnCompleted(
+      promptless.nativeId,
+      followUp.turn.id,
+    );
+    assert.equal(followUpDone.status, 'completed');
+
+    const followUpReq = captured[reqCountBeforeFollowUp];
+    assert.ok(followUpReq);
+    const followUpSerialized = JSON.stringify(followUpReq.body.input ?? []);
+    assert.equal(followUpSerialized.includes('ENC_PAGINATED_PROXY_SECRET'), false);
+    assert.equal(followUpSerialized.includes('call_paginated_dangling'), false);
+    assert.ok(followUpSerialized.includes('paginated proxy prompt with media'));
+    assert.ok(followUpSerialized.includes('paginated proxy answer'));
+    assert.ok(followUpSerialized.includes('follow up after restart on promptless fork'));
+
+    // 5. Original paginated source thread remains completely untouched on disk and in SQLite
+    assert.equal(await readFile(srcRead.thread.path, 'utf8'), augmentedRaw);
+    const srcAfter = (await restartedNativeServer.rpc.request('thread/read', {
+      threadId: srcId,
+      includeTurns: false,
+    })) as { thread: { id: string; path: string; historyMode?: string; modelProvider: string } };
+    assert.equal(srcAfter.thread.id, srcId);
+    assert.equal(srcAfter.thread.historyMode, 'paginated');
+    assert.equal(srcAfter.thread.modelProvider, 'custom-proxy');
+    assert.equal(srcAfter.thread.path, srcRead.thread.path);
+  },
+);

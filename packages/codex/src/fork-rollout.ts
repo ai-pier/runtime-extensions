@@ -438,6 +438,9 @@ export async function prepareForkRollout(ctx: ForkRolloutContext): Promise<Prepa
       sanitized = sanitizeCrossProviderRollout(rawJsonl, {
         threadId: ctx.sourceThread.id,
         targetModelProvider: targetCodexProvider,
+        ...(ctx.sourceThread.historyMode && {
+          sourceHistoryMode: ctx.sourceThread.historyMode,
+        }),
       });
     }
   } catch (error) {

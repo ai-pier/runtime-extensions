@@ -14,6 +14,8 @@ type ToolPairFamily = 'function' | 'custom' | 'tool_search';
 export interface SanitizeRolloutOptions {
   threadId: string;
   targetModelProvider: string;
+  /** Source thread history mode; paginated rollouts are downgraded to legacy for path-based fork. */
+  sourceHistoryMode?: 'legacy' | 'paginated';
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -71,6 +73,7 @@ function stripUpstreamResponseFields(payload: Record<string, unknown>): Record<s
 function sanitizeSessionMetaPayload(
   payload: Record<string, unknown>,
   targetModelProvider: string,
+  downgradePaginated: boolean,
 ): Record<string, unknown> {
   const next: Record<string, unknown> = {
     ...payload,
@@ -78,7 +81,171 @@ function sanitizeSessionMetaPayload(
   };
   delete next.creator_account_id;
   delete next.creator_user_id;
+  if (downgradePaginated) {
+    next.history_mode = 'legacy';
+    delete next.context_window;
+  }
   return next;
+}
+
+function stripPaginatedEnvelope(
+  record: Record<string, unknown>,
+  downgradePaginated: boolean,
+): Record<string, unknown> {
+  if (!downgradePaginated || !('ordinal' in record)) return record;
+  const next: Record<string, unknown> = { ...record };
+  delete next.ordinal;
+  return next;
+}
+
+function shiftTextElementByteRange(element: unknown, byteOffset: number): unknown {
+  if (byteOffset === 0 || !isPlainObject(element)) return element;
+  if (
+    isPlainObject(element.byte_range) &&
+    typeof element.byte_range.start === 'number' &&
+    typeof element.byte_range.end === 'number'
+  ) {
+    return {
+      ...element,
+      byte_range: {
+        ...element.byte_range,
+        start: element.byte_range.start + byteOffset,
+        end: element.byte_range.end + byteOffset,
+      },
+    };
+  }
+  if (
+    isPlainObject(element.byteRange) &&
+    typeof element.byteRange.start === 'number' &&
+    typeof element.byteRange.end === 'number'
+  ) {
+    return {
+      ...element,
+      byteRange: {
+        ...element.byteRange,
+        start: element.byteRange.start + byteOffset,
+        end: element.byteRange.end + byteOffset,
+      },
+    };
+  }
+  return element;
+}
+
+function projectPaginatedUserMessageItem(item: Record<string, unknown>): Record<string, unknown> {
+  const content = Array.isArray(item.content) ? item.content : [];
+  let message = '';
+  const images: string[] = [];
+  const localImages: string[] = [];
+  const audio: string[] = [];
+  const localAudio: string[] = [];
+  const textElements: unknown[] = [];
+
+  for (const part of content) {
+    if (!isPlainObject(part)) continue;
+    if (part.type === 'text' && typeof part.text === 'string') {
+      const byteOffset = Buffer.byteLength(message, 'utf8');
+      message += part.text;
+      if (Array.isArray(part.text_elements)) {
+        for (const el of part.text_elements) {
+          textElements.push(shiftTextElementByteRange(el, byteOffset));
+        }
+      }
+      continue;
+    }
+    if (part.type === 'image') {
+      const url = nonEmptyString(part.image_url) ?? nonEmptyString(part.url);
+      if (url) images.push(url);
+      continue;
+    }
+    if (part.type === 'local_image' || part.type === 'localImage') {
+      const path = nonEmptyString(part.path);
+      if (path) localImages.push(path);
+      continue;
+    }
+    if (part.type === 'audio') {
+      const url = nonEmptyString(part.audio_url) ?? nonEmptyString(part.url);
+      if (url) audio.push(url);
+      continue;
+    }
+    if (part.type === 'local_audio' || part.type === 'localAudio') {
+      const path = nonEmptyString(part.path);
+      if (path) localAudio.push(path);
+    }
+  }
+
+  const clientId = nonEmptyString(item.client_id) ?? nonEmptyString(item.clientId);
+  return {
+    type: 'user_message',
+    ...(clientId && { client_id: clientId }),
+    message,
+    images,
+    local_images: localImages,
+    ...(audio.length > 0 && { audio }),
+    ...(localAudio.length > 0 && { local_audio: localAudio }),
+    text_elements: textElements,
+  };
+}
+
+function projectPaginatedAgentMessageItem(item: Record<string, unknown>): Record<string, unknown> {
+  let message = '';
+  if (Array.isArray(item.content)) {
+    for (const part of item.content) {
+      if (
+        isPlainObject(part) &&
+        (part.type === 'Text' || part.type === 'text') &&
+        typeof part.text === 'string'
+      ) {
+        message += part.text;
+      }
+    }
+  } else if (typeof item.text === 'string') {
+    message = item.text;
+  }
+  const phase = nonEmptyString(item.phase) ?? null;
+  const memoryCitation = item.memory_citation !== undefined ? item.memory_citation : null;
+  const delivery = nonEmptyString(item.delivery);
+  return {
+    type: 'agent_message',
+    message,
+    phase,
+    memory_citation: memoryCitation,
+    ...(delivery && { delivery }),
+  };
+}
+
+/**
+ * Projects paginated `event_msg` (`item_completed`) records into legacy `event_msg` payloads
+ * so Codex's legacy rollout loader preserves UI messages, preview text, and `thread/list`
+ * visibility after downgrading `history_mode` from `paginated` to `legacy`.
+ * Returns `undefined` for non-chat items (tool calls live in paired `response_item` records
+ * and are projected by `LegacyHistory`; empty reasoning and compactions are omitted).
+ */
+function projectPaginatedItemCompletedPayload(
+  payload: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const item = payload.item;
+  if (!isPlainObject(item)) return undefined;
+  switch (item.type) {
+    case 'UserMessage':
+      return projectPaginatedUserMessageItem(item);
+    case 'AgentMessage':
+      return projectPaginatedAgentMessageItem(item);
+    case 'Reasoning': {
+      if (!Array.isArray(item.summary_text)) return undefined;
+      const text = item.summary_text
+        .filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
+        .join('\n');
+      return text ? { type: 'agent_reasoning', text } : undefined;
+    }
+    case 'Plan': {
+      const text = nonEmptyString(item.text);
+      return text
+        ? { type: 'agent_message', message: text, phase: null, memory_citation: null }
+        : undefined;
+    }
+    default:
+      return undefined;
+  }
 }
 
 function sanitizeResponseItemSequence(items: ReadonlyArray<Record<string, unknown>>): {
@@ -251,9 +418,24 @@ export function sanitizeCrossProviderRollout(
     sanitizedByRecordIndex.set(responseItemRecordIndices[keptIndices[k]], sanitized[k]);
   }
 
+  let downgradePaginated = options.sourceHistoryMode === 'paginated';
+  if (!downgradePaginated) {
+    for (const { record } of records) {
+      if (
+        record.type === 'session_meta' &&
+        isPlainObject(record.payload) &&
+        record.payload.history_mode === 'paginated'
+      ) {
+        downgradePaginated = true;
+        break;
+      }
+    }
+  }
+
   const outputLines: string[] = [];
   for (let i = 0; i < records.length; i++) {
     const { lineNumber, record: rec } = records[i];
+    const base = stripPaginatedEnvelope(rec, downgradePaginated);
     if (rec.type === 'session_meta') {
       if (!isPlainObject(rec.payload)) {
         throw new PierError(
@@ -267,8 +449,12 @@ export function sanitizeCrossProviderRollout(
       }
       outputLines.push(
         JSON.stringify({
-          ...rec,
-          payload: sanitizeSessionMetaPayload(rec.payload, options.targetModelProvider),
+          ...base,
+          payload: sanitizeSessionMetaPayload(
+            rec.payload,
+            options.targetModelProvider,
+            downgradePaginated,
+          ),
         }),
       );
       continue;
@@ -276,7 +462,7 @@ export function sanitizeCrossProviderRollout(
     if (rec.type === 'response_item') {
       const cleanedPayload = sanitizedByRecordIndex.get(i);
       if (!cleanedPayload) continue;
-      outputLines.push(JSON.stringify({ ...rec, payload: cleanedPayload }));
+      outputLines.push(JSON.stringify({ ...base, payload: cleanedPayload }));
       continue;
     }
     if (rec.type === 'compacted') {
@@ -287,10 +473,21 @@ export function sanitizeCrossProviderRollout(
           502,
         );
       }
-      outputLines.push(JSON.stringify({ ...rec, payload: sanitizeCompactedPayload(rec.payload) }));
+      outputLines.push(JSON.stringify({ ...base, payload: sanitizeCompactedPayload(rec.payload) }));
       continue;
     }
-    outputLines.push(JSON.stringify(rec));
+    if (
+      downgradePaginated &&
+      rec.type === 'event_msg' &&
+      isPlainObject(rec.payload) &&
+      rec.payload.type === 'item_completed'
+    ) {
+      const projected = projectPaginatedItemCompletedPayload(rec.payload);
+      if (!projected) continue;
+      outputLines.push(JSON.stringify({ ...base, payload: projected }));
+      continue;
+    }
+    outputLines.push(JSON.stringify(base));
   }
 
   return outputLines.join('\n') + '\n';
