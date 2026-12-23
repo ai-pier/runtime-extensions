@@ -127,6 +127,44 @@ export function terminateChild(
   });
 }
 
+const DISALLOWED_TOOLS_MAX_ITEMS = 32;
+// Enforce core's allowed tool-name charset and additionally reject a leading '-' so
+// no tool entry can be interpreted by the native CLI as an option flag.
+const DISALLOWED_TOOL_NAME_PATTERN = /^[A-Za-z0-9_.:][A-Za-z0-9_.:-]{0,63}$/;
+
+export function normalizeClaudeDisallowedTools(
+  tools: readonly string[] | undefined,
+): string[] | undefined {
+  if (tools === undefined) return undefined;
+  if (!Array.isArray(tools)) {
+    throw new PierError('invalid_request', 'disallowedTools 必须是字符串数组。', 400);
+  }
+  if (tools.length > DISALLOWED_TOOLS_MAX_ITEMS) {
+    throw new PierError(
+      'invalid_request',
+      `disallowedTools 最多允许 ${DISALLOWED_TOOLS_MAX_ITEMS} 项。`,
+      400,
+    );
+  }
+  const seen = new Set<string>();
+  const deduped: string[] = [];
+  for (const item of tools) {
+    if (typeof item !== 'string' || !DISALLOWED_TOOL_NAME_PATTERN.test(item)) {
+      throw new PierError('invalid_request', 'disallowedTools 包含非法工具名称。', 400);
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      deduped.push(item);
+    }
+  }
+  return deduped.length > 0 ? deduped : undefined;
+}
+
+export function disallowedToolsArgs(tools: readonly string[] | undefined): string[] {
+  const normalized = normalizeClaudeDisallowedTools(tools);
+  return normalized ? ['--disallowedTools', normalized.join(',')] : [];
+}
+
 export function mcpArgs(mcpServers: NativeLaunch['mcpServers']) {
   return mcpServers ? ['--mcp-config', JSON.stringify({ mcpServers })] : [];
 }
@@ -158,6 +196,7 @@ export function resumeProcess(
       settings?.permissionMode ?? permissionMode,
       ...(extraArgs ?? []),
       ...mcpArgs(mcpServers),
+      ...disallowedToolsArgs(settings?.disallowedTools),
     ],
     { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] },
   );

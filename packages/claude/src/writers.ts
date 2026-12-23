@@ -12,7 +12,7 @@ import {
 import type { LRUCache } from 'lru-cache';
 import { readRegistration, sessionAccess, type Inventory } from './activity.ts';
 import { openNativeContinuation, resumeClaude } from './native.ts';
-import { reportNativeError } from './native-process.ts';
+import { normalizeClaudeDisallowedTools, reportNativeError } from './native-process.ts';
 import { turnChanged } from './continuation.ts';
 import type { CompatibleOptions } from './index.ts';
 import type { createProfileReader } from './profile-reader.ts';
@@ -40,6 +40,7 @@ interface WriterIdentityFields {
   model?: string;
   effort?: string;
   permissionMode?: string;
+  disallowedTools?: readonly string[];
   mcpAccess?: PierMcpAccess;
   providerFingerprint: string;
 }
@@ -50,6 +51,7 @@ function buildWriterIdentity(fields: WriterIdentityFields): string {
     fields.model,
     fields.effort,
     fields.permissionMode,
+    fields.disallowedTools,
     fields.mcpAccess,
     fields.providerFingerprint,
   ]);
@@ -192,6 +194,7 @@ export function createWriters({
       );
     }
     await validatePermissionMode(permissionModes, settings?.permissionMode);
+    const normalizedDisallowedTools = normalizeClaudeDisallowedTools(settings?.disallowedTools);
     const launchProvider = await resolveProviderLaunch(assignedProvider, settings?.model);
     let releaseTransferred = false;
     try {
@@ -245,6 +248,7 @@ export function createWriters({
           model: effectiveSettings?.model,
           effort: effectiveSettings?.effort,
           permissionMode: effectiveSettings?.permissionMode,
+          disallowedTools: normalizedDisallowedTools,
           mcpAccess,
           providerFingerprint: launchProvider.fingerprint,
         };

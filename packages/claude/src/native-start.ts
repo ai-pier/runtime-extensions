@@ -21,6 +21,7 @@ import {
 } from '@ai-pier/core';
 import {
   createChildHandle,
+  disallowedToolsArgs,
   reportNativeError,
   mcpArgs,
   textProgress,
@@ -115,6 +116,7 @@ export async function startClaude(
           settings?.permissionMode ?? permissionMode,
           ...(extraArgs ?? []),
           ...mcpArgs(mcpServers),
+          ...disallowedToolsArgs(settings?.disallowedTools),
         ],
         { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'ignore'] },
       );
@@ -386,6 +388,7 @@ export async function forkClaude(
           settings?.permissionMode ?? permissionMode,
           ...(extraArgs ?? []),
           ...mcpArgs(mcpServers),
+          ...disallowedToolsArgs(settings?.disallowedTools),
         ],
         { cwd: sourceSession.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] },
       );

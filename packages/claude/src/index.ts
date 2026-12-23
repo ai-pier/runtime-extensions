@@ -31,6 +31,7 @@ import { trackTurns } from './turn-tracker.ts';
 import { providerResolver, resolveClaudeProxySettings } from './provider.ts';
 import { createWriters } from './writers.ts';
 import { forkClaude, resumeClaude, type ChildHandle } from './native.ts';
+import { normalizeClaudeDisallowedTools } from './native-process.ts';
 import { createReplyModelReader, type ReplyModelReadOptions } from './reply-models.ts';
 import { createPermissionReader, validatePermissionMode } from './permissions.ts';
 import { randomUUID } from 'node:crypto';
@@ -248,6 +249,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     },
     supportsImageInput: true,
     supportsPierMcp: !!mcp,
+    supportsDisallowedTools: true,
     pierMcpAccess: (nativeId) => mcp?.access(nativeId),
     supportedWireApis: ['anthropic-messages'],
     forkRequiresPrompt: true,
@@ -257,6 +259,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     async create(cwd, text, images, settings, creation) {
       assertOpen();
       await validatePermissionMode(permissionModes, settings?.permissionMode);
+      normalizeClaudeDisallowedTools(settings?.disallowedTools);
       const launchProvider = await resolveProviderLaunch(settings?.provider, settings?.model);
       let releaseTransferred = false;
       try {
@@ -359,6 +362,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         );
       }
       await validatePermissionMode(permissionModes, settings?.permissionMode);
+      normalizeClaudeDisallowedTools(settings?.disallowedTools);
       const targetProvider =
         settings?.provider ?? providers?.assigned(nativeId) ?? nativeProviderId;
       const launchProvider = await resolveProviderLaunch(targetProvider, settings?.model);
