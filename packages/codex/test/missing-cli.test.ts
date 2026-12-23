@@ -19,8 +19,30 @@ test('Codex list returns [] with a cli_not_installed warning when the binary is 
   assert.deepEqual(sessions, []);
   assert.equal(issues.length, 1);
   assert.equal(issues[0]?.code, 'cli_not_installed');
+  assert.equal(issues[0]?.status, 503);
   assert.equal(issues[0]?.severity, 'warning');
+  assert.match(issues[0]!.message, /npm i -g @openai\/codex/);
   await adapter.close?.();
+});
+
+test('Codex direct spawn failure surfaces 503 cli_not_installed with install command', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-missing-spawn-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await assert.rejects(
+    () =>
+      connectCodex(
+        { home: join(dir, '.codex'), executable: join(dir, 'absent-codex'), endpoint: 'stdio://' },
+        () => {},
+      ),
+    (error: unknown) => {
+      assert.ok(error instanceof PierError);
+      assert.equal(error.code, 'cli_not_installed');
+      assert.equal(error.status, 503);
+      assert.equal(error.severity, 'warning');
+      assert.match(error.message, /npm i -g @openai\/codex/);
+      return true;
+    },
+  );
 });
 
 test('Codex list keeps a crashing executable as a real error, not a missing-CLI warning', async (t) => {

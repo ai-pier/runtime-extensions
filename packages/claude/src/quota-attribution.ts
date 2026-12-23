@@ -42,12 +42,16 @@ export function claudeQuotaAttribution(
 
 /** Reuse the supported SDK initialization lifecycle already used by the model picker.
  * AccountInfo is initialization metadata: no user prompt, persisted session or usage RPC. */
-export function createClaudeQuotaAccountReader(executable: string, env: NodeJS.ProcessEnv) {
+export function createClaudeQuotaAccountReader(
+  executable: string | (() => string),
+  env: NodeJS.ProcessEnv,
+) {
   const readers = new Map<string, { expiresAt: number; value: Promise<ClaudeQuotaAccount> }>();
+  const resolveTarget = () => (typeof executable === 'function' ? executable() : executable);
   return (cwd: string): Promise<ClaudeQuotaAccount> => {
     const before = readers.get(cwd);
     if (before && before.expiresAt > Date.now()) return before.value;
-    const read = readClaudeQuotaAccount(executable, env, cwd);
+    const read = readClaudeQuotaAccount(resolveTarget(), env, cwd);
     readers.set(cwd, { expiresAt: Date.now() + 60000, value: read });
     void read.catch(() => {
       if (readers.get(cwd)?.value === read) readers.delete(cwd);

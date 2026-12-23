@@ -176,7 +176,7 @@ async function openWire(
       if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
         throw new PierError(
           'cli_not_installed',
-          '未检测到本机 Codex CLI，安装后即可使用（或检查 PATH）。',
+          '未检测到本机 Codex CLI，请运行 `npm i -g @openai/codex` 安装（或检查 PATH）。',
           503,
           'warning',
         );

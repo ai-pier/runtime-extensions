@@ -20,7 +20,9 @@ test('Claude list returns local history and reports cli_not_installed warning wh
   assert.deepEqual(sessions, []);
   assert.equal(issues.length, 1);
   assert.equal(issues[0]?.code, 'cli_not_installed');
+  assert.equal(issues[0]?.status, 503);
   assert.equal(issues[0]?.severity, 'warning');
+  assert.match(issues[0]!.message, /npm i -g @anthropic-ai\/claude-code/);
   await adapter.close?.();
 });
 
@@ -56,5 +58,6 @@ test('compatible factory names a custom agent instead of the hardcoded Claude Co
   await claude.list!((error) => claudeIssues.push(error));
   assert.equal(claudeIssues.length, 1);
   assert.match(claudeIssues[0]!.message, /未检测到本机 Claude Code CLI/);
+  assert.match(claudeIssues[0]!.message, /npm i -g @anthropic-ai\/claude-code/);
   await claude.close?.();
 });

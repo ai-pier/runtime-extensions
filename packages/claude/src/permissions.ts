@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { PierError, type PermissionMode } from '@ai-pier/core';
+import { claudeMissingCliError, isMissingExecutableError } from './executable.ts';
 
 const options: PermissionMode[] = [
   { id: 'dontAsk', label: '自动拒绝', description: '需要授权的操作会被拒绝。' },
@@ -25,14 +26,20 @@ export interface PermissionReader {
 }
 
 export function createPermissionReader(
-  executable: string,
+  executable: string | (() => string),
   env: NodeJS.ProcessEnv,
   defaultMode: string,
+  agent = 'claude',
 ): PermissionReader {
   let cached: Promise<PermissionMode[]> | undefined;
+  let cachedExecutable: string | undefined;
   let allowBypassSupported = false;
-  const read = () =>
-    (cached ??= run(executable, ['--help'], { env, timeout: 5000 })
+  const resolveTarget = () => (typeof executable === 'function' ? executable() : executable);
+  const read = () => {
+    const target = resolveTarget();
+    if (cached && cachedExecutable === target) return cached;
+    cachedExecutable = target;
+    cached = run(target, ['--help'], { env, timeout: 5000 })
       .then(({ stdout }) => {
         allowBypassSupported = /--allow-dangerously-skip-permissions\b/.test(stdout);
         const match = /--permission-mode\s+<[^>]+>[\s\S]*?\(choices:\s*([^)]*)\)/.exec(stdout);
@@ -49,9 +56,13 @@ export function createPermissionReader(
       })
       .catch((error: unknown) => {
         cached = undefined;
+        cachedExecutable = undefined;
         if (error instanceof PierError) throw error;
+        if (isMissingExecutableError(error)) throw claudeMissingCliError(agent);
         throw new PierError('permissions_unavailable', '无法读取原生客户端的权限模式。', 502);
-      }));
+      });
+    return cached;
+  };
   return Object.assign(read, { supportsAllowBypass: () => allowBypassSupported });
 }
 export async function validatePermissionMode(read: () => Promise<PermissionMode[]>, mode?: string) {

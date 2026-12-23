@@ -78,6 +78,7 @@ export function createWriters({
     extraArgs,
     inventory: readInventory,
   } = options;
+  const currentExecutable = () => options.resolveExecutable?.().executable ?? executable;
   const { inFlight, holdSession, confirmInput, changed } = tracker;
   const retained = new Map<
     string,
@@ -226,7 +227,7 @@ export function createWriters({
         onQuotaEvent: (raw: unknown, id: string) =>
           quota.ingest(raw, id, launchProvider.providerId),
         agent,
-        executable,
+        executable: currentExecutable(),
         env: launchProvider.env,
         permissionMode,
         extraArgs: baseExtraArgs,

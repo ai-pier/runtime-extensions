@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { LRUCache } from 'lru-cache';
 import { PierError, type ReplyControls, type ReplyModel, type ReplyModels } from '@ai-pier/core';
+import { claudeMissingCliError, isMissingExecutableError } from './executable.ts';
 
 const run = promisify(execFile);
 
@@ -15,6 +16,7 @@ export interface ReplyModelReadOptions {
 }
 
 export interface ReplyModelReaderOptions {
+  agent?: string;
   freshTtlMs?: number;
   staleTtlMs?: number;
   maxEntries?: number;
@@ -33,39 +35,47 @@ interface CachedCatalog {
 }
 
 export function createReplyModelReader(
-  executable: string,
+  executable: string | (() => string),
   env: NodeJS.ProcessEnv,
   options: ReplyModelReaderOptions = {},
 ): ReplyModelReader {
+  const agent = options.agent ?? 'claude';
   const freshTtlMs = options.freshTtlMs ?? DEFAULT_MODEL_CATALOG_FRESH_TTL_MS;
   const staleTtlMs = Math.max(freshTtlMs, options.staleTtlMs ?? DEFAULT_MODEL_CATALOG_STALE_TTL_MS);
   const maxEntries = options.maxEntries ?? DEFAULT_MAX_ENTRIES;
   const now = options.now ?? Date.now;
+  const resolveTarget = () => (typeof executable === 'function' ? executable() : executable);
 
   // Bounded LRU of resolved per-cwd catalogs; freshness and SWR windows are evaluated
   // against `now()` so background refreshes preserve stale snapshots deterministically.
   const catalogs = new LRUCache<string, CachedCatalog>({ max: maxEntries });
   const inFlight = new Map<string, Promise<ReplyModels>>();
   let flags: Promise<ReplyControls> | undefined;
+  let flagsExecutable: string | undefined;
 
-  function readFlags() {
-    return (flags ??= run(executable, ['--help'], { env, timeout: 5000 })
+  function readFlags(target: string) {
+    if (flags && flagsExecutable === target) return flags;
+    flagsExecutable = target;
+    flags = run(target, ['--help'], { env, timeout: 5000 })
       .then(({ stdout }) => ({
         model: /^\s+--model\s/m.test(stdout),
         effort: /^\s+--effort\s/m.test(stdout),
       }))
       .catch((error: unknown) => {
         flags = undefined;
+        flagsExecutable = undefined;
         throw error;
-      }));
+      });
+    return flags;
   }
 
   async function discoverNative(cwd: string): Promise<ReplyModels> {
+    const target = resolveTarget();
     const abortController = new AbortController();
     let native: ReturnType<typeof query> | undefined;
     const timeout = setTimeout(() => abortController.abort(), 10_000);
     try {
-      const controls = await readFlags();
+      const controls = await readFlags(target);
       if (!controls.model && !controls.effort) return { controls, models: [] };
       // Keep the SDK control channel open for discovery without submitting a user prompt.
       const prompt = {
@@ -82,7 +92,7 @@ export function createReplyModelReader(
         options: {
           cwd,
           env,
-          pathToClaudeCodeExecutable: executable,
+          pathToClaudeCodeExecutable: target,
           abortController,
           persistSession: false,
           strictMcpConfig: true,
@@ -122,7 +132,9 @@ export function createReplyModelReader(
         models: [...models.values()],
         ...(nativeDefault && { current: { model: nativeDefault.id } }),
       };
-    } catch {
+    } catch (error) {
+      if (error instanceof PierError) throw error;
+      if (isMissingExecutableError(error)) throw claudeMissingCliError(agent);
       throw new PierError('model_catalog_unavailable', '暂时无法从原生客户端读取可用模型。', 502);
     } finally {
       clearTimeout(timeout);

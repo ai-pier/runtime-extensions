@@ -19,6 +19,7 @@ import {
   type ReplySettings,
   type NativeStreamUpdate,
 } from '@ai-pier/core';
+import { claudeMissingCliError } from './executable.ts';
 import {
   createChildHandle,
   disallowedToolsArgs,
@@ -196,14 +197,7 @@ export async function startClaude(
       clearInitTimer();
       // The executable never spawned: canonical missing-CLI signal, not a delivery doubt.
       if (spawnErrorCode === 'ENOENT') {
-        settleFatal(
-          new PierError(
-            'cli_not_installed',
-            `未检测到本机 ${agentName(agent)} CLI，安装后即可使用（或检查 PATH）。`,
-            503,
-            'warning',
-          ),
-        );
+        settleFatal(claudeMissingCliError(agent));
         return;
       }
       // No init frame means the CLI never became ready; the first frame cannot be

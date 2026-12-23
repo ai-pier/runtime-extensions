@@ -20,6 +20,11 @@ import {
   type SessionProviderResolver,
 } from '@ai-pier/core';
 import {
+  claudeMissingCliError,
+  resolveClaudeExecutable,
+  type ResolvedClaudeExecutable,
+} from './executable.ts';
+import {
   activeClaudeInventory,
   executablePresent,
   sessionActivity,
@@ -41,6 +46,14 @@ import { LRUCache } from 'lru-cache';
 const REMEMBERED_PERMISSION_LIMIT = 4_096;
 
 export { readRegistration, type Inventory, type Registration } from './activity.ts';
+export {
+  CLAUDE_CLI_INSTALL_COMMAND,
+  DEFAULT_CLAUDE_EXECUTABLE,
+  resolveClaudeExecutable,
+  type ClaudeExecutableSource,
+  type ResolveClaudeExecutableOptions,
+  type ResolvedClaudeExecutable,
+} from './executable.ts';
 export type ClaudeOptions = {
   quotaScope?: () => import('@ai-pier/core').LocalQuotaScope;
   quotaAccountInfo?: (cwd?: string) => Promise<unknown>;
@@ -49,27 +62,35 @@ export type ClaudeOptions = {
   env?: NodeJS.ProcessEnv;
   mcp?: SessionMcpProvider;
   providers?: SessionProviderResolver;
+  /** Optional bundled SDK binary resolver override for deterministic testing. */
+  resolveSdkBinary?: () => string | undefined;
 };
 
 export function createClaudeAdapter(options: ClaudeOptions = {}): Adapter {
   const env = options.env ?? process.env;
-  const executable = options.executable ?? 'claude';
   const profile = options.profile ?? env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude');
+  const runtimeEnv = claudeEnvironment(env, profile);
+  const resolveExecutable = () =>
+    resolveClaudeExecutable(options.executable, {
+      env: runtimeEnv,
+      ...(options.resolveSdkBinary && { resolveSdkBinary: options.resolveSdkBinary }),
+    });
   const readQuotaAccount = createClaudeQuotaAccountReader(
-    executable,
-    claudeEnvironment(env, profile),
+    () => resolveExecutable().executable,
+    runtimeEnv,
   );
   return createClaudeCompatibleAdapter({
     ...options,
     quotaAccountInfo: options.quotaAccountInfo ?? ((cwd) => readQuotaAccount(cwd ?? profile)),
     agent: 'claude',
     profile,
-    executable,
+    executable: resolveExecutable().executable,
+    resolveExecutable,
     env,
     permissionMode: 'manual',
     extraArgs: ['--permission-prompts', 'none'],
     allowBypassEscalationFlag: process.getuid?.() !== 0 || Boolean(env.IS_SANDBOX),
-    inventory: () => activeClaudeInventory(executable, claudeEnvironment(env, profile)),
+    inventory: () => activeClaudeInventory(resolveExecutable().executable, runtimeEnv),
   });
 }
 
@@ -86,6 +107,7 @@ export interface CompatibleOptions {
   agent: string;
   profile: string;
   executable: string;
+  resolveExecutable?: () => ResolvedClaudeExecutable;
   env: NodeJS.ProcessEnv;
   permissionMode: string;
   extraArgs?: readonly string[];
@@ -122,8 +144,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   const history = createProfileReader(profile);
   const tracker = trackTurns(profile, history, readInventory);
   const { inFlight, holdSession, confirmInput, withResult } = tracker;
-  const modelsFor = createReplyModelReader(executable, env);
-  const permissionModes = createPermissionReader(executable, env, permissionMode);
+  const currentExecutable = () => options.resolveExecutable?.().executable ?? executable;
+  const modelsFor = createReplyModelReader(currentExecutable, env, { agent });
+  const permissionModes = createPermissionReader(currentExecutable, env, permissionMode, agent);
   const rememberedPermissions = new LRUCache<string, string>({
     max: REMEMBERED_PERMISSION_LIMIT,
   });
@@ -293,7 +316,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
           const receipt = await resumeClaude(
             {
               agent,
-              executable,
+              executable: currentExecutable(),
               env: launchProvider.env,
               onQuotaEvent: (raw, id) => quota.ingest(raw, id, launchProvider.providerId),
               mcpServers,
@@ -402,7 +425,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         const receipt = await forkClaude(
           {
             agent,
-            executable,
+            executable: currentExecutable(),
             env: launchProvider.env,
             onQuotaEvent: (raw, nativeId) => quota.ingest(raw, nativeId, launchProvider.providerId),
             mcpServers,
@@ -472,17 +495,12 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       const [{ sessions, conflict }, inventory, cliPresent] = await Promise.all([
         history.list(),
         readInventory(),
-        executablePresent(executable, env),
+        options.resolveExecutable
+          ? Promise.resolve(options.resolveExecutable().present)
+          : executablePresent(executable, env),
       ]);
       if (!cliPresent) {
-        reportIssue?.(
-          new PierError(
-            'cli_not_installed',
-            `未检测到本机 ${agentName(agent)} CLI，安装后即可使用（或检查 PATH）。`,
-            503,
-            'warning',
-          ),
-        );
+        reportIssue?.(claudeMissingCliError(agent));
       }
       if (conflict) {
         const error = new PierError(conflict.code, conflict.message, conflict.status);
