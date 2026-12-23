@@ -12,6 +12,12 @@ import { jsonLines } from './json-lines.ts';
 export interface CodexRpc {
   /** Whether this connection opted in to experimental RPCs. */
   experimentalApi?: boolean;
+  /** True when `connectCodex` fell back to `stdio://` because no control socket was present. */
+  fallbackStdio?: boolean;
+  /** Number of in-flight outbound JSON-RPC requests on this connection. */
+  pendingRequestCount?(): number;
+  /** Monotonic count of outbound JSON-RPC requests issued on this connection. */
+  requestCount?(): number;
   request(method: string, params: Record<string, unknown>): Promise<unknown>;
   observe?(listener: (frame: unknown) => void): () => void;
   openObserver?(disconnected: () => void): Promise<CodexRpc>;
@@ -60,17 +66,46 @@ export function isTimeoutRpcError(code: unknown, detail: string): boolean {
   );
 }
 
+const SOCKS_PROXY_RE = /^\s*socks(?:4a?|5h?)?:\/\//i;
+const PROXY_ENV_KEYS = new Set(['all_proxy', 'http_proxy', 'https_proxy']);
+
+/**
+ * Codex's built-in Rust HTTP client intercepts `socks*://` proxy env vars but
+ * sends an HTTP CONNECT tunnel against the SOCKS port (`TunnelUnexpectedEof`).
+ * Strip only `socks*://` entries from inherited env while keeping `http://`/`https://`
+ * proxies, `NO_PROXY`, and caller-supplied `extraEnv` intact.
+ */
+export function sanitizeCodexChildEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  home: string,
+  extraEnv?: Readonly<Record<string, string>>,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const key of Object.keys(env)) {
+    if (!PROXY_ENV_KEYS.has(key.toLowerCase())) continue;
+    const value = env[key];
+    if (typeof value === 'string' && SOCKS_PROXY_RE.test(value)) {
+      delete env[key];
+    }
+  }
+  return { ...env, CODEX_HOME: home, ...(extraEnv ?? {}) };
+}
+
+export async function controlSocketEndpoint(home: string): Promise<string | undefined> {
+  const socket = join(home, 'app-server-control', 'app-server-control.sock');
+  try {
+    if (!(await stat(socket)).isSocket()) throw new Error('control path is not a Unix socket');
+    return 'unix://' + (await realpath(socket));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
 async function nativeEndpoint(options: ConnectionOptions) {
   if (options.forceStdio) return 'stdio://';
   if (options.endpoint) return options.endpoint;
-  const socket = join(options.home, 'app-server-control', 'app-server-control.sock');
-  try {
-    if (!(await stat(socket)).isSocket()) throw new Error('control path is not a Unix socket');
-    return 'unix://' + socket;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'stdio://';
-    throw error;
-  }
+  return (await controlSocketEndpoint(options.home)) ?? 'stdio://';
 }
 
 function websocketEndpoint(endpoint: string) {
@@ -111,7 +146,7 @@ async function openWire(
       options.executable,
       ['app-server', ...(options.extraArgs ?? []), '--listen', 'stdio://'],
       {
-        env: { ...process.env, CODEX_HOME: options.home, ...(options.extraEnv ?? {}) },
+        env: sanitizeCodexChildEnv(process.env, options.home, options.extraEnv),
         stdio: ['pipe', 'pipe', 'ignore'],
       },
     );
@@ -253,6 +288,8 @@ export async function connectCodex(
   };
   const rpc: CodexRpc = {
     experimentalApi: options.experimentalApi,
+    pendingRequestCount: () => requests.size,
+    requestCount: () => requestNumber,
     async request(method, params) {
       if (ended)
         throw protocolError
@@ -371,6 +408,9 @@ export async function connectCodex(
   };
   try {
     const endpoint = await nativeEndpoint(options);
+    if (endpoint === 'stdio://' && !options.forceStdio && !options.endpoint) {
+      rpc.fallbackStdio = true;
+    }
     wire = await openWire(options, endpoint, onFrame, onEnd, () => [...requests.values()]);
     const hello = await rpc.request('initialize', {
       clientInfo: { name: codexClientName, version: '0.1.0' },

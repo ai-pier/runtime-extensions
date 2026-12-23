@@ -45,6 +45,10 @@ const resolved = z.object({
 
 const outstandingApprovals = new WeakMap<CodexRpc, Map<string | number, ParsedApprovalRequest>>();
 
+export function hasOutstandingApprovals(rpc: CodexRpc): boolean {
+  return (outstandingApprovals.get(rpc)?.size ?? 0) > 0;
+}
+
 export function observeApprovals(rpc: CodexRpc) {
   if (rpc.openObserver || !rpc.observe || !rpc.respond || outstandingApprovals.has(rpc)) return;
   const approvals = new Map<string | number, ParsedApprovalRequest>();

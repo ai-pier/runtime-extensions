@@ -159,6 +159,10 @@ const request = z.object({
 type InputRequest = z.infer<typeof request>;
 const outstanding = new WeakMap<CodexRpc, Map<string | number, InputRequest>>();
 
+export function hasOutstandingInputs(rpc: CodexRpc): boolean {
+  return (outstanding.get(rpc)?.size ?? 0) > 0;
+}
+
 /** A stdio owner receives requests directly. Rejoining it on each read would replay
  * those requests into its own change stream and continuously trigger more reads. */
 export function observeInputs(rpc: CodexRpc) {

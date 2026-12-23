@@ -1,6 +1,7 @@
 import { createCodexQuota } from './quota.ts';
 import { codexQuotaAttribution } from './quota-attribution.ts';
 import { canonicalStoragePath } from './canonical-path.ts';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { channel } from 'node:diagnostics_channel';
 import { createHash } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
@@ -44,7 +45,7 @@ import {
   type NativeContextOptions,
   type NativeRoute,
 } from './native-context.ts';
-import { connectCodex } from './transport.ts';
+import { connectCodex, controlSocketEndpoint } from './transport.ts';
 import type { CodexRpc } from './transport.ts';
 import {
   attachProxyCurrent,
@@ -56,6 +57,7 @@ import { decode, fullThread, item, summary, thread, turn } from './protocol.ts';
 import type { FullThread, Thread as CodexThreadHeader } from './protocol.ts';
 import {
   canReviewApprovals,
+  hasOutstandingApprovals,
   liveApproval,
   observeApprovals,
   reportApprovalDiagnostic,
@@ -77,7 +79,13 @@ import {
   codexPermissionSettings,
   codexThreadPermissionSettings,
 } from './permissions.ts';
-import { answerAsync, asyncCards, liveQuestions, observeInputs } from './questions.ts';
+import {
+  answerAsync,
+  asyncCards,
+  hasOutstandingInputs,
+  liveQuestions,
+  observeInputs,
+} from './questions.ts';
 import { prepareForkRollout, runWithForkRolloutCleanup } from './fork-rollout.ts';
 
 export type { CodexRpc } from './transport.ts';
@@ -102,10 +110,13 @@ export interface CodexOptions {
   diskReconcileBudgetMs?: number;
   /** Cooldown before retrying a slow filesystem disk walk during reconcile (default 600000ms). */
   diskReconcileCooldownMs?: number;
+  /** Cooldown before probing whether `app-server-control.sock` has recovered while on fallback `stdio://` (default 5000ms). */
+  controlSocketProbeCooldownMs?: number;
 }
 
 const DEFAULT_DISK_RECONCILE_BUDGET_MS = 8_000;
 const DEFAULT_DISK_RECONCILE_COOLDOWN_MS = 10 * 60_000;
+const DEFAULT_CONTROL_SOCKET_PROBE_COOLDOWN_MS = 5_000;
 
 type ThreadHeader = z.infer<typeof thread>;
 type ThreadHistory = FullThread &
@@ -409,7 +420,45 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     0,
     options.diskReconcileCooldownMs ?? DEFAULT_DISK_RECONCILE_COOLDOWN_MS,
   );
+  const controlSocketProbeCooldownMs = Math.max(
+    0,
+    options.controlSocketProbeCooldownMs ?? DEFAULT_CONTROL_SOCKET_PROBE_COOLDOWN_MS,
+  );
   let diskReconcileCooldownUntil = 0;
+  let nextControlSocketProbeAt = 0;
+  let reattach: Promise<void> | undefined;
+  type BorrowScope = { rpcs: Set<CodexRpc>; released: boolean };
+  const operationBorrows = new AsyncLocalStorage<BorrowScope>();
+  const activeBorrows = new WeakMap<CodexRpc, number>();
+  const closingFallbacks = new Set<Promise<void>>();
+  const IDLE_THREAD_STATUSES = new Set(['idle', 'notLoaded', 'systemError']);
+  function borrowRpc(rpc: CodexRpc) {
+    const scope = operationBorrows.getStore();
+    if (!scope || scope.released || scope.rpcs.has(rpc)) return;
+    scope.rpcs.add(rpc);
+    activeBorrows.set(rpc, (activeBorrows.get(rpc) ?? 0) + 1);
+  }
+  function hasActiveBorrows(rpc: CodexRpc) {
+    return (activeBorrows.get(rpc) ?? 0) > 0;
+  }
+  function withBorrowScope<T>(fn: () => Promise<T>, isolate = false): Promise<T> {
+    const current = operationBorrows.getStore();
+    if (!isolate && current && !current.released) return fn();
+    const scope: BorrowScope = { rpcs: new Set<CodexRpc>(), released: false };
+    return operationBorrows.run(scope, async () => {
+      try {
+        return await fn();
+      } finally {
+        scope.released = true;
+        for (const rpc of scope.rpcs) {
+          const next = (activeBorrows.get(rpc) ?? 1) - 1;
+          if (next <= 0) activeBorrows.delete(rpc);
+          else activeBorrows.set(rpc, next);
+        }
+        scope.rpcs.clear();
+      }
+    });
+  }
   let inFlightDiskWalk:
     | { rpc: CodexRpc; promise: Promise<ThreadHeader[]>; abandoned: boolean }
     | undefined;
@@ -630,40 +679,157 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       await entry.release?.();
     }
   }
-  const open = async () => {
-    if (adapterClosed) {
-      throw new PierError('codex_disconnected', 'Codex adapter is closed.', 503);
+  async function isFallbackRpcIdle(rpc: CodexRpc): Promise<boolean> {
+    if (
+      hasActiveBorrows(rpc) ||
+      (rpc.pendingRequestCount?.() ?? 0) > 0 ||
+      hasOutstandingApprovals(rpc) ||
+      hasOutstandingInputs(rpc)
+    ) {
+      return false;
     }
-    if (!connection) {
-      let next: Promise<CodexRpc> | undefined;
-      next = (
-        options.rpc
-          ? Promise.resolve(options.rpc)
-          : connectCodex(config, () => {
-              if (connection === next) connection = undefined;
-            })
-      ).catch((error) => {
-        if (connection === next) connection = undefined;
-        throw error;
-      });
-      connection = next;
+    try {
+      const loaded = await pageAll(rpc, 'thread/loaded/list', {}, z.string());
+      for (const threadId of loaded) {
+        const header = await readThread(rpc, threadId, thread, false);
+        if (
+          !IDLE_THREAD_STATUSES.has(header.status.type) ||
+          (header.status.activeFlags?.length ?? 0) > 0
+        ) {
+          return false;
+        }
+      }
+    } catch {
+      return false;
     }
-    const rpc = await connection;
-    if (adapterClosed) {
-      if (!options.rpc) await rpc.close?.().catch(() => {});
-      throw new PierError('codex_disconnected', 'Codex adapter is closed.', 503);
+    return (
+      !hasActiveBorrows(rpc) &&
+      (rpc.pendingRequestCount?.() ?? 0) === 0 &&
+      !hasOutstandingApprovals(rpc) &&
+      !hasOutstandingInputs(rpc)
+    );
+  }
+
+  async function tryReattachControlSocket(oldConn: Promise<CodexRpc>, oldRpc: CodexRpc) {
+    let swapped = false;
+    try {
+      let recoveredEndpoint: string | undefined;
+      try {
+        recoveredEndpoint = await controlSocketEndpoint(config.home);
+      } catch {
+        return;
+      }
+      if (!recoveredEndpoint || adapterClosed || connection !== oldConn) return;
+      if (!(await isFallbackRpcIdle(oldRpc))) return;
+      if (adapterClosed || connection !== oldConn) return;
+      const countBeforeConnect = oldRpc.requestCount?.();
+      let disconnectedBeforeSwap = false;
+      let nextConn: Promise<CodexRpc> | undefined;
+      let nextRpc: CodexRpc;
+      try {
+        nextRpc = await connectCodex({ ...config, endpoint: recoveredEndpoint }, () => {
+          disconnectedBeforeSwap = true;
+          if (nextConn && connection === nextConn) connection = undefined;
+        });
+      } catch {
+        return;
+      }
+      if (
+        disconnectedBeforeSwap ||
+        adapterClosed ||
+        connection !== oldConn ||
+        hasActiveBorrows(oldRpc) ||
+        (oldRpc.pendingRequestCount?.() ?? 0) > 0 ||
+        oldRpc.requestCount?.() !== countBeforeConnect ||
+        hasOutstandingApprovals(oldRpc) ||
+        hasOutstandingInputs(oldRpc)
+      ) {
+        await nextRpc.close?.().catch(() => {});
+        return;
+      }
+      swapped = true;
+      nextConn = Promise.resolve(nextRpc);
+      connection = nextConn;
+      const closing = Promise.resolve()
+        .then(() => oldRpc.close?.())
+        .catch(() => {})
+        .finally(() => {
+          closingFallbacks.delete(closing);
+        });
+      closingFallbacks.add(closing);
+    } finally {
+      if (!swapped) {
+        nextControlSocketProbeAt = Date.now() + controlSocketProbeCooldownMs;
+      }
     }
-    observeInputs(rpc);
-    observeApprovals(rpc);
-    quota.attach(rpc);
-    if (listeners.size && observedRpc !== rpc) {
-      stopObserving?.();
-      observedRpc = rpc;
-      controlSubscriptions.clear();
-      void closePeer();
-      stopObserving = changes(rpc, publish, planCallbacks);
+  }
+
+  const open = async (): Promise<CodexRpc> => {
+    let probed = false;
+    while (true) {
+      if (adapterClosed) {
+        throw new PierError('codex_disconnected', 'Codex adapter is closed.', 503);
+      }
+      if (reattach) {
+        await reattach;
+        continue;
+      }
+      if (!connection) {
+        let next: Promise<CodexRpc> | undefined;
+        next = (
+          options.rpc
+            ? Promise.resolve(options.rpc)
+            : connectCodex(config, () => {
+                if (connection === next) connection = undefined;
+              }).then((connected) => {
+                if (connected.fallbackStdio) {
+                  nextControlSocketProbeAt = Date.now() + controlSocketProbeCooldownMs;
+                }
+                return connected;
+              })
+        ).catch((error) => {
+          if (connection === next) connection = undefined;
+          throw error;
+        });
+        connection = next;
+      }
+      const currentConn = connection;
+      const rpc = await currentConn;
+      if (adapterClosed) {
+        if (!options.rpc) await rpc.close?.().catch(() => {});
+        throw new PierError('codex_disconnected', 'Codex adapter is closed.', 503);
+      }
+      if (reattach || connection !== currentConn) {
+        continue;
+      }
+      if (
+        !options.rpc &&
+        rpc.fallbackStdio &&
+        !probed &&
+        !hasActiveBorrows(rpc) &&
+        Date.now() >= nextControlSocketProbeAt
+      ) {
+        probed = true;
+        const probe = tryReattachControlSocket(currentConn, rpc).finally(() => {
+          if (reattach === probe) reattach = undefined;
+        });
+        reattach = probe;
+        await probe;
+        continue;
+      }
+      borrowRpc(rpc);
+      observeInputs(rpc);
+      observeApprovals(rpc);
+      quota.attach(rpc);
+      if (listeners.size && observedRpc !== rpc) {
+        stopObserving?.();
+        observedRpc = rpc;
+        controlSubscriptions.clear();
+        void closePeer();
+        stopObserving = changes(rpc, publish, planCallbacks);
+      }
+      return rpc;
     }
-    return rpc;
   };
   const quota = createCodexQuota(open, options.quotaScope);
   async function openForProvider(providerId?: string): Promise<{
@@ -866,7 +1032,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   const mediaThread = (nativeId: string) => {
     let snapshot = mediaReads.get(nativeId);
     if (!snapshot) {
-      const load = (async () => {
+      const load = withBorrowScope(async () => {
         const rpc = await readRpcFor(nativeId);
         const source = await readTurns(rpc, nativeId, 'media');
         const [observed, projected] = await Promise.all([
@@ -874,7 +1040,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           legacy.project(source),
         ]);
         return projectObservedTurn(projected, observed.activeTurnId);
-      })();
+      }, true);
       snapshot = load.finally(() => {
         if (mediaReads.get(nativeId) === snapshot) mediaReads.delete(nativeId);
       });
@@ -908,7 +1074,9 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       return await liveApproval(rpc, t, decision, assigned);
     }
     // Only the original stdio process owns its pending requests. Socket observers can rejoin.
+    while (reattach) await reattach;
     const control = connection ? await connection : options.rpc;
+    if (control) borrowRpc(control);
     const rpc = control
       ? ((await control.openObserver?.(() => {})) ?? control)
       : await connectCodex(config, () => {});
@@ -1078,7 +1246,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       ...(interruptibleTurnId && { interruptibleTurnId }),
     };
   }
-  return {
+  const adapter: Adapter = {
     agent: 'codex',
     async nativeSessionRef(nativeId) {
       return { family: 'codex', storage: await canonicalStoragePath(config.home), nativeId };
@@ -1785,6 +1953,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       adapterClosed = true;
       inFlightDiskWalk = undefined;
       diskReconcileCooldownUntil = 0;
+      nextControlSocketProbeAt = 0;
       stopObserving?.();
       listeners.clear();
       livePlans.clear();
@@ -1795,7 +1964,42 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const active = connection;
       connection = undefined;
       const rpc = options.rpc ?? (active ? await active.catch(() => undefined) : undefined);
-      await rpc?.close?.();
+      await Promise.all([
+        Promise.resolve()
+          .then(() => rpc?.close?.())
+          .catch(() => undefined),
+        reattach?.catch(() => undefined),
+        ...closingFallbacks,
+      ]);
     },
+  };
+  const wrap = <Args extends unknown[], Result>(
+    fn: ((...args: Args) => Promise<Result>) | undefined,
+  ): ((...args: Args) => Promise<Result>) | undefined =>
+    fn ? (...args: Args) => withBorrowScope(() => fn(...args)) : undefined;
+  return {
+    ...adapter,
+    readQuota: wrap(adapter.readQuota),
+    readQuotaAttribution: wrap(adapter.readQuotaAttribution),
+    locate: wrap(adapter.locate),
+    setPermissionMode: wrap(adapter.setPermissionMode),
+    createModels: wrap(adapter.createModels),
+    create: wrap(adapter.create),
+    fork: wrap(adapter.fork),
+    observe: wrap(adapter.observe),
+    lookup: wrap(adapter.lookup)!,
+    inspectApprovals: wrap(adapter.inspectApprovals),
+    answerQuestion: wrap(adapter.answerQuestion),
+    decideApproval: wrap(adapter.decideApproval),
+    list: wrap(adapter.list)!,
+    read: wrap(adapter.read)!,
+    readObserved: wrap(adapter.readObserved),
+    readHistory: wrap(adapter.readHistory),
+    readToolBody: wrap(adapter.readToolBody),
+    interrupt: wrap(adapter.interrupt),
+    readImage: wrap(adapter.readImage),
+    readHtml: wrap(adapter.readHtml),
+    replyModels: wrap(adapter.replyModels),
+    send: wrap(adapter.send)!,
   };
 }
