@@ -36,6 +36,7 @@ export type ReplyModelReader = (
 interface CachedCatalog {
   at: number;
   catalog: ReplyModels;
+  generation: number;
 }
 
 export function createReplyModelReader(
@@ -60,7 +61,8 @@ export function createReplyModelReader(
     | undefined;
   let flagsGeneration = 0;
   let catalogExecutableKey: string | undefined;
-  let catalogGeneration = 0;
+  let binaryGeneration = 0;
+  let writeSeq = 0;
 
   async function readFlags(
     target: string,
@@ -185,15 +187,22 @@ export function createReplyModelReader(
   ): Promise<ReplyModels> {
     let task = refresh ? undefined : inFlight.get(cwd);
     if (!task) {
-      const gen = catalogGeneration;
+      const binGen = binaryGeneration;
+      const reqSeq = ++writeSeq;
       const runProbe = options.discover
         ? options.discover(cwd)
         : discoverNative(cwd, refresh, executableKey);
       task = runProbe
         .then((catalog) => {
-          // Never persist empty catalogs or stale results from a prior binary generation.
-          if (gen === catalogGeneration && catalog.models.length > 0) {
-            catalogs.set(cwd, { at: now(), catalog });
+          // Never persist empty catalogs, results from a prior binary generation, or a
+          // slower background SWR finishing after a newer explicit refresh: true.
+          const existing = catalogs.get(cwd);
+          if (
+            binGen === binaryGeneration &&
+            catalog.models.length > 0 &&
+            (!existing || reqSeq >= existing.generation)
+          ) {
+            catalogs.set(cwd, { at: now(), catalog, generation: reqSeq });
           }
           return catalog;
         })
@@ -256,7 +265,7 @@ export function createReplyModelReader(
     const executableKey = await claudeExecutableFingerprint(resolveTarget(), env);
     if (executableKey !== catalogExecutableKey) {
       if (catalogExecutableKey !== undefined) {
-        catalogGeneration += 1;
+        binaryGeneration += 1;
         catalogs.clear();
         inFlight.clear();
         cachedFlags = undefined;

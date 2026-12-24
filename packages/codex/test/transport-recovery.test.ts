@@ -621,3 +621,127 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     assert.equal(disconnects3, 1, 'consecutive silent timeouts evict wedged transport');
   },
 );
+
+test(
+  'Codex transport does not evict on abandoned slow thread/list with in-flight turn/start or concurrent slow reads during streaming',
+  { timeout: 15000 },
+  async (t) => {
+    const home = await mkdtemp(join(tmpdir(), 'codex-timeout-r1-guards-'));
+    const executable = join(home, 'streaming-codex.mjs');
+    t.after(() => rm(home, { recursive: true, force: true }));
+
+    await writeFile(
+      executable,
+      `#!/usr/bin/env node
+import { writeSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const home = process.env.CODEX_HOME;
+let streamTimer;
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialized') return;
+  if (method === 'initialize') {
+    writeSync(1, JSON.stringify({ id, result: { codexHome: home } }) + '\\n');
+    return;
+  }
+  if (method === 'thread/list') {
+    // Slow disk-walk scan that exceeds requestTimeoutMs (simulates abandoned reconcile walk).
+    return;
+  }
+  if (method === 'turn/start') {
+    // Healthy turn/start arrives shortly before thread/list times out and replies cleanly.
+    setTimeout(() => {
+      writeSync(1, JSON.stringify({ id, result: { turn: { id: 'turn-ok' } } }) + '\\n');
+    }, 100);
+    return;
+  }
+  if (method === 'stream/begin') {
+    streamTimer = setInterval(() => {
+      writeSync(
+        1,
+        JSON.stringify({
+          method: 'item/agentMessage/delta',
+          params: { threadId: 't1', turnId: 'turn-ok', delta: 'x' },
+        }) + '\\n',
+      );
+    }, 20);
+    writeSync(1, JSON.stringify({ id, result: { started: true } }) + '\\n');
+    return;
+  }
+  if (method === 'stream/end') {
+    clearInterval(streamTimer);
+    writeSync(1, JSON.stringify({ id, result: { stopped: true } }) + '\\n');
+    return;
+  }
+  if (method === 'thread/read') {
+    // Slow reads during streaming hit local timeout.
+    return;
+  }
+  if (method === 'model/list') {
+    writeSync(1, JSON.stringify({ id, result: { data: [], nextCursor: null } }) + '\\n');
+  }
+});`,
+      { mode: 0o700 },
+    );
+
+    let disconnects = 0;
+    const rpc = await connectCodex(
+      { home, executable, endpoint: 'stdio://', requestTimeoutMs: 140 },
+      () => {
+        disconnects += 1;
+      },
+    );
+    t.after(() => rpc.close?.());
+
+    // 1. Slow thread/list started first, then healthy turn/start is submitted before thread/list
+    //    times out: thread/list times out with 504, transport stays intact, turn/start succeeds!
+    const slowList = rpc.request('thread/list', { limit: 100 });
+    await sleep(80);
+    const healthyTurn = rpc.request('turn/start', { threadId: 't1', input: [] });
+    await assert.rejects(() => slowList, { code: 'codex_timeout', status: 504 });
+    assert.equal(
+      disconnects,
+      0,
+      'abandoned thread/list timeout must not tear down in-flight turn/start',
+    );
+    assert.deepEqual(await healthyTurn, { turn: { id: 'turn-ok' } });
+
+    // 2. Even standalone single slow thread/list timeout does not evict a healthy process.
+    await assert.rejects(() => rpc.request('thread/list', { limit: 100 }), {
+      code: 'codex_timeout',
+      status: 504,
+    });
+    assert.equal(disconnects, 0, 'single slow thread/list timeout must not evict');
+
+    // 3. During active item/agentMessage/delta streaming, concurrent and sequential slow
+    //    thread/read timeouts must NEVER evict the healthy transport.
+    await rpc.request('stream/begin', {});
+    await sleep(30);
+    const concurrentReads = await Promise.allSettled([
+      rpc.request('thread/read', { threadId: 't1', includeTurns: false }),
+      rpc.request('thread/read', { threadId: 't1', includeTurns: false }),
+    ]);
+    for (const res of concurrentReads) {
+      assert.equal(res.status, 'rejected');
+      assert.equal((res.reason as { code?: string }).code, 'codex_timeout');
+    }
+    await assert.rejects(
+      () => rpc.request('thread/read', { threadId: 't1', includeTurns: false }),
+      {
+        code: 'codex_timeout',
+        status: 504,
+      },
+    );
+    assert.equal(
+      disconnects,
+      0,
+      'streaming deltas must prevent read timeouts from evicting transport',
+    );
+    await rpc.request('stream/end', {});
+    assert.deepEqual(await rpc.request('model/list', { includeHidden: false, limit: 100 }), {
+      data: [],
+      nextCursor: null,
+    });
+  },
+);

@@ -260,6 +260,43 @@ test('refresh option bypasses fresh cache and cross-cwd reuse without corrupting
   assert.equal(probes, 4);
 });
 
+test('slow background SWR finishing after an explicit refresh: true never overwrites the fresher catalog', async () => {
+  let now = 70_000;
+  let probes = 0;
+  const slowSwr = deferred<ReplyModels>();
+  const fastRefresh = deferred<ReplyModels>();
+  const reader = createReplyModelReader(
+    'claude',
+    {},
+    {
+      now: () => now,
+      discover: async () => {
+        probes += 1;
+        if (probes === 1) return catalog('v1-initial');
+        if (probes === 2) return slowSwr.promise;
+        return fastRefresh.promise;
+      },
+    },
+  );
+
+  // Seed initial catalog, then enter stale window to trigger a slow background SWR.
+  assert.equal((await reader('/repo/a')).models[0].id, 'v1-initial');
+  now += DEFAULT_MODEL_CATALOG_FRESH_TTL_MS;
+  assert.equal((await reader('/repo/a')).models[0].id, 'v1-initial');
+  assert.equal(probes, 2);
+
+  // Explicit refresh starts after slowSwr and finishes first with fresh data.
+  const refreshPromise = reader('/repo/a', { refresh: true });
+  assert.equal(probes, 3);
+  fastRefresh.resolve(catalog('v3-explicit-refresh'));
+  assert.equal((await refreshPromise).models[0].id, 'v3-explicit-refresh');
+
+  // Slow background SWR resolves later with older data -> must NOT overwrite v3-explicit-refresh.
+  slowSwr.resolve(catalog('v2-stale-swr'));
+  await flushMicrotasks();
+  assert.equal((await reader('/repo/a')).models[0].id, 'v3-explicit-refresh');
+});
+
 test('--help flag parsing never caches empty output, invalidates on executable (mtimeMs, size) change, and honors refresh: true', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'claude-help-cache-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

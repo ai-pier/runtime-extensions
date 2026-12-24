@@ -53,6 +53,7 @@ export interface ConnectAcpOptions {
 
 interface PendingCall {
   method: string;
+  startedAt: number;
   startInboundSeq: number;
   startResponseSeq: number;
   resolve(value: unknown): void;
@@ -63,6 +64,8 @@ interface PendingCall {
 
 const EXIT_DRAIN_MS = 250;
 const STDERR_TAIL_CHARS = 2048;
+/** Short best-effort cleanup RPCs that must not evict an active session/prompt turn. */
+const BEST_EFFORT_CLEANUP_METHODS = new Set(['session/close']);
 
 function errorCodeOf(error: unknown, fallback: string): string {
   if (error && typeof error === 'object' && 'code' in error && error.code !== undefined) {
@@ -181,7 +184,10 @@ export async function connectAcp(
   let closedNotified = false;
   let inboundSeq = 0;
   let responseSeq = 0;
-  let consecutiveTimeouts = 0;
+  let consecutiveSilentTimeouts = 0;
+  let lastSilentTimeoutAt = 0;
+  let consecutiveNoResponseTimeouts = 0;
+  let lastNoResponseTimeoutAt = 0;
   let exitDrainTimer: NodeJS.Timeout | undefined;
   let closePromise: Promise<void> | undefined;
   const pending = new Map<number, PendingCall>();
@@ -269,13 +275,19 @@ export async function connectAcp(
     const hasMethod = typeof record.method === 'string';
     const hasId = typeof record.id === 'number' || typeof record.id === 'string';
     inboundSeq += 1;
+    // Any valid inbound frame proves the child is alive; reset silent timeout streak.
+    consecutiveSilentTimeouts = 0;
+    lastSilentTimeoutAt = 0;
 
-    // Response to one of our outgoing client requests.
-    if (!hasMethod && hasId && typeof record.id === 'number') {
+    // Response to one of our outgoing client requests (including late responses whose
+    // pending waiter already timed out or aborted — still proves RPC responsiveness).
+    if (!hasMethod && hasId && ('result' in record || 'error' in record)) {
+      responseSeq += 1;
+      consecutiveNoResponseTimeouts = 0;
+      lastNoResponseTimeoutAt = 0;
+      if (typeof record.id !== 'number') return;
       const call = pending.get(record.id);
       if (!call) return;
-      responseSeq += 1;
-      consecutiveTimeouts = 0;
       pending.delete(record.id);
       clearTimeout(call.timer);
       call.cleanupAbort?.();
@@ -375,6 +387,7 @@ export async function connectAcp(
       return new Promise((resolve, reject) => {
         const call: PendingCall = {
           method,
+          startedAt: performance.now(),
           startInboundSeq: inboundSeq,
           startResponseSeq: responseSeq,
           resolve,
@@ -391,23 +404,46 @@ export async function connectAcp(
           call.timer = setTimeout(() => {
             if (!pending.delete(id)) return;
             call.cleanupAbort?.();
-            consecutiveTimeouts += 1;
+            const nowMonotonic = performance.now();
             const silent = inboundSeq === call.startInboundSeq;
             const noResponse = responseSeq === call.startResponseSeq;
             const activePrompt = [...pending.values()].some((p) => p.method === 'session/prompt');
-            // Evict a wedged child so the caller pool respawns a healthy process on the next
-            // request without restarting the daemon; never replay an in-flight session/prompt.
+            const isBestEffortCleanup = BEST_EFFORT_CLEANUP_METHODS.has(method);
+
+            // Count only non-overlapping timeout windows so concurrent short timeouts
+            // never amplify into a false consecutive eviction while a prompt runs.
+            if (silent && !(activePrompt && isBestEffortCleanup)) {
+              if (consecutiveSilentTimeouts === 0 || call.startedAt >= lastSilentTimeoutAt) {
+                consecutiveSilentTimeouts += 1;
+                lastSilentTimeoutAt = nowMonotonic;
+              }
+            }
+            if (!activePrompt && noResponse) {
+              if (
+                consecutiveNoResponseTimeouts === 0 ||
+                call.startedAt >= lastNoResponseTimeoutAt
+              ) {
+                consecutiveNoResponseTimeouts += 1;
+                lastNoResponseTimeoutAt = nowMonotonic;
+              }
+            }
+
+            // Evict a wedged child so caller pools respawn a healthy process on the next
+            // request without restarting the daemon; never kill an active streaming prompt
+            // or let short best-effort cleanup RPCs evict an active turn.
             const shouldEvict =
               method === 'initialize' ||
-              (!activePrompt && noResponse) ||
-              (silent && consecutiveTimeouts >= 2) ||
-              (noResponse && consecutiveTimeouts >= 3);
+              (activePrompt
+                ? !isBestEffortCleanup && silent && noResponse && consecutiveSilentTimeouts >= 2
+                : (silent && noResponse) || (noResponse && consecutiveNoResponseTimeouts >= 2));
             reject(new PierError(`${errorPrefix}_timeout`, `${name} ${method} 请求超时。`, 504));
             if (shouldEvict) {
               diagnostics.publish({
                 stage: 'timeout-evict',
                 method,
-                consecutiveTimeouts,
+                consecutiveTimeouts: activePrompt
+                  ? consecutiveSilentTimeouts
+                  : Math.max(consecutiveSilentTimeouts, consecutiveNoResponseTimeouts),
                 activePrompt,
               });
               void shutdown(true);

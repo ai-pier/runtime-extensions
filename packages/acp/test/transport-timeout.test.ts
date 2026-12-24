@@ -195,3 +195,224 @@ rl.on('line', (line) => {
   assert.equal(promptResult.stopReason, 'end_turn');
   assert.deepEqual((await readFile(promptLog, 'utf8')).trim().split('\n'), ['prompt']);
 });
+
+test('ACP transport never evicts a streaming prompt across 3 control timeouts and exempts concurrent short session/close during silent tools', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'acp-timeout-r1-guards-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const agentScript = join(dir, 'guarded-acp.mjs');
+  await writeFile(
+    agentScript,
+    `#!/usr/bin/env node
+import readline from 'node:readline';
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: {} },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/prompt' && msg.params.mode === 'streaming') {
+    const tick = setInterval(() => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '.' } },
+        },
+      }) + '\\n');
+    }, 20);
+    setTimeout(() => {
+      clearInterval(tick);
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { stopReason: 'end_turn' },
+      }) + '\\n');
+    }, 420);
+    return;
+  }
+  if (msg.method === 'session/prompt' && msg.params.mode === 'silent-tool') {
+    // No inbound frames at all while the tool executes (simulates long silent shell command).
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { stopReason: 'end_turn' },
+      }) + '\\n');
+    }, 320);
+    return;
+  }
+  if (msg.method === 'session/ping') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { ok: true },
+    }) + '\\n');
+  }
+  // Ignore session/load, session/set_mode, and session/close so they hit caller timeoutMs.
+});
+`,
+    { mode: 0o755 },
+  );
+
+  let closeNotifications = 0;
+  const rpc = await connectAcp(
+    {
+      command: process.execPath,
+      args: [agentScript],
+      labels: { name: 'TestACP', errorPrefix: 'acp' },
+    },
+    () => {
+      closeNotifications += 1;
+    },
+  );
+  t.after(() => rpc.close?.());
+
+  // 1. Streaming prompt: 3 consecutive control RPC timeouts must NOT evict the live transport.
+  const streamingPrompt = rpc.request('session/prompt', {
+    sessionId: 's-stream',
+    mode: 'streaming',
+    prompt: [],
+  });
+  await delay(30);
+  for (let i = 0; i < 3; i += 1) {
+    await assert.rejects(
+      () => rpc.request('session/load', { sessionId: `other-${i}` }, { timeoutMs: 70 }),
+      { code: 'acp_timeout', status: 504 },
+    );
+  }
+  assert.equal(rpc.closed, false, 'streaming prompt must survive 3 control timeouts');
+  assert.equal(closeNotifications, 0);
+  assert.deepEqual(await streamingPrompt, { stopReason: 'end_turn' });
+
+  // 2. Silent tool execution: 2 concurrent short session/close timeouts + 2 overlapping
+  //    control timeouts in one window must NOT evict the active prompt.
+  const silentPrompt = rpc.request('session/prompt', {
+    sessionId: 's-silent',
+    mode: 'silent-tool',
+    prompt: [],
+  });
+  await delay(20);
+  const closeResults = await Promise.allSettled([
+    rpc.request('session/close', { sessionId: 'idle-1' }, { timeoutMs: 60 }),
+    rpc.request('session/close', { sessionId: 'idle-2' }, { timeoutMs: 60 }),
+  ]);
+  for (const res of closeResults) {
+    assert.equal(res.status, 'rejected');
+    assert.equal((res.reason as PierError).code, 'acp_timeout');
+  }
+  assert.equal(rpc.closed, false, 'concurrent session/close timeouts must not evict active prompt');
+
+  const overlappingControls = await Promise.allSettled([
+    rpc.request('session/set_mode', { sessionId: 's-silent', modeId: 'plan' }, { timeoutMs: 60 }),
+    rpc.request('session/set_mode', { sessionId: 's-silent', modeId: 'plan' }, { timeoutMs: 60 }),
+  ]);
+  for (const res of overlappingControls) {
+    assert.equal(res.status, 'rejected');
+    assert.equal((res.reason as PierError).code, 'acp_timeout');
+  }
+  assert.equal(
+    rpc.closed,
+    false,
+    'overlapping concurrent control timeouts count as one window, not two',
+  );
+  assert.equal(closeNotifications, 0);
+  assert.deepEqual(await silentPrompt, { stopReason: 'end_turn' });
+  assert.deepEqual(await rpc.request('session/ping', {}, { timeoutMs: 1_000 }), { ok: true });
+});
+
+test('ACP late valid JSON-RPC response updates responseSeq and resets consecutive timeout count', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'acp-late-response-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const agentScript = join(dir, 'late-reply-acp.mjs');
+  await writeFile(
+    agentScript,
+    `#!/usr/bin/env node
+import readline from 'node:readline';
+
+// Emit periodic notifications so inbound frames keep flowing while testing responseSeq recovery.
+const ping = setInterval(() => {
+  process.stdout.write(JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: { sessionId: 's1', update: { sessionUpdate: 'usage_update' } },
+  }) + '\\n');
+}, 25);
+ping.unref();
+
+let slowCount = 0;
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: {} },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/slow') {
+    slowCount += 1;
+    // Reply AFTER the 60ms caller timeout so the waiter was already removed.
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { late: slowCount },
+      }) + '\\n');
+    }, 100);
+    return;
+  }
+  if (msg.method === 'session/fast') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { ok: true },
+    }) + '\\n');
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  let closeNotifications = 0;
+  const rpc = await connectAcp(
+    {
+      command: process.execPath,
+      args: [agentScript],
+      labels: { name: 'TestACP', errorPrefix: 'acp' },
+    },
+    () => {
+      closeNotifications += 1;
+    },
+  );
+  t.after(() => rpc.close?.());
+
+  // Timeout #1: waiter times out at 60ms, then late response arrives at ~100ms and resets streak.
+  await assert.rejects(() => rpc.request('session/slow', {}, { timeoutMs: 60 }), {
+    code: 'acp_timeout',
+    status: 504,
+  });
+  await delay(80);
+  assert.equal(rpc.closed, false);
+
+  // Timeout #2: because the late response reset consecutiveNoResponseTimeouts, this counts as #1 again.
+  await assert.rejects(() => rpc.request('session/slow', {}, { timeoutMs: 60 }), {
+    code: 'acp_timeout',
+    status: 504,
+  });
+  assert.equal(rpc.closed, false, 'late response must reset consecutive no-response timeout count');
+  assert.equal(closeNotifications, 0);
+  assert.deepEqual(await rpc.request('session/fast', {}, { timeoutMs: 1_000 }), { ok: true });
+});

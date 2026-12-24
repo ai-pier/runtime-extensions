@@ -45,7 +45,8 @@ const DELIVERY_UNCERTAIN_METHODS = new Set([
   'turn/interrupt',
   'thread/queue/add',
 ]);
-const NETWORK_SENSITIVE_METHODS = new Set(['account/rateLimits/read']);
+/** Slow disk-walk or upstream network RPCs that must not evict on a single timeout. */
+const SLOW_OR_NETWORK_METHODS = new Set(['account/rateLimits/read', 'thread/list']);
 const DEAD_CONTROL_SOCKET_CODES = new Set([
   'ECONNREFUSED',
   'ENOENT',
@@ -309,7 +310,8 @@ export async function connectCodex(
   let protocolError = false;
   let inboundSeq = 0;
   let responseSeq = 0;
-  let consecutiveLocalTimeouts = 0;
+  let consecutiveSilentTimeouts = 0;
+  let lastSilentTimeoutAt = 0;
   const requests = new Map<number, { method: string; threadId?: string }>();
   let requestNumber = 0;
   const observers = new Set<(frame: unknown) => void>();
@@ -336,7 +338,7 @@ export async function connectCodex(
     diagnostics.publish({
       stage: 'timeout-evict',
       method,
-      consecutiveTimeouts: consecutiveLocalTimeouts,
+      consecutiveTimeouts: consecutiveSilentTimeouts,
     });
     onEnd();
     void wire?.stop(true);
@@ -346,6 +348,8 @@ export async function connectCodex(
       const msg = JSON.parse(frame);
       if (msg && typeof msg.method === 'string') {
         inboundSeq += 1;
+        consecutiveSilentTimeouts = 0;
+        lastSilentTimeoutAt = 0;
         for (const observer of observers) observer(msg);
       } else if (
         msg &&
@@ -355,7 +359,8 @@ export async function connectCodex(
       ) {
         inboundSeq += 1;
         responseSeq += 1;
-        consecutiveLocalTimeouts = 0;
+        consecutiveSilentTimeouts = 0;
+        lastSilentTimeoutAt = 0;
         client.receive({ ...msg, jsonrpc: '2.0' });
       }
     } catch (error) {
@@ -381,6 +386,7 @@ export async function connectCodex(
           ? new PierError('codex_protocol', 'Codex app-server sent a malformed JSON frame.', 502)
           : new PierError('codex_disconnected', 'Codex app-server connection was closed.', 503);
       const request = ++requestNumber;
+      const startedAt = performance.now();
       const startInboundSeq = inboundSeq;
       const startResponseSeq = responseSeq;
       requests.set(request, {
@@ -396,20 +402,31 @@ export async function connectCodex(
           !ended && (code === 0 || code == null) && /request timeout/i.test(detail);
         const isWrite = DELIVERY_UNCERTAIN_METHODS.has(method);
         if (isLocalTimeout) {
-          consecutiveLocalTimeouts += 1;
           const silentDuringRequest = inboundSeq === startInboundSeq;
           const noResponseDuringRequest = responseSeq === startResponseSeq;
-          const isNetworkSensitive = NETWORK_SENSITIVE_METHODS.has(method);
-          // Evict a wedged child/socket so subsequent requests reconnect cleanly without restarting
-          // the daemon. Never replay an already-sent write; write timeouts still return
-          // delivery_unknown and only evict once the transport is demonstrably silent.
+          const isSlowOrNetwork = SLOW_OR_NETWORK_METHODS.has(method);
+          if (silentDuringRequest) {
+            if (consecutiveSilentTimeouts === 0 || startedAt >= lastSilentTimeoutAt) {
+              consecutiveSilentTimeouts += 1;
+              lastSilentTimeoutAt = performance.now();
+            }
+          }
+          let hasOtherInFlightWrite = false;
+          for (const [reqId, entry] of requests) {
+            if (reqId !== request && DELIVERY_UNCERTAIN_METHODS.has(entry.method)) {
+              hasOtherInFlightWrite = true;
+              break;
+            }
+          }
+          // Non-initialize eviction requires complete transport silence during the timed-out
+          // call and no other in-flight write RPC, so streaming turns, abandoned slow
+          // thread/list scans, or concurrent slow reads never tear down a healthy process.
           const shouldEvict =
             method === 'initialize' ||
-            (!isWrite &&
-              !isNetworkSensitive &&
+            (silentDuringRequest &&
               noResponseDuringRequest &&
-              (silentDuringRequest || consecutiveLocalTimeouts >= 2)) ||
-            (silentDuringRequest && consecutiveLocalTimeouts >= 2);
+              !hasOtherInFlightWrite &&
+              ((!isWrite && !isSlowOrNetwork) || consecutiveSilentTimeouts >= 2));
           if (shouldEvict) evictWedgedTransport(method);
         }
         // json-rpc-2.0 uses code 0 for local disconnect, timeout and write errors.
