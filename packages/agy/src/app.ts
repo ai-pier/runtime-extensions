@@ -26,6 +26,7 @@ import {
 } from '@ai-pier/core';
 import {
   createAgyAppBridgeClient,
+  createBridgeHealthTracker,
   defaultBridgeSocketPath,
   type AgyAppBridge,
 } from './app-bridge.ts';
@@ -50,9 +51,10 @@ import { observeAgyFiles } from './watch.ts';
 import { createAppModelCache, mergeAppModels, resolveAppModelSlug } from './app-models.ts';
 import { type AgyModelReadOptions } from './model-cache.ts';
 import {
-  saveUploadedImages,
+  assertDirectoryWithinProject,
   canonicalPath,
   cleanupSavedUploads,
+  saveUploadedImages,
   type SavedUpload,
 } from './app-input.ts';
 import { createAppOverlay, emptySnapshot } from './app-overlay.ts';
@@ -82,7 +84,11 @@ export interface AgyAppOptions extends AgyAppQuotaHooks {
   watchFiles?: boolean;
 }
 
-export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
+export interface AgyAppAdapter extends Adapter {
+  readonly boundCwd: string | undefined;
+}
+
+export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter {
   const env = options.env ?? process.env;
   const executable = options.executable ?? 'agy';
   const profile = resolve(
@@ -119,6 +125,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
   let summaryInitialized = false;
   let reconcilingSummary = false;
   let summaryPending = false;
+  const healthTracker = createBridgeHealthTracker(bridge, enableCreate, canonicalPath);
   const modelCache = createAppModelCache({
     executable,
     env,
@@ -260,7 +267,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     const [snapshot, writers, health, waiting] = await Promise.all([
       snapshotFor(nativeId),
       checkWriters(profile, [nativeId]),
-      bridge.health(),
+      healthTracker.probe(),
       waitingForSession(session),
     ]);
     const activity = activityFor(session, writers, waiting);
@@ -288,8 +295,11 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     return { detail, ...(observation && { history: observation }) };
   }
 
-  const adapter: Adapter = {
+  const adapter: AgyAppAdapter = {
     agent: 'agy-app',
+    get boundCwd(): string | undefined {
+      return healthTracker.boundCwd;
+    },
     quotaCapabilities: quota.quotaCapabilities,
     quotaScope: quota.quotaScope,
     readQuota: quota.readQuota,
@@ -303,7 +313,11 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     },
     supportsImageInput: true,
     async list() {
-      const stored = (await listStoredSessions(profile)) ?? [];
+      const [rawStored] = await Promise.all([
+        listStoredSessions(profile),
+        enableCreate ? healthTracker.probe() : Promise.resolve(undefined),
+      ]);
+      const stored = rawStored ?? [];
       const childrenByParent = await loadActiveChildren();
       const waitByParent = new Map(
         [...childrenByParent].map(([parentId, rows]) => [parentId, waitSignatureFor(rows)]),
@@ -381,7 +395,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
     },
     async replyModels(nativeId: string, readOptions?: AgyModelReadOptions): Promise<ReplyModels> {
       await requireSession(nativeId);
-      const health = await bridge.health(true);
+      const health = await healthTracker.probe(true);
       if (!health?.canSend) {
         throw new PierError('session_read_only', readOnlyReason, 409);
       }
@@ -396,7 +410,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
       context?: { requestId?: string },
     ): Promise<Receipt> {
       await requireSession(nativeId);
-      const health = await bridge.health(true);
+      const health = await healthTracker.probe(true);
       if (!health?.canSend) {
         throw new PierError('session_read_only', readOnlyReason, 409);
       }
@@ -478,6 +492,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
       };
     },
     async close() {
+      healthTracker.close();
       listeners.clear();
       modelCache.clear();
       clear();
@@ -486,8 +501,9 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
   };
 
   if (enableCreate) {
+    void healthTracker.probe().catch(() => {});
     adapter.createModels = async (_cwd: string, readOptions?: AgyModelReadOptions) => {
-      const health = await bridge.health(true);
+      const health = await healthTracker.probe(true);
       if (!health?.canCreate) {
         throw new PierError(
           'create_unavailable',
@@ -505,7 +521,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
       settings?: ReplySettings,
       creation?: { requestId?: string },
     ): Promise<Receipt> => {
-      const health = await bridge.health(true);
+      const health = await healthTracker.probe(true);
       if (!health) {
         throw new PierError(
           'create_unavailable',
@@ -521,17 +537,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): Adapter {
         );
       }
       if (health.projectCwd) {
-        const [requestedDir, projectDir] = await Promise.all([
-          canonicalPath(cwd),
-          canonicalPath(health.projectCwd),
-        ]);
-        if (requestedDir !== projectDir) {
-          throw new PierError(
-            'invalid_directory',
-            `Antigravity App Sidecar 当前绑定项目目录为 ${projectDir}，请在该目录下新建会话。`,
-            409,
-          );
-        }
+        await assertDirectoryWithinProject(cwd, health.projectCwd);
       }
       const hasImages = Boolean(images?.length);
       let model: string | undefined;

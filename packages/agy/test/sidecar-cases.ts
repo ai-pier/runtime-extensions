@@ -27,13 +27,16 @@ test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and p
   const profile = root;
   const configDir = join(root, 'config');
   const realWork = join(root, 'real-work');
+  const subWork = join(realWork, 'subproject');
   const linkWork = join(root, 'link-work');
   const otherWork = join(root, 'other-work');
+  const escapeLink = join(realWork, 'escape-link');
   await mkdir(profile, { recursive: true });
   await mkdir(join(configDir, 'projects'), { recursive: true });
-  await mkdir(realWork, { recursive: true });
+  await mkdir(subWork, { recursive: true });
   await mkdir(otherWork, { recursive: true });
   await symlink(realWork, linkWork);
+  await symlink(otherWork, escapeLink);
   t.after(() => rm(root, { recursive: true, force: true }));
 
   const projectId = randomUUID();
@@ -55,6 +58,8 @@ test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and p
 
   const existingId = randomUUID();
   const createdId = randomUUID();
+  const subCreatedId = randomUUID();
+  let createCount = 0;
   seedAppDb(profile, [
     {
       id: existingId,
@@ -110,9 +115,10 @@ test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and p
           return { stdout: JSON.stringify({ response: { sendMessage: {} } }), stderr: '' };
         }
         if (args[0] === 'new-conversation') {
+          const nextId = createCount++ === 0 ? createdId : subCreatedId;
           return {
             stdout: JSON.stringify({
-              response: { newConversation: { prompt: args.at(-1), conversationId: createdId } },
+              response: { newConversation: { prompt: args.at(-1), conversationId: nextId } },
             }),
             stderr: '',
           };
@@ -172,6 +178,7 @@ test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and p
   assert.equal(detail.access.mode, 'reply');
   assert.equal(detail.canConfigureReply, true);
   assert.equal(detail.acceptsImages, true);
+  assert.equal(adapter.boundCwd, realWork);
 
   // Reply models include both concrete catalog models (acceptsImages=true) and official tiers.
   const models = await service.replyModels(publicId);
@@ -236,12 +243,38 @@ test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and p
   assert.equal(flushedUser?.sourceMessageId, reqId);
   assert.equal(afterFlush.messages.at(-1)?.text, 'Done');
 
-  // Create rejects mismatched workspace directory.
+  // Create rejects mismatched workspace directory and exposes structured { boundCwd } details.
   const badCreate = await service.prepareCreate('agy-app', otherWork, randomUUID(), 'wrong dir');
-  await assert.rejects(() => badCreate.deliver(), {
-    code: 'invalid_directory',
-    status: 409,
-  });
+  await assert.rejects(
+    () => badCreate.deliver(),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      const err = error as { code?: string; status?: number; details?: unknown };
+      assert.equal(err.code, 'invalid_directory');
+      assert.equal(err.status, 409);
+      assert.deepEqual(err.details, { boundCwd: realWork });
+      return true;
+    },
+  );
+
+  // Create rejects symlinks escaping outside the bound project directory.
+  const escapeCreate = await service.prepareCreate(
+    'agy-app',
+    escapeLink,
+    randomUUID(),
+    'symlink escape',
+  );
+  await assert.rejects(
+    () => escapeCreate.deliver(),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      const err = error as { code?: string; status?: number; details?: unknown };
+      assert.equal(err.code, 'invalid_directory');
+      assert.equal(err.status, 409);
+      assert.deepEqual(err.details, { boundCwd: realWork });
+      return true;
+    },
+  );
 
   // Create accepts symlink-equivalent project workspace and makes new session immediately readable.
   const createReqId = randomUUID();
@@ -264,7 +297,23 @@ test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and p
   assert.equal(newDetail.messages[0].sourceMessageId, createReqId);
   assert.equal(newDetail.messages[0].text, '-start new chat');
 
-  // Stop sidecar -> adapter seamlessly degrades back to read-only.
+  // Create accepts a valid subdirectory within the bound project workspace.
+  const subReqId = randomUUID();
+  const subCreate = await service.prepareCreate(
+    'agy-app',
+    subWork,
+    subReqId,
+    'start in subdirectory',
+  );
+  const subReceipt = await subCreate.deliver();
+  assert.equal(subReceipt.nativeId, subCreatedId);
+  assert.equal(subReceipt.clientMessageId, subReqId);
+  const subDetail = await service.read(subReceipt.sessionId);
+  assert.equal(subDetail.session.nativeId, subCreatedId);
+  assert.equal(subDetail.session.cwd, subWork);
+  assert.equal(subDetail.messages[0].text, 'start in subdirectory');
+
+  // Stop sidecar -> adapter seamlessly degrades back to read-only and clears boundCwd.
   await sidecar.close();
   await delay(10);
   await assert.rejects(() => adapter.send(existingId, 'after stop'), {
@@ -274,6 +323,7 @@ test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and p
   const degraded = await service.read(publicId);
   assert.equal(degraded.access.mode, 'read-only');
   assert.equal(degraded.canConfigureReply, undefined);
+  assert.equal(adapter.boundCwd, undefined);
 });
 
 test('Agy App Sidecar sanitizes agentapi error output without leaking prompt arguments', async (t) => {
@@ -371,6 +421,8 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
 
   const existingId = randomUUID();
   const createdId = randomUUID();
+  const subCreatedId = randomUUID();
+  let createCount = 0;
   seedAppDb(profile, [
     {
       id: existingId,
@@ -415,9 +467,10 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
           return { stdout: JSON.stringify({ response: { sendMessage: {} } }), stderr: '' };
         }
         if (args[0] === 'new-conversation') {
+          const nextId = createCount++ === 0 ? createdId : subCreatedId;
           return {
             stdout: JSON.stringify({
-              response: { newConversation: { prompt: args.at(-1), conversationId: createdId } },
+              response: { newConversation: { prompt: args.at(-1), conversationId: nextId } },
             }),
             stderr: '',
           };
@@ -590,4 +643,95 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
 
   // 5. Helper round-trip check
   assert.equal(formatPromptWithImagePaths('hi', []), 'hi');
+});
+
+test('Agy App exposes boundCwd via list/health, clears it when canCreate is false, and enforces subdir boundaries', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'b'));
+  const profile = root;
+  const realWork = join(root, 'real-work');
+  const nestedSub = join(realWork, 'apps', 'demo');
+  const siblingPrefixWork = join(root, 'real-work-sibling');
+  const otherWork = join(root, 'other-work');
+  const escapeLink = join(realWork, 'escape-link');
+  await mkdir(nestedSub, { recursive: true });
+  await mkdir(siblingPrefixWork, { recursive: true });
+  await mkdir(otherWork, { recursive: true });
+  await symlink(otherWork, escapeLink);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  let canCreate = true;
+  let nextId = randomUUID();
+  const bridge = {
+    async health() {
+      return {
+        ok: true as const,
+        protocolVersion: 1,
+        canSend: true,
+        canCreate,
+        ...(canCreate && { projectId: randomUUID(), projectCwd: realWork }),
+      };
+    },
+    async send(input: { conversationId: string }) {
+      return { conversationId: input.conversationId };
+    },
+    async create() {
+      return { conversationId: nextId };
+    },
+  };
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    bridge,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => adapter.close?.());
+
+  // list() refreshes boundCwd without requiring a prior read() or create().
+  await adapter.list();
+  assert.equal(adapter.boundCwd, realWork);
+
+  // Deeply nested subdirectory under realWork succeeds.
+  const created = await adapter.create!(nestedSub, 'hello nested');
+  assert.equal(created.nativeId, nextId);
+  const located = await adapter.locate!(nextId);
+  assert.equal(located.cwd, nestedSub);
+
+  // Sibling with matching path prefix, parent dir, and symlink escape (including nonexistent leaf) are rejected.
+  for (const invalidDir of [
+    siblingPrefixWork,
+    root,
+    escapeLink,
+    join(escapeLink, 'not-created-yet'),
+  ]) {
+    await assert.rejects(
+      () => adapter.create!(invalidDir, 'should reject'),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        const err = error as { code?: string; status?: number; details?: unknown };
+        assert.equal(err.code, 'invalid_directory');
+        assert.equal(err.status, 409);
+        assert.deepEqual(err.details, { boundCwd: realWork });
+        return true;
+      },
+    );
+  }
+
+  // When canCreate becomes false, boundCwd clears to undefined.
+  canCreate = false;
+  await adapter.list();
+  assert.equal(adapter.boundCwd, undefined);
+
+  // When allowCreate is explicitly false, boundCwd always stays undefined even if bridge has projectCwd.
+  canCreate = true;
+  const readOnlyAdapter = createAgyAppAdapter({
+    profile,
+    bridge,
+    allowCreate: false,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => readOnlyAdapter.close?.());
+  await readOnlyAdapter.list();
+  assert.equal(readOnlyAdapter.boundCwd, undefined);
 });

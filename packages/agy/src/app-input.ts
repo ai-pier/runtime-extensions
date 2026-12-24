@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, realpath, unlink, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { PierError, type ReplyImage } from '@ai-pier/core';
 
 const maxUploadImageBytes = 24 * 1024 * 1024;
@@ -19,10 +19,45 @@ export interface SavedUpload {
 }
 
 export async function canonicalPath(dir: string): Promise<string> {
+  const resolved = resolve(dir);
   try {
-    return await realpath(dir);
+    return await realpath(resolved);
   } catch {
-    return resolve(dir);
+    const trailing: string[] = [];
+    let current = resolved;
+    while (true) {
+      const parent = dirname(current);
+      if (parent === current) return resolved;
+      trailing.unshift(basename(current));
+      current = parent;
+      try {
+        return join(await realpath(current), ...trailing);
+      } catch {
+        // Walk up until an existing ancestor can be canonicalized.
+      }
+    }
+  }
+}
+
+export function isWithinDirectory(baseDir: string, targetDir: string): boolean {
+  if (targetDir === baseDir) return true;
+  const rel = relative(baseDir, targetDir);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+export async function assertDirectoryWithinProject(cwd: string, projectCwd: string): Promise<void> {
+  const [requestedDir, projectDir] = await Promise.all([
+    canonicalPath(cwd),
+    canonicalPath(projectCwd),
+  ]);
+  if (!isWithinDirectory(projectDir, requestedDir)) {
+    throw new PierError(
+      'invalid_directory',
+      `Antigravity App Sidecar 当前绑定项目目录为 ${projectDir}，请在该目录或其子目录下新建会话。`,
+      409,
+      undefined,
+      { boundCwd: projectDir },
+    );
   }
 }
 

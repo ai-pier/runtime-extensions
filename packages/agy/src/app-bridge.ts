@@ -287,3 +287,43 @@ export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
     },
   };
 }
+
+export interface BridgeHealthTracker {
+  readonly boundCwd: string | undefined;
+  probe(force?: boolean): Promise<BridgeHealth | undefined>;
+  close(): void;
+}
+
+export function createBridgeHealthTracker(
+  bridge: AgyAppBridge,
+  enableCreate: boolean,
+  resolvePath: (dir: string) => Promise<string>,
+): BridgeHealthTracker {
+  let cachedBoundCwd: string | undefined;
+  let epoch = 0;
+  let closed = false;
+
+  return {
+    get boundCwd(): string | undefined {
+      return enableCreate ? cachedBoundCwd : undefined;
+    },
+    async probe(force = false): Promise<BridgeHealth | undefined> {
+      const currentEpoch = ++epoch;
+      const health = await bridge.health(force).catch(() => undefined);
+      if (closed || currentEpoch !== epoch) return health;
+      if (!enableCreate || !health?.canCreate || !health.projectCwd) {
+        cachedBoundCwd = undefined;
+        return health;
+      }
+      const resolved = await resolvePath(health.projectCwd);
+      if (!closed && currentEpoch === epoch) {
+        cachedBoundCwd = resolved;
+      }
+      return health;
+    },
+    close() {
+      closed = true;
+      cachedBoundCwd = undefined;
+    },
+  };
+}
