@@ -5,7 +5,6 @@ import {
   validateReplySettings,
   type Adapter,
   type NativeSession,
-  type PierMcpAccess,
   type ReplySettings,
   type Receipt,
 } from '@ai-pier/core';
@@ -14,6 +13,12 @@ import { readRegistration, sessionAccess, type Inventory } from './activity.ts';
 import { openNativeContinuation, resumeClaude } from './native.ts';
 import { normalizeClaudeDisallowedTools, reportNativeError } from './native-process.ts';
 import { turnChanged } from './continuation.ts';
+import {
+  createStartWriters,
+  type RetainedEntry,
+  type RetainedTurnParams,
+  type WriterIdentityFields,
+} from './writer-start.ts';
 import type { CompatibleOptions } from './index.ts';
 import type { createProfileReader } from './profile-reader.ts';
 import type { trackTurns } from './turn-tracker.ts';
@@ -33,16 +38,7 @@ interface Dependencies {
   rememberedPermissions: LRUCache<string, string>;
   resolveProviderLaunch: ReturnType<typeof providerResolver>;
   assertOpen(): void;
-}
-
-interface WriterIdentityFields {
-  cwd: string;
-  model?: string;
-  effort?: string;
-  permissionMode?: string;
-  disallowedTools?: readonly string[];
-  mcpAccess?: PierMcpAccess;
-  providerFingerprint: string;
+  isClosed(): boolean;
 }
 
 function buildWriterIdentity(fields: WriterIdentityFields): string {
@@ -68,6 +64,7 @@ export function createWriters({
   rememberedPermissions,
   resolveProviderLaunch,
   assertOpen,
+  isClosed,
 }: Dependencies) {
   const {
     agent,
@@ -80,16 +77,17 @@ export function createWriters({
   } = options;
   const currentExecutable = () => options.resolveExecutable?.().executable ?? executable;
   const { inFlight, holdSession, confirmInput, changed } = tracker;
-  const retained = new Map<
-    string,
-    {
-      identity: string;
-      identityFields: WriterIdentityFields;
-      process: ReturnType<typeof openNativeContinuation>;
-      timeout?: NodeJS.Timeout;
-      finished?: Promise<void>;
-    }
-  >();
+  const retained = new Map<string, RetainedEntry>();
+
+  function continuationExtraArgs(providerExtraArgs: readonly string[]) {
+    const baseExtraArgs = [...(extraArgs ?? []), ...providerExtraArgs];
+    return options.allowBypassEscalationFlag &&
+      permissionModes.supportsAllowBypass() &&
+      !baseExtraArgs.includes('--allow-dangerously-skip-permissions')
+      ? [...baseExtraArgs, '--allow-dangerously-skip-permissions']
+      : baseExtraArgs;
+  }
+
   async function accessFor(inventory: Inventory, session: NativeSession) {
     if (inFlight.has(session.nativeId) && !activeTurn(session.nativeId)) {
       return {
@@ -109,6 +107,7 @@ export function createWriters({
   function activeTurn(nativeId: string) {
     return retained.get(nativeId)?.process.activeTurnId;
   }
+
   async function target(nativeId: string, turnId: string, newInputId?: string) {
     assertOpen();
     const entry = retained.get(nativeId);
@@ -122,11 +121,13 @@ export function createWriters({
     if (access.mode === 'read-only') throw new PierError('read_only', access.reason, 409);
     return { entry, session };
   }
+
   async function interrupt(nativeId: string, turnId: string) {
     const { entry } = await target(nativeId, turnId);
     await entry.process.interrupt(turnId);
     if (!entry.process.running) await entry.finished;
   }
+
   async function setPermissionMode(nativeId: string, mode: string) {
     assertOpen();
     const session = await history.lookup(nativeId);
@@ -151,7 +152,7 @@ export function createWriters({
       if (inFlight.has(nativeId)) {
         throw new PierError(
           'permission_mode_unavailable',
-          `${agentName(agent)} 首轮执行无常驻控制通道，无法在当前轮次中途切换权限模式；请等待本轮结束后再切换。`,
+          `${agentName(agent)} 当前轮次无常驻控制通道，无法中途切换权限模式；请等待本轮结束后再切换。`,
           409,
         );
       }
@@ -161,6 +162,133 @@ export function createWriters({
     changed(nativeId);
     return { permissionMode: mode };
   }
+
+  /**
+   * Shared execution lifecycle for retained continuation turns (create, fork, and
+   * stream-json send): resolves as soon as the turn is admitted, keeps session
+   * ownership held until the native run drains, retains healthy idle writers up
+   * to the bounded LRU cap, and cleans up deterministically on error or close.
+   */
+  function runRetainedTurn(params: RetainedTurnParams): Promise<Receipt> {
+    const {
+      writer,
+      getSessionId,
+      text,
+      images,
+      requestId,
+      onStream,
+      confirm,
+      effectiveSettings,
+      providerId,
+      isProxy,
+      onAdmitted,
+    } = params;
+    let hold = params.hold;
+    clearTimeout(writer.timeout);
+    writer.timeout = undefined;
+    return new Promise<Receipt>((resolve, reject) => {
+      let settled = false;
+      const admit = (receipt: Receipt) => {
+        if (settled) return;
+        settled = true;
+        const id = receipt.nativeId || getSessionId();
+        const currentPermission =
+          writer.identityFields.permissionMode ?? effectiveSettings?.permissionMode;
+        if (currentPermission) {
+          rememberedPermissions.set(id, currentPermission);
+        }
+        onAdmitted?.(receipt);
+        resolve(receipt);
+      };
+      const run = async () => {
+        const receipt = await writer.process.send(
+          text,
+          images,
+          requestId,
+          onStream,
+          confirm,
+          (rolloverReceipt, nextId) => {
+            hold.release();
+            hold = holdSession(getSessionId(), nextId);
+            admit(rolloverReceipt);
+          },
+          admit,
+        );
+        try {
+          const boundId = receipt.nativeId || getSessionId();
+          const observedScope = quota.sessionScope(boundId);
+          if (!isProxy && observedScope)
+            await providers?.remember(boundId, providerId, observedScope);
+          const settledPermission =
+            writer.identityFields.permissionMode ?? effectiveSettings?.permissionMode;
+          if (settledPermission) {
+            rememberedPermissions.set(boundId, settledPermission);
+          }
+          if (!writer.process.ready) {
+            await writer.process.close();
+            return receipt;
+          }
+          const owner = writer.process;
+          const registration = owner.pid ? await readRegistration(profile, owner.pid) : undefined;
+          // A result proves this turn ran. Only the native process registry can
+          // prove this writer can be kept for a later turn on the original ID.
+          if (
+            registration?.sessionId !== boundId ||
+            !owner.ready ||
+            retained.get(boundId) !== writer
+          ) {
+            await owner.close();
+            return receipt;
+          }
+          writer.timeout = setTimeout(() => void owner.close(), 30_000);
+          writer.timeout.unref();
+          // Keep the most recently used idle writers. Active turns never
+          // consume this budget or get evicted by another session.
+          retained.delete(boundId);
+          retained.set(boundId, writer);
+          const idle = [...retained.values()].filter((item) => item.process.ready);
+          if (idle.length > 4) void idle[0].process.close();
+          return receipt;
+        } catch (error) {
+          await writer.process.close();
+          throw error;
+        }
+      };
+      writer.finished = run()
+        .finally(() => {
+          hold.release();
+          changed(getSessionId());
+        })
+        .then(
+          (receipt) => admit(receipt),
+          (error) => {
+            if (settled) reportNativeError('continuation-drain', error);
+            else {
+              settled = true;
+              reject(error);
+            }
+          },
+        );
+    });
+  }
+
+  const { create, fork } = createStartWriters({
+    options,
+    history,
+    tracker,
+    quota,
+    modelsFor,
+    permissionModes,
+    resolveProviderLaunch,
+    retained,
+    currentExecutable,
+    continuationExtraArgs,
+    buildWriterIdentity,
+    runRetainedTurn,
+    assertOpen,
+    isClosed,
+  });
+
   const send: Adapter['send'] = async (nativeId, text, images, settings, context) => {
     if (context?.delivery) {
       const { mode, turnId } = context.delivery;
@@ -268,25 +396,23 @@ export function createWriters({
         }
         if (!entry) {
           const releaseOnClose = launchProvider.release;
-          const continuationExtraArgs =
-            options.allowBypassEscalationFlag &&
-            permissionModes.supportsAllowBypass() &&
-            !baseExtraArgs.includes('--allow-dangerously-skip-permissions')
-              ? [...baseExtraArgs, '--allow-dangerously-skip-permissions']
-              : baseExtraArgs;
+          let created!: RetainedEntry;
           const process = openNativeContinuation(
-            { ...launch, extraArgs: continuationExtraArgs },
+            { ...launch, extraArgs: continuationExtraArgs(launchProvider.extraArgs) },
             session,
             effectiveSettings,
             async () => {
-              clearTimeout(retained.get(nativeId)?.timeout);
-              retained.delete(nativeId);
+              if (retained.get(nativeId) === created) {
+                clearTimeout(created.timeout);
+                retained.delete(nativeId);
+              }
               await releaseOnClose?.();
             },
             () => changed(nativeId),
           );
           releaseTransferred = true;
-          entry = { identity, identityFields, process };
+          created = { identity, identityFields, process };
+          entry = created;
           retained.set(nativeId, entry);
         }
         if (!releaseTransferred) {
@@ -296,89 +422,18 @@ export function createWriters({
           checkIdle();
           if (retained.get(nativeId) !== entry) throw turnChanged();
         }
-        clearTimeout(entry.timeout);
-        entry.timeout = undefined;
-        const writer = entry;
-        // Return the receipt as soon as the native process confirms admission
-        // (matching create/fork/steer) so the daemon journal releases its session
-        // lock while the turn drains in the background. Keep session ownership
-        // held until the final native run and any rollover chain complete.
-        return new Promise<Receipt>((resolve, reject) => {
-          let hold = holdSession(nativeId, context.requestId);
-          let settled = false;
-          const admit = (receipt: Receipt) => {
-            if (settled) return;
-            settled = true;
-            const currentPermission =
-              writer.identityFields.permissionMode ?? effectiveSettings?.permissionMode;
-            if (currentPermission) {
-              rememberedPermissions.set(nativeId, currentPermission);
-            }
-            resolve(receipt);
-          };
-          const run = async () => {
-            const receipt = await writer.process.send(
-              text,
-              images ?? [],
-              context.requestId,
-              context.onStream,
-              confirm,
-              (receipt, nextId) => {
-                hold.release();
-                hold = holdSession(nativeId, nextId);
-                admit(receipt);
-              },
-              admit,
-            );
-            const observedScope = quota.sessionScope(nativeId);
-            if (!launchProvider.isProxy && observedScope)
-              await providers?.remember(nativeId, launchProvider.providerId, observedScope);
-            const settledPermission =
-              writer.identityFields.permissionMode ?? effectiveSettings?.permissionMode;
-            if (settledPermission) {
-              rememberedPermissions.set(nativeId, settledPermission);
-            }
-            if (writer.process.ready) {
-              const owner = writer.process;
-              const registration = owner.pid
-                ? await readRegistration(profile, owner.pid)
-                : undefined;
-              // A result proves this turn ran. Only the native process registry can
-              // prove this writer can be kept for a later turn on the original ID.
-              if (
-                registration?.sessionId !== nativeId ||
-                !owner.ready ||
-                retained.get(nativeId) !== writer
-              ) {
-                await owner.close();
-                return receipt;
-              }
-              writer.timeout = setTimeout(() => void owner.close(), 30_000);
-              writer.timeout.unref();
-              // Keep the most recently used idle writers. Active turns never
-              // consume this budget or get evicted by another session.
-              retained.delete(nativeId);
-              retained.set(nativeId, writer);
-              const idle = [...retained.values()].filter((item) => item.process.ready);
-              if (idle.length > 4) void idle[0].process.close();
-            }
-            return receipt;
-          };
-          writer.finished = run()
-            .finally(() => {
-              hold.release();
-              changed(nativeId);
-            })
-            .then(
-              (receipt) => admit(receipt),
-              (error) => {
-                if (settled) reportNativeError('continuation-drain', error);
-                else {
-                  settled = true;
-                  reject(error);
-                }
-              },
-            );
+        return runRetainedTurn({
+          writer: entry,
+          getSessionId: () => nativeId,
+          hold: holdSession(nativeId, context.requestId),
+          text,
+          images: images ?? [],
+          requestId: context.requestId,
+          onStream: context.onStream,
+          confirm: (failed) => confirm(failed),
+          effectiveSettings,
+          providerId: launchProvider.providerId,
+          isProxy: launchProvider.isProxy,
         });
       }
       if (retained.has(nativeId))
@@ -413,6 +468,7 @@ export function createWriters({
       if (!releaseTransferred) await launchProvider.release?.();
     }
   };
+
   async function close() {
     await Promise.all(
       [...retained.values()].map(async ({ process, finished }) => {
@@ -421,11 +477,23 @@ export function createWriters({
       }),
     );
   }
+
   function ownsIdle(nativeId: string, inventory: Inventory) {
     const writer = retained.get(nativeId)?.process;
     if (!writer?.ready || !writer.pid || !('sessions' in inventory)) return false;
     const registrations = inventory.sessions.get(nativeId);
     return registrations?.length === 1 && registrations[0].pid === writer.pid;
   }
-  return { send, interrupt, setPermissionMode, accessFor, activeTurn, ownsIdle, close };
+
+  return {
+    create,
+    fork,
+    send,
+    interrupt,
+    setPermissionMode,
+    accessFor,
+    activeTurn,
+    ownsIdle,
+    close,
+  };
 }

@@ -57,11 +57,11 @@ import {
 import { decode, fullThread, item, summary, thread, turn } from './protocol.ts';
 import type { FullThread, Thread as CodexThreadHeader } from './protocol.ts';
 import {
-  canReviewApprovals,
   hasOutstandingApprovals,
   liveApproval,
   observeApprovals,
   reportApprovalDiagnostic,
+  resolveLiveApprovals,
   waitingForApproval,
 } from './approvals.ts';
 import {
@@ -1197,7 +1197,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     }
     const [
       canFork,
-      canReview,
+      approvals,
       pendingQuestions,
       interruptibleTurnId,
       { steerableTurnId, queuedMessages },
@@ -1208,8 +1208,8 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         waitingForApproval(t) &&
         (await activeOwner(rpc, t)) &&
         (await owned(rpc, t.id))
-          ? canReviewApprovals(rpc, t, assigned ?? nativeProviderId)
-          : false)(),
+          ? resolveLiveApprovals(rpc, t, assigned ?? nativeProviderId)
+          : [])(),
       context.mode === 'available' ? questionsFor(rpc, projected, route) : [],
       context.mode === 'available' ? interruptibleTurn(rpc, t, route) : undefined,
       (async () => {
@@ -1218,6 +1218,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         return { steerableTurnId: turnId, queuedMessages: queued };
       })(),
     ]);
+    const canReview = approvals.length > 0;
     const replySelection: ReplySettings | undefined =
       t.model || permissionMode
         ? {
@@ -1239,6 +1240,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       turns: summarizeTurns(t),
       ...(t.history && { history: t.history }),
       canReview,
+      ...(approvals.length > 0 && { approvals }),
       ...(steerableTurnId && { steerableTurnId }),
       ...(queuedMessages && { queueableTurnId: steerableTurnId, queuedMessages }),
       ...(pendingQuestions.length && { pendingQuestions }),

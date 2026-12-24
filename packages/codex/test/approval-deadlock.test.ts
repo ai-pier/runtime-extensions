@@ -822,14 +822,15 @@ test('Codex canReview aligns with actual displayable approvals across fresh inst
   const adapter = createCodexAdapter({ home: dir, rpc });
   t.after(() => adapter.close?.());
 
-  // 1. Fresh instance without observed approval frame -> canReview=false, canFork=true, interruptibleTurnId present
+  // 1. Fresh instance without observed approval frame -> canReview=false, approvals omitted, canFork=true, interruptibleTurnId present
   const fresh = await adapter.read('one');
   assert.equal(fresh.canReview, false);
+  assert.equal(fresh.approvals, undefined);
   assert.equal(fresh.canFork, true);
   assert.equal(fresh.interruptibleTurnId, 'turn-active');
   assert.ok(events.some((e) => e.stage === 'detail' && e.outcome === 'empty_approval_cache'));
 
-  // 2. Live approval arrives -> canReview flips to true and inspectApprovals returns the card
+  // 2. Live approval arrives -> canReview flips to true, detail.approvals projects the card directly, and inspectApprovals matches
   emit({
     id: 'req-live',
     method: 'item/commandExecution/requestApproval',
@@ -837,13 +838,15 @@ test('Codex canReview aligns with actual displayable approvals across fresh inst
   });
   const live = await adapter.read('one');
   assert.equal(live.canReview, true);
-  assert.equal((await adapter.inspectApprovals!('one')).length, 1);
+  assert.equal(live.approvals?.length, 1);
+  assert.deepEqual(await adapter.inspectApprovals!('one'), live.approvals);
 
-  // 3. Request withdrawn via serverRequest/resolved -> canReview flips back to false while canFork stays true
+  // 3. Request withdrawn via serverRequest/resolved -> canReview flips back to false, approvals omitted, while canFork stays true
   events.length = 0;
   emit({ method: 'serverRequest/resolved', params: { threadId: 'one', requestId: 'req-live' } });
   const withdrawn = await adapter.read('one');
   assert.equal(withdrawn.canReview, false);
+  assert.equal(withdrawn.approvals, undefined);
   assert.equal(withdrawn.canFork, true);
   assert.equal(withdrawn.interruptibleTurnId, 'turn-active');
   assert.ok(events.some((e) => e.stage === 'detail' && e.outcome === 'empty_approval_cache'));

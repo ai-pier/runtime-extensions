@@ -17,6 +17,7 @@ import {
 const approvalDiagnostics = channel('ai-pier.codex.approval');
 const DEFAULT_REPLAY_WAIT_MS = 2_000;
 const DETAIL_PROBE_WAIT_MS = 250;
+const DETAIL_PROBE_TIMEOUT_MS = 1_500;
 
 export interface ApprovalDiagnosticEvent {
   stage: 'observe' | 'inspect' | 'decide' | 'detail';
@@ -44,6 +45,7 @@ const resolved = z.object({
 });
 
 const outstandingApprovals = new WeakMap<CodexRpc, Map<string | number, ParsedApprovalRequest>>();
+const inFlightDetailProbes = new WeakMap<CodexRpc, Map<string, Promise<Approval[]>>>();
 
 export function hasOutstandingApprovals(rpc: CodexRpc): boolean {
   return (outstandingApprovals.get(rpc)?.size ?? 0) > 0;
@@ -101,25 +103,29 @@ export function waitingForApproval(t: FullThread) {
 }
 
 /**
- * Single source of truth for `detail.canReview`: only true when this adapter
- * can actually present at least one live approval card. Stdio/proxy owners
- * consult their in-memory observer cache directly; socket servers probe via
- * a short-lived observer replay. Empty/withdrawn states emit a diagnostic and
- * return `false` so the UI never opens a dead-end blank drawer.
+ * Single source of truth for `detail.approvals` and `detail.canReview`: resolves
+ * the live, actionable approval cards for a waiting thread. Stdio/proxy owners
+ * consult their in-memory observer cache directly; socket servers single-flight
+ * concurrent probes per `(rpc, threadId)` under a bounded total timeout and
+ * always close the observer in `finally`. Empty/withdrawn/timed-out states emit
+ * a diagnostic and return `[]` so `detail()` sets `canReview: false` and omits
+ * `approvals` instead of opening a blank drawer.
  */
-export async function canReviewApprovals(
+export async function resolveLiveApprovals(
   rpc: CodexRpc,
   thread: FullThread,
   providerId?: string,
-): Promise<boolean> {
-  if (!waitingForApproval(thread)) return false;
+  options?: { probeTimeoutMs?: number },
+): Promise<Approval[]> {
+  if (!waitingForApproval(thread)) return [];
   const cached = outstandingApprovals.get(rpc);
   if (cached) {
-    let count = 0;
+    const cards: Approval[] = [];
     for (const frame of cached.values()) {
-      if (cardFor(frame, thread)) count += 1;
+      const parsed = cardFor(frame, thread);
+      if (parsed) cards.push(parsed.card);
     }
-    if (count > 0) return true;
+    if (cards.length > 0) return cards;
     reportApprovalDiagnostic({
       stage: 'detail',
       outcome: cached.size === 0 ? 'empty_approval_cache' : 'no_matching_approval',
@@ -128,7 +134,7 @@ export async function canReviewApprovals(
       hasCache: true,
       cacheSize: cached.size,
     });
-    return false;
+    return [];
   }
   if (!rpc.openObserver) {
     reportApprovalDiagnostic({
@@ -139,29 +145,73 @@ export async function canReviewApprovals(
       hasCache: false,
       cacheSize: 0,
     });
-    return false;
+    return [];
   }
-  let observer: CodexRpc | undefined;
-  try {
-    observer = await rpc.openObserver(() => {});
-    const cards = await liveApproval(observer, thread, undefined, providerId, {
-      waitMs: DETAIL_PROBE_WAIT_MS,
-      stage: 'detail',
-    });
-    return cards.length > 0;
-  } catch {
-    reportApprovalDiagnostic({
-      stage: 'detail',
-      outcome: 'observer_probe_failed',
-      threadId: thread.id,
-      ...(providerId && { providerId }),
-      hasCache: false,
-      cacheSize: 0,
-    });
-    return false;
-  } finally {
-    if (observer && observer !== rpc) await observer.close?.().catch(() => {});
+  let byThread = inFlightDetailProbes.get(rpc);
+  if (!byThread) {
+    byThread = new Map();
+    inFlightDetailProbes.set(rpc, byThread);
   }
+  const existingProbe = byThread.get(thread.id);
+  if (existingProbe) return existingProbe;
+
+  const openObserver = rpc.openObserver;
+  const timeoutMs = options?.probeTimeoutMs ?? DETAIL_PROBE_TIMEOUT_MS;
+  const probe = (async (): Promise<Approval[]> => {
+    let observer: CodexRpc | undefined;
+    let closedObserver = false;
+    let timedOut = false;
+    let timer: NodeJS.Timeout | undefined;
+    const closeObserver = async (target: CodexRpc | undefined) => {
+      if (!target || target === rpc || closedObserver) return;
+      closedObserver = true;
+      await target.close?.().catch(() => {});
+    };
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        void closeObserver(observer);
+        reject(new Error('observer_probe_timeout'));
+      }, timeoutMs);
+      timer.unref?.();
+    });
+    const run = (async () => {
+      const opened = await openObserver(() => {});
+      if (timedOut) {
+        await closeObserver(opened);
+        return [];
+      }
+      observer = opened;
+      return await liveApproval(opened, thread, undefined, providerId, {
+        waitMs: DETAIL_PROBE_WAIT_MS,
+        stage: 'detail',
+      });
+    })();
+    run.catch(() => {});
+    try {
+      return await Promise.race([run, timeout]);
+    } catch {
+      reportApprovalDiagnostic({
+        stage: 'detail',
+        outcome: 'observer_probe_failed',
+        threadId: thread.id,
+        ...(providerId && { providerId }),
+        hasCache: false,
+        cacheSize: 0,
+      });
+      return [];
+    } finally {
+      clearTimeout(timer);
+      await closeObserver(observer);
+    }
+  })().finally(() => {
+    if (byThread.get(thread.id) === probe) byThread.delete(thread.id);
+    if (byThread.size === 0 && inFlightDetailProbes.get(rpc) === byThread) {
+      inFlightDetailProbes.delete(rpc);
+    }
+  });
+  byThread.set(thread.id, probe);
+  return probe;
 }
 
 export async function liveApproval(

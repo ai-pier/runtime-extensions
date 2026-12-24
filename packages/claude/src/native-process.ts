@@ -1,5 +1,5 @@
 import type { ProjectWatchFactory } from './project-watch.ts';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { channel } from 'node:diagnostics_channel';
 import { stripVTControlCharacters } from 'node:util';
 import { z } from 'zod';
@@ -41,35 +41,6 @@ export interface Result extends Omit<z.infer<typeof nativeResultSchema>, 'type' 
   subtype?: string;
   uuid?: string;
 }
-const START_KILL_GRACE_MS = 2_000;
-
-export interface ChildHandle {
-  close(): Promise<void>;
-}
-
-export function createChildHandle(
-  child: ReturnType<typeof spawn>,
-  isClosed: () => boolean,
-  exited: Promise<void>,
-): ChildHandle {
-  return {
-    async close() {
-      if (isClosed()) return exited;
-      child.stdin?.end();
-      child.kill('SIGTERM');
-      const kill = setTimeout(() => {
-        if (!isClosed()) child.kill('SIGKILL');
-      }, 2_000);
-      kill.unref();
-      try {
-        await exited;
-      } finally {
-        clearTimeout(kill);
-      }
-    },
-  };
-}
-
 export interface NativeLaunch {
   onQuotaEvent?: (raw: unknown, nativeId: string) => void;
   agent: Agent;
@@ -79,52 +50,11 @@ export interface NativeLaunch {
   env: NodeJS.ProcessEnv;
   mcpServers?: Record<string, StdioMcpServer>;
   isClosed?(): boolean;
-  onSpawn?(handle?: ChildHandle): void;
+  onSpawn?(): void;
   /** Init watchdog override; only regression tests shorten the default. */
   initTimeoutMs?: number;
   /** Watcher factory override; only regression tests inject synthetic watchers. */
   watchFactory?: ProjectWatchFactory;
-}
-
-/**
- * SIGTERM followed by SIGKILL after the grace window. Every fatal create/fork
- * settlement must call this so an API rejection can never leave the spawned
- * native process as an orphan. Safe when spawn never produced a pid or the
- * process already exited.
- */
-export function terminateChild(
-  child: ChildProcess | undefined,
-  graceMs: number = START_KILL_GRACE_MS,
-): Promise<void> {
-  if (!child || child.pid === undefined) return Promise.resolve();
-  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    let settled = false;
-    let killTimer: NodeJS.Timeout | undefined;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      if (killTimer) clearTimeout(killTimer);
-      resolve();
-    };
-    child.once('close', finish);
-    child.once('error', finish);
-    try {
-      child.kill('SIGTERM');
-    } catch (error) {
-      reportNativeError('terminate', error);
-      finish();
-      return;
-    }
-    killTimer = setTimeout(() => {
-      try {
-        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-      } catch (error) {
-        reportNativeError('kill', error);
-      }
-    }, graceMs);
-    killTimer.unref?.();
-  });
 }
 
 const DISALLOWED_TOOLS_MAX_ITEMS = 32;
@@ -169,29 +99,48 @@ export function mcpArgs(mcpServers: NativeLaunch['mcpServers']) {
   return mcpServers ? ['--mcp-config', JSON.stringify({ mcpServers })] : [];
 }
 
-export function resumeProcess(
+export type NativeStartMode =
+  | { kind: 'resume' }
+  | { kind: 'create' }
+  | { kind: 'fork'; sourceNativeId: string };
+
+export function spawnClaudeProcess(
   { executable, env, mcpServers, permissionMode, extraArgs, onSpawn }: NativeLaunch,
   session: NativeSession,
   settings: ReplySettings | undefined,
-  streamInput: boolean,
-  streamOutput: boolean,
-  acknowledgeInput = false,
+  options: {
+    mode: NativeStartMode;
+    streamInput: boolean;
+    streamOutput: boolean;
+    acknowledgeInput?: boolean;
+  },
 ) {
   const normalizedEffort = normalizeReplyEffortId(settings?.effort);
+  const modeArgs =
+    options.mode.kind === 'create'
+      ? ['--session-id', session.nativeId]
+      : options.mode.kind === 'fork'
+        ? [
+            '--resume',
+            options.mode.sourceNativeId,
+            '--fork-session',
+            '--session-id',
+            session.nativeId,
+          ]
+        : ['--resume', session.nativeId];
   const child = spawn(
     executable,
     [
       '--print',
-      '--resume',
-      session.nativeId,
+      ...modeArgs,
       ...(settings?.model ? ['--model', settings.model] : []),
       ...(normalizedEffort ? ['--effort', normalizedEffort] : []),
-      ...(streamInput ? ['--input-format', 'stream-json'] : []),
+      ...(options.streamInput ? ['--input-format', 'stream-json'] : []),
       '--output-format',
       'stream-json',
       '--verbose',
-      ...(streamOutput ? ['--include-partial-messages'] : []),
-      ...(acknowledgeInput ? ['--replay-user-messages'] : []),
+      ...(options.streamOutput ? ['--include-partial-messages'] : []),
+      ...(options.acknowledgeInput ? ['--replay-user-messages'] : []),
       '--permission-mode',
       settings?.permissionMode ?? permissionMode,
       ...(extraArgs ?? []),
@@ -202,6 +151,22 @@ export function resumeProcess(
   );
   onSpawn?.();
   return child;
+}
+
+export function resumeProcess(
+  launch: NativeLaunch,
+  session: NativeSession,
+  settings: ReplySettings | undefined,
+  streamInput: boolean,
+  streamOutput: boolean,
+  acknowledgeInput = false,
+) {
+  return spawnClaudeProcess(launch, session, settings, {
+    mode: { kind: 'resume' },
+    streamInput,
+    streamOutput,
+    acknowledgeInput,
+  });
 }
 
 export function userFrame(
