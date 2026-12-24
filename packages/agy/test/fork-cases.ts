@@ -136,6 +136,7 @@ test('fork() supports zero-turn read-only plan fork on locked sessions and retai
       canCreate: true,
       canListModels: true,
       canFork: true,
+      supportsPierMcp: true,
     },
   ]);
 

@@ -277,7 +277,7 @@ test(
     t.after(() => adapter.close?.());
 
     const detail = await adapter.read(sid);
-    assert.equal(detail.canFork, false);
+    assert.equal(detail.canFork, true);
     await assert.rejects(adapter.fork!(sid, {}), { code: 'invalid_directory', status: 409 });
     const planFork = await adapter.fork!(sid, { settings: { permissionMode: 'plan' } });
     assert.equal(planFork.nativeId, forkedId);

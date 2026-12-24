@@ -201,12 +201,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     ]);
     const idle = observed.activity?.state === 'idle';
     const currentPermissionMode = rememberedPermissions.get(nativeId) ?? defaultPermissionMode;
-    const canFork = await sessionForkable(
-      inventory,
-      session,
-      access,
-      messages.length > 0 || turns.length > 0,
-    );
+    const canFork = await sessionForkable(session, messages.length > 0 || turns.length > 0);
     const active = access.mode === 'reply' && writers.activeTurn(nativeId);
     return {
       history: transcript.observation,
