@@ -101,25 +101,27 @@ export function waitingForApproval(t: FullThread) {
 }
 
 /**
- * Single source of truth for `detail.canReview`: only true when this adapter
- * can actually present at least one live approval card. Stdio/proxy owners
+ * Single source of truth for `detail.approvals` and `detail.canReview`: resolves
+ * the live, actionable approval cards for a waiting thread. Stdio/proxy owners
  * consult their in-memory observer cache directly; socket servers probe via
- * a short-lived observer replay. Empty/withdrawn states emit a diagnostic and
- * return `false` so the UI never opens a dead-end blank drawer.
+ * a short-lived observer replay and always close the observer in `finally`.
+ * Empty/withdrawn states emit a diagnostic and return `[]` so `detail()` sets
+ * `canReview: false` and omits `approvals` instead of opening a blank drawer.
  */
-export async function canReviewApprovals(
+export async function resolveLiveApprovals(
   rpc: CodexRpc,
   thread: FullThread,
   providerId?: string,
-): Promise<boolean> {
-  if (!waitingForApproval(thread)) return false;
+): Promise<Approval[]> {
+  if (!waitingForApproval(thread)) return [];
   const cached = outstandingApprovals.get(rpc);
   if (cached) {
-    let count = 0;
+    const cards: Approval[] = [];
     for (const frame of cached.values()) {
-      if (cardFor(frame, thread)) count += 1;
+      const parsed = cardFor(frame, thread);
+      if (parsed) cards.push(parsed.card);
     }
-    if (count > 0) return true;
+    if (cards.length > 0) return cards;
     reportApprovalDiagnostic({
       stage: 'detail',
       outcome: cached.size === 0 ? 'empty_approval_cache' : 'no_matching_approval',
@@ -128,7 +130,7 @@ export async function canReviewApprovals(
       hasCache: true,
       cacheSize: cached.size,
     });
-    return false;
+    return [];
   }
   if (!rpc.openObserver) {
     reportApprovalDiagnostic({
@@ -139,16 +141,15 @@ export async function canReviewApprovals(
       hasCache: false,
       cacheSize: 0,
     });
-    return false;
+    return [];
   }
   let observer: CodexRpc | undefined;
   try {
     observer = await rpc.openObserver(() => {});
-    const cards = await liveApproval(observer, thread, undefined, providerId, {
+    return await liveApproval(observer, thread, undefined, providerId, {
       waitMs: DETAIL_PROBE_WAIT_MS,
       stage: 'detail',
     });
-    return cards.length > 0;
   } catch {
     reportApprovalDiagnostic({
       stage: 'detail',
@@ -158,7 +159,7 @@ export async function canReviewApprovals(
       hasCache: false,
       cacheSize: 0,
     });
-    return false;
+    return [];
   } finally {
     if (observer && observer !== rpc) await observer.close?.().catch(() => {});
   }

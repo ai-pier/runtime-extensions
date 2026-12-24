@@ -169,29 +169,48 @@ export function mcpArgs(mcpServers: NativeLaunch['mcpServers']) {
   return mcpServers ? ['--mcp-config', JSON.stringify({ mcpServers })] : [];
 }
 
-export function resumeProcess(
+export type NativeStartMode =
+  | { kind: 'resume' }
+  | { kind: 'create' }
+  | { kind: 'fork'; sourceNativeId: string };
+
+export function spawnClaudeProcess(
   { executable, env, mcpServers, permissionMode, extraArgs, onSpawn }: NativeLaunch,
   session: NativeSession,
   settings: ReplySettings | undefined,
-  streamInput: boolean,
-  streamOutput: boolean,
-  acknowledgeInput = false,
+  options: {
+    mode: NativeStartMode;
+    streamInput: boolean;
+    streamOutput: boolean;
+    acknowledgeInput?: boolean;
+  },
 ) {
   const normalizedEffort = normalizeReplyEffortId(settings?.effort);
+  const modeArgs =
+    options.mode.kind === 'create'
+      ? ['--session-id', session.nativeId]
+      : options.mode.kind === 'fork'
+        ? [
+            '--resume',
+            options.mode.sourceNativeId,
+            '--fork-session',
+            '--session-id',
+            session.nativeId,
+          ]
+        : ['--resume', session.nativeId];
   const child = spawn(
     executable,
     [
       '--print',
-      '--resume',
-      session.nativeId,
+      ...modeArgs,
       ...(settings?.model ? ['--model', settings.model] : []),
       ...(normalizedEffort ? ['--effort', normalizedEffort] : []),
-      ...(streamInput ? ['--input-format', 'stream-json'] : []),
+      ...(options.streamInput ? ['--input-format', 'stream-json'] : []),
       '--output-format',
       'stream-json',
       '--verbose',
-      ...(streamOutput ? ['--include-partial-messages'] : []),
-      ...(acknowledgeInput ? ['--replay-user-messages'] : []),
+      ...(options.streamOutput ? ['--include-partial-messages'] : []),
+      ...(options.acknowledgeInput ? ['--replay-user-messages'] : []),
       '--permission-mode',
       settings?.permissionMode ?? permissionMode,
       ...(extraArgs ?? []),
@@ -202,6 +221,22 @@ export function resumeProcess(
   );
   onSpawn?.();
   return child;
+}
+
+export function resumeProcess(
+  launch: NativeLaunch,
+  session: NativeSession,
+  settings: ReplySettings | undefined,
+  streamInput: boolean,
+  streamOutput: boolean,
+  acknowledgeInput = false,
+) {
+  return spawnClaudeProcess(launch, session, settings, {
+    mode: { kind: 'resume' },
+    streamInput,
+    streamOutput,
+    acknowledgeInput,
+  });
 }
 
 export function userFrame(

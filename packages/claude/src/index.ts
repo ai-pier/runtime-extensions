@@ -9,13 +9,11 @@ import {
   agentName,
   nativeProviderId,
   normalizeWaiting,
-  validateReplySettings,
   type ActivityWaitItem,
   type Adapter,
   type HistoryObservationRequest,
   type NativeObservation,
   type NativeSession,
-  type ReplySettings,
   type SessionMcpProvider,
   type SessionProviderResolver,
 } from '@ai-pier/core';
@@ -33,13 +31,10 @@ import {
 } from './activity.ts';
 import { createProfileReader } from './profile-reader.ts';
 import { trackTurns } from './turn-tracker.ts';
-import { providerResolver, resolveClaudeProxySettings } from './provider.ts';
+import { providerResolver } from './provider.ts';
 import { createWriters } from './writers.ts';
-import { forkClaude, resumeClaude, type ChildHandle } from './native.ts';
-import { normalizeClaudeDisallowedTools } from './native-process.ts';
 import { createReplyModelReader, type ReplyModelReadOptions } from './reply-models.ts';
-import { createPermissionReader, validatePermissionMode } from './permissions.ts';
-import { randomUUID } from 'node:crypto';
+import { createPermissionReader } from './permissions.ts';
 import { LRUCache } from 'lru-cache';
 
 /** One remembered permission mode per native session; only cold sessions evict. */
@@ -127,15 +122,7 @@ export interface CompatibleOptions {
 
 export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapter {
   const quota = createClaudeQuotaEvents(options.quotaScope, options.quotaAccountInfo);
-  const {
-    agent,
-    executable,
-    mcp,
-    providers,
-    permissionMode,
-    extraArgs,
-    inventory: readInventory,
-  } = options;
+  const { agent, executable, mcp, providers, permissionMode, inventory: readInventory } = options;
   if (!isAbsolute(options.profile))
     throw new Error('The transcript profile must be an absolute path');
   const resolvedProfile = resolve(options.profile);
@@ -143,14 +130,13 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   const env = claudeEnvironment(options.env, profile);
   const history = createProfileReader(profile);
   const tracker = trackTurns(profile, history, readInventory);
-  const { inFlight, holdSession, confirmInput, withResult } = tracker;
+  const { inFlight, withResult } = tracker;
   const currentExecutable = () => options.resolveExecutable?.().executable ?? executable;
   const modelsFor = createReplyModelReader(currentExecutable, env, { agent });
   const permissionModes = createPermissionReader(currentExecutable, env, permissionMode, agent);
   const rememberedPermissions = new LRUCache<string, string>({
     max: REMEMBERED_PERMISSION_LIMIT,
   });
-  const backgroundChildren = new Set<ChildHandle>();
   let adapterClosed = false;
   function assertOpen() {
     if (adapterClosed) {
@@ -172,6 +158,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     rememberedPermissions,
     resolveProviderLaunch,
     assertOpen,
+    isClosed: () => adapterClosed,
   });
   const { accessFor } = writers;
   async function withActivity(
@@ -279,211 +266,14 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     sessionProvider: (nativeId) => providers?.assigned(nativeId),
     permissionModes,
     createModels: modelsFor,
-    async create(cwd, text, images, settings, creation) {
-      assertOpen();
-      await validatePermissionMode(permissionModes, settings?.permissionMode);
-      normalizeClaudeDisallowedTools(settings?.disallowedTools);
-      const launchProvider = await resolveProviderLaunch(settings?.provider, settings?.model);
-      let releaseTransferred = false;
-      try {
-        if (!launchProvider.isProxy && (settings?.model || settings?.effort))
-          validateReplySettings(await modelsFor(cwd), settings, !!images?.length);
-        const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
-          ? await resolveClaudeProxySettings(
-              providers,
-              launchProvider.providerId,
-              launchProvider.defaultModel,
-              settings,
-            )
-          : settings;
-        assertOpen();
-        const nativeId = randomUUID();
-        if (options.quotaScope && !launchProvider.isProxy) await quota.account(cwd, nativeId);
-        const access = creation?.pierMcp;
-        if (access && !mcp)
-          throw new PierError('pier_mcp_unavailable', '当前来源未配置 Pier MCP。', 409);
-        const mcpServers = access && mcp?.servers(access);
-        if (access) mcp!.remember(nativeId, access);
-        await providers?.remember(
-          nativeId,
-          launchProvider.providerId,
-          launchProvider.isProxy ? undefined : quota.sessionScope(nativeId),
-        );
-        let childHandle: ChildHandle | undefined;
-        const hold = holdSession(nativeId, creation?.requestId);
-        let holdTransferred = false;
-        try {
-          const receipt = await resumeClaude(
-            {
-              agent,
-              executable: currentExecutable(),
-              env: launchProvider.env,
-              onQuotaEvent: (raw, id) => quota.ingest(raw, id, launchProvider.providerId),
-              mcpServers,
-              permissionMode,
-              extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
-              isClosed: () => adapterClosed,
-              onSpawn(handle) {
-                releaseTransferred = true;
-                holdTransferred = true;
-                if (handle) {
-                  childHandle = handle;
-                  backgroundChildren.add(handle);
-                }
-              },
-            },
-            { nativeId, cwd, title: '', updatedAt: new Date().toISOString() },
-            text,
-            images,
-            effectiveSettings,
-            true,
-            (failed) =>
-              confirmInput(nativeId, cwd, creation?.requestId, text, images?.length ?? 0, failed),
-            creation?.requestId,
-            creation?.onStream && ((update) => creation.onStream!(nativeId, update)),
-            undefined,
-            async () => {
-              if (childHandle) backgroundChildren.delete(childHandle);
-              hold.release();
-              await launchProvider.release?.();
-            },
-          );
-          await providers?.remember(
-            receipt.nativeId,
-            launchProvider.providerId,
-            launchProvider.isProxy ? undefined : quota.sessionScope(receipt.nativeId),
-          );
-          if (effectiveSettings?.permissionMode) {
-            rememberedPermissions.set(receipt.nativeId, effectiveSettings.permissionMode);
-          }
-          return receipt;
-        } catch (error) {
-          if (!holdTransferred) hold.release();
-          throw error;
-        }
-      } catch (error) {
-        if (!releaseTransferred) await launchProvider.release?.();
-        throw error;
-      }
-    },
-    async fork(nativeId, forkOptions) {
-      assertOpen();
-      const sourceSession = await history.lookup(nativeId);
-      const {
-        text = '',
-        images = [],
-        settings,
-        pierMcp,
-        requestId = randomUUID(),
-        onStream,
-      } = forkOptions;
-      if (!text.trim() && !images.length) {
-        throw new PierError(
-          'fork_prompt_required',
-          'Claude Code Fork 会话时需要提供首条消息。',
-          400,
-        );
-      }
-      await validatePermissionMode(permissionModes, settings?.permissionMode);
-      normalizeClaudeDisallowedTools(settings?.disallowedTools);
-      const targetProvider =
-        settings?.provider ?? providers?.assigned(nativeId) ?? nativeProviderId;
-      const launchProvider = await resolveProviderLaunch(targetProvider, settings?.model);
-      let releaseTransferred = false;
-      let hold: ReturnType<typeof holdSession> | undefined;
-      let holdTransferred = false;
-      try {
-        if (!launchProvider.isProxy && (settings?.model || settings?.effort))
-          validateReplySettings(await modelsFor(sourceSession.cwd), settings, !!images.length);
-        const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
-          ? await resolveClaudeProxySettings(
-              providers,
-              launchProvider.providerId,
-              launchProvider.defaultModel,
-              settings,
-            )
-          : settings;
-        assertOpen();
-        const inheritedMcp = pierMcp ?? mcp?.access(nativeId);
-        if (inheritedMcp && !mcp)
-          throw new PierError('pier_mcp_unavailable', '当前来源未配置 Pier MCP。', 409);
-        const mcpServers = inheritedMcp ? mcp!.servers(inheritedMcp) : undefined;
-        const candidateId = randomUUID();
-        if (options.quotaScope && !launchProvider.isProxy)
-          await quota.account(sourceSession.cwd, candidateId);
-        hold = holdSession(candidateId, requestId);
-        const persistForkBindings = (actualId: string) => {
-          hold!.add(actualId);
-          if (inheritedMcp) mcp!.remember(actualId, inheritedMcp);
-          void providers?.remember(
-            actualId,
-            launchProvider.providerId,
-            launchProvider.isProxy ? undefined : quota.sessionScope(actualId),
-          );
-        };
-        let childHandle: ChildHandle | undefined;
-        const receipt = await forkClaude(
-          {
-            agent,
-            executable: currentExecutable(),
-            env: launchProvider.env,
-            onQuotaEvent: (raw, nativeId) => quota.ingest(raw, nativeId, launchProvider.providerId),
-            mcpServers,
-            permissionMode,
-            extraArgs: [...(extraArgs ?? []), ...launchProvider.extraArgs],
-            isClosed: () => adapterClosed,
-            onSpawn(handle) {
-              releaseTransferred = true;
-              holdTransferred = true;
-              if (handle) {
-                childHandle = handle;
-                backgroundChildren.add(handle);
-              }
-            },
-          },
-          sourceSession,
-          candidateId,
-          text,
-          images,
-          (actualId, failed) =>
-            confirmInput(actualId, sourceSession.cwd, requestId, text, images.length, failed),
-          {
-            settings: effectiveSettings,
-            requestId,
-            onForkedId: persistForkBindings,
-            onStream,
-            onClose: async () => {
-              if (childHandle) backgroundChildren.delete(childHandle);
-              hold!.release();
-              await launchProvider.release?.();
-            },
-          },
-        );
-        persistForkBindings(receipt.nativeId);
-        await providers?.remember(
-          receipt.nativeId,
-          launchProvider.providerId,
-          launchProvider.isProxy ? undefined : quota.sessionScope(receipt.nativeId),
-        );
-        if (effectiveSettings?.permissionMode) {
-          rememberedPermissions.set(receipt.nativeId, effectiveSettings.permissionMode);
-        }
-        return receipt;
-      } catch (error) {
-        if (!holdTransferred) hold?.release();
-        if (!releaseTransferred) await launchProvider.release?.();
-        throw error;
-      }
-    },
+    create: writers.create,
+    fork: writers.fork,
     observe: tracker.observe,
     locate: history.lookup,
     async close() {
       adapterClosed = true;
       tracker.close();
-      await Promise.all([
-        writers.close(),
-        ...[...backgroundChildren].map((child) => child.close()),
-      ]);
+      await writers.close();
       await history.close();
     },
     async readHistory(nativeId, request) {

@@ -2,146 +2,161 @@ import { randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import {
   PierError,
-  agentName,
   type NativeSession,
   type NativeStreamUpdate,
   type Receipt,
   type ReplyImage,
   type ReplySettings,
-  type TurnSummary,
 } from '@ai-pier/core';
+import { createPermissionControls } from './continuation-controls.ts';
+import {
+  createTurn,
+  deferred,
+  settleTurn,
+  turnChanged,
+  unknownDelivery,
+  type Confirm,
+  type Input,
+  type Turn,
+} from './continuation-settle.ts';
 import { jsonLines } from './json-lines.ts';
 import { object } from './tool-step.ts';
 import {
-  formatNativeDiagnosticLine,
   nativeResultSchema,
-  resumeProcess,
-  resultReceipt,
+  spawnClaudeProcess,
   textProgress,
   userFrame,
   type NativeLaunch,
+  type NativeStartMode,
   type Result,
 } from './native-process.ts';
+import {
+  confirmStartTranscript,
+  probeResumeAdmission,
+  type StartWatcherHandle,
+} from './start-watcher.ts';
 
-type Confirm = (failed?: boolean) => Promise<TurnSummary | undefined>;
+export { turnChanged } from './continuation-settle.ts';
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  return { promise, resolve, reject };
+const START_INIT_TIMEOUT_MS = 30_000;
+const GRACEFUL_TERM_DELAY_MS = 200;
+const FORCE_KILL_DELAY_MS = 2_000;
+
+export interface ContinuationOptions {
+  mode?: NativeStartMode;
+  startWatcher?: StartWatcherHandle;
+  onSessionId?(actualNativeId: string): void;
 }
 
-interface Input {
-  id: string;
-  confirm: Confirm;
-  receipt?: ReturnType<typeof deferred<Receipt>>;
-  onAdmitted?: (receipt: Receipt) => void;
-  accepted: boolean;
-  onStream?: (event: NativeStreamUpdate) => void;
-}
-
-interface Turn {
-  root: Input;
-  inputs: Map<string, Input>;
-  initialized: boolean;
-  settled: boolean;
-  probed: { stream: boolean; assistant: boolean };
-  control?: { id: string; accepted: boolean; done: ReturnType<typeof deferred<void>> };
-  result: ReturnType<typeof deferred<Result | undefined>>;
-  next?: Turn;
-  progress?: ReturnType<typeof textProgress>;
-}
-
-function turn(root: Input, inputs = [root]): Turn {
-  return {
-    root,
-    inputs: new Map(inputs.map((input) => [input.id, input])),
-    initialized: false,
-    settled: false,
-    probed: { stream: false, assistant: false },
-    result: deferred<Result | undefined>(),
-  };
-}
-
-export function turnChanged() {
-  return new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
-}
-
-function unknownDelivery() {
-  return new PierError('delivery_unknown', '原生进程未确认消息送达，请核对原会话。', 502);
-}
-
-const CONTROL_REQUEST_TIMEOUT_MS = 10_000;
-
-interface PendingControl {
-  requestedMode: string;
-  resolve(mode: string): void;
-  reject(error: unknown): void;
-  timer: NodeJS.Timeout;
-}
-
-/** One stdin writer. Replays acknowledge individual inputs. A result ends the
- * native run, which can include several such inputs and has its own UUID. */
+/** One stdin writer shared across create, fork, and resume turns. Replays or
+ * transcript confirmations acknowledge individual inputs while keeping stdin
+ * open for interrupt, steer, and live permission-mode control requests. */
 export function openNativeContinuation(
   launch: NativeLaunch,
   session: NativeSession,
   settings: ReplySettings | undefined,
   onClose: () => void | Promise<void>,
   changed?: () => void,
+  options?: ContinuationOptions,
 ) {
-  const { nativeId } = session;
-  const child = resumeProcess(launch, session, settings, true, true, true);
+  const mode: NativeStartMode = options?.mode ?? { kind: 'resume' };
+  const startWatcher = options?.startWatcher;
+  let currentNativeId = session.nativeId;
+  const child = spawnClaudeProcess(launch, session, settings, {
+    mode,
+    streamInput: true,
+    streamOutput: true,
+    acknowledgeInput: true,
+  });
   const lines = jsonLines(child.stdout);
   const closed = deferred<void>();
   let closing = false;
   let initialized = false;
   let stderr = '';
+  let spawnErrorCode: string | undefined;
+  let fatalError: unknown;
+  let hasFatalError = false;
+  let initTimedOut = false;
+  let firstTurnPending = mode.kind !== 'resume';
   let active: Turn | undefined;
   let busy = false;
+  let term: NodeJS.Timeout | undefined;
   let kill: NodeJS.Timeout | undefined;
   let drain: NodeJS.Timeout | undefined;
   let nextInit: NodeJS.Timeout | undefined;
+  let initTimer: NodeJS.Timeout | undefined;
   const submitted = new Set<string>();
-  const pendingControls = new Map<string, PendingControl>();
 
-  function fail(turn: Turn) {
-    turn.settled = true;
-    for (const input of turn.inputs.values()) {
+  function clearInitTimer() {
+    if (initTimer) {
+      clearTimeout(initTimer);
+      initTimer = undefined;
+    }
+  }
+
+  function sendSigterm() {
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        /* Process may have exited concurrently. */
+      }
+    }
+  }
+
+  function fail(current: Turn) {
+    current.settled = true;
+    for (const input of current.inputs.values()) {
       if (!input.accepted) input.receipt?.reject(unknownDelivery());
     }
-    turn.control?.done.reject(new PierError('interrupt_failed', '原生进程未确认中断。', 502));
-    turn.result.resolve(undefined);
+    current.control?.done.reject(new PierError('interrupt_failed', '原生进程未确认中断。', 502));
+    current.result.resolve(undefined);
   }
-  function close() {
+
+  const controls = createPermissionControls(
+    launch.agent,
+    child,
+    () => closing,
+    (error) => abort(error),
+    changed,
+  );
+
+  function close(closeOptions?: { terminate?: boolean }) {
+    clearInitTimer();
+    startWatcher?.close();
     if (!closing) {
       closing = true;
       clearTimeout(nextInit);
-      for (const [id, pending] of pendingControls) {
-        clearTimeout(pending.timer);
-        pendingControls.delete(id);
-        pending.reject(
-          new PierError(
-            'permission_mode_unavailable',
-            `${agentName(launch.agent)} 连接已关闭，未确认权限模式切换。`,
-            502,
-          ),
-        );
-      }
+      controls.cancelAll();
       if (active) fail(active);
       active = undefined;
       child.stdin.end();
+      if (closeOptions?.terminate) {
+        sendSigterm();
+      } else {
+        term = setTimeout(sendSigterm, GRACEFUL_TERM_DELAY_MS);
+        term.unref?.();
+      }
       kill = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            /* Process already exited. */
+          }
+        }
         child.stdout.destroy();
         child.stderr.destroy();
-      }, 2000);
+      }, FORCE_KILL_DELAY_MS);
+      kill.unref?.();
+    } else if (closeOptions?.terminate) {
+      clearTimeout(term);
+      term = undefined;
+      sendSigterm();
     }
     return closed.promise;
   }
+
   function abort(error?: unknown) {
     if (!closing && error)
       channel('ai-pier.claude.native').publish({
@@ -151,19 +166,32 @@ export function openNativeContinuation(
       });
     void close();
   }
+
+  function triggerFatal(error: unknown) {
+    if (!hasFatalError) {
+      hasFatalError = true;
+      fatalError = error;
+    }
+    void close({ terminate: true });
+  }
+
   // A descendant can keep the pipes open after the CLI exits. Drain buffered
   // terminal frames first, then detach inherited descriptors.
   child.once('exit', () => {
-    if (!closing)
+    if (!closing) {
       drain = setTimeout(() => {
         child.stdout.destroy();
         child.stderr.destroy();
-      }, 2000);
+      }, FORCE_KILL_DELAY_MS);
+      drain.unref?.();
+    }
   });
   child.once('close', () => {
     clearTimeout(drain);
-    void close();
+    clearTimeout(term);
     clearTimeout(kill);
+    clearInitTimer();
+    void close();
     void Promise.resolve()
       .then(onClose)
       .then(closed.resolve, (error) => {
@@ -175,7 +203,10 @@ export function openNativeContinuation(
         closed.resolve();
       });
   });
-  child.on('error', abort);
+  child.on('error', (error: NodeJS.ErrnoException) => {
+    if (!spawnErrorCode && error?.code) spawnErrorCode = error.code;
+    abort(error);
+  });
   child.stdin.on('error', abort);
   child.stdout.on('error', abort);
   child.stderr.on('error', abort);
@@ -185,35 +216,48 @@ export function openNativeContinuation(
   lines.on('error', abort);
   lines.once('end', () => abort());
 
+  function updateSessionId(nextId: string) {
+    if (nextId === currentNativeId) return;
+    currentNativeId = nextId;
+    options?.onSessionId?.(currentNativeId);
+    if (active?.onStream) {
+      active.progress = textProgress(currentNativeId, active.onStream);
+    }
+  }
+
   function acknowledge(current: Turn, id: string, live = true) {
     const input = current.inputs.get(id);
     if (!input || input.accepted) return;
     input.accepted = true;
-    const receipt: Receipt = { nativeId, turnId: current.root.id, clientMessageId: id };
+    const receipt: Receipt = {
+      nativeId: currentNativeId,
+      turnId: current.root.id,
+      ...(input.requestId && { clientMessageId: input.requestId }),
+    };
     if (live) input.onAdmitted?.(receipt);
     if (live || input !== current.root) input.receipt?.resolve(receipt);
   }
 
-  function probeAdmission(current: Turn, trigger: 'stream' | 'assistant') {
-    if (!current.initialized || current.settled || current.root.accepted || current.probed[trigger])
-      return;
-    current.probed[trigger] = true;
-    void Promise.resolve()
-      .then(() => current.root.confirm(undefined))
-      .then(
-        (confirmed) => {
-          if (!confirmed || closing || active !== current || current.settled) return;
-          acknowledge(current, current.root.id);
-        },
-        (error) => {
-          channel('ai-pier.claude.native').publish({
-            agent: launch.agent,
-            stage: 'probe-admission',
-            code: error instanceof PierError ? error.code : 'history_unavailable',
-          });
-        },
-      );
-  }
+  const checkStartTranscript = (current: Turn) =>
+    confirmStartTranscript({
+      current,
+      isClosing: () => closing,
+      isActive: (target) => active === target,
+      getNativeId: () => currentNativeId,
+      startWatcher,
+      onChanged: changed,
+      onFatal: triggerFatal,
+    });
+
+  const probeAdmission = (current: Turn, trigger: 'stream' | 'assistant') =>
+    probeResumeAdmission({
+      agent: launch.agent,
+      current,
+      trigger,
+      isClosing: () => closing,
+      isActive: (target) => active === target,
+      acknowledge,
+    });
 
   function finish(current: Turn, row: Result) {
     const ids = [
@@ -221,6 +265,7 @@ export function openNativeContinuation(
       ...(row.user_message_uuid ? [row.user_message_uuid] : []),
     ];
     if (
+      current.root.id &&
       (row.user_message_uuids || row.user_message_uuid !== undefined) &&
       !ids.includes(current.root.id)
     )
@@ -228,8 +273,8 @@ export function openNativeContinuation(
     current.settled = true;
     const success = row.subtype === 'success' && !row.is_error;
     if (!current.initialized) {
-      if (success) throw new Error('Unexpected result before init');
-      // A terminal rejection ends this run even if the root was a pending steer.
+      if (success && (!current.isStartTurn || mode.kind === 'create'))
+        throw new Error('Unexpected result before init');
       active = undefined;
       for (const input of current.inputs.values()) {
         if (input !== current.root) input.receipt?.reject(unknownDelivery());
@@ -237,22 +282,26 @@ export function openNativeContinuation(
       current.result.resolve(row);
       return;
     }
-    for (const id of ids) acknowledge(current, id, false);
-    if (success && !current.root.accepted) {
+    for (const id of ids) {
+      if (!current.isStartTurn || id !== current.root.id) acknowledge(current, id, false);
+    }
+    if (success && !current.root.accepted && !current.isStartTurn) {
       abort(new Error('Unconfirmed native result'));
       return;
     }
-    // An input sent near a stop can be replayed only after the next init.
-    // Never attribute that input to this result or release its writer.
     const pending = [...current.inputs.values()].filter(
       (input) => input.receipt && !input.accepted,
     );
     if (pending.length) {
       for (const input of pending) current.inputs.delete(input.id);
-      current.next = turn(pending[0], pending);
+      current.next = createTurn(pending[0], pending, false);
       const { onStream } = current.next.root;
-      if (onStream) current.next.progress = textProgress(nativeId, onStream);
+      if (onStream) {
+        current.next.onStream = onStream;
+        current.next.progress = textProgress(currentNativeId, onStream);
+      }
       nextInit = setTimeout(() => abort(new Error('Missing continuation init')), 30_000);
+      nextInit.unref?.();
     }
     active = current.next;
     current.result.resolve(row);
@@ -261,40 +310,21 @@ export function openNativeContinuation(
   function ingest(raw: unknown) {
     if (closing) return;
     const row = object(raw);
-    launch.onQuotaEvent?.(row, nativeId);
+    if (
+      mode.kind === 'fork' &&
+      row.type === 'system' &&
+      row.subtype === 'init' &&
+      typeof row.session_id === 'string' &&
+      row.session_id &&
+      row.session_id !== mode.sourceNativeId
+    ) {
+      updateSessionId(row.session_id);
+    }
+    launch.onQuotaEvent?.(row, currentNativeId);
     if (row.type === 'control_response') {
       const response = object(row.response);
-      if (row.session_id !== undefined && row.session_id !== nativeId) return;
-      const reqId = typeof response.request_id === 'string' ? response.request_id : undefined;
-      const pending = reqId ? pendingControls.get(reqId) : undefined;
-      if (pending && reqId) {
-        clearTimeout(pending.timer);
-        pendingControls.delete(reqId);
-        if (response.subtype === 'success') {
-          const payload = object(response.response);
-          const applied =
-            typeof payload.mode === 'string' && payload.mode.trim()
-              ? payload.mode.trim()
-              : pending.requestedMode;
-          pending.resolve(applied);
-        } else {
-          const detail =
-            typeof response.error === 'string' && response.error.trim()
-              ? response.error.trim()
-              : undefined;
-          pending.reject(
-            new PierError(
-              'permission_mode_unavailable',
-              detail
-                ? `${agentName(launch.agent)} 拒绝切换权限模式：${detail}`
-                : `${agentName(launch.agent)} 拒绝切换权限模式。`,
-              409,
-            ),
-          );
-        }
-        changed?.();
-        return;
-      }
+      if (row.session_id !== undefined && row.session_id !== currentNativeId) return;
+      if (controls.handleResponse(response)) return;
       const current = active;
       const control = current?.control;
       if (!control || response.request_id !== control.id) return;
@@ -309,14 +339,36 @@ export function openNativeContinuation(
     const current = active;
     if (!current) return;
     if (row.type === 'system' && row.subtype === 'init') {
-      if (row.session_id !== nativeId) throw new Error('Wrong native session');
+      if (mode.kind === 'fork') {
+        if (
+          typeof row.session_id !== 'string' ||
+          !row.session_id ||
+          row.session_id === mode.sourceNativeId
+        )
+          return;
+        updateSessionId(row.session_id);
+      } else if (row.session_id !== currentNativeId) {
+        throw new Error('Wrong native session');
+      }
       clearTimeout(nextInit);
+      clearInitTimer();
       current.initialized = initialized = true;
       stderr = '';
       changed?.();
+      if (current.isStartTurn) void checkStartTranscript(current);
     }
     if (
-      row.session_id !== nativeId ||
+      mode.kind === 'fork' &&
+      !current.initialized &&
+      row.type === 'result' &&
+      typeof row.session_id === 'string' &&
+      row.session_id &&
+      row.session_id !== mode.sourceNativeId
+    ) {
+      updateSessionId(row.session_id);
+    }
+    if (
+      row.session_id !== currentNativeId ||
       row.parent_tool_use_id != null ||
       row.parent_agent_id != null
     )
@@ -326,14 +378,20 @@ export function openNativeContinuation(
       row.type === 'user' &&
       (row.isReplay === undefined || row.isReplay === true) &&
       typeof row.uuid === 'string'
-    )
-      acknowledge(current, row.uuid);
-    else if (
+    ) {
+      if (current.isStartTurn && (!current.root.id || row.uuid === current.root.id)) {
+        void checkStartTranscript(current);
+      } else {
+        acknowledge(current, row.uuid);
+      }
+    } else if (
       current.initialized &&
       !current.root.accepted &&
       (row.type === 'stream_event' || (row.type === 'assistant' && row.isApiErrorMessage !== true))
-    )
-      probeAdmission(current, row.type === 'stream_event' ? 'stream' : 'assistant');
+    ) {
+      if (current.isStartTurn) void checkStartTranscript(current);
+      else probeAdmission(current, row.type === 'stream_event' ? 'stream' : 'assistant');
+    }
     current.progress?.ingest(row);
     if (row.type === 'result') finish(current, nativeResultSchema.parse(row));
   }
@@ -348,6 +406,7 @@ export function openNativeContinuation(
 
   function activeTurnId() {
     return active?.initialized &&
+      active.root.id &&
       !active.control &&
       !closing &&
       child.stdin.writable &&
@@ -361,10 +420,14 @@ export function openNativeContinuation(
     return active;
   }
   function submit(current: Turn, input: Input, text: string, images: readonly ReplyImage[]) {
-    if (!input.id || submitted.has(input.id))
+    if (input.id) {
+      if (submitted.has(input.id))
+        throw new PierError('duplicate_request', '消息标识已使用。', 409);
+      submitted.add(input.id);
+    } else if (!current.isStartTurn) {
       throw new PierError('duplicate_request', '消息标识已使用。', 409);
-    const frame = userFrame(nativeId, text, images, input.id);
-    submitted.add(input.id);
+    }
+    const frame = userFrame(currentNativeId, text, images, input.requestId);
     current.inputs.set(input.id, input);
     try {
       child.stdin.write(frame);
@@ -372,73 +435,32 @@ export function openNativeContinuation(
       abort(error);
     }
   }
-  async function settle(current: Turn) {
-    const result = await current.result.promise;
-    const { control, root } = current;
-    const interrupted =
-      control?.accepted && result?.subtype === 'error_during_execution' && result.is_error;
-    const publish = (event: NativeStreamUpdate) => current.progress?.publish(event);
-    try {
-      if (!current.next && !interrupted && (result?.subtype !== 'success' || result.is_error))
-        await close();
-      if (!result && !initialized) {
-        if (/not logged in|authentication|unauthorized/i.test(stderr)) {
-          publish({ type: 'interrupted' });
-          throw new PierError(
-            launch.agent + '_auth_required',
-            agentName(launch.agent) + ' 未登录或认证配置不可用。',
-            422,
-          );
-        }
-        const detail =
-          child.exitCode !== null && child.exitCode !== 0
-            ? formatNativeDiagnosticLine(stderr)
-            : undefined;
-        if (detail && !root.accepted && !(await root.confirm(true).catch(() => undefined))) {
-          publish({ type: 'interrupted' });
-          throw new PierError(
-            'native_rejected',
-            `${agentName(launch.agent)} 启动失败：${detail}`,
-            422,
-          );
-        }
-      }
-      if (interrupted) publish({ type: 'interrupted' });
 
-      const receipt = await resultReceipt(
-        result,
-        launch.agent,
-        nativeId,
-        publish,
-        root.id,
-        root.confirm,
-        interrupted,
-      );
-      if (interrupted && !root.accepted && !receipt.turnId) throw unknownDelivery();
-      for (const input of current.inputs.values()) {
-        if (input !== root && input.accepted)
-          await resultReceipt(
-            result,
-            launch.agent,
-            nativeId,
-            publish,
-            input.id,
-            input.confirm,
-            interrupted,
-          );
-      }
-      root.receipt?.resolve({ ...receipt, clientMessageId: root.id });
-      return receipt;
-    } catch (error) {
-      root.receipt?.reject(error);
-      throw error;
-    } finally {
-      if (interrupted) control?.done.resolve();
-      else control?.done.reject(turnChanged());
-    }
-  }
+  const settle = (current: Turn) =>
+    settleTurn({
+      current,
+      mode,
+      agent: launch.agent,
+      getNativeId: () => currentNativeId,
+      hasFatalError: () => hasFatalError,
+      getFatalError: () => fatalError,
+      isInitialized: () => initialized,
+      getSpawnErrorCode: () => spawnErrorCode,
+      isInitTimedOut: () => initTimedOut,
+      getStderr: () => stderr,
+      getExitCode: () => child.exitCode,
+      onStartSettled: () => {
+        clearInitTimer();
+        startWatcher?.close();
+      },
+      close,
+    });
+
   return {
     pid: child.pid,
+    get nativeId() {
+      return currentNativeId;
+    },
     get ready() {
       return (
         initialized && !closing && !busy && child.exitCode === null && child.signalCode === null
@@ -461,7 +483,12 @@ export function openNativeContinuation(
     ) {
       const current = requireTurn(turnId);
       const receipt = deferred<Receipt>();
-      submit(current, { id, confirm, receipt, accepted: false, onStream }, text, images);
+      submit(
+        current,
+        { id, requestId: id, confirm, receipt, accepted: false, onStream },
+        text,
+        images,
+      );
       return receipt.promise;
     },
     interrupt(turnId: string) {
@@ -481,62 +508,11 @@ export function openNativeContinuation(
       }
       return control.done.promise;
     },
-    setPermissionMode(mode: string, timeoutMs = CONTROL_REQUEST_TIMEOUT_MS): Promise<string> {
-      if (
-        closing ||
-        !child.stdin.writable ||
-        child.exitCode !== null ||
-        child.signalCode !== null
-      ) {
-        return Promise.reject(
-          new PierError('runtime_unavailable', `${agentName(launch.agent)} 会话连接已关闭。`, 503),
-        );
-      }
-      const id = randomUUID();
-      const done = deferred<string>();
-      const timer = setTimeout(() => {
-        if (!pendingControls.delete(id)) return;
-        done.reject(
-          new PierError(
-            'permission_mode_unavailable',
-            `${agentName(launch.agent)} 未在超时内确认权限模式切换。`,
-            504,
-          ),
-        );
-      }, timeoutMs);
-      timer.unref();
-      pendingControls.set(id, {
-        requestedMode: mode,
-        resolve: done.resolve,
-        reject: done.reject,
-        timer,
-      });
-      try {
-        child.stdin.write(
-          JSON.stringify({
-            type: 'control_request',
-            request_id: id,
-            request: { subtype: 'set_permission_mode', mode },
-          }) + '\n',
-        );
-      } catch (error) {
-        clearTimeout(timer);
-        pendingControls.delete(id);
-        abort(error);
-        done.reject(
-          new PierError(
-            'permission_mode_unavailable',
-            `${agentName(launch.agent)} 写入权限切换控制帧失败。`,
-            502,
-          ),
-        );
-      }
-      return done.promise;
-    },
+    setPermissionMode: controls.setPermissionMode,
     async send(
       text: string,
       images: readonly ReplyImage[],
-      requestId: string,
+      requestId: string | undefined,
       onStream: ((event: NativeStreamUpdate) => void) | undefined,
       confirm: Confirm,
       onRollover?: (receipt: Receipt, nextId: string) => void,
@@ -545,9 +521,40 @@ export function openNativeContinuation(
       if (busy || closing)
         throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
       busy = true;
-      const first = turn({ id: requestId, confirm, onAdmitted, accepted: false });
-      first.progress = onStream && textProgress(nativeId, onStream);
+      const isStartTurn = firstTurnPending;
+      firstTurnPending = false;
+      const first = createTurn(
+        { id: requestId ?? '', requestId, confirm, onAdmitted, accepted: false },
+        undefined,
+        isStartTurn,
+      );
+      if (onStream) {
+        first.onStream = onStream;
+        first.progress = textProgress(currentNativeId, onStream);
+      }
       active = first;
+      if (isStartTurn) {
+        startWatcher?.attach(
+          () => {
+            if (active === first) void checkStartTranscript(first);
+          },
+          (error) => triggerFatal(error),
+        );
+        if (mode.kind === 'create') {
+          const timeoutMs = launch.initTimeoutMs ?? START_INIT_TIMEOUT_MS;
+          initTimer = setTimeout(() => {
+            if (initialized || closing || first.root.accepted) return;
+            initTimedOut = true;
+            channel('ai-pier.claude.native').publish({
+              agent: launch.agent,
+              stage: 'init-timeout',
+              timeoutMs,
+            });
+            void close({ terminate: true });
+          }, timeoutMs);
+          initTimer.unref?.();
+        }
+      }
       try {
         submit(first, first.root, text, images);
         let current = first;
@@ -560,7 +567,7 @@ export function openNativeContinuation(
         }
         return initial;
       } catch (error) {
-        await close();
+        await close({ terminate: hasFatalError || initTimedOut });
         throw error;
       } finally {
         busy = false;

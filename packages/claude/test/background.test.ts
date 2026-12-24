@@ -340,7 +340,6 @@ createInterface({ input: process.stdin }).on('line', line => {
     const type = action === 'fail' ? 'turn.failed' : 'turn.completed';
     const requestId = randomUUID();
     const updates: NativeStreamUpdate[] = [];
-    const isContinuation = action !== 'create' && action !== 'fork';
     if (action === 'create') {
       ({ nativeId } = await adapter.create!(dir, action, [], { provider: 'proxy' }, { requestId }));
     } else if (action === 'fork') {
@@ -355,16 +354,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     const settings = await readFile(join(dir, requestId + '.settings'), 'utf8');
     assert.ok(existsSync(settings));
     const detail = await adapter.read(nativeId);
-    if (isContinuation) {
-      assert.equal(detail.access.mode, 'reply');
-      assert.equal(detail.steerableTurnId, requestId);
-      assert.equal(detail.interruptibleTurnId, requestId);
-    } else {
-      assert.ok(detail.access.mode === 'read-only');
-      assert.equal(detail.access.reasonCode, 'session_in_use');
-      assert.equal(detail.interruptibleTurnId, undefined);
-      assert.equal(detail.steerableTurnId, undefined);
-    }
+    assert.equal(detail.access.mode, 'reply');
+    assert.equal(detail.steerableTurnId, requestId);
+    assert.equal(detail.interruptibleTurnId, requestId);
     assert.equal(detail.session.activity?.state, 'running');
     await assert.rejects(
       adapter.send(nativeId, 'overlap', [], undefined, { requestId: randomUUID() }),
