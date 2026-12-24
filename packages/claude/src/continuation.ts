@@ -310,22 +310,12 @@ export function openNativeContinuation(
   function ingest(raw: unknown) {
     if (closing) return;
     const row = object(raw);
-    if (
-      mode.kind === 'fork' &&
-      row.type === 'system' &&
-      row.subtype === 'init' &&
-      typeof row.session_id === 'string' &&
-      row.session_id &&
-      row.session_id !== mode.sourceNativeId
-    ) {
-      updateSessionId(row.session_id);
-    }
-    launch.onQuotaEvent?.(row, currentNativeId);
+    const current = active;
     if (row.type === 'control_response') {
+      launch.onQuotaEvent?.(row, currentNativeId);
       const response = object(row.response);
       if (row.session_id !== undefined && row.session_id !== currentNativeId) return;
       if (controls.handleResponse(response)) return;
-      const current = active;
       const control = current?.control;
       if (!control || response.request_id !== control.id) return;
       if (response.subtype === 'success') control.accepted = true;
@@ -336,37 +326,43 @@ export function openNativeContinuation(
       }
       return;
     }
-    const current = active;
-    if (!current) return;
+    if (!current) {
+      launch.onQuotaEvent?.(row, currentNativeId);
+      return;
+    }
     if (row.type === 'system' && row.subtype === 'init') {
-      if (mode.kind === 'fork') {
+      if (mode.kind === 'fork' && current.isStartTurn && !initialized) {
         if (
           typeof row.session_id !== 'string' ||
           !row.session_id ||
           row.session_id === mode.sourceNativeId
-        )
-          return;
+        ) {
+          throw new Error('Wrong native session');
+        }
         updateSessionId(row.session_id);
       } else if (row.session_id !== currentNativeId) {
         throw new Error('Wrong native session');
       }
+      launch.onQuotaEvent?.(row, currentNativeId);
       clearTimeout(nextInit);
       clearInitTimer();
       current.initialized = initialized = true;
       stderr = '';
       changed?.();
       if (current.isStartTurn) void checkStartTranscript(current);
+      return;
     }
-    if (
-      mode.kind === 'fork' &&
-      !current.initialized &&
-      row.type === 'result' &&
-      typeof row.session_id === 'string' &&
-      row.session_id &&
-      row.session_id !== mode.sourceNativeId
-    ) {
+    if (mode.kind === 'fork' && current.isStartTurn && !initialized && row.type === 'result') {
+      if (
+        typeof row.session_id !== 'string' ||
+        !row.session_id ||
+        row.session_id === mode.sourceNativeId
+      ) {
+        throw new Error('Wrong native session');
+      }
       updateSessionId(row.session_id);
     }
+    launch.onQuotaEvent?.(row, currentNativeId);
     if (
       row.session_id !== currentNativeId ||
       row.parent_tool_use_id != null ||
@@ -540,23 +536,21 @@ export function openNativeContinuation(
           },
           (error) => triggerFatal(error),
         );
-        if (mode.kind === 'create') {
-          const timeoutMs = launch.initTimeoutMs ?? START_INIT_TIMEOUT_MS;
-          initTimer = setTimeout(() => {
-            if (initialized || closing || first.root.accepted) return;
-            initTimedOut = true;
-            channel('ai-pier.claude.native').publish({
-              agent: launch.agent,
-              stage: 'init-timeout',
-              timeoutMs,
-            });
-            void close({ terminate: true });
-          }, timeoutMs);
-          initTimer.unref?.();
-        }
+        const timeoutMs = launch.initTimeoutMs ?? START_INIT_TIMEOUT_MS;
+        initTimer = setTimeout(() => {
+          if (initialized || closing || first.root.accepted) return;
+          initTimedOut = true;
+          channel('ai-pier.claude.native').publish({
+            agent: launch.agent,
+            stage: 'init-timeout',
+            timeoutMs,
+          });
+          void close({ terminate: true });
+        }, timeoutMs);
+        initTimer.unref?.();
       }
       try {
-        submit(first, first.root, text, images);
+        if (!closing) submit(first, first.root, text, images);
         let current = first;
         let receipt = await settle(first);
         const initial = receipt;

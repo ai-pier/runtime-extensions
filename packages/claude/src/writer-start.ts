@@ -12,7 +12,7 @@ import {
   type TurnSummary,
 } from '@ai-pier/core';
 import { openNativeContinuation } from './native.ts';
-import { normalizeClaudeDisallowedTools } from './native-process.ts';
+import { normalizeClaudeDisallowedTools, reportNativeError } from './native-process.ts';
 import { prepareStartWatcher } from './start-watcher.ts';
 import type { CompatibleOptions } from './index.ts';
 import type { createProfileReader } from './profile-reader.ts';
@@ -153,6 +153,7 @@ export function createStartWriters({
       };
       const releaseOnClose = launchProvider.release;
       let writer!: RetainedEntry;
+      assertOpen();
       const process = openNativeContinuation(
         launch,
         { nativeId, cwd, title: '', updatedAt: new Date().toISOString() },
@@ -254,22 +255,35 @@ export function createStartWriters({
         isClosed,
       };
       startWatcher = await prepareStartWatcher(launch, sourceSession.cwd);
+      assertOpen();
       hold = holdSession(candidateId, requestId);
       let boundId: string = candidateId;
       let writer!: RetainedEntry;
       const persistForkBindings = (actualId: string) => {
         if (actualId !== boundId) {
-          if (retained.get(boundId) === writer) retained.delete(boundId);
+          const existingTarget = retained.get(actualId);
+          if (existingTarget && existingTarget !== writer) {
+            throw new PierError(
+              'session_identity_conflict',
+              'Fork 返回的会话标识与当前活跃会话冲突。',
+              409,
+            );
+          }
+          if (retained.get(boundId) === writer) {
+            retained.delete(boundId);
+            retained.set(actualId, writer);
+          }
           boundId = actualId;
-          retained.set(boundId, writer);
         }
         hold!.add(actualId);
         if (inheritedMcp) mcp!.remember(actualId, inheritedMcp);
-        void providers?.remember(
-          actualId,
-          launchProvider.providerId,
-          launchProvider.isProxy ? undefined : quota.sessionScope(actualId),
-        );
+        Promise.resolve(
+          providers?.remember(
+            actualId,
+            launchProvider.providerId,
+            launchProvider.isProxy ? undefined : quota.sessionScope(actualId),
+          ),
+        ).catch((error) => reportNativeError('provider-remember', error));
       };
       const identityFields: WriterIdentityFields = {
         cwd: sourceSession.cwd,

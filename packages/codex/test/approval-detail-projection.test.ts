@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { resolveLiveApprovals } from '../src/approvals.ts';
 import { createCodexAdapter } from '../src/index.ts';
 import type { CodexRpc } from '../src/index.ts';
 import { paginatedFixture } from './pagination-fixture.ts';
@@ -251,5 +252,158 @@ test('Codex detail() projects live approvals from socket observer replay, always
   assert.equal(failed.interruptibleTurnId, 'turn-active');
   assert.equal(observerOpens, 5);
   assert.equal(observerCloses, 5);
+  assert.ok(events.some((e) => e.stage === 'detail' && e.outcome === 'observer_probe_failed'));
+});
+
+test('Codex resolveLiveApprovals single-flights concurrent socket probes and enforces total probe timeout with exact-once observer close', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-codex-singleflight-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const events: Array<Record<string, unknown>> = [];
+  const onDiag = (message: unknown) => {
+    events.push(message as Record<string, unknown>);
+  };
+  subscribe('ai-pier.codex.approval', onDiag);
+  t.after(() => unsubscribe('ai-pier.codex.approval', onDiag));
+
+  const waitingThread = { ...baseWaitingThread, cwd: dir };
+
+  // 1. Concurrent detail() calls share a single openObserver() probe and close it once.
+  let openCalls = 0;
+  let closeCalls = 0;
+  let releaseHandshake!: () => void;
+  const handshakeGate = new Promise<void>((resolve) => {
+    releaseHandshake = resolve;
+  });
+
+  const controlRpc: CodexRpc = {
+    async request(method, params) {
+      if (method === 'thread/turns/list' || method === 'thread/items/list') {
+        return paginatedFixture(method, params, waitingThread);
+      }
+      if (method === 'thread/read') return { thread: waitingThread };
+      if (method === 'thread/loaded/list') return { data: ['one'], nextCursor: null };
+      throw new Error(`Unexpected control RPC: ${method}`);
+    },
+    observe() {
+      return () => {};
+    },
+    async openObserver() {
+      openCalls += 1;
+      await handshakeGate;
+      let listener: ((frame: unknown) => void) | undefined;
+      return {
+        observe(cb) {
+          listener = cb;
+          return () => {
+            listener = undefined;
+          };
+        },
+        async respond() {},
+        async request(method) {
+          if (method === 'thread/resume') {
+            listener?.({
+              id: 99,
+              method: 'item/commandExecution/requestApproval',
+              params: {
+                threadId: 'one',
+                turnId: 'turn-active',
+                itemId: 'cmd-99',
+                command: 'echo coalesced',
+                cwd: dir,
+              },
+            });
+            return { thread: waitingThread };
+          }
+          throw new Error(`Unexpected observer RPC: ${method}`);
+        },
+        async close() {
+          closeCalls += 1;
+        },
+      };
+    },
+  };
+
+  const adapter = createCodexAdapter({ home: dir, rpc: controlRpc });
+  t.after(() => adapter.close?.());
+
+  const concurrent = Promise.all([
+    adapter.read('one'),
+    adapter.read('one'),
+    adapter.read('one'),
+    adapter.read('one'),
+    adapter.read('one'),
+  ]);
+  await t.waitFor(() => assert.equal(openCalls, 1), { interval: 5 });
+  releaseHandshake();
+  const details = await concurrent;
+  assert.equal(openCalls, 1, 'concurrent detail() calls must coalesce into one observer probe');
+  assert.equal(closeCalls, 1, 'coalesced observer must close once');
+  for (const d of details) {
+    assert.equal(d.canReview, true);
+    assert.equal(d.approvals?.length, 1);
+    assert.match(d.approvals![0].description, /echo coalesced/);
+  }
+
+  // 2. Total timeout bounds slow openObserver handshake and closes late-opened observer cleanly.
+  let lateCloses = 0;
+  let resolveLateOpen!: (obs: CodexRpc) => void;
+  const lateHandshakeRpc: CodexRpc = {
+    async request() {
+      throw new Error('unused');
+    },
+    openObserver() {
+      return new Promise<CodexRpc>((resolve) => {
+        resolveLateOpen = resolve;
+      });
+    },
+  };
+  events.length = 0;
+  const startHandshakeTimeout = Date.now();
+  const timedOutHandshake = await resolveLiveApprovals(lateHandshakeRpc, waitingThread, 'native', {
+    probeTimeoutMs: 40,
+  });
+  assert.deepEqual(timedOutHandshake, []);
+  assert.ok(Date.now() - startHandshakeTimeout < 1_000);
+  assert.ok(events.some((e) => e.stage === 'detail' && e.outcome === 'observer_probe_failed'));
+  resolveLateOpen({
+    async request() {
+      throw new Error('late');
+    },
+    async close() {
+      lateCloses += 1;
+    },
+  });
+  await t.waitFor(() => assert.equal(lateCloses, 1), { interval: 5 });
+
+  // 3. Total timeout bounds hung thread/resume and closes active observer exactly once.
+  let resumeCloses = 0;
+  const hungResumeRpc: CodexRpc = {
+    async request() {
+      throw new Error('unused');
+    },
+    async openObserver() {
+      return {
+        observe() {
+          return () => {};
+        },
+        async respond() {},
+        request() {
+          return new Promise(() => {});
+        },
+        async close() {
+          resumeCloses += 1;
+        },
+      };
+    },
+  };
+  events.length = 0;
+  const startResumeTimeout = Date.now();
+  const timedOutResume = await resolveLiveApprovals(hungResumeRpc, waitingThread, 'native', {
+    probeTimeoutMs: 40,
+  });
+  assert.deepEqual(timedOutResume, []);
+  assert.ok(Date.now() - startResumeTimeout < 1_000);
+  assert.equal(resumeCloses, 1, 'hung observer must be closed exactly once on timeout');
   assert.ok(events.some((e) => e.stage === 'detail' && e.outcome === 'observer_probe_failed'));
 });

@@ -27,7 +27,8 @@ const isCreate = args.includes('--session-id') && !isFork;
 assert.ok(args.includes('--input-format'));
 assert.ok(args.includes('--replay-user-messages'));
 
-const candidateId = args[args.indexOf('--session-id') + 1] ?? args[args.indexOf('--resume') + 1];
+const sessionIdx = args.indexOf('--session-id');
+const candidateId = sessionIdx >= 0 ? args[sessionIdx + 1] : args[args.indexOf('--resume') + 1];
 const sessionId = isFork && process.env.DYNAMIC_FORK_ID === '1' ? randomUUID() : candidateId;
 const projectDir = 'projects/' + process.cwd().replace(/[^a-zA-Z0-9]/g, '-');
 const file = projectDir + '/' + sessionId + '.jsonl';

@@ -25,7 +25,7 @@ import {
   type Result,
 } from './native-process.ts';
 export { forkClaude } from './native-start.ts';
-export { terminateChild, type ChildHandle, type NativeLaunch } from './native-process.ts';
+export { type NativeLaunch } from './native-process.ts';
 export { openNativeContinuation } from './continuation.ts';
 export async function resumeClaude(
   launch: NativeLaunch,

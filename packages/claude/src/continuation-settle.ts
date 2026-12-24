@@ -87,16 +87,17 @@ export async function classifyPreInitFailure(params: {
 }): Promise<PierError | undefined> {
   const { mode, agent, spawnErrorCode, initTimedOut, stderr, exitCode, root, publish, terminate } =
     params;
+  if (initTimedOut) {
+    await terminate();
+    return new PierError(
+      'claude_init_timeout',
+      `${agentName(agent)} 启动后长时间未完成初始化，请检查 CLI 状态后重试。`,
+      504,
+    );
+  }
   if (mode.kind === 'create') {
     await terminate();
     if (spawnErrorCode === 'ENOENT') return claudeMissingCliError(agent);
-    if (initTimedOut) {
-      return new PierError(
-        'claude_init_timeout',
-        `${agentName(agent)} 启动后长时间未完成初始化，请检查 CLI 状态后重试。`,
-        504,
-      );
-    }
     if (/not logged in|authentication|unauthorized/i.test(stderr)) {
       publish({ type: 'interrupted' });
       return new PierError(
@@ -155,7 +156,11 @@ export async function settleTurn(params: {
       await params.close({ terminate: true });
       throw params.getFatalError();
     }
-    if (!current.next && !interrupted && (result?.subtype !== 'success' || result.is_error)) {
+    if (
+      !current.next &&
+      !interrupted &&
+      (!params.isInitialized() || result?.subtype !== 'success' || result.is_error)
+    ) {
       await params.close();
     }
     if (!result && !params.isInitialized()) {
@@ -206,7 +211,7 @@ export async function settleTurn(params: {
       ...(root.requestId && { clientMessageId: root.requestId }),
     };
     root.receipt?.resolve(settledReceipt);
-    return current.isStartTurn && mode.kind === 'fork' ? settledReceipt : receipt;
+    return current.isStartTurn ? settledReceipt : receipt;
   } catch (error) {
     root.receipt?.reject(error);
     throw error;

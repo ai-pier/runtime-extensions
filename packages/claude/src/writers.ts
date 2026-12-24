@@ -214,16 +214,20 @@ export function createWriters({
           },
           admit,
         );
-        const boundId = receipt.nativeId || getSessionId();
-        const observedScope = quota.sessionScope(boundId);
-        if (!isProxy && observedScope)
-          await providers?.remember(boundId, providerId, observedScope);
-        const settledPermission =
-          writer.identityFields.permissionMode ?? effectiveSettings?.permissionMode;
-        if (settledPermission) {
-          rememberedPermissions.set(boundId, settledPermission);
-        }
-        if (writer.process.ready) {
+        try {
+          const boundId = receipt.nativeId || getSessionId();
+          const observedScope = quota.sessionScope(boundId);
+          if (!isProxy && observedScope)
+            await providers?.remember(boundId, providerId, observedScope);
+          const settledPermission =
+            writer.identityFields.permissionMode ?? effectiveSettings?.permissionMode;
+          if (settledPermission) {
+            rememberedPermissions.set(boundId, settledPermission);
+          }
+          if (!writer.process.ready) {
+            await writer.process.close();
+            return receipt;
+          }
           const owner = writer.process;
           const registration = owner.pid ? await readRegistration(profile, owner.pid) : undefined;
           // A result proves this turn ran. Only the native process registry can
@@ -244,8 +248,11 @@ export function createWriters({
           retained.set(boundId, writer);
           const idle = [...retained.values()].filter((item) => item.process.ready);
           if (idle.length > 4) void idle[0].process.close();
+          return receipt;
+        } catch (error) {
+          await writer.process.close();
+          throw error;
         }
-        return receipt;
       };
       writer.finished = run()
         .finally(() => {
