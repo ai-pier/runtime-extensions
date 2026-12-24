@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { PierError } from '@ai-pier/core';
@@ -181,7 +182,9 @@ function normalizeBridgeHealth(response: BridgeResponse): BridgeHealth | undefin
 }
 
 export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
-  let cachedHealth: { at: number; value: BridgeHealth | undefined } | undefined;
+  let cachedHealth:
+    | { at: number; value: BridgeHealth | undefined; socketMissing?: boolean }
+    | undefined;
   let inflightHealth: Promise<BridgeHealth | undefined> | undefined;
   let probeGeneration = 0;
 
@@ -193,7 +196,13 @@ export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
 
   async function probe(useCache: boolean): Promise<BridgeHealth | undefined> {
     if (useCache && cachedHealth && Date.now() - cachedHealth.at < 2_500) {
-      return cachedHealth.value;
+      // If the previous miss was ENOENT and bridge.sock has now appeared on disk
+      // (Antigravity App launched after the daemon/broker), bypass the negative cache immediately.
+      if (
+        !(cachedHealth.value === undefined && cachedHealth.socketMissing && existsSync(socketPath))
+      ) {
+        return cachedHealth.value;
+      }
     }
     if (useCache && inflightHealth) {
       return inflightHealth;
@@ -210,9 +219,14 @@ export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
           cachedHealth = { at: Date.now(), value };
         }
         return value;
-      } catch {
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
         if (generation === probeGeneration) {
-          cachedHealth = { at: Date.now(), value: undefined };
+          cachedHealth = {
+            at: Date.now(),
+            value: undefined,
+            socketMissing: code === 'ENOENT',
+          };
         }
         return undefined;
       }

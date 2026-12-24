@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
-import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { createCodexAdapter } from '../src/index.ts';
-import { sanitizeCodexChildEnv } from '../src/transport.ts';
+import { connectCodex, sanitizeCodexChildEnv } from '../src/transport.ts';
 
 test('sanitizeCodexChildEnv strips socks proxy variables (including socks:// and mixed-case keys) while preserving http(s) proxies, no_proxy and extraEnv', () => {
   const cleaned = sanitizeCodexChildEnv(
@@ -416,5 +417,207 @@ createInterface({ input: process.stdin }).on('line', line => {
     );
     assert.equal((await adapter.lookup('t1')).title, 'from-daemon');
     assert.deepEqual(daemonCalls, ['initialize', 'thread/read']);
+  },
+);
+
+test(
+  'stale dead app-server-control.sock falls back transparently to stdio:// while explicit endpoint still fails closed',
+  { timeout: 15000 },
+  async (t) => {
+    const home = await mkdtemp(join(tmpdir(), 'codex-dead-sock-'));
+    const sockBase = process.platform === 'win32' ? tmpdir() : '/tmp';
+    const sockDir = await mkdtemp(join(sockBase, 'cdxd-'));
+    const deadSockTarget = join(sockDir, 'stale.sock');
+    const controlDir = join(home, 'app-server-control');
+    const controlSock = join(controlDir, 'app-server-control.sock');
+    const executable = join(home, 'stdio-fallback.mjs');
+    await mkdir(controlDir, { recursive: true });
+    t.after(async () => {
+      await rm(sockDir, { recursive: true, force: true });
+      await rm(home, { recursive: true, force: true });
+    });
+
+    // Create a genuine leftover Unix socket file with no listening server by SIGKILLing
+    // a short-lived listener child (mirrors a crashed Codex Desktop process).
+    const holder = spawn(
+      process.execPath,
+      [
+        '-e',
+        `import('node:net').then(({ createServer }) => {
+          const s = createServer();
+          s.listen(${JSON.stringify(deadSockTarget)}, () => process.stdout.write('READY\\n'));
+        });`,
+      ],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    await new Promise<void>((resolveReady, rejectReady) => {
+      holder.once('error', rejectReady);
+      holder.stdout.once('data', () => resolveReady());
+    });
+    holder.kill('SIGKILL');
+    await new Promise<void>((resolveExit) => holder.once('exit', () => resolveExit()));
+
+    // Confirm the stale path really is a Unix socket on disk (causes ECONNREFUSED on connect).
+    assert.equal((await stat(deadSockTarget)).isSocket(), true);
+    await symlink(deadSockTarget, controlSock);
+
+    await writeFile(
+      executable,
+      `#!/usr/bin/env node
+import { writeSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const home = process.env.CODEX_HOME;
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === 'initialized') return;
+  const result =
+    method === 'initialize'
+      ? { codexHome: home }
+      : { thread: { id: 't1', cwd: home, status: { type: 'idle' }, preview: 'from-fallback-stdio', updatedAt: 1700000000 } };
+  writeSync(1, JSON.stringify({ id, result }) + '\\n');
+});`,
+      { mode: 0o700 },
+    );
+
+    // 1. Auto-discovered dead control socket transparently falls back to stdio:// with fallbackStdio=true.
+    let disconnectedCount = 0;
+    const rpc = await connectCodex({ home, executable }, () => {
+      disconnectedCount += 1;
+    });
+    assert.equal(rpc.fallbackStdio, true);
+    assert.equal(
+      disconnectedCount,
+      0,
+      'failed dead socket probe must not fire disconnected() before fallback',
+    );
+    const read = (await rpc.request('thread/read', { threadId: 't1', includeTurns: false })) as {
+      thread: { preview: string };
+    };
+    assert.equal(read.thread.preview, 'from-fallback-stdio');
+    await rpc.close?.();
+
+    // 2. Adapter-level lookup also succeeds seamlessly without 503.
+    const adapter = createCodexAdapter({ home, executable, controlSocketProbeCooldownMs: 60_000 });
+    t.after(() => adapter.close?.());
+    assert.equal((await adapter.lookup('t1')).title, 'from-fallback-stdio');
+
+    // 3. Explicit endpoint still fails closed with 503 codex_unavailable (never silently falls back).
+    await assert.rejects(
+      () => connectCodex({ home, executable, endpoint: 'unix://' + deadSockTarget }, () => {}),
+      { code: 'codex_unavailable', status: 503 },
+    );
+  },
+);
+
+test(
+  'Codex transport evicts wedged RPC on local timeout without replaying writes so next connect succeeds',
+  { timeout: 15000 },
+  async (t) => {
+    const home = await mkdtemp(join(tmpdir(), 'codex-timeout-evict-'));
+    const counterFile = join(home, 'run-count');
+    const pidFile = join(home, 'wedged-pid');
+    const writeLog = join(home, 'write-log');
+    const executable = join(home, 'wedged-codex.mjs');
+    t.after(() => rm(home, { recursive: true, force: true }));
+
+    await writeFile(
+      executable,
+      `#!/usr/bin/env node
+import { appendFileSync, existsSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const home = process.env.CODEX_HOME;
+const counterFile = ${JSON.stringify(counterFile)};
+const pidFile = ${JSON.stringify(pidFile)};
+const writeLog = ${JSON.stringify(writeLog)};
+const run = existsSync(counterFile) ? Number(readFileSync(counterFile, 'utf8')) + 1 : 1;
+writeFileSync(counterFile, String(run));
+if (run === 1) writeFileSync(pidFile, String(process.pid));
+
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === 'initialized') return;
+  if (method === 'initialize') {
+    writeSync(1, JSON.stringify({ id, result: { codexHome: home } }) + '\\n');
+    return;
+  }
+  if (method === 'turn/start') {
+    appendFileSync(writeLog, run + ':turn/start\\n');
+    // Wedge silently on write timeout test (run 3).
+    if (run === 3) return;
+  }
+  if (run === 1 && method === 'model/list') {
+    // Wedge silently on run 1 without exiting.
+    setInterval(() => {}, 10_000);
+    return;
+  }
+  if (method === 'model/list') {
+    writeSync(1, JSON.stringify({ id, result: { data: [], nextCursor: null } }) + '\\n');
+  }
+});`,
+      { mode: 0o700 },
+    );
+
+    // 1. Run 1 wedges on model/list -> rejects 504 codex_timeout, fires disconnected(), kills child.
+    let disconnects1 = 0;
+    const rpc1 = await connectCodex(
+      { home, executable, endpoint: 'stdio://', requestTimeoutMs: 120 },
+      () => {
+        disconnects1 += 1;
+      },
+    );
+    t.after(() => rpc1.close?.());
+
+    await assert.rejects(() => rpc1.request('model/list', { includeHidden: false, limit: 100 }), {
+      code: 'codex_timeout',
+      status: 504,
+    });
+    assert.equal(disconnects1, 1, 'wedged transport must trigger disconnected() for pool eviction');
+
+    const wedgedPid = Number(await readFile(pidFile, 'utf8'));
+    const deadline = Date.now() + 3_000;
+    let alive = true;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(wedgedPid, 0);
+        await sleep(30);
+      } catch {
+        alive = false;
+        break;
+      }
+    }
+    assert.equal(alive, false, 'evicted wedged codex child must exit');
+
+    // 2. Run 2 reconnects cleanly and succeeds immediately.
+    const rpc2 = await connectCodex(
+      { home, executable, endpoint: 'stdio://', requestTimeoutMs: 1_000 },
+      () => {},
+    );
+    t.after(() => rpc2.close?.());
+    const models = (await rpc2.request('model/list', { includeHidden: false, limit: 100 })) as {
+      data: unknown[];
+    };
+    assert.deepEqual(models.data, []);
+
+    // 3. Write timeout (turn/start) returns 502 delivery_unknown, NEVER replays, and evicts after 2 silent timeouts.
+    let disconnects3 = 0;
+    const rpc3 = await connectCodex(
+      { home, executable, endpoint: 'stdio://', requestTimeoutMs: 120 },
+      () => {
+        disconnects3 += 1;
+      },
+    );
+    t.after(() => rpc3.close?.());
+    await assert.rejects(() => rpc3.request('turn/start', { threadId: 't1', input: [] }), {
+      code: 'delivery_unknown',
+      status: 502,
+    });
+    assert.deepEqual((await readFile(writeLog, 'utf8')).trim().split('\n'), ['3:turn/start']);
+    assert.equal(disconnects3, 0, 'single write timeout does not prematurely kill transport');
+    await assert.rejects(() => rpc3.request('turn/start', { threadId: 't1', input: [] }), {
+      code: 'delivery_unknown',
+      status: 502,
+    });
+    assert.equal(disconnects3, 1, 'consecutive silent timeouts evict wedged transport');
   },
 );

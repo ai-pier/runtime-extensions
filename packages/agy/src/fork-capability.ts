@@ -1,5 +1,5 @@
 import type { Access } from '@ai-pier/core';
-import { agyExecutablePresent } from './cli-presence.ts';
+import { agyExecutableFingerprint } from './cli-presence.ts';
 import {
   diagnostics,
   originalDirectory,
@@ -35,17 +35,32 @@ export async function resolveAgySessionAccess(
   return { mode: 'reply' };
 }
 
+export const DEFAULT_NEGATIVE_FORK_TTL_MS = 30_000;
+
 export interface ForkCapabilityDeps {
   options: AgyOptions;
   executable: string;
   env: NodeJS.ProcessEnv;
   isClosed: () => boolean;
   runReadOnlyRpc: RunReadOnlyRpc;
+  /** Short TTL before re-probing a cached `false` fork capability (default 30s). */
+  negativeTtlMs?: number;
+  now?: () => number;
+}
+
+interface CachedForkSupport {
+  supported: boolean;
+  at: number;
+  executableKey?: string;
 }
 
 /**
  * Single source of truth for Agy CLI `session/fork` capability across both
  * cold-start detail projection (`history.ts`) and execution (`commands.ts`).
+ *
+ * Negative results (`false`) are never cached permanently: they expire after a
+ * short TTL, immediately invalidate when the underlying RPC disconnects, and
+ * immediately invalidate when the on-disk `agy` executable changes `(mtimeMs, size)`.
  */
 export function createForkCapability({
   options,
@@ -53,28 +68,77 @@ export function createForkCapability({
   env,
   isClosed,
   runReadOnlyRpc,
+  negativeTtlMs = DEFAULT_NEGATIVE_FORK_TTL_MS,
+  now = Date.now,
 }: ForkCapabilityDeps) {
-  let cached: boolean | undefined =
-    options.rpc !== undefined ? options.rpc.supportsFork === true : undefined;
-  let inFlight: Promise<boolean> | undefined;
+  let cached: CachedForkSupport | undefined =
+    options.rpc !== undefined
+      ? { supported: options.rpc.supportsFork === true, at: now() }
+      : undefined;
+  let lastRpc: Pick<AgyRpc, 'supportsFork' | 'closed'> | undefined = options.rpc;
+  let lastExecutableKey: string | undefined;
+  let generation = 0;
+  let inFlight: { key?: string; promise: Promise<boolean> } | undefined;
 
-  function record(rpc?: Pick<AgyRpc, 'supportsFork'>) {
-    if (rpc) cached = rpc.supportsFork === true;
+  function record(rpc?: Pick<AgyRpc, 'supportsFork' | 'closed'>) {
+    if (!rpc) return;
+    lastRpc = rpc;
+    cached = {
+      supported: rpc.supportsFork === true,
+      at: now(),
+      ...(lastExecutableKey !== undefined && { executableKey: lastExecutableKey }),
+    };
   }
 
   async function supportsFork(entry?: ManagedSession): Promise<boolean> {
-    if (entry?.rpc) {
-      cached = entry.rpc.supportsFork === true;
-      return cached;
+    if (entry?.rpc && entry.rpc.closed !== true) {
+      record(entry.rpc);
+      return entry.rpc.supportsFork === true;
     }
     if (options.rpc !== undefined) return options.rpc.supportsFork === true;
-    if (cached !== undefined) return cached;
     if (isClosed()) return false;
-    if (!options.connectRpc && !(await agyExecutablePresent(executable, env))) return false;
-    if (!inFlight) {
-      inFlight = runReadOnlyRpc(false, async (rpc) => {
+
+    let executableKey: string | undefined;
+    if (!options.connectRpc) {
+      executableKey = await agyExecutableFingerprint(executable, env);
+      if (!executableKey) {
+        generation += 1;
+        cached = undefined;
+        lastRpc = undefined;
+        lastExecutableKey = undefined;
+        inFlight = undefined;
+        return false;
+      }
+      if (cached && cached.executableKey !== executableKey) {
+        cached = undefined;
+        lastRpc = undefined;
+      }
+      lastExecutableKey = executableKey;
+    }
+
+    if (cached && !cached.supported) {
+      const expired = negativeTtlMs <= 0 || now() - cached.at >= negativeTtlMs;
+      if (lastRpc?.closed === true || expired) {
+        cached = undefined;
+        lastRpc = undefined;
+      }
+    }
+
+    if (cached !== undefined) return cached.supported;
+
+    if (!inFlight || inFlight.key !== executableKey) {
+      const probeGen = ++generation;
+      const probeKey = executableKey;
+      const task = runReadOnlyRpc(false, async (rpc) => {
         const supported = rpc.supportsFork === true;
-        cached = supported;
+        if (probeGen === generation) {
+          lastRpc = rpc;
+          cached = {
+            supported,
+            at: now(),
+            ...(probeKey !== undefined && { executableKey: probeKey }),
+          };
+        }
         return supported;
       })
         .catch((error) => {
@@ -85,10 +149,11 @@ export function createForkCapability({
           return false;
         })
         .finally(() => {
-          inFlight = undefined;
+          if (inFlight?.promise === task) inFlight = undefined;
         });
+      inFlight = { key: probeKey, promise: task };
     }
-    return inFlight;
+    return inFlight.promise;
   }
 
   async function canForkSession(input: {
@@ -110,7 +175,13 @@ export function createForkCapability({
   }
 
   function reset() {
-    cached = options.rpc !== undefined ? options.rpc.supportsFork === true : undefined;
+    generation += 1;
+    cached =
+      options.rpc !== undefined
+        ? { supported: options.rpc.supportsFork === true, at: now() }
+        : undefined;
+    lastRpc = options.rpc;
+    lastExecutableKey = undefined;
     inFlight = undefined;
   }
 

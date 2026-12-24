@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { PierService } from '@ai-pier/core/service';
+import { createForkCapability } from '../src/fork-capability.ts';
 import { createAgyAdapter, type AgyRpc } from '../src/index.ts';
 import { mockRpc } from './mock-rpc.ts';
 import { sampleModels, seedSummaryDb } from './cli-fixture.ts';
@@ -282,3 +283,89 @@ test(
     assert.equal(planFork.nativeId, forkedId);
   },
 );
+
+test('agy forkCapability self-heals after negative TTL expiry, RPC disconnect, binary upgrade, or late CLI install', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-fork-cap-heal-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. Negative TTL expiry and disconnect both invalidate cached false without restart.
+  let now = 1_000;
+  let probeCalls = 0;
+  let currentSupported = false;
+  let rpcClosed = false;
+  const ttlCap = createForkCapability({
+    options: { connectRpc: async () => ({ supportsFork: false, request: async () => ({}) }) },
+    executable: 'agy',
+    env: {},
+    isClosed: () => false,
+    negativeTtlMs: 5_000,
+    now: () => now,
+    runReadOnlyRpc: async (_skip, op) => {
+      probeCalls += 1;
+      const rpc: AgyRpc = {
+        supportsFork: currentSupported,
+        get closed() {
+          return rpcClosed;
+        },
+        request: async () => ({}),
+      };
+      return op(rpc);
+    },
+  });
+
+  assert.equal(await ttlCap.supportsFork(), false);
+  assert.equal(probeCalls, 1);
+  // Within short negative TTL and same live RPC: reuses cached false without spamming RPC.
+  now += 2_000;
+  assert.equal(await ttlCap.supportsFork(), false);
+  assert.equal(probeCalls, 1);
+
+  // Once the underlying RPC disconnects, negative cache invalidates immediately even within TTL.
+  rpcClosed = true;
+  currentSupported = false;
+  assert.equal(await ttlCap.supportsFork(), false);
+  assert.equal(probeCalls, 2);
+
+  // When TTL expires and the CLI now supports fork, capability flips to true without restart.
+  rpcClosed = false;
+  currentSupported = true;
+  now += 5_000;
+  assert.equal(await ttlCap.supportsFork(), true);
+  assert.equal(probeCalls, 3);
+
+  // 2. Real executable fingerprint change (in-place CLI upgrade / late install) invalidates immediately.
+  const binPath = join(dir, 'fake-agy');
+  let diskProbeCalls = 0;
+  let upgraded = false;
+  const diskCap = createForkCapability({
+    options: {},
+    executable: binPath,
+    env: { PATH: '' },
+    isClosed: () => false,
+    negativeTtlMs: 60_000,
+    now: () => now,
+    runReadOnlyRpc: async (_skip, op) => {
+      diskProbeCalls += 1;
+      return op({ supportsFork: upgraded, request: async () => ({}) });
+    },
+  });
+
+  // Missing binary returns false without invoking RPC and never poisons cache.
+  assert.equal(await diskCap.supportsFork(), false);
+  assert.equal(diskProbeCalls, 0);
+
+  // Install legacy binary -> probes once and caches false for this (mtime, size).
+  await writeFile(binPath, '#!/bin/sh\necho v1\n', { mode: 0o755 });
+  assert.equal(await diskCap.supportsFork(), false);
+  assert.equal(diskProbeCalls, 1);
+  assert.equal(await diskCap.supportsFork(), false);
+  assert.equal(diskProbeCalls, 1);
+
+  // In-place CLI upgrade changes size + mtime -> immediately invalidates cache and discovers fork=true!
+  upgraded = true;
+  await writeFile(binPath, '#!/bin/sh\necho v2-with-fork-capability\n', { mode: 0o755 });
+  const future = new Date(Date.now() + 5_000);
+  await utimes(binPath, future, future);
+  assert.equal(await diskCap.supportsFork(), true);
+  assert.equal(diskProbeCalls, 2);
+});

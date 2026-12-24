@@ -7,6 +7,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PierError, type NativeChange } from '@ai-pier/core';
 import { PierService } from '@ai-pier/core/service';
+import { connectAcp } from '@ai-pier/adapter-acp/core';
 import { createAgyAdapter } from '../src/index.ts';
 import { connectAgy } from '../src/transport.ts';
 import { mockRpc } from './mock-rpc.ts';
@@ -464,4 +465,96 @@ test('Agy external writer running activity aligns last persisted turn to running
   assert.ok(afterIdle.session.activity);
   assert.equal(afterIdle.session.activity.state, 'idle');
   assert.equal(afterIdle.turns?.[0]?.status, 'completed');
+});
+
+test('Agy adapter evicts a wedged ACP subprocess on session/new timeout and succeeds on the next create without restart', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-create-timeout-heal-'));
+  const work = join(dir, 'work');
+  const profile = join(dir, 'profile');
+  await mkdir(work, { recursive: true });
+  await mkdir(profile, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const counterFile = join(dir, 'spawn-count');
+  const recoveredId = randomUUID();
+  const fakeAgy = join(dir, 'wedged-once-agy.mjs');
+  await writeFile(
+    fakeAgy,
+    `#!/usr/bin/env node
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import readline from 'node:readline';
+
+const counterFile = ${JSON.stringify(counterFile)};
+const run = existsSync(counterFile) ? Number(readFileSync(counterFile, 'utf8')) + 1 : 1;
+writeFileSync(counterFile, String(run));
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } },
+    }) + '\\n');
+    return;
+  }
+  if (run === 1 && msg.method === 'session/new') {
+    // Wedge forever on run 1 without exiting.
+    setInterval(() => {}, 10_000);
+    return;
+  }
+  if (msg.method === 'session/new') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: ${JSON.stringify(recoveredId)}, modes: { currentModeId: 'default', availableModes: [] } },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { stopReason: 'end_turn' },
+    }) + '\\n');
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  let spawns = 0;
+  const adapter = createAgyAdapter({
+    profile,
+    watchFiles: false,
+    listModels: async () => sampleModels,
+    checkWriters: async () => new Set(),
+    connectRpc: async (_opts, onClose) => {
+      spawns += 1;
+      return connectAcp(
+        {
+          command: process.execPath,
+          args: [fakeAgy],
+          maxRequestTimeoutMs: 120,
+          labels: { name: 'Agy CLI', errorPrefix: 'agy' },
+        },
+        onClose,
+      );
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  // First create hits the wedged process, times out with 504 agy_timeout, and evicts the slot.
+  await assert.rejects(() => adapter.create!(work, 'first attempt'), {
+    code: 'agy_timeout',
+    status: 504,
+  });
+  assert.equal(spawns, 1);
+
+  // Immediately retrying create() spawns a fresh healthy process and succeeds without restart.
+  const receipt = await adapter.create!(work, 'second attempt');
+  assert.equal(receipt.nativeId, recoveredId);
+  assert.equal(spawns, 2);
 });

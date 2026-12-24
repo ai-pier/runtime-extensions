@@ -21,22 +21,32 @@ export interface ProfileReaderOptions {
   workerEntry?: string | URL;
   backoffBaseMs?: number;
   backoffMaxMs?: number;
+  /** Bounded timeout per worker request before terminating and restarting a wedged worker. */
+  requestTimeoutMs?: number;
 }
 
 const DEFAULT_BACKOFF_BASE_MS = 100;
 const DEFAULT_BACKOFF_MAX_MS = 2_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 
 /** The SDK resolves its profile from process.env. Each reader starts with a private environment. */
 export function createProfileReader(profile: string, options: ProfileReaderOptions = {}) {
   const backoffBaseMs = options.backoffBaseMs ?? DEFAULT_BACKOFF_BASE_MS;
   const backoffMaxMs = options.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS;
+  const requestTimeoutMs =
+    options.requestTimeoutMs && options.requestTimeoutMs > 0
+      ? options.requestTimeoutMs
+      : DEFAULT_REQUEST_TIMEOUT_MS;
   let worker: Worker | undefined;
   let restartTimer: NodeJS.Timeout | undefined;
   let requestId = 0;
   let closed = false;
   let consecutiveFailures = 0;
   let failureCode: string | undefined;
-  const pending = new Map<number, { resolve(value: never): void; reject(error: unknown): void }>();
+  const pending = new Map<
+    number,
+    { resolve(value: never): void; reject(error: unknown): void; timer: NodeJS.Timeout }
+  >();
   const unavailable = () =>
     new PierError(
       'source_unavailable',
@@ -52,7 +62,10 @@ export function createProfileReader(profile: string, options: ProfileReaderOptio
   }
 
   function rejectPending() {
-    for (const { reject } of pending.values()) reject(unavailable());
+    for (const { reject, timer } of pending.values()) {
+      clearTimeout(timer);
+      reject(unavailable());
+    }
     pending.clear();
   }
 
@@ -107,6 +120,7 @@ export function createProfileReader(profile: string, options: ProfileReaderOptio
       consecutiveFailures = 0;
       const call = pending.get(reply.requestId);
       if (!call) return;
+      clearTimeout(call.timer);
       pending.delete(reply.requestId);
       if (!pending.size) reader.unref();
       if (reply.ok) call.resolve(reply.value as never);
@@ -121,6 +135,28 @@ export function createProfileReader(profile: string, options: ProfileReaderOptio
     return reader;
   }
 
+  function handleRequestTimeout(
+    reader: Worker,
+    id: number,
+    method: keyof HistoryRequests,
+    reject: (error: unknown) => void,
+  ) {
+    if (!pending.delete(id)) return;
+    failureCode = 'READER_TIMEOUT';
+    channel('ai-pier.claude.history').publish({
+      stage: 'reader-timeout',
+      operation: method,
+      outcome: 'timeout',
+      code: 'READER_TIMEOUT',
+    });
+    reject(new PierError('source_unavailable', '原生会话读取进程响应超时 (READER_TIMEOUT)', 504));
+    if (closed || worker !== reader) return;
+    worker = undefined;
+    rejectPending();
+    void reader.terminate().catch(() => {});
+    scheduleRestart();
+  }
+
   function request<K extends keyof HistoryRequests>(
     method: K,
     ...args: HistoryRequests[K]['args']
@@ -129,7 +165,11 @@ export function createProfileReader(profile: string, options: ProfileReaderOptio
     const reader = worker ?? start();
     const id = ++requestId;
     return new Promise<HistoryRequests[K]['value']>((resolve, reject) => {
-      pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        handleRequestTimeout(reader, id, method, reject);
+      }, requestTimeoutMs);
+      timer.unref?.();
+      pending.set(id, { resolve, reject, timer });
       reader.ref();
       reader.postMessage({ requestId: id, method, args } as HistoryRequest);
     });

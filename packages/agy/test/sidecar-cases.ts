@@ -334,8 +334,9 @@ test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and p
 });
 
 test('Agy App Sidecar sanitizes agentapi error output without leaking prompt arguments', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-app-err-'));
-  const socketPath = join(root, 'bridge.sock');
+  const base = process.platform !== 'win32' && tmpdir().length > 60 ? '/tmp' : tmpdir();
+  const root = await mkdtemp(join(base, 'ae-'));
+  const socketPath = join(root, 'b.sock');
   t.after(() => rm(root, { recursive: true, force: true }));
 
   const sidecar = await startAgyAppSidecar({
@@ -368,8 +369,9 @@ test('Agy App Sidecar sanitizes agentapi error output without leaking prompt arg
 });
 
 test('Agy App Sidecar CLI starts cleanly when invoked via a symlinked directory path', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-app-symlink-'));
-  const socketPath = join(root, 'bridge.sock');
+  const base = process.platform !== 'win32' && tmpdir().length > 60 ? '/tmp' : tmpdir();
+  const root = await mkdtemp(join(base, 'as-'));
+  const socketPath = join(root, 'b.sock');
   const linkDir = join(root, 'linked-src');
   const srcDir = fileURLToPath(new URL('../src', import.meta.url));
   await symlink(srcDir, linkDir);
@@ -933,4 +935,113 @@ test('Agy App health probe prevents forced/cached race, ignores malformed projec
   assert.equal(rejectAdapter.boundCwd, undefined);
   assert.equal(throwAdapter.boundCwd, undefined);
   assert.equal(rejections.length, 0);
+});
+
+test('Agy App self-heals without restart when bridge.sock appears after adapter startup', async (t) => {
+  // Keep defaultBridgeSocketPath(profile) below the 108-byte AF_UNIX sun_path limit.
+  const base = process.platform !== 'win32' && tmpdir().length > 40 ? '/tmp' : tmpdir();
+  const root = await realpath(await mkdtemp(join(base, 'ag-')));
+  const profile = join(root, 'p');
+  const configDir = join(root, 'cfg');
+  const work = join(root, 'w');
+  await mkdir(profile, { recursive: true });
+  await mkdir(join(configDir, 'projects'), { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const socketPath = defaultBridgeSocketPath(profile);
+  assert.ok(Buffer.byteLength(socketPath) < 108, `socket path too long: ${socketPath}`);
+
+  const projectId = randomUUID();
+  const createdId = randomUUID();
+  await writeFile(
+    join(configDir, 'config.json'),
+    JSON.stringify({ sidecars: { 'ai-pier': { enabled: true, projectId } } }),
+  );
+  await writeFile(
+    join(configDir, 'projects', `${projectId}.json`),
+    JSON.stringify({
+      id: projectId,
+      projectResources: { resources: [{ folderUri: `file://${work}` }] },
+    }),
+  );
+
+  // Daemon/Broker starts BEFORE Antigravity App: default bridge.sock does not exist yet.
+  const adapter = createAgyAppAdapter({
+    profile,
+    env: {},
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+    listModels: async () =>
+      parseModelsFromCli(['gemini-4-neon-high   Gemini 4 Neon (High)'].join('\n')),
+  });
+  t.after(() => adapter.close?.());
+
+  const service = new PierService([{ source: profile, adapter, label: 'Agy App' }], () => true);
+  assert.deepEqual(service.runtimeSources(), [
+    {
+      id: 'agy-app',
+      label: 'Agy App',
+      sourceBindingId: service.sourceAgents[0].prefix,
+      canCreate: true,
+      canListModels: true,
+    },
+  ]);
+
+  // Initial list() and create attempts before App starts fail cleanly with recoverable 409.
+  assert.deepEqual(await adapter.list(), []);
+  assert.equal(adapter.boundCwd, undefined);
+  await assert.rejects(() => service.createModels('agy-app', work), {
+    code: 'create_unavailable',
+    status: 409,
+  });
+  const earlyCreate = await service.prepareCreate('agy-app', work, randomUUID(), 'before app');
+  await assert.rejects(() => earlyCreate.deliver(), {
+    code: 'create_unavailable',
+    status: 409,
+  });
+
+  // Antigravity App starts later and creates the default bridge.sock without restarting the adapter.
+  await mkdir(dirname(socketPath), { recursive: true });
+  const sidecar = await startAgyAppSidecar({
+    socketPath,
+    configDir,
+    env: {},
+    runner: {
+      async run(args) {
+        if (args[0] === 'new-conversation') {
+          return {
+            stdout: JSON.stringify({
+              response: { newConversation: { prompt: args.at(-1), conversationId: createdId } },
+            }),
+            stderr: '',
+          };
+        }
+        throw new Error(`Unexpected command: ${args.join(' ')}`);
+      },
+    },
+  });
+  t.after(() => sidecar.close());
+
+  // Even immediately (< 2.5s negative cache window), list() bypasses the ENOENT cache once
+  // bridge.sock exists on disk and exposes boundCwd.
+  await adapter.list();
+  assert.equal(adapter.boundCwd, work);
+  assert.equal(service.runtimeSources()[0]?.boundCwd, work);
+
+  // createModels() and create() now succeed without restarting the adapter/broker.
+  const models = await service.createModels('agy-app', work);
+  assert.ok(models.models.some((m) => m.id === 'gemini-4-neon'));
+  const reqId = randomUUID();
+  const readyCreate = await service.prepareCreate(
+    'agy-app',
+    work,
+    reqId,
+    'after late app start',
+    undefined,
+    { model: 'gemini-4-neon', effort: 'high' },
+  );
+  const receipt = await readyCreate.deliver();
+  assert.equal(receipt.nativeId, createdId);
+  assert.equal(receipt.clientMessageId, reqId);
 });

@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
-import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
@@ -101,13 +100,10 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
   );
   const sidecarUploadDir = join(dirname(socketPath), 'uploads');
   const bridge = options.bridge ?? createAgyAppBridgeClient(socketPath);
-  const enableCreate =
-    options.allowCreate ??
-    (options.bridge !== undefined ||
-      options.bridgeSocket !== undefined ||
-      env.PIER_AGY_APP_BRIDGE_SOCKET !== undefined ||
-      env.PIER_AGY_APP_ALLOW_CREATE === '1' ||
-      existsSync(socketPath));
+  // Always mount dynamic create/createModels unless explicitly disabled via allowCreate: false.
+  // Bridge availability is probed live on demand so launching Antigravity App after the
+  // daemon/broker starts works immediately without a restart.
+  const enableCreate = options.allowCreate ?? true;
   const checkWriters = options.checkWriters ?? heldAgyAppWriters;
   const quota = createAgyAppQuota({
     ...options,
@@ -502,30 +498,12 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
 
   if (enableCreate) {
     void healthTracker.probe().catch(() => {});
-    adapter.createModels = async (_cwd: string, readOptions?: AgyModelReadOptions) => {
-      const health = await healthTracker.probe(true);
-      if (!health?.canCreate) {
-        throw new PierError(
-          'create_unavailable',
-          'Antigravity App Sidecar 未就绪或未绑定 projectId，无法新建会话。',
-          409,
-        );
-      }
-      return discoverModels(undefined, readOptions);
-    };
-
-    adapter.create = async (
-      cwd: string,
-      text: string,
-      images?: readonly ReplyImage[],
-      settings?: ReplySettings,
-      creation?: { requestId?: string },
-    ): Promise<Receipt> => {
+    const assertCreatable = async () => {
       const health = await healthTracker.probe(true);
       if (!health) {
         throw new PierError(
           'create_unavailable',
-          'Antigravity App Sidecar 桥接未运行，无法新建会话。',
+          'Antigravity App Sidecar 桥接未运行，请先打开 Antigravity App 并启用 Pier Sidecar 后再试。',
           409,
         );
       }
@@ -536,6 +514,22 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
           409,
         );
       }
+      return health;
+    };
+
+    adapter.createModels = async (_cwd: string, readOptions?: AgyModelReadOptions) => {
+      await assertCreatable();
+      return discoverModels(undefined, readOptions);
+    };
+
+    adapter.create = async (
+      cwd: string,
+      text: string,
+      images?: readonly ReplyImage[],
+      settings?: ReplySettings,
+      creation?: { requestId?: string },
+    ): Promise<Receipt> => {
+      const health = await assertCreatable();
       const projectCwd = typeof health.projectCwd === 'string' ? health.projectCwd.trim() : '';
       const sessionCwd = projectCwd
         ? await assertDirectoryWithinProject(cwd, projectCwd)

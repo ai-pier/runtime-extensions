@@ -1,7 +1,11 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { PierError, type PermissionMode } from '@ai-pier/core';
-import { claudeMissingCliError, isMissingExecutableError } from './executable.ts';
+import {
+  claudeExecutableFingerprint,
+  claudeMissingCliError,
+  isMissingExecutableError,
+} from './executable.ts';
 
 const options: PermissionMode[] = [
   { id: 'dontAsk', label: '自动拒绝', description: '需要授权的操作会被拒绝。' },
@@ -20,8 +24,15 @@ const options: PermissionMode[] = [
 ];
 const run = promisify(execFile);
 
+export interface PermissionReadOptions {
+  refresh?: boolean;
+}
+
 export interface PermissionReader {
-  (): Promise<PermissionMode[]>;
+  (
+    nativeIdOrOptions?: string | PermissionReadOptions,
+    options?: PermissionReadOptions,
+  ): Promise<PermissionMode[]>;
   supportsAllowBypass(): boolean;
 }
 
@@ -31,17 +42,37 @@ export function createPermissionReader(
   defaultMode: string,
   agent = 'claude',
 ): PermissionReader {
-  let cached: Promise<PermissionMode[]> | undefined;
-  let cachedExecutable: string | undefined;
+  let cached: { key: string; modes: PermissionMode[]; allowBypass: boolean } | undefined;
+  let inFlight:
+    | { key?: string; generation: number; promise: Promise<PermissionMode[]> }
+    | undefined;
+  let generation = 0;
   let allowBypassSupported = false;
   const resolveTarget = () => (typeof executable === 'function' ? executable() : executable);
-  const read = () => {
+
+  const read = async (
+    nativeIdOrOptions?: string | PermissionReadOptions,
+    readOptions?: PermissionReadOptions,
+  ): Promise<PermissionMode[]> => {
+    const refresh =
+      typeof nativeIdOrOptions === 'object'
+        ? Boolean(nativeIdOrOptions?.refresh)
+        : Boolean(readOptions?.refresh);
     const target = resolveTarget();
-    if (cached && cachedExecutable === target) return cached;
-    cachedExecutable = target;
-    cached = run(target, ['--help'], { env, timeout: 5000 })
+    const key = await claudeExecutableFingerprint(target, env);
+
+    if (!refresh && key !== undefined && cached?.key === key) {
+      allowBypassSupported = cached.allowBypass;
+      return cached.modes;
+    }
+    if (!refresh && inFlight && inFlight.key === key) {
+      return inFlight.promise;
+    }
+
+    const gen = ++generation;
+    const task = run(target, ['--help'], { env, timeout: 5000 })
       .then(({ stdout }) => {
-        allowBypassSupported = /--allow-dangerously-skip-permissions\b/.test(stdout);
+        const allowBypass = /--allow-dangerously-skip-permissions\b/.test(stdout);
         const match = /--permission-mode\s+<[^>]+>[\s\S]*?\(choices:\s*([^)]*)\)/.exec(stdout);
         if (!match)
           throw new PierError(
@@ -50,18 +81,35 @@ export function createPermissionReader(
             409,
           );
         const supported = new Set([...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-        return options
+        const modes = options
           .filter((option) => supported.has(option.id))
           .map((option) => (option.id === defaultMode ? { ...option, isDefault: true } : option));
+        if (gen === generation) {
+          allowBypassSupported = allowBypass;
+          // Never cache empty permission lists; only persist valid results keyed by
+          // the executable's (path, realpath, mtimeMs, size).
+          if (key !== undefined && modes.length > 0) {
+            cached = { key, modes, allowBypass };
+          } else {
+            cached = undefined;
+          }
+        }
+        return modes;
       })
       .catch((error: unknown) => {
-        cached = undefined;
-        cachedExecutable = undefined;
+        if (gen === generation && (cached?.key !== key || refresh)) {
+          cached = undefined;
+          allowBypassSupported = false;
+        }
         if (error instanceof PierError) throw error;
         if (isMissingExecutableError(error)) throw claudeMissingCliError(agent);
         throw new PierError('permissions_unavailable', '无法读取原生客户端的权限模式。', 502);
+      })
+      .finally(() => {
+        if (inFlight?.promise === task) inFlight = undefined;
       });
-    return cached;
+    inFlight = { key, generation: gen, promise: task };
+    return task;
   };
   return Object.assign(read, { supportsAllowBypass: () => allowBypassSupported });
 }

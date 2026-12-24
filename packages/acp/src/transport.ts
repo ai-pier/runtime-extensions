@@ -2,36 +2,16 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { channel } from 'node:diagnostics_channel';
 import { PierError } from '@ai-pier/core';
 import { jsonLines } from './json-lines.ts';
+import { acpInitializeResult, decodeAcp, type AcpSessionInitResult } from './protocol.ts';
 import {
-  acpInitializeResult,
-  acpSessionInitResult,
-  decodeAcp,
-  type AcpSessionInitResult,
-} from './protocol.ts';
+  mapSessionError,
+  negotiateCapabilities,
+  type AcpAgentCapabilities,
+  type AcpRpcError,
+  type NegotiatedAcpCapabilities,
+} from './transport-capabilities.ts';
 
-export interface AcpAgentCapabilities extends Record<string, unknown> {
-  loadSession?: boolean;
-  load_session?: boolean;
-  listSessions?: boolean;
-  list_sessions?: boolean;
-  sessionCapabilities?: Record<string, unknown>;
-  session_capabilities?: Record<string, unknown>;
-  promptCapabilities?: Record<string, unknown>;
-  mcpCapabilities?: Record<string, unknown> | false | null;
-}
-
-export interface NegotiatedAcpCapabilities {
-  raw: AcpAgentCapabilities;
-  supportsLoadSession: boolean;
-  supportsListSessions: boolean;
-  supportsForkSession: boolean;
-  supportsResumeSession: boolean;
-  supportsCloseSession: boolean;
-  supportsNewSession: boolean;
-  supportsImageInput: boolean;
-  supportsStdioMcp: boolean;
-  advertisedModes?: NonNullable<AcpSessionInitResult['modes']>;
-}
+export type { AcpAgentCapabilities, NegotiatedAcpCapabilities };
 
 export interface AcpRpc {
   readonly protocolVersion?: number;
@@ -53,12 +33,6 @@ export interface AcpRpc {
   close?(): Promise<void>;
 }
 
-interface RpcError {
-  code?: number;
-  message?: string;
-  data?: unknown;
-}
-
 export interface ConnectAcpOptions {
   command: string;
   args: readonly string[];
@@ -66,78 +40,25 @@ export interface ConnectAcpOptions {
   cwd?: string;
   clientCapabilities?: Record<string, unknown>;
   clientInfo?: { name: string; version: string };
+  /** Optional upper bound on per-request timeoutMs (primarily for deterministic tests). */
+  maxRequestTimeoutMs?: number;
   labels?: {
     name?: string;
     errorPrefix?: string;
     authHint?: string;
     diagnosticsChannel?: string;
-    mapError?: (method: string, error: RpcError) => PierError | undefined;
+    mapError?: (method: string, error: AcpRpcError) => PierError | undefined;
   };
 }
 
 interface PendingCall {
   method: string;
+  startInboundSeq: number;
+  startResponseSeq: number;
   resolve(value: unknown): void;
   reject(error: unknown): void;
   timer?: NodeJS.Timeout;
   cleanupAbort?: () => void;
-}
-
-function isCapEnabled(value: unknown) {
-  return value !== undefined && value !== null && value !== false;
-}
-
-function negotiateCapabilities(
-  caps: AcpAgentCapabilities,
-  modes: AcpSessionInitResult['modes'],
-): NegotiatedAcpCapabilities {
-  const sessionCaps = caps.sessionCapabilities ?? caps.session_capabilities;
-  const promptCaps = caps.promptCapabilities;
-  const mcpCaps = caps.mcpCapabilities;
-  const advertisedModes =
-    modes ??
-    acpSessionInitResult.shape.modes.safeParse(
-      Array.isArray(caps.modes) ? { availableModes: caps.modes } : caps.modes,
-    ).data;
-  return {
-    raw: caps,
-    supportsLoadSession:
-      caps.loadSession === true || caps.load_session === true || isCapEnabled(sessionCaps?.load),
-    supportsListSessions:
-      isCapEnabled(sessionCaps?.list) || caps.listSessions === true || caps.list_sessions === true,
-    supportsForkSession: isCapEnabled(sessionCaps?.fork),
-    supportsResumeSession: isCapEnabled(sessionCaps?.resume),
-    supportsCloseSession: isCapEnabled(sessionCaps?.close),
-    supportsNewSession: sessionCaps?.new !== false,
-    supportsImageInput: promptCaps?.image === true,
-    supportsStdioMcp: mcpCaps != null && mcpCaps !== false && mcpCaps.stdio !== false,
-    advertisedModes: advertisedModes ?? undefined,
-  };
-}
-
-const nonSessionResourcePattern =
-  /\b(working directory|directory|cwd|workspace|file|path|folder)\b/i;
-const sessionMissingPattern =
-  /\b(?:session\b[^.\n]*\b(?:not found|does not exist|missing)|unknown session|no such session)\b/i;
-
-function mapSessionError(method: string, { code, message = '', data }: RpcError) {
-  if (method !== 'session/load' && method !== 'session/resume') return;
-  if (code === -32601 || /not supported|unsupported/i.test(message)) {
-    return new PierError('session_resume_unavailable', '当前 ACP Agent 不支持恢复会话。', 409);
-  }
-  if (code === -32602) return;
-  const hasNonSessionData =
-    data &&
-    typeof data === 'object' &&
-    !Array.isArray(data) &&
-    ('path' in data || 'cwd' in data || 'directory' in data) &&
-    !('sessionId' in data);
-  if (nonSessionResourcePattern.test(message) || hasNonSessionData) {
-    return new PierError('invalid_directory', '原会话的工作目录不可访问。', 409);
-  }
-  if (sessionMissingPattern.test(message)) {
-    return new PierError('session_not_found', '原生来源中没有找到这段会话', 404);
-  }
 }
 
 const EXIT_DRAIN_MS = 250;
@@ -166,7 +87,7 @@ export async function connectAcp(
   // Labels such as "Gemini CLI" already carry the suffix; avoid "CLI CLI".
   const displayName = /cli$/i.test(name.trim()) ? name : `${name} CLI`;
 
-  function mapRpcError(method: string, error: RpcError) {
+  function mapRpcError(method: string, error: AcpRpcError) {
     const { code, message = '' } = error;
     const mapped = mapError(method, error);
     if (mapped) return mapped;
@@ -258,6 +179,9 @@ export async function connectAcp(
   let closed = false;
   let exited = false;
   let closedNotified = false;
+  let inboundSeq = 0;
+  let responseSeq = 0;
+  let consecutiveTimeouts = 0;
   let exitDrainTimer: NodeJS.Timeout | undefined;
   let closePromise: Promise<void> | undefined;
   const pending = new Map<number, PendingCall>();
@@ -344,16 +268,19 @@ export async function connectAcp(
     const record = frame as Record<string, unknown>;
     const hasMethod = typeof record.method === 'string';
     const hasId = typeof record.id === 'number' || typeof record.id === 'string';
+    inboundSeq += 1;
 
     // Response to one of our outgoing client requests.
     if (!hasMethod && hasId && typeof record.id === 'number') {
       const call = pending.get(record.id);
       if (!call) return;
+      responseSeq += 1;
+      consecutiveTimeouts = 0;
       pending.delete(record.id);
       clearTimeout(call.timer);
       call.cleanupAbort?.();
       if ('error' in record && record.error && typeof record.error === 'object') {
-        call.reject(mapRpcError(call.method, record.error as RpcError));
+        call.reject(mapRpcError(call.method, record.error as AcpRpcError));
       } else {
         call.resolve(record.result);
       }
@@ -389,6 +316,50 @@ export async function connectAcp(
     });
   }
 
+  function shutdown(immediateKill: boolean): Promise<void> {
+    if (closePromise) return closePromise;
+    // Transition state and invoke onClose BEFORE awaiting child exit so concurrent callers
+    // never acquire a closing transport during the graceful shutdown window.
+    notifyClose();
+    try {
+      child.stdin.end();
+    } catch {
+      // Ignore close errors on already-closed stdin.
+    }
+    closePromise = new Promise<void>((resolveClose) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolveClose();
+        return;
+      }
+      let termTimer: NodeJS.Timeout | undefined;
+      let killTimer: NodeJS.Timeout | undefined;
+      const done = () => {
+        clearTimeout(termTimer);
+        clearTimeout(killTimer);
+        child.off('exit', done);
+        child.off('close', done);
+        resolveClose();
+      };
+      const escalateKill = () => {
+        child.kill('SIGTERM');
+        killTimer = setTimeout(() => {
+          child.kill('SIGKILL');
+          done();
+        }, 1500);
+        killTimer.unref();
+      };
+      if (immediateKill) {
+        escalateKill();
+      } else {
+        termTimer = setTimeout(escalateKill, 1500);
+        termTimer.unref();
+      }
+      child.once('exit', done);
+      child.once('close', done);
+    });
+    return closePromise;
+  }
+
   const rpc: AcpRpc = {
     get closed() {
       return isDead();
@@ -402,13 +373,46 @@ export async function connectAcp(
       }
       const id = nextId++;
       return new Promise((resolve, reject) => {
-        const call: PendingCall = { method, resolve, reject };
-        if (reqOptions?.timeoutMs && reqOptions.timeoutMs > 0) {
+        const call: PendingCall = {
+          method,
+          startInboundSeq: inboundSeq,
+          startResponseSeq: responseSeq,
+          resolve,
+          reject,
+        };
+        const rawTimeout = reqOptions?.timeoutMs;
+        const effectiveTimeout =
+          rawTimeout && rawTimeout > 0
+            ? options.maxRequestTimeoutMs && options.maxRequestTimeoutMs > 0
+              ? Math.min(rawTimeout, options.maxRequestTimeoutMs)
+              : rawTimeout
+            : undefined;
+        if (effectiveTimeout) {
           call.timer = setTimeout(() => {
             if (!pending.delete(id)) return;
             call.cleanupAbort?.();
+            consecutiveTimeouts += 1;
+            const silent = inboundSeq === call.startInboundSeq;
+            const noResponse = responseSeq === call.startResponseSeq;
+            const activePrompt = [...pending.values()].some((p) => p.method === 'session/prompt');
+            // Evict a wedged child so the caller pool respawns a healthy process on the next
+            // request without restarting the daemon; never replay an in-flight session/prompt.
+            const shouldEvict =
+              method === 'initialize' ||
+              (!activePrompt && noResponse) ||
+              (silent && consecutiveTimeouts >= 2) ||
+              (noResponse && consecutiveTimeouts >= 3);
             reject(new PierError(`${errorPrefix}_timeout`, `${name} ${method} 请求超时。`, 504));
-          }, reqOptions.timeoutMs);
+            if (shouldEvict) {
+              diagnostics.publish({
+                stage: 'timeout-evict',
+                method,
+                consecutiveTimeouts,
+                activePrompt,
+              });
+              void shutdown(true);
+            }
+          }, effectiveTimeout);
           call.timer.unref();
         }
         if (reqOptions?.signal) {
@@ -452,41 +456,7 @@ export async function connectAcp(
       };
     },
     close() {
-      if (closePromise) return closePromise;
-      // Transition state and invoke onClose BEFORE awaiting child exit so concurrent callers
-      // never acquire a closing transport during the graceful shutdown window.
-      notifyClose();
-      try {
-        child.stdin.end();
-      } catch {
-        // Ignore close errors on already-closed stdin.
-      }
-      closePromise = new Promise<void>((resolveClose) => {
-        if (child.exitCode !== null || child.signalCode !== null) {
-          resolveClose();
-          return;
-        }
-        let killTimer: NodeJS.Timeout | undefined;
-        const done = () => {
-          clearTimeout(termTimer);
-          clearTimeout(killTimer);
-          child.off('exit', done);
-          child.off('close', done);
-          resolveClose();
-        };
-        const termTimer = setTimeout(() => {
-          child.kill('SIGTERM');
-          killTimer = setTimeout(() => {
-            child.kill('SIGKILL');
-            done();
-          }, 1500);
-          killTimer.unref();
-        }, 1500);
-        termTimer.unref();
-        child.once('exit', done);
-        child.once('close', done);
-      });
-      return closePromise;
+      return shutdown(false);
     },
   };
 

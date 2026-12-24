@@ -3,7 +3,11 @@ import { promisify } from 'node:util';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { LRUCache } from 'lru-cache';
 import { PierError, type ReplyControls, type ReplyModel, type ReplyModels } from '@ai-pier/core';
-import { claudeMissingCliError, isMissingExecutableError } from './executable.ts';
+import {
+  claudeExecutableFingerprint,
+  claudeMissingCliError,
+  isMissingExecutableError,
+} from './executable.ts';
 
 const run = promisify(execFile);
 
@@ -50,32 +54,62 @@ export function createReplyModelReader(
   // against `now()` so background refreshes preserve stale snapshots deterministically.
   const catalogs = new LRUCache<string, CachedCatalog>({ max: maxEntries });
   const inFlight = new Map<string, Promise<ReplyModels>>();
-  let flags: Promise<ReplyControls> | undefined;
-  let flagsExecutable: string | undefined;
+  let cachedFlags: { key: string; controls: ReplyControls } | undefined;
+  let flagsInFlight:
+    | { key?: string; generation: number; promise: Promise<ReplyControls> }
+    | undefined;
+  let flagsGeneration = 0;
+  let catalogExecutableKey: string | undefined;
+  let catalogGeneration = 0;
 
-  function readFlags(target: string) {
-    if (flags && flagsExecutable === target) return flags;
-    flagsExecutable = target;
-    flags = run(target, ['--help'], { env, timeout: 5000 })
-      .then(({ stdout }) => ({
-        model: /^\s+--model\s/m.test(stdout),
-        effort: /^\s+--effort\s/m.test(stdout),
-      }))
-      .catch((error: unknown) => {
-        flags = undefined;
-        flagsExecutable = undefined;
-        throw error;
+  async function readFlags(
+    target: string,
+    refresh: boolean,
+    providedKey?: string,
+  ): Promise<ReplyControls> {
+    const key = providedKey ?? (await claudeExecutableFingerprint(target, env));
+    if (!refresh && key !== undefined && cachedFlags?.key === key) {
+      return cachedFlags.controls;
+    }
+    if (!refresh && flagsInFlight && flagsInFlight.key === key) {
+      return flagsInFlight.promise;
+    }
+    const gen = ++flagsGeneration;
+    const task = run(target, ['--help'], { env, timeout: 5000 })
+      .then(({ stdout }) => {
+        const controls: ReplyControls = {
+          model: /^\s+--model\s/m.test(stdout),
+          effort: /^\s+--effort\s/m.test(stdout),
+        };
+        if (gen === flagsGeneration) {
+          // Never persist empty/truncated --help results; only cache valid capabilities
+          // keyed by the exact executable (path, realpath, mtimeMs, size).
+          if (key !== undefined && (controls.model || controls.effort)) {
+            cachedFlags = { key, controls };
+          } else if (cachedFlags?.key === key) {
+            cachedFlags = undefined;
+          }
+        }
+        return controls;
+      })
+      .finally(() => {
+        if (flagsInFlight?.promise === task) flagsInFlight = undefined;
       });
-    return flags;
+    flagsInFlight = { key, generation: gen, promise: task };
+    return task;
   }
 
-  async function discoverNative(cwd: string): Promise<ReplyModels> {
+  async function discoverNative(
+    cwd: string,
+    refresh = false,
+    executableKey?: string,
+  ): Promise<ReplyModels> {
     const target = resolveTarget();
     const abortController = new AbortController();
     let native: ReturnType<typeof query> | undefined;
     const timeout = setTimeout(() => abortController.abort(), 10_000);
     try {
-      const controls = await readFlags(target);
+      const controls = await readFlags(target, refresh, executableKey);
       if (!controls.model && !controls.effort) return { controls, models: [] };
       // Keep the SDK control channel open for discovery without submitting a user prompt.
       const prompt = {
@@ -143,14 +177,24 @@ export function createReplyModelReader(
     }
   }
 
-  const probe = options.discover ?? discoverNative;
-
-  function fetchCatalog(cwd: string, background: boolean): Promise<ReplyModels> {
-    let task = inFlight.get(cwd);
+  function fetchCatalog(
+    cwd: string,
+    background: boolean,
+    refresh: boolean,
+    executableKey?: string,
+  ): Promise<ReplyModels> {
+    let task = refresh ? undefined : inFlight.get(cwd);
     if (!task) {
-      task = probe(cwd)
+      const gen = catalogGeneration;
+      const runProbe = options.discover
+        ? options.discover(cwd)
+        : discoverNative(cwd, refresh, executableKey);
+      task = runProbe
         .then((catalog) => {
-          catalogs.set(cwd, { at: now(), catalog });
+          // Never persist empty catalogs or stale results from a prior binary generation.
+          if (gen === catalogGeneration && catalog.models.length > 0) {
+            catalogs.set(cwd, { at: now(), catalog });
+          }
           return catalog;
         })
         .finally(() => {
@@ -175,9 +219,13 @@ export function createReplyModelReader(
     return latest;
   }
 
-  return (cwd: string, readOptions?: ReplyModelReadOptions) => {
+  function readWithCache(
+    cwd: string,
+    readOptions?: ReplyModelReadOptions,
+    executableKey?: string,
+  ): Promise<ReplyModels> {
     if (readOptions?.refresh) {
-      return fetchCatalog(cwd, false);
+      return fetchCatalog(cwd, false, true, executableKey);
     }
     const currentTime = now();
     const cached = catalogs.get(cwd);
@@ -187,16 +235,34 @@ export function createReplyModelReader(
         return Promise.resolve(cached.catalog);
       }
       if (age < staleTtlMs) {
-        fetchCatalog(cwd, true);
+        fetchCatalog(cwd, true, false, executableKey);
         return Promise.resolve(cached.catalog);
       }
     } else {
       const recent = findRecentSnapshot(currentTime);
       if (recent) {
-        fetchCatalog(cwd, true);
+        fetchCatalog(cwd, true, false, executableKey);
         return Promise.resolve(recent.catalog);
       }
     }
-    return fetchCatalog(cwd, false);
+    return fetchCatalog(cwd, false, false, executableKey);
+  }
+
+  if (options.discover) {
+    return (cwd: string, readOptions?: ReplyModelReadOptions) => readWithCache(cwd, readOptions);
+  }
+
+  return async (cwd: string, readOptions?: ReplyModelReadOptions) => {
+    const executableKey = await claudeExecutableFingerprint(resolveTarget(), env);
+    if (executableKey !== catalogExecutableKey) {
+      if (catalogExecutableKey !== undefined) {
+        catalogGeneration += 1;
+        catalogs.clear();
+        inFlight.clear();
+        cachedFlags = undefined;
+      }
+      catalogExecutableKey = executableKey;
+    }
+    return readWithCache(cwd, readOptions, executableKey);
   };
 }

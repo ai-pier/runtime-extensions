@@ -213,7 +213,9 @@ export function createCodexModelCache(options: CodexModelCacheOptions = {}): Cod
     if (!slot.inFlight) {
       const task = load(rpc)
         .then((catalog) => {
-          slot.cached = { at: now(), catalog };
+          if (catalog.models.length > 0) {
+            slot.cached = { at: now(), catalog };
+          }
           return catalog;
         })
         .finally(() => {
