@@ -31,6 +31,11 @@ interface EventContext {
   publish: ChangePublisher;
   replayCaptures: ReadonlyMap<string, AcpSessionUpdate[]>;
   recordAcpModels: RecordAcpModels;
+  onTurnSettled?: (
+    rpc: AgyRpc,
+    type: 'turn.completed' | 'turn.failed' | 'turn.interrupted',
+    error?: unknown,
+  ) => void;
 }
 
 export function createEventHandler({
@@ -41,6 +46,7 @@ export function createEventHandler({
   publish,
   replayCaptures,
   recordAcpModels,
+  onTurnSettled,
 }: EventContext) {
   const { managed, scheduleIdleClose, unloadSession } = registry;
   function flushTurnLiveText(nativeId: string, turn: ActiveTurn) {
@@ -129,6 +135,7 @@ export function createEventHandler({
     } else {
       scheduleIdleClose(entry);
     }
+    onTurnSettled?.(turn.rpc, type, error);
   }
 
   function handleRpcFrame(sourceRpc: AgyRpc, frame: Record<string, unknown> | null) {

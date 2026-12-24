@@ -70,6 +70,8 @@ interface HistoryContext {
   replayCaptures: Map<string, AcpSessionUpdate[]>;
   isClosed: () => boolean;
   runReadOnlyRpc: RunReadOnlyRpc;
+  tryLeaseRpc: (rpc: AgyRpc) => (() => void) | undefined;
+  unloadSession: (entry: ManagedSession) => Promise<void>;
   recordAcpModels: RecordAcpModels;
   discoverModels: (model?: string, readOptions?: AgyModelReadOptions) => Promise<ReplyModels>;
   currentModels: () => ReplyModels | undefined;
@@ -85,6 +87,8 @@ export function createHistory({
   replayCaptures,
   isClosed,
   runReadOnlyRpc,
+  tryLeaseRpc,
+  unloadSession,
   recordAcpModels,
   discoverModels,
   currentModels,
@@ -260,9 +264,11 @@ export function createHistory({
       const preferBypass = Boolean(
         entry?.skipPermissions || entry?.preferredMode === agyFullAccessModeId,
       );
-      const replayMcp =
-        wasLoaded && entry?.mcpAccess && mcp ? toAcpMcpServers(mcp.servers(entry.mcpAccess)) : [];
-      const runReplay = async (rpc: AgyRpc) => {
+      const runReplay = async (rpc: AgyRpc, keepLoaded: boolean) => {
+        const replayMcp =
+          keepLoaded && entry?.mcpAccess && mcp
+            ? toAcpMcpServers(mcp.servers(entry.mcpAccess))
+            : [];
         const updates: AcpSessionUpdate[] = [];
         replayCaptures.set(nativeId, updates);
         try {
@@ -273,11 +279,11 @@ export function createHistory({
           );
           const init = decodeAcp(acpSessionInitResult, raw, 'session/load');
           // Avoid clobbering an unloaded session's remembered preferredMode with a cold replay's default mode.
-          recordAcpModels(init, wasLoaded ? entry : undefined);
+          recordAcpModels(init, keepLoaded ? entry : undefined);
         } finally {
           replayCaptures.delete(nativeId);
         }
-        if (!wasLoaded && !entry?.activeTurn) {
+        if (!keepLoaded && !entry?.activeTurn) {
           try {
             await rpc.request('session/close', { sessionId: nativeId }, { timeoutMs: 5_000 });
           } catch {
@@ -287,9 +293,19 @@ export function createHistory({
         return buildSnapshotFromAcpUpdates(nativeId, updates);
       };
       if (wasLoaded && entry?.rpc) {
-        return runReplay(entry.rpc);
+        const release = tryLeaseRpc(entry.rpc);
+        if (release) {
+          try {
+            return await runReplay(entry.rpc, true);
+          } finally {
+            release();
+          }
+        }
+        if (!entry.activeTurn && entry.pendingApprovals.size === 0) {
+          await unloadSession(entry);
+        }
       }
-      return runReadOnlyRpc(preferBypass, runReplay);
+      return runReadOnlyRpc(preferBypass, (rpc) => runReplay(rpc, false));
     })().finally(() => {
       replayReads.delete(nativeId);
     });
