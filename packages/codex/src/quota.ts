@@ -31,6 +31,7 @@ export { normalizeCodexQuota, projectCodexQuotaHistory };
 
 export interface CodexQuotaOptions {
   now?: () => number;
+  peekScope?: (identity?: string) => LocalQuotaScope | undefined;
 }
 
 async function abortable<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
@@ -138,6 +139,7 @@ export function createCodexQuota(
   options?: CodexQuotaOptions,
 ) {
   const now = options?.now ?? Date.now;
+  const peekScope = options?.peekScope;
   let baseline: LocalQuotaSnapshot | undefined;
   let verified: LocalQuotaScope | undefined;
   let accountIdentity: string | undefined;
@@ -273,8 +275,9 @@ export function createCodexQuota(
   }
   const currentVerifiedScope = () => {
     if (closed || !verified || !accountIdentity || !resolveScope) return undefined;
-    const current = resolveScope(accountIdentity);
-    return current.quotaScopeId === verified.quotaScopeId &&
+    const current = peekScope ? peekScope(accountIdentity) : resolveScope(accountIdentity);
+    return current &&
+      current.quotaScopeId === verified.quotaScopeId &&
       current.accountGeneration === verified.accountGeneration
       ? verified
       : undefined;

@@ -137,6 +137,66 @@ test('Codex scope and cached reads preserve the verified identity until logout, 
   assert.equal(detaches, 0);
 });
 
+for (const [change, externalIdentity, shared] of [
+  ['logout', undefined, false],
+  ['account switch', 'acct-b', false],
+  ['logout while a sibling retains A', undefined, true],
+  ['account switch while a sibling retains A', 'acct-b', true],
+] as const) {
+  test(`Codex read-only scope checks cannot restore A after external ${change}`, async (t) => {
+    const scopeA = { quotaScopeId: 'scope-a', accountGeneration: 'gen-1' };
+    const siblingScope = shared ? scopeA : undefined;
+    let binding: { identity: string | undefined; scope: typeof scopeA } = {
+      identity: 'acct-a',
+      scope: scopeA,
+    };
+    const writes: (string | undefined)[] = [];
+    const quota = createCodexQuota(
+      async () => ({
+        async request(method) {
+          if (method === 'config/read') return captureConfig;
+          if (method === 'account/read') return captureAccount;
+          return makeRateLimits('acct-a');
+        },
+      }),
+      (identity) => {
+        writes.push(identity);
+        // A writable rebind would rejoin the sibling's original generation.
+        const scope =
+          binding.identity === identity
+            ? binding.scope
+            : (siblingScope ?? { ...scopeA, accountGeneration: 'gen-3' });
+        binding = { identity, scope };
+        return scope;
+      },
+      {
+        peekScope(identity) {
+          assert.equal(identity, 'acct-a');
+          return binding.identity === identity ? binding.scope : undefined;
+        },
+      },
+    );
+    t.after(() => quota.close());
+    const refreshed = await quota.read({ mode: 'refresh' });
+    assert.equal(refreshed.kind, 'available');
+    assert.deepEqual(quota.scope(), scopeA);
+    assert.deepEqual(await quota.read({ mode: 'cached' }), refreshed);
+
+    const external = {
+      identity: externalIdentity,
+      scope: { quotaScopeId: 'scope-other', accountGeneration: 'gen-2' },
+    };
+    binding = external;
+    assert.equal(quota.scope(), undefined);
+    assert.deepEqual(await quota.read({ mode: 'cached' }), {
+      kind: 'unavailable',
+      reason: 'not-observed',
+    });
+    assert.deepEqual(writes, ['acct-a']);
+    assert.equal(binding, external);
+  });
+}
+
 test('Finding 1: workspaceRoutingReady without accountId fails closed once an account is verified', async () => {
   const scopeA = { quotaScopeId: 'scope-a', accountGeneration: 'gen-a' };
   let listener: (raw: unknown) => void = () => {};

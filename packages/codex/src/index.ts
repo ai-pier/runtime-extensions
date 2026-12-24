@@ -15,6 +15,7 @@ import type {
   HistoryObservation,
   HistoryObservationRequest,
   HistoryRequest,
+  LocalQuotaScope,
   NativeChange,
   ProviderProfile,
   QuestionResponse,
@@ -92,7 +93,8 @@ export type { CodexRpc } from './transport.ts';
 export type { CodexThreadHeader, NativeContextOptions, NativeRoute };
 export { resolveNativeRoute, unavailableNativeRoute };
 export interface CodexOptions {
-  quotaScope?: (accountIdentity?: string) => import('@ai-pier/core').LocalQuotaScope;
+  quotaScope?: (accountIdentity?: string) => LocalQuotaScope;
+  peekQuotaScope?: (accountIdentity?: string) => LocalQuotaScope | undefined;
   home?: string;
   executable?: string;
   endpoint?: string;
@@ -831,7 +833,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       return rpc;
     }
   };
-  const quota = createCodexQuota(open, options.quotaScope);
+  const quota = createCodexQuota(open, options.quotaScope, { peekScope: options.peekQuotaScope });
   async function openForProvider(providerId?: string): Promise<{
     rpc: CodexRpc;
     providerId: string;
