@@ -123,7 +123,6 @@ export function readUnifiedTokenFileMetadata(
       }
       return { exists: true, readable: false };
     }
-    let retryAtomicRename = false;
     try {
       const info = fstatSync(fd, { bigint: true });
       if (!info.isFile()) {
@@ -137,10 +136,7 @@ export function readUnifiedTokenFileMetadata(
         return { exists: true, readable: false };
       }
       if (pathInfo.dev !== info.dev || pathInfo.ino !== info.ino) {
-        if (attempt === 0) {
-          retryAtomicRename = true;
-          continue;
-        }
+        if (attempt === 0) continue;
         return { exists: true, readable: false };
       }
       const fileStamp = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`;
@@ -157,9 +153,7 @@ export function readUnifiedTokenFileMetadata(
       const fields = parseUnifiedTokenFields(raw);
       return { exists: true, readable: true, fileStamp, ...fields };
     } catch {
-      if (!retryAtomicRename) {
-        return { exists: true, readable: false };
-      }
+      return { exists: true, readable: false };
     } finally {
       try {
         closeSync(fd);

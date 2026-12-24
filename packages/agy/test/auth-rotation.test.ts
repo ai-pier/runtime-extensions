@@ -717,7 +717,7 @@ test('readAgyAuthFingerprint enforces profile symlink fail-closed, handles atomi
   const symFp2 = readAgyAuthFingerprint(profileLink);
   assert.equal(symFp1, symFp2, 'symlinked profile directory must never read target OAuth file');
 
-  // 2. Ancestor directory symlink (like /home -> /data00/home) remains supported.
+  // 2. Ancestor directory symlink (like /home -> /mnt/home) remains supported.
   const viaAncestorLink = join(ancestorLink, 'cli-profile');
   await writeUnifiedOAuth(nestedProfile, 'ancestor1@example.com', 'ya29.a1');
   const ancFp1 = readAgyAuthFingerprint(viaAncestorLink);
@@ -1004,5 +1004,212 @@ process.stdout.write('  gemini-4-neon (Gemini 4 Neon)\\n');
     (await readFile(countFile, 'utf8')).trim().split('\n').length,
     2,
     'idle account switch must invalidate modelCache immediately on next createModels()',
+  );
+});
+
+test('slot.close() awaits slow in-flight connect retired mid-flight and its rpc.close(), and sync close errors never suppress onAuthRotate', async () => {
+  // Case 1: Slow connect #1 retired before arrival must be fully awaited by slot.close().
+  let fingerprint = 'fp-1';
+  let connectCount = 0;
+  let releaseConnect1!: () => void;
+  const connect1Gate = new Promise<void>((resolve) => {
+    releaseConnect1 = resolve;
+  });
+  let connect1Returned = false;
+  let rpc1CloseFinished = false;
+  let closeResolved = false;
+
+  const slot = createTransportSlot({
+    readAuthFingerprint: () => fingerprint,
+    onFrame: () => {},
+    connect: async (onClose) => {
+      connectCount += 1;
+      const id = connectCount;
+      const base = makeClosableRpc(() => ({}), onClose);
+      if (id === 1) {
+        await connect1Gate;
+        connect1Returned = true;
+        let isClosed = false;
+        return {
+          ...base.rpc,
+          get closed() {
+            return isClosed;
+          },
+          async close() {
+            if (isClosed) return;
+            isClosed = true;
+            base.emit(null);
+            onClose?.();
+            await delay(80);
+            rpc1CloseFinished = true;
+          },
+        };
+      }
+      return base.rpc;
+    },
+  });
+
+  // Start slow connect #1 under fp-1, then rotate to fp-2 and start caller #2 (retires in-flight #1).
+  const firstAcquire = slot.acquire().catch((error: unknown) => error);
+  await delay(10);
+  assert.equal(connectCount, 1);
+
+  fingerprint = 'fp-2';
+  const secondAcquire = await slot.acquire();
+  assert.equal(connectCount, 2);
+  secondAcquire.release();
+
+  // Call slot.close() while retired connect #1 is still in flight.
+  const closing = slot.close().then(() => {
+    closeResolved = true;
+  });
+  await delay(30);
+  assert.equal(connect1Returned, false);
+  assert.equal(closeResolved, false, 'slot.close() must wait for retired in-flight connect #1');
+
+  // Release connect #1 -> slot.close() must also wait for rpc1.close() (80ms) before resolving.
+  releaseConnect1();
+  await delay(20);
+  assert.equal(connect1Returned, true);
+  assert.equal(rpc1CloseFinished, false);
+  assert.equal(closeResolved, false, 'slot.close() must wait for rpc1.close() after late arrival');
+
+  await closing;
+  assert.equal(rpc1CloseFinished, true);
+  assert.equal(closeResolved, true);
+  const firstResult = await firstAcquire;
+  assert.ok(firstResult instanceof PierError || (firstResult && typeof firstResult === 'object'));
+
+  // Case 2: Synchronous throw inside rpc.close() during mid-connect rotation must NOT bypass onAuthRotate.
+  let fp2 = 'sync-1';
+  let rotateCalls = 0;
+  let connects2 = 0;
+  const slot2 = createTransportSlot({
+    readAuthFingerprint: () => fp2,
+    onFrame: () => {},
+    onAuthRotate: () => {
+      rotateCalls += 1;
+    },
+    connect: async (onClose) => {
+      connects2 += 1;
+      const base = makeClosableRpc(() => ({}), onClose);
+      if (connects2 === 1) {
+        await delay(10);
+        fp2 = 'sync-2';
+        return {
+          ...base.rpc,
+          close() {
+            throw new Error('sync close boom');
+          },
+        };
+      }
+      return base.rpc;
+    },
+  });
+
+  const acquired2 = await slot2.acquire();
+  assert.equal(connects2, 2);
+  assert.equal(rotateCalls, 1, 'synchronous rpc.close() throw must not skip onAuthRotate');
+  acquired2.release();
+  await slot2.close();
+});
+
+test('direct read() on a stale loaded session replays on fresh process with empty mcpServers, closes it after replay, and preserves currentSettings', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-auth-stale-replay-'));
+  const work = join(dir, 'work');
+  const profile = join(dir, 'profile');
+  await mkdir(work, { recursive: true });
+  await mkdir(profile, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeUnifiedOAuth(profile, 'old@example.com', 'ya29.old');
+
+  const sid = randomUUID();
+  seedSummaryDb(profile, [
+    { id: sid, cwd: work, title: 'Loaded Stale Replay', updatedAt: '2026-12-24 23:00:00+00:00' },
+  ]);
+
+  const loadCalls: Array<{ processId: number; mcpServers: unknown }> = [];
+  const closeCalls: Array<{ processId: number; sessionId: unknown }> = [];
+  let connectCount = 0;
+
+  const adapter = createAgyAdapter({
+    profile,
+    watchFiles: false,
+    listModels: async () => sampleModels,
+    checkWriters: async () => new Set(),
+    mcp: {
+      servers: () => ({ pier: { command: '/usr/bin/env', args: ['node', 'mcp.js'] } }),
+      remember: () => {},
+      access: () => 'read-write',
+    },
+    connectRpc: async (_opts, onClose) => {
+      connectCount += 1;
+      const id = connectCount;
+      const handle = makeClosableRpc((method, params) => {
+        if (method === 'session/resume') {
+          return {
+            sessionId: sid,
+            modes: { currentModeId: 'accept-edits', availableModes: [] },
+            models: {
+              currentModelId: 'gemini-4-neon-high',
+              availableModels: [
+                { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+                { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+              ],
+            },
+          };
+        }
+        if (method === 'session/set_mode') return {};
+        if (method === 'session/prompt') return { stopReason: 'end_turn' };
+        if (method === 'session/load') {
+          loadCalls.push({ processId: id, mcpServers: params.mcpServers });
+          return {
+            sessionId: sid,
+            modes: { currentModeId: 'default', availableModes: [] },
+            models: {
+              currentModelId: 'gemini-4-neon-low',
+              availableModels: [
+                { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+                { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+              ],
+            },
+          };
+        }
+        if (method === 'session/close') {
+          closeCalls.push({ processId: id, sessionId: params.sessionId });
+          return {};
+        }
+        throw new Error('Unexpected method: ' + method);
+      }, onClose);
+      return handle.rpc;
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  // 1. Load session on process #1 with accept-edits + high model settings.
+  await adapter.send(sid, 'initial prompt', [], { permissionMode: 'accept-edits' });
+  await delay(20);
+  assert.equal(connectCount, 1);
+
+  // 2. Rotate account and call adapter.read(sid) DIRECTLY (no prior setPermissionMode).
+  await writeUnifiedOAuth(profile, 'new@example.com', 'ya29.new');
+  const detail = await adapter.read(sid);
+
+  assert.equal(connectCount, 2, 'read() must fall back to fresh process #2');
+  assert.deepEqual(loadCalls, [{ processId: 2, mcpServers: [] }]);
+  assert.ok(
+    closeCalls.some((c) => c.processId === 2 && c.sessionId === sid),
+    'fresh process #2 must receive session/close after read-only replay',
+  );
+  assert.equal(
+    detail.replySelection?.permissionMode,
+    'accept-edits',
+    'cold replay on process #2 must not clobber remembered permissionMode with default',
+  );
+  assert.equal(
+    detail.replySelection?.effort,
+    'high',
+    'cold replay on process #2 must not clobber remembered effort with cold replay default',
   );
 });

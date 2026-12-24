@@ -108,6 +108,7 @@ export function createAgyTransportPool(config: AgyTransportPoolConfig): AgyTrans
       try {
         return await operation(acquired.rpc);
       } catch (error) {
+        acquired.release();
         reconcileAuth();
         throw error;
       } finally {
@@ -143,10 +144,12 @@ export function createAgyTransportPool(config: AgyTransportPoolConfig): AgyTrans
           try {
             return await operation(acquired.rpc);
           } catch (retryError) {
+            acquired.release();
             reconcileAuth();
             throw retryError;
           }
         }
+        acquired.release();
         reconcileAuth();
         throw error;
       } finally {

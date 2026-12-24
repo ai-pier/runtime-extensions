@@ -79,6 +79,7 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
   let active: SlotEntry | undefined;
   const draining = new Set<SlotEntry>();
   const closing = new Set<Promise<void>>();
+  const pendingConnects = new Set<Promise<void>>();
   let fixedObserved = false;
   let fixedStopObserver: (() => void) | undefined;
 
@@ -93,7 +94,13 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
 
   const closeRpcInBackground = (rpc: AgyRpc | undefined): Promise<void> => {
     if (!rpc || rpc.closed) return Promise.resolve();
-    return trackClosing(Promise.resolve(rpc.close?.()));
+    let task: Promise<void>;
+    try {
+      task = Promise.resolve(rpc.close?.());
+    } catch (error) {
+      task = Promise.reject(error);
+    }
+    return trackClosing(task);
   };
 
   const notifyDisconnectOnce = (entry: SlotEntry) => {
@@ -291,37 +298,41 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
       throw error;
     }
 
-    connectPromise.then(
-      (rpc) => {
-        if (adapterClosed || entry.closed || entry.retired || rpc.closed || active !== entry) {
-          closeEntry(entry);
-          rejectEntry(disconnectedError());
-          void closeRpcInBackground(rpc);
-          return;
-        }
-        if (isFingerprintStale(entry.authFingerprint)) {
-          entry.retired = true;
-          closeEntry(entry);
-          rejectEntry(disconnectedError());
-          void closeRpcInBackground(rpc);
-          notifyAuthRotationOnce(entry, false);
-          return;
-        }
-        entry.rpc = rpc;
-        entry.stopObserver = rpc.observe?.((frame) => {
-          if (frame === null) {
+    const connectLifecycle = connectPromise
+      .then(
+        (rpc) => {
+          if (adapterClosed || entry.closed || entry.retired || rpc.closed || active !== entry) {
             closeEntry(entry);
-            return;
+            rejectEntry(disconnectedError());
+            return closeRpcInBackground(rpc);
           }
-          config.onFrame(rpc, frame);
-        });
-        resolveEntry(rpc);
-      },
-      (error) => {
-        closeEntry(entry);
-        rejectEntry(error);
-      },
-    );
+          if (isFingerprintStale(entry.authFingerprint)) {
+            entry.retired = true;
+            closeEntry(entry);
+            rejectEntry(disconnectedError());
+            const closingTask = closeRpcInBackground(rpc);
+            notifyAuthRotationOnce(entry, false);
+            return closingTask;
+          }
+          entry.rpc = rpc;
+          entry.stopObserver = rpc.observe?.((frame) => {
+            if (frame === null) {
+              closeEntry(entry);
+              return;
+            }
+            config.onFrame(rpc, frame);
+          });
+          resolveEntry(rpc);
+        },
+        (error) => {
+          closeEntry(entry);
+          rejectEntry(error);
+        },
+      )
+      .finally(() => {
+        pendingConnects.delete(connectLifecycle);
+      });
+    pendingConnects.add(connectLifecycle);
 
     let rpc: AgyRpc;
     try {
@@ -432,7 +443,9 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
           await closeRpcInBackground(rpc);
         }),
       );
-      await Promise.allSettled([...closing]);
+      while (pendingConnects.size > 0 || closing.size > 0) {
+        await Promise.allSettled([...pendingConnects, ...closing]);
+      }
     },
   };
 }

@@ -293,9 +293,7 @@ export function createCommands({
         const rawNew = await rpc.request('session/new', { cwd, mcpServers }, { timeoutMs: 25_000 });
         const created = decodeAcp(acpSessionInitResult, rawNew, 'session/new');
         const nativeId = created.sessionId;
-        if (!nativeId) {
-          throw new PierError('agy_protocol', 'Agy CLI 未返回新会话标识。', 502);
-        }
+        if (!nativeId) throw new PierError('agy_protocol', 'Agy CLI 未返回新会话标识。', 502);
         const entry = bindManagedSession(registry, mcp, {
           nativeId,
           cwd,
@@ -380,9 +378,7 @@ export function createCommands({
         );
         const forked = decodeAcp(acpSessionInitResult, rawFork, 'session/fork');
         const forkedId = forked.sessionId;
-        if (!forkedId) {
-          throw new PierError('agy_protocol', 'Agy CLI Fork 未返回新会话标识。', 502);
-        }
+        if (!forkedId) throw new PierError('agy_protocol', 'Agy CLI Fork 未返回新会话标识。', 502);
         if (forkedId === nativeId) {
           throw new PierError('agy_protocol', 'Agy CLI Fork 未生成独立的新会话标识。', 502);
         }
@@ -461,9 +457,7 @@ export function createCommands({
       validateModeId(settings?.permissionMode);
       const writers = await checkWriters(profile, [nativeId]);
       const access = await accessFor(session, writers);
-      if (access.mode === 'read-only') {
-        throw new PierError('session_read_only', access.reason, 409);
-      }
+      if (access.mode === 'read-only') throw new PierError('session_read_only', access.reason, 409);
       const entry = getOrCreateManaged(session);
       if (entry.activeTurn) {
         throw new PierError(
@@ -480,8 +474,7 @@ export function createCommands({
       }
 
       // Re-verify writer lock immediately before resuming to avoid racing an interactive terminal.
-      const freshWriters = await checkWriters(profile, [nativeId]);
-      const freshAccess = await accessFor(session, freshWriters);
+      const freshAccess = await accessFor(session, await checkWriters(profile, [nativeId]));
       if (freshAccess.mode === 'read-only') {
         throw new PierError('session_read_only', freshAccess.reason, 409);
       }
@@ -495,9 +488,8 @@ export function createCommands({
         : 0;
       const baseTurnCount = localBefore ? localBefore.ranges.length : nextSubmittedTurnIdx;
 
-      const requestedMode = settings?.permissionMode;
       const effectiveMode =
-        requestedMode ?? entry.preferredMode ?? entry.currentSettings?.permissionMode;
+        settings?.permissionMode ?? entry.preferredMode ?? entry.currentSettings?.permissionMode;
       const wantBypass = effectiveMode === agyFullAccessModeId;
       const slot = transportPool.slotFor(wantBypass);
       let acquired = await slot.acquire();
@@ -510,9 +502,7 @@ export function createCommands({
           entry.rpc !== rpc ||
           Boolean(entry.rpcBypass) !== wantBypass
         ) {
-          if (entry.loaded) {
-            await unloadSession(entry);
-          }
+          if (entry.loaded) await unloadSession(entry);
           const prevSkip = entry.skipPermissions;
           const prevRpcBypass = entry.rpcBypass;
           // Set skipPermissions BEFORE session/resume so mid-resume current_mode_update /
@@ -595,6 +585,7 @@ export function createCommands({
           context?.onStream,
         );
       } catch (error) {
+        acquired.release();
         transportPool.reconcileAuth();
         throw error;
       } finally {

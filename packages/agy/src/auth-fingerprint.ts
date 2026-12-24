@@ -22,7 +22,7 @@ type ResolvedProfileDir =
 
 /**
  * Reject symbolic links on the profile directory itself while still allowing
- * canonicalized ancestor symlinks (e.g. `/home` -> `/data00/home` or `/var` -> `/private/var`),
+ * canonicalized ancestor symlinks (e.g. `/home` -> `/mnt/home` or `/var` -> `/private/var`),
  * matching the symlink fail-closed boundary in `quota-identity.ts`.
  */
 function resolveProfileDir(profile: string): ResolvedProfileDir {
