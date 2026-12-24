@@ -291,9 +291,10 @@ export function createWriters({
 
   const send: Adapter['send'] = async (nativeId, text, images, settings, context) => {
     if (context?.delivery) {
-      const { mode, turnId } = context.delivery;
-      if (mode !== 'steer')
+      if (context.delivery.mode !== 'steer')
         throw new PierError('queue_unavailable', '原生客户端不支持排到下一轮。', 409);
+      const turnId = context.delivery.turnId?.trim();
+      if (!turnId) throw new PierError('turn_changed', '当前轮次已结束，请重新发送。', 409);
       if (settings)
         throw new PierError('reply_settings_unavailable', '引导当前轮次时不能修改设置。', 409);
       const { entry, session } = await target(nativeId, turnId, context.requestId);
