@@ -11,6 +11,7 @@ import {
   mergeNativeDefaultForCreate,
   resolveNativeSettingsSelection,
 } from '../src/native-settings.ts';
+import { seedSummaryDb } from './cli-fixture.ts';
 import { mockRpc } from './mock-rpc.ts';
 
 const multiCatalog: ReplyModels = {
@@ -297,4 +298,173 @@ test('createModels reflects live settings.json changes and create() applies nati
   calls.length = 0;
   await adapter.fork!(created1.nativeId, { text: 'Fork it' });
   assert.ok(!calls.some((c) => c.method === 'session/set_config_option'));
+});
+
+test('unloaded send and fork validate effort-only overrides against transcript lastReplyModel', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-unloaded-effort-'));
+  const work = join(dir, 'work');
+  const profile = join(dir, 'profile');
+  await mkdir(work, { recursive: true });
+  await mkdir(profile, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const neonSid = randomUUID();
+  const carbonSid = randomUUID();
+  seedSummaryDb(profile, [
+    { id: neonSid, cwd: work, title: 'Neon Chat', updatedAt: '2026-12-24 06:00:00+00:00' },
+    { id: carbonSid, cwd: work, title: 'Carbon Chat', updatedAt: '2026-12-24 06:01:00+00:00' },
+  ]);
+
+  async function writeTranscript(sid: string, model: string) {
+    const logs = join(profile, 'brain', sid, '.system_generated', 'logs');
+    await mkdir(logs, { recursive: true });
+    const rows = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-24T06:00:00Z',
+        content: '<USER_REQUEST>\nInitial turn\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-24T06:00:01Z',
+        model,
+        content: 'Initial reply',
+      },
+    ];
+    await writeFile(
+      join(logs, 'transcript_full.jsonl'),
+      rows.map((r) => JSON.stringify(r)).join('\n') + '\n',
+    );
+  }
+  await writeTranscript(neonSid, 'gemini-4-neon-high');
+  await writeTranscript(carbonSid, 'gemini-4-carbon-high');
+
+  const createTestAdapter = () => {
+    const { rpc, calls } = mockRpc((method, params) => {
+      if (method === 'session/resume' || method === 'session/fork') {
+        const isCarbon = params.sessionId === carbonSid;
+        const baseModel = isCarbon ? 'gemini-4-carbon' : 'gemini-4-neon';
+        return {
+          sessionId: method === 'session/fork' ? randomUUID() : String(params.sessionId),
+          models: {
+            currentModelId: `${baseModel}-high`,
+            availableModels: [
+              { modelId: 'gemini-4-neon-low', name: 'Gemini Neon (Low)' },
+              { modelId: 'gemini-4-neon-medium', name: 'Gemini Neon (Medium)' },
+              { modelId: 'gemini-4-neon-high', name: 'Gemini Neon (High)' },
+              { modelId: 'gemini-4-neon-xhigh', name: 'Gemini Neon (XHigh)' },
+              { modelId: 'gemini-4-carbon-low', name: 'Gemini Carbon (Low)' },
+              { modelId: 'gemini-4-carbon-medium', name: 'Gemini Carbon (Medium)' },
+              { modelId: 'gemini-4-carbon-high', name: 'Gemini Carbon (High)' },
+            ],
+          },
+          modes: { currentModeId: 'default', availableModes: [] },
+          configOptions: [
+            {
+              id: 'model',
+              currentValue: baseModel,
+              options: [
+                { value: 'gemini-4-neon', name: 'Gemini Neon' },
+                { value: 'gemini-4-carbon', name: 'Gemini Carbon' },
+              ],
+            },
+            {
+              id: 'thought_level',
+              currentValue: 'high',
+              options: isCarbon
+                ? [
+                    { value: 'low', name: 'Low' },
+                    { value: 'medium', name: 'Medium' },
+                    { value: 'high', name: 'High' },
+                  ]
+                : [
+                    { value: 'low', name: 'Low' },
+                    { value: 'medium', name: 'Medium' },
+                    { value: 'high', name: 'High' },
+                    { value: 'xhigh', name: 'XHigh' },
+                  ],
+            },
+          ],
+        };
+      }
+      if (method === 'session/set_mode' || method === 'session/set_config_option') return {};
+      if (method === 'session/prompt') return { stopReason: 'end_turn' };
+      if (method === 'session/close') return {};
+      throw new Error('Unexpected RPC method: ' + method);
+    });
+    const adapter = createAgyAdapter({
+      profile,
+      rpc,
+      watchFiles: false,
+      listModels: async () => multiCatalog,
+      checkWriters: async () => new Set(),
+    });
+    t.after(() => adapter.close?.());
+    return { adapter, calls };
+  };
+
+  // 1. No settings.json + full-access toggled before resume: readDetail preserves transcript model
+  // and send() with effort-only `{ effort: 'xhigh' }` validates against neonSid's lastReplyModel.
+  {
+    const { adapter, calls } = createTestAdapter();
+    await adapter.setPermissionMode!(neonSid, 'full-access');
+    const detail = await adapter.read(neonSid);
+    assert.equal(detail.replySelection?.permissionMode, 'full-access');
+    assert.ok(detail.replySelection?.model);
+
+    await adapter.send(neonSid, 'Upgrade to xhigh', [], { effort: 'xhigh' });
+    assert.deepEqual(
+      calls
+        .filter((c) => c.method === 'session/set_config_option')
+        .map((c) => [c.params.configId, c.params.value]),
+      [['thought_level', 'xhigh']],
+    );
+  }
+
+  // 2. settings.json points to Gemini Carbon (no xhigh), yet unloaded Neon session still allows
+  // effort-only `xhigh` on both send() and fork().
+  await writeFile(
+    join(profile, 'settings.json'),
+    JSON.stringify({ model: 'Gemini Carbon (High)' }),
+  );
+  {
+    const { adapter, calls } = createTestAdapter();
+    await adapter.fork!(neonSid, { text: 'Fork with xhigh', settings: { effort: 'xhigh' } });
+    assert.deepEqual(
+      calls
+        .filter((c) => c.method === 'session/set_config_option')
+        .map((c) => [c.params.configId, c.params.value]),
+      [['thought_level', 'xhigh']],
+    );
+
+    calls.length = 0;
+    await adapter.send(neonSid, 'Send with xhigh', [], { effort: 'xhigh' });
+    assert.deepEqual(
+      calls
+        .filter((c) => c.method === 'session/set_config_option')
+        .map((c) => [c.params.configId, c.params.value]),
+      [['thought_level', 'xhigh']],
+    );
+  }
+
+  // 3. settings.json points to Gemini Neon (XHigh), yet unloaded Carbon session rejects `xhigh`
+  // on both send() and fork() instead of falsely validating against settings.json.
+  await writeFile(join(profile, 'settings.json'), JSON.stringify({ model: 'Gemini Neon (XHigh)' }));
+  {
+    const { adapter } = createTestAdapter();
+    await assert.rejects(
+      () => adapter.send(carbonSid, 'Unsupported xhigh', [], { effort: 'xhigh' }),
+      { code: 'reply_settings_invalid', status: 409 },
+    );
+    await assert.rejects(
+      () => adapter.fork!(carbonSid, { text: 'Unsupported fork', settings: { effort: 'xhigh' } }),
+      { code: 'reply_settings_invalid', status: 409 },
+    );
+  }
 });

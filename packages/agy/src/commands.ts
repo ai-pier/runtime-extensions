@@ -423,7 +423,10 @@ export function createCommands({
       validateModeId(settings?.permissionMode);
       let catalog: ReplyModels | undefined;
       if (settings?.model || settings?.effort) {
-        catalog = await discoverModels(managed.get(nativeId)?.currentSettings?.model);
+        const sourceModel =
+          managed.get(nativeId)?.currentSettings?.model ??
+          (await readTranscriptSnapshot(profile, nativeId).catch(() => undefined))?.lastReplyModel;
+        catalog = await discoverModels(sourceModel);
         validateReplySettings(catalog, settings, images.length > 0);
       }
       const inheritedMcp = pierMcp ?? mcp?.access(nativeId);
@@ -548,7 +551,10 @@ export function createCommands({
 
       let catalog: ReplyModels | undefined;
       if (settings?.model || settings?.effort) {
-        catalog = await discoverModels(entry.currentSettings?.model);
+        const sessionModel =
+          entry.currentSettings?.model ??
+          (await readTranscriptSnapshot(profile, nativeId).catch(() => undefined))?.lastReplyModel;
+        catalog = await discoverModels(sessionModel);
         validateReplySettings(catalog, settings, images.length > 0);
       }
 
