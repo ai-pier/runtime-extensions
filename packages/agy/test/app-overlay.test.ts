@@ -221,9 +221,9 @@ test('agy-app pendingTurns preserves back-to-back sends across callback turn and
   );
   await hungSend.deliver();
 
-  // Session returns completely idle (no writer lock, IDLE DB status).
+  // Session returns to IDLE in DB while the Antigravity App daemon remains alive (writerActive stays true).
   sessionStatus = 'CASCADE_RUN_STATUS_IDLE';
-  writerActive = false;
+  writerActive = true;
   writeDb();
 
   // First idle read starts the grace timer -> still visible during grace period.
@@ -333,4 +333,182 @@ test('createAppOverlay deduplicates by requestId, enforces queue cap, settles id
   assert.equal(queued.length, DEFAULT_MAX_PENDING_TURNS);
   assert.equal(queued[0].requestId, 'req-5');
   assert.equal(queued.at(-1)?.requestId, `req-${DEFAULT_MAX_PENDING_TURNS + 4}`);
+});
+
+test('createAppOverlay matches pure-image pending turns by uploaded basename and settles mixed text+image turns without false consumption', () => {
+  const fakeNow = 2_000_000;
+  const overlay = createAppOverlay('/tmp/fake-profile', { now: () => fakeNow });
+  const nativeId = 'sess-img';
+
+  overlay.enqueuePendingTurn(nativeId, {
+    baseTurnCount: 0,
+    turnId: 'p-img-only',
+    requestId: 'req-img-only',
+    text: '',
+    uploadedImages: [
+      {
+        path: '/tmp/uploads/pier-1-0-aaaa1111.png',
+        name: 'pier-1-0-aaaa1111.png',
+        mediaType: 'image/png',
+      },
+    ],
+    startedAt: '2026-12-25T00:00:00Z',
+  });
+  overlay.enqueuePendingTurn(nativeId, {
+    baseTurnCount: 0,
+    turnId: 'p-mixed',
+    requestId: 'req-mixed',
+    text: 'check this screenshot',
+    uploadedImages: [
+      {
+        path: '/tmp/uploads/pier-2-0-bbbb2222.png',
+        name: 'pier-2-0-bbbb2222.png',
+        mediaType: 'image/png',
+      },
+    ],
+    startedAt: '2026-12-25T00:00:01Z',
+  });
+
+  // Unrelated image turn on disk must NOT consume req-img-only.
+  const withUnrelatedImg = overlay.applyOverlay(
+    nativeId,
+    {
+      revision: 'rev-1',
+      bytes: 100,
+      messages: [
+        {
+          id: 'disk-img-other',
+          turnId: 'turn-0',
+          nativeType: 'userImage',
+          role: 'user',
+          text: 'unrelated-image.png',
+          at: '2026-12-25T00:00:02Z',
+          presentation: {
+            kind: 'attachment',
+            mediaType: 'image/png',
+            name: 'unrelated-image.png',
+            imageKey: 'k-other',
+            imageSource: 'input',
+          },
+        },
+      ],
+      ranges: [
+        {
+          id: 'turn-0',
+          start: 0,
+          end: 1,
+          status: 'running',
+          startedAt: '2026-12-25T00:00:02Z',
+          revision: 'r0',
+          previousRevision: '',
+        },
+      ],
+      toolBodies: new Map(),
+      images: new Map(),
+    },
+    { isRunning: true },
+  );
+  assert.equal(withUnrelatedImg.messages.filter((m) => m.provisional).length, 3);
+  assert.notEqual(withUnrelatedImg.messages[0].sourceMessageId, 'req-img-only');
+
+  // Matching image basename lands on turn-1, mixed text+image lands on turn-2 -> both settle cleanly.
+  const settled = overlay.applyOverlay(
+    nativeId,
+    {
+      revision: 'rev-2',
+      bytes: 300,
+      messages: [
+        {
+          id: 'disk-img-other',
+          turnId: 'turn-0',
+          nativeType: 'userImage',
+          role: 'user',
+          text: 'unrelated-image.png',
+          at: '2026-12-25T00:00:02Z',
+          presentation: {
+            kind: 'attachment',
+            mediaType: 'image/png',
+            name: 'unrelated-image.png',
+            imageKey: 'k-other',
+            imageSource: 'input',
+          },
+        },
+        {
+          id: 'disk-img-target',
+          turnId: 'turn-1',
+          nativeType: 'userImage',
+          role: 'user',
+          text: 'pier-1-0-aaaa1111.png',
+          at: '2026-12-25T00:00:03Z',
+          presentation: {
+            kind: 'attachment',
+            mediaType: 'image/png',
+            name: 'pier-1-0-aaaa1111.png',
+            imageKey: 'k-target',
+            imageSource: 'input',
+          },
+        },
+        {
+          id: 'disk-mixed-text',
+          turnId: 'turn-2',
+          nativeType: 'userMessage',
+          role: 'user',
+          text: 'check this screenshot',
+          at: '2026-12-25T00:00:04Z',
+        },
+        {
+          id: 'disk-mixed-img',
+          turnId: 'turn-2',
+          nativeType: 'userImage',
+          role: 'user',
+          text: 'pier-2-0-bbbb2222.png',
+          at: '2026-12-25T00:00:04Z',
+          presentation: {
+            kind: 'attachment',
+            mediaType: 'image/png',
+            name: 'pier-2-0-bbbb2222.png',
+            imageKey: 'k-mixed',
+            imageSource: 'input',
+          },
+        },
+      ],
+      ranges: [
+        {
+          id: 'turn-0',
+          start: 0,
+          end: 1,
+          status: 'completed',
+          startedAt: '2026-12-25T00:00:02Z',
+          revision: 'r0',
+          previousRevision: '',
+        },
+        {
+          id: 'turn-1',
+          start: 1,
+          end: 2,
+          status: 'completed',
+          startedAt: '2026-12-25T00:00:03Z',
+          revision: 'r1',
+          previousRevision: 'r0',
+        },
+        {
+          id: 'turn-2',
+          start: 2,
+          end: 4,
+          status: 'running',
+          startedAt: '2026-12-25T00:00:04Z',
+          revision: 'r2',
+          previousRevision: 'r1',
+        },
+      ],
+      toolBodies: new Map(),
+      images: new Map(),
+    },
+    { isRunning: true },
+  );
+  assert.equal(settled.messages.filter((m) => m.provisional).length, 0);
+  assert.notEqual(settled.messages[0].sourceMessageId, 'req-img-only');
+  assert.equal(settled.messages[1].sourceMessageId, 'req-img-only');
+  assert.equal(settled.messages[2].sourceMessageId, 'req-mixed');
+  assert.equal(settled.messages[3].sourceMessageId, 'req-mixed');
 });

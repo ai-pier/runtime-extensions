@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { basename } from 'node:path';
 import {
   normalizeWaiting,
   type Activity,
@@ -53,10 +54,11 @@ export interface AppOverlayOptions {
 }
 
 export function isNativeSessionRunning(
-  session: Pick<StoredSession, 'nativeId' | 'nativeStatus'>,
+  session: Pick<StoredSession, 'nativeId' | 'nativeStatus' | 'notFullyIdle'>,
   writers: ReadonlySet<string>,
 ): boolean {
-  return writers.has(session.nativeId) || session.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING';
+  if (!writers.has(session.nativeId)) return false;
+  return session.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING' || session.notFullyIdle === true;
 }
 
 export function emptySnapshot(): TranscriptSnapshot {
@@ -100,11 +102,24 @@ function rangeMatchesPendingTurn(
   }
 
   if (pending.uploadedImages.length > 0) {
+    const diskImageNames = new Set<string>();
     for (let idx = range.start; idx < range.end; idx++) {
       const msg = messages[idx];
-      if (msg.role === 'user' && !msg.provisional && isUserAttachment(msg)) return true;
+      if (msg.role !== 'user' || msg.provisional || !isUserAttachment(msg)) continue;
+      const candidate =
+        msg.presentation?.kind === 'attachment' && msg.presentation.name
+          ? msg.presentation.name
+          : msg.text.trim();
+      const name = candidate ? basename(candidate) : '';
+      if (name) diskImageNames.add(name);
     }
-    return false;
+    const expectedNames = pending.uploadedImages
+      .map((img) => basename(img.path || img.name))
+      .filter(Boolean);
+    if (expectedNames.length > 0) {
+      return expectedNames.every((name) => diskImageNames.has(name));
+    }
+    return diskImageNames.size > 0;
   }
 
   for (let idx = range.start; idx < range.end; idx++) {
