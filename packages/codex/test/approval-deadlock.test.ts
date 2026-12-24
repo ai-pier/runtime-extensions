@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
-import { chmod, mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -983,12 +983,15 @@ test('Codex cold proxy nativeRoute supports history read, replyModels, permissio
   assert.equal((await adapter.read('proxy-cold-1')).replySelection?.permissionMode, 'read-only');
   assert.equal(proxyCalls.length, 0);
 
-  // 2. Removed provider fails closed cleanly
+  // 2. Removed provider stays read-only for ordinary replies while keeping canFork open for target-provider escape
   providerListed = false;
   const removed = await adapter.read('proxy-cold-1');
   assert.equal(removed.access.mode, 'read-only');
-  assert.equal(removed.canFork, false);
+  assert.equal(removed.canFork, true);
   await assert.rejects(adapter.replyModels!('proxy-cold-1'), {
+    code: 'native_context_unavailable',
+  });
+  await assert.rejects(adapter.fork!('proxy-cold-1', {}), {
     code: 'native_context_unavailable',
   });
 
@@ -1030,9 +1033,77 @@ test(
     };
     const adapter = createCodexAdapter({ rpc });
     const detail = await adapter.read('one');
-    assert.equal(detail.canFork, false);
+    assert.equal(detail.canFork, true);
     await assert.rejects(adapter.fork!('one', {}), { code: 'invalid_directory', status: 409 });
     const roFork = await adapter.fork!('one', { settings: { permissionMode: 'read-only' } });
     assert.equal(roFork.nativeId, 'forked-ro');
   },
 );
+
+test('Codex foreignContext / removed proxy session permits explicit target-provider escape fork while failing closed on implicit same-provider fork', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-escape-fork-'));
+  const work = join(home, 'work');
+  const rolloutDir = join(home, 'sessions', '2026', '12', '25');
+  await mkdir(work, { recursive: true });
+  await mkdir(rolloutDir, { recursive: true });
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const rolloutPath = join(rolloutDir, 'rollout-foreign-1.jsonl');
+  await writeFile(
+    rolloutPath,
+    [
+      JSON.stringify({
+        timestamp: '2026-12-25T00:00:00Z',
+        type: 'session_meta',
+        payload: { id: 'foreign-1', cwd: work, model_provider: 'deleted-proxy' },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-25T00:00:01Z',
+        type: 'event_msg',
+        payload: { type: 'user_message', message: 'hello' },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const foreignThread = {
+    ...baseThread,
+    id: 'foreign-1',
+    cwd: work,
+    path: rolloutPath,
+    modelProvider: 'deleted-proxy',
+    status: { type: 'notLoaded' },
+  };
+  let forkedPath: string | undefined;
+  const rpc: CodexRpc = {
+    async request(method, params) {
+      if (method === 'thread/read') return { thread: foreignThread };
+      if (method === 'thread/turns/list' || method === 'thread/items/list') {
+        return paginatedFixture(method, params, foreignThread);
+      }
+      if (method === 'thread/loaded/list') return { data: [], nextCursor: null };
+      if (method === 'config/read') return { config: { model_provider: 'openai' } };
+      if (method === 'thread/fork') {
+        forkedPath = (params as { path?: string } | undefined)?.path;
+        return { thread: { ...foreignThread, id: 'escaped-native-1', modelProvider: 'openai' } };
+      }
+      throw new Error(`Unexpected RPC: ${method}`);
+    },
+    observe() {
+      return () => {};
+    },
+  };
+
+  const adapter = createCodexAdapter({ home, rpc });
+  const detail = await adapter.read('foreign-1');
+  assert.equal(detail.access.mode, 'read-only');
+  assert.equal(detail.canFork, true);
+
+  await assert.rejects(adapter.fork!('foreign-1', {}), {
+    code: 'native_context_unavailable',
+    status: 409,
+  });
+
+  const escaped = await adapter.fork!('foreign-1', { settings: { provider: 'native' } });
+  assert.equal(escaped.nativeId, 'escaped-native-1');
+  assert.ok(forkedPath, 'escape fork should sanitize rollout for target provider');
+});

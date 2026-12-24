@@ -101,15 +101,16 @@ export async function replyRoute(
 
 /**
  * Fork spawns a fresh native thread from recorded history without mutating the
- * original thread, so any directly addressable thread with a writable workspace
- * directory and recorded history remains forkable—including approval/input waits,
- * unconfirmed turns, detached owners, runtime errors, and live writer locks.
+ * original thread, so any directly addressable thread with an accessible workspace
+ * directory and recorded history remains forkable—including read-only workspaces
+ * (via explicit read-only Fork), foreign or removed proxy contexts (via target-provider
+ * escape Fork), approval/input waits, unconfirmed turns, detached owners, runtime
+ * errors, and live writer locks.
  */
-export async function canForkThread(t: FullThread, context: NativeRoute): Promise<boolean> {
-  if (context.mode === 'read-only') return false;
+export async function canForkThread(t: FullThread, _context?: NativeRoute): Promise<boolean> {
   if (!acceptsDirectInput(t)) return false;
   if (!t.path && !t.turns.length) return false;
-  return Boolean(await writableDirectory(t.cwd));
+  return Boolean(await originalDirectory(t.cwd));
 }
 
 export async function resolveInterruptibleTurn(

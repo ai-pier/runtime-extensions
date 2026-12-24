@@ -162,8 +162,8 @@ export function createForkCapability({
     entry?: ManagedSession;
   }): Promise<boolean> {
     if (!input.hasHistory) return false;
-    const writable = await writableDirectory(input.cwd);
-    if (!writable) return false;
+    const dir = await originalDirectory(input.cwd);
+    if (!dir) return false;
     return supportsFork(input.entry);
   }
 

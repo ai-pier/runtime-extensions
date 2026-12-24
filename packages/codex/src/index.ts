@@ -1418,7 +1418,9 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     async fork(nativeId, forkOptions) {
       const sourceRpc = await readRpcFor(nativeId);
       const sourceThread = await readThread(sourceRpc, nativeId, thread, false);
-      await requireContext(sourceRpc, sourceThread);
+      if (!forkOptions.settings?.provider) {
+        await requireContext(sourceRpc, sourceThread);
+      }
       const readOnlyFork = forkOptions.settings?.permissionMode === 'read-only';
       const cwd = readOnlyFork
         ? await originalDirectory(sourceThread.cwd)

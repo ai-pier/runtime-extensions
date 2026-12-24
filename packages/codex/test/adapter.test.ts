@@ -1415,7 +1415,7 @@ test('Codex canFork is explicit for systemError recovery and fail-closed on stru
     modelProvider: 'some-foreign-provider',
   }).read('one');
   assert.equal(foreignContext.access.mode, 'read-only');
-  assert.equal(foreignContext.canFork, false);
+  assert.equal(foreignContext.canFork, true);
 
   const healthy = await readWith({ ...base, cwd: dir }).read('one');
   assert.deepEqual(healthy.access, { mode: 'reply' });

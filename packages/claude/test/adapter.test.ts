@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { type NativeChange, type NativeStreamUpdate } from '@ai-pier/core';
 import { visibleAnswer } from '@ai-pier/core/timeline';
 import { createClaudeAdapter, createClaudeCompatibleAdapter } from '../src/index.ts';
+import { sessionForkable } from '../src/activity.ts';
 
 test(
   'Claude receipts and file notifications identify the same persisted turn once',
@@ -282,7 +283,7 @@ test('fresh adapter reads the native SDK branch and guards the exact session bef
   assert.equal((await adapter().lookup(nativeId)).activity?.state, 'unknown');
   const unverifiable = await adapter().read(nativeId);
   assert.equal(unverifiable.access.mode, 'read-only');
-  assert.equal(unverifiable.canFork, false);
+  assert.equal(unverifiable.canFork, true);
   await assert.rejects(adapter().read(randomUUID()), { code: 'session_not_found' });
   assert.equal((await readFile(writes, 'utf8')).trim().split('\n').length, 1);
 });
@@ -332,6 +333,56 @@ test('Claude canFork gates on reachable cwd and recorded history', async (t) => 
   const missingDetail = await adapter().read(missingCwd);
   assert.equal(missingDetail.access.mode, 'read-only');
   assert.equal(missingDetail.canFork, false);
+
+  // Non-session_in_use read-only state (e.g. checkWritable gate) and transient inventory failure still allow Fork
+  const readOnlyGated = createClaudeCompatibleAdapter({
+    agent: 'claude',
+    profile,
+    executable,
+    env: process.env,
+    permissionMode: 'manual',
+    inventory: async () => ({ reason: 'transient inventory failure' }),
+    checkWritable: async () => '暂时不可直接续聊',
+  });
+  t.after(() => readOnlyGated.close?.());
+  const gatedDetail = await readOnlyGated.read(healthy);
+  assert.equal(gatedDetail.access.mode, 'read-only');
+  assert.equal(gatedDetail.canFork, true);
+
+  const checkWritableOnly = createClaudeCompatibleAdapter({
+    agent: 'claude',
+    profile,
+    executable,
+    env: process.env,
+    permissionMode: 'manual',
+    inventory: async () => ({ sessions: new Map(), reportsStatus: true }),
+    checkWritable: async () => '外部鉴权暂不可写',
+  });
+  t.after(() => checkWritableOnly.close?.());
+  const checkWritableDetail = await checkWritableOnly.read(healthy);
+  assert.equal(checkWritableDetail.access.mode, 'read-only');
+  assert.equal(checkWritableDetail.canFork, true);
+
+  // Empty history and missing transcript stay fail-closed
+  assert.equal(
+    await sessionForkable(
+      { nativeId: randomUUID(), cwd: dir, title: '', updatedAt: new Date().toISOString() },
+      false,
+    ),
+    false,
+  );
+  const emptyId = randomUUID();
+  await writeFile(
+    join(projects, emptyId + '.jsonl'),
+    JSON.stringify({
+      type: 'system',
+      uuid: randomUUID(),
+      sessionId: emptyId,
+      cwd: dir,
+      timestamp: new Date().toISOString(),
+    }) + '\n',
+  );
+  await assert.rejects(adapter().read(emptyId), { code: 'session_not_found' });
 });
 
 test('duplicate UUID copies are reported without mixing their SDK metadata, history or write route', async (t) => {

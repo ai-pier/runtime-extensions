@@ -179,19 +179,18 @@ export async function sessionAccess(
 }
 
 /**
- * Fork launches a fresh Claude process against the same transcript and directory.
- * It stays available for live-owner (session_in_use) stalls, but never for a missing
- * directory, unconfirmable inventory, or an empty transcript.
+ * Fork launches a fresh Claude process against the same transcript and directory
+ * without touching the original process or its live-session inventory. It stays
+ * available across live-owner locks, transient inventory failures, and read-only
+ * access gates, while remaining fail-closed for empty transcripts or unreachable
+ * working directories.
  */
 export async function sessionForkable(
-  inventory: Inventory,
   session: NativeSession,
-  access: Access,
   hasHistory: boolean,
 ): Promise<boolean> {
-  if (!hasHistory || 'reason' in inventory) return false;
-  if (!isAbsolute(session.cwd) || !(await stat(session.cwd).catch(() => undefined))?.isDirectory())
-    return false;
-  if (access.mode === 'reply') return true;
-  return access.reasonCode === 'session_in_use';
+  if (!hasHistory) return false;
+  return Boolean(
+    isAbsolute(session.cwd) && (await stat(session.cwd).catch(() => undefined))?.isDirectory(),
+  );
 }

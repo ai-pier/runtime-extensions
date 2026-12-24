@@ -56,14 +56,13 @@ import {
   saveUploadedImages,
   type SavedUpload,
 } from './app-input.ts';
-import { createAppOverlay, emptySnapshot } from './app-overlay.ts';
+import { createAppOverlay, emptySnapshot, isNativeSessionRunning } from './app-overlay.ts';
 import { createAgyAppQuota, type AgyAppQuotaHooks } from './app-quota.ts';
 import { agyAppQuotaAttribution } from './quota-attribution.ts';
 export { resolveAppModelSlug } from './app-models.ts';
 const diagnostics = channel('ai-pier.agy-app.observation');
 const readOnlyReason = '该会话由 Antigravity App 原生管理，启用 Pier Sidecar 后可支持续聊。';
 const readOnlyAccess: Access = { mode: 'read-only', reason: readOnlyReason };
-const pendingTurnTtlMs = 15_000;
 
 function diagnosticCode(error: unknown): string {
   return error instanceof Error && 'code' in error ? String(error.code) : 'unavailable';
@@ -81,6 +80,7 @@ export interface AgyAppOptions extends AgyAppQuotaHooks {
   listModels?: () => Promise<ReplyModels>;
   checkWriters?: (profile: string, nativeIds: readonly string[]) => Promise<Set<string>>;
   watchFiles?: boolean;
+  now?: () => number;
 }
 
 export interface AgyAppAdapter extends Adapter {
@@ -113,8 +113,8 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     resolveModels: async () => (await discoverModels(undefined, { refresh: false })).models,
   });
   const listeners = new Set<(hint: NativeChange) => void>();
-  const { getOverlay, hasActivePendingTurn, activityFor, snapshotFor, clear } =
-    createAppOverlay(profile);
+  const { enqueuePendingTurn, hasActivePendingTurn, activityFor, snapshotFor, clear } =
+    createAppOverlay(profile, { now: options.now });
   const createdSessions = new Map<string, StoredSession>();
   const summarySignatures = new Map<string, string>();
   const waitSignatures = new Map<string, string>();
@@ -156,13 +156,14 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
   function waitingForSession(
     session: StoredSession,
     activeChildren?: readonly ActiveChildSummary[],
+    isRunning?: boolean,
   ): Promise<ActivityWaitItem[]> {
     // Do NOT pass daemon-level `heldAgyAppWriters` as `hasActiveWriter`: while the
     // Antigravity Desktop daemon is alive it marks every session, which would
     // resurrect historical zombie tasks across idle chats. Rely on DB state,
-    // overlay pendingTurn, and transcript-newer-than-summary staleness detection.
+    // overlay pendingTurns, and transcript-newer-than-summary staleness detection.
     return resolveSessionWaitItems(profile, session, {
-      hasManagedActiveTurn: hasActivePendingTurn(session.nativeId),
+      hasManagedActiveTurn: hasActivePendingTurn(session.nativeId, isRunning),
       ...(activeChildren !== undefined && { activeChildren }),
       onError: (stage, error) => diagnostics.publish({ stage, code: diagnosticCode(error) }),
     });
@@ -260,11 +261,14 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     selection?: DetailReadOptions | { observe: HistoryObservationRequest },
   ): Promise<NativeObservation> {
     const session = await requireSession(nativeId);
-    const [snapshot, writers, health, waiting] = await Promise.all([
-      snapshotFor(nativeId),
+    const [writers, health] = await Promise.all([
       checkWriters(profile, [nativeId]),
       healthTracker.probe(),
-      waitingForSession(session),
+    ]);
+    const isRunning = isNativeSessionRunning(session, writers);
+    const [snapshot, waiting] = await Promise.all([
+      snapshotFor(nativeId, { isRunning }),
+      waitingForSession(session, undefined, isRunning),
     ]);
     const activity = activityFor(session, writers, waiting);
     const access: Access = health?.canSend ? { mode: 'reply' } : readOnlyAccess;
@@ -336,6 +340,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         const waiting = await waitingForSession(
           session,
           childrenByParent.get(session.nativeId) ?? [],
+          isNativeSessionRunning(session, writers),
         );
         return {
           nativeId: session.nativeId,
@@ -352,10 +357,12 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     },
     async lookup(nativeId: string) {
       const session = await requireSession(nativeId);
-      const [writers, waiting] = await Promise.all([
-        checkWriters(profile, [nativeId]),
-        waitingForSession(session),
-      ]);
+      const writers = await checkWriters(profile, [nativeId]);
+      const waiting = await waitingForSession(
+        session,
+        undefined,
+        isNativeSessionRunning(session, writers),
+      );
       return {
         nativeId: session.nativeId,
         title: session.title,
@@ -442,21 +449,16 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         await cleanupSavedUploads(saved);
         throw error;
       }
-      const now = new Date().toISOString();
-      const overlay = getOverlay(nativeId);
+      const now = new Date((options.now ?? Date.now)()).toISOString();
       const baseTurnCount = snapshot.ranges.length;
-      if (context?.requestId) {
-        overlay.submittedRequests.set(baseTurnCount, context.requestId);
-      }
-      overlay.pendingTurn = {
+      enqueuePendingTurn(nativeId, {
         baseTurnCount,
         turnId: `pending-${randomUUID().slice(0, 8)}`,
         ...(context?.requestId && { requestId: context.requestId }),
         text,
         uploadedImages: saved,
         startedAt: now,
-        expiresAt: Date.now() + pendingTurnTtlMs,
-      };
+      });
       publish({ nativeId, scope: 'messages' });
       publish({ nativeId, scope: 'session' });
       return {
@@ -555,26 +557,21 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         await cleanupSavedUploads(saved);
         throw error;
       }
-      const now = new Date().toISOString();
+      const now = new Date((options.now ?? Date.now)()).toISOString();
       createdSessions.set(conversationId, {
         nativeId: conversationId,
         title: '',
         cwd: sessionCwd,
         updatedAt: now,
       });
-      const overlay = getOverlay(conversationId);
-      if (creation?.requestId) {
-        overlay.submittedRequests.set(0, creation.requestId);
-      }
-      overlay.pendingTurn = {
+      enqueuePendingTurn(conversationId, {
         baseTurnCount: 0,
         turnId: `pending-${randomUUID().slice(0, 8)}`,
         ...(creation?.requestId && { requestId: creation.requestId }),
         text,
         uploadedImages: saved,
         startedAt: now,
-        expiresAt: Date.now() + pendingTurnTtlMs,
-      };
+      });
       publish({ nativeId: conversationId, scope: 'session' });
       publish({ nativeId: conversationId, scope: 'messages' });
       return {
