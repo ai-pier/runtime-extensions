@@ -1,15 +1,22 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, win32 } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { PierService } from '@ai-pier/core/service';
 import { selectExchanges } from '@ai-pier/core/timeline';
-import { createAgyAppBridgeClient, defaultBridgeSocketPath } from '../src/app-bridge.ts';
+import {
+  bridgeProtocolVersion,
+  createAgyAppBridgeClient,
+  createBridgeHealthTracker,
+  defaultBridgeSocketPath,
+} from '../src/app-bridge.ts';
+import { canonicalPath, isWithinDirectory } from '../src/app-input.ts';
 import { startAgyAppSidecar } from '../src/app-sidecar.ts';
 import { createAgyAppAdapter } from '../src/app.ts';
 import { parseModelsFromCli } from '../src/protocol.ts';
@@ -22,7 +29,7 @@ import {
 import { seedAppDb } from './app-fixture.ts';
 
 test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and project-scoped create', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'a'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'a')));
   // Keep the native Unix socket fixture below the platform pathname limit.
   const profile = root;
   const configDir = join(root, 'config');
@@ -396,7 +403,7 @@ test('Agy App Sidecar CLI starts cleanly when invoked via a symlinked directory 
 });
 
 test('Agy App persists uploaded images for reply and create, strips attachment block in history, and cleans up on failure', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'i'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'i')));
   // Keep the native Unix socket fixture below the platform pathname limit.
   const profile = root;
   const configDir = join(root, 'config');
@@ -421,8 +428,6 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
 
   const existingId = randomUUID();
   const createdId = randomUUID();
-  const subCreatedId = randomUUID();
-  let createCount = 0;
   seedAppDb(profile, [
     {
       id: existingId,
@@ -467,10 +472,9 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
           return { stdout: JSON.stringify({ response: { sendMessage: {} } }), stderr: '' };
         }
         if (args[0] === 'new-conversation') {
-          const nextId = createCount++ === 0 ? createdId : subCreatedId;
           return {
             stdout: JSON.stringify({
-              response: { newConversation: { prompt: args.at(-1), conversationId: nextId } },
+              response: { newConversation: { prompt: args.at(-1), conversationId: createdId } },
             }),
             stderr: '',
           };
@@ -646,21 +650,29 @@ test('Agy App persists uploaded images for reply and create, strips attachment b
 });
 
 test('Agy App exposes boundCwd via list/health, clears it when canCreate is false, and enforces subdir boundaries', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'b'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'b')));
   const profile = root;
   const realWork = join(root, 'real-work');
   const nestedSub = join(realWork, 'apps', 'demo');
   const siblingPrefixWork = join(root, 'real-work-sibling');
   const otherWork = join(root, 'other-work');
   const escapeLink = join(realWork, 'escape-link');
+  const danglingAbsLink = join(realWork, 'dangling-abs');
+  const danglingRelLink = join(realWork, 'dangling-rel');
+  const loopLinkA = join(realWork, 'loop-a');
+  const loopLinkB = join(realWork, 'loop-b');
   await mkdir(nestedSub, { recursive: true });
   await mkdir(siblingPrefixWork, { recursive: true });
   await mkdir(otherWork, { recursive: true });
   await symlink(otherWork, escapeLink);
+  await symlink(join(root, 'outside-not-yet'), danglingAbsLink);
+  await symlink('../other-work/not-yet', danglingRelLink);
+  await symlink(loopLinkB, loopLinkA);
+  await symlink(loopLinkA, loopLinkB);
   t.after(() => rm(root, { recursive: true, force: true }));
 
   let canCreate = true;
-  let nextId = randomUUID();
+  const nextId = randomUUID();
   const bridge = {
     async health() {
       return {
@@ -691,18 +703,28 @@ test('Agy App exposes boundCwd via list/health, clears it when canCreate is fals
   await adapter.list();
   assert.equal(adapter.boundCwd, realWork);
 
-  // Deeply nested subdirectory under realWork succeeds.
-  const created = await adapter.create!(nestedSub, 'hello nested');
+  // Deeply nested subdirectory under realWork succeeds and stores canonical cwd.
+  const created = await adapter.create!(join(realWork, 'apps', '.', 'demo'), 'hello nested');
   assert.equal(created.nativeId, nextId);
   const located = await adapter.locate!(nextId);
   assert.equal(located.cwd, nestedSub);
 
-  // Sibling with matching path prefix, parent dir, and symlink escape (including nonexistent leaf) are rejected.
+  // canonicalPath fails closed on symlink loops instead of swallowing ELOOP.
+  await assert.rejects(() => canonicalPath(loopLinkA), { code: 'ELOOP' });
+
+  // Sibling prefix, parent dir, symlink/.. traversal, dangling symlinks, and loops are all rejected.
   for (const invalidDir of [
     siblingPrefixWork,
     root,
     escapeLink,
+    `${escapeLink}/..`,
+    `${escapeLink}/../leaf`,
     join(escapeLink, 'not-created-yet'),
+    danglingAbsLink,
+    join(danglingAbsLink, 'child'),
+    danglingRelLink,
+    join(danglingRelLink, 'child'),
+    loopLinkA,
   ]) {
     await assert.rejects(
       () => adapter.create!(invalidDir, 'should reject'),
@@ -734,4 +756,181 @@ test('Agy App exposes boundCwd via list/health, clears it when canCreate is fals
   t.after(() => readOnlyAdapter.close?.());
   await readOnlyAdapter.list();
   assert.equal(readOnlyAdapter.boundCwd, undefined);
+});
+
+test('isWithinDirectory handles trailing slashes, Windows case-insensitivity, and cross-drive paths', () => {
+  assert.equal(isWithinDirectory('/a/proj', '/a/proj/'), true);
+  assert.equal(isWithinDirectory('/a/proj/', '/a/proj'), true);
+  assert.equal(isWithinDirectory('/a/proj', '/a/proj/sub'), true);
+  assert.equal(isWithinDirectory('/a/proj', '/a/proj-other'), false);
+  assert.equal(isWithinDirectory('/a/proj', '/a'), false);
+
+  assert.equal(isWithinDirectory('C:\\proj', 'c:\\proj', win32), true);
+  assert.equal(isWithinDirectory('C:\\proj', 'c:\\proj\\', win32), true);
+  assert.equal(isWithinDirectory('C:\\proj', 'c:\\proj\\sub', win32), true);
+  assert.equal(isWithinDirectory('C:\\proj', 'D:\\proj', win32), false);
+  assert.equal(isWithinDirectory('C:\\proj', 'C:\\proj-other', win32), false);
+});
+
+test('Agy App health probe prevents forced/cached race, ignores malformed projectCwd, clears on close, and suppresses startup rejections', async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'c')));
+  const dirA = join(root, 'proj-a');
+  const dirB = join(root, 'proj-b');
+  await mkdir(dirA, { recursive: true });
+  await mkdir(dirB, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // 1. Real UDS client + tracker: concurrent cached probe(false) must not clobber forced probe(true).
+  const socketPath = join(root, 'h.sock');
+  let activeCwd: unknown = dirA;
+  let delayMs = 0;
+  const server = createServer((socket) => {
+    socket.once('data', async () => {
+      if (delayMs > 0) await delay(delayMs);
+      const reply = {
+        ok: true,
+        protocolVersion: bridgeProtocolVersion,
+        canSend: true,
+        canCreate: true,
+        projectId: 'p1',
+        projectCwd: activeCwd,
+      };
+      socket.end(JSON.stringify(reply) + '\n');
+    });
+  });
+  await new Promise<void>((resolveListen) => server.listen(socketPath, resolveListen));
+  t.after(
+    () =>
+      new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+      }),
+  );
+
+  const client = createAgyAppBridgeClient(socketPath);
+  const tracker = createBridgeHealthTracker(client, true, canonicalPath);
+  await tracker.probe(false);
+  assert.equal(tracker.boundCwd, dirA);
+
+  // Within the 2.5s TTL, switch server to dirB with latency, then race probe(true) against probe(false).
+  activeCwd = dirB;
+  delayMs = 30;
+  const [forced, cached] = await Promise.all([tracker.probe(true), tracker.probe(false)]);
+  assert.equal(forced?.projectCwd, dirB);
+  assert.equal(cached?.projectCwd, dirB);
+  assert.equal(tracker.boundCwd, dirB);
+
+  // Blank or non-string projectCwd normalizes to undefined rather than resolving process.cwd().
+  delayMs = 0;
+  activeCwd = '   ';
+  const blankHealth = await tracker.probe(true);
+  assert.equal(blankHealth?.projectCwd, undefined);
+  assert.equal(tracker.boundCwd, undefined);
+
+  activeCwd = 12345;
+  const nonStringHealth = await tracker.probe(true);
+  assert.equal(nonStringHealth?.projectCwd, undefined);
+  assert.equal(tracker.boundCwd, undefined);
+
+  // 2. adapter.close() immediately clears boundCwd and blocks in-flight slow probes from writing back.
+  let releaseSlowProbe!: () => void;
+  let probeCalls = 0;
+  const slowBridge = {
+    async health() {
+      probeCalls++;
+      if (probeCalls === 1) {
+        return {
+          ok: true as const,
+          protocolVersion: 1,
+          canSend: true,
+          canCreate: true,
+          projectId: 'p1',
+          projectCwd: dirA,
+        };
+      }
+      await new Promise<void>((r) => {
+        releaseSlowProbe = r;
+      });
+      return {
+        ok: true as const,
+        protocolVersion: 1,
+        canSend: true,
+        canCreate: true,
+        projectId: 'p1',
+        projectCwd: dirB,
+      };
+    },
+    async send(input: { conversationId: string }) {
+      return { conversationId: input.conversationId };
+    },
+    async create() {
+      return { conversationId: randomUUID() };
+    },
+  };
+  const closingAdapter = createAgyAppAdapter({
+    profile: root,
+    bridge: slowBridge,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+  });
+  // Wait for initial warmup probe to populate boundCwd = dirA.
+  await delay(10);
+  assert.equal(closingAdapter.boundCwd, dirA);
+
+  // Start a slow forced probe, then close before it resolves.
+  const inflight = closingAdapter.createModels!(dirA).catch(() => undefined);
+  await delay(10);
+  await closingAdapter.close?.();
+  assert.equal(closingAdapter.boundCwd, undefined);
+  releaseSlowProbe();
+  await inflight;
+  await delay(10);
+  assert.equal(closingAdapter.boundCwd, undefined);
+
+  // 3. Startup warmup failure (async reject or sync throw) never triggers unhandledRejection.
+  const rejections: unknown[] = [];
+  const onRejection = (reason: unknown) => rejections.push(reason);
+  process.on('unhandledRejection', onRejection);
+  t.after(() => process.off('unhandledRejection', onRejection));
+
+  const rejectAdapter = createAgyAppAdapter({
+    profile: root,
+    bridge: {
+      async health() {
+        throw new Error('async warmup boom');
+      },
+      async send(input) {
+        return { conversationId: input.conversationId };
+      },
+      async create() {
+        return { conversationId: randomUUID() };
+      },
+    },
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+  });
+  const throwAdapter = createAgyAppAdapter({
+    profile: root,
+    bridge: {
+      health() {
+        throw new Error('sync warmup boom');
+      },
+      async send(input) {
+        return { conversationId: input.conversationId };
+      },
+      async create() {
+        return { conversationId: randomUUID() };
+      },
+    },
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+  });
+  t.after(async () => {
+    await rejectAdapter.close?.();
+    await throwAdapter.close?.();
+  });
+
+  await delay(20);
+  assert.equal(rejectAdapter.boundCwd, undefined);
+  assert.equal(throwAdapter.boundCwd, undefined);
+  assert.equal(rejections.length, 0);
 });

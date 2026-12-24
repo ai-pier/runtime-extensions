@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, realpath, unlink, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { lstat, mkdir, readlink, realpath, unlink, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, parse, relative, sep } from 'node:path';
 import { PierError, type ReplyImage } from '@ai-pier/core';
 
 const maxUploadImageBytes = 24 * 1024 * 1024;
@@ -18,38 +18,102 @@ export interface SavedUpload {
   mediaType: string;
 }
 
+const maxSymlinkDepth = 40;
+
+function splitPathSegments(input: string): { root: string; segments: string[] } {
+  const root = isAbsolute(input) ? parse(input).root : '';
+  const body = root ? input.slice(root.length) : input;
+  const segments = body.split(/[\\/]+/).filter(Boolean);
+  return { root, segments };
+}
+
+function errnoCode(error: unknown): string | undefined {
+  return error && typeof error === 'object' && 'code' in error
+    ? String((error as NodeJS.ErrnoException).code)
+    : undefined;
+}
+
 export async function canonicalPath(dir: string): Promise<string> {
-  const resolved = resolve(dir);
   try {
-    return await realpath(resolved);
-  } catch {
-    const trailing: string[] = [];
-    let current = resolved;
-    while (true) {
-      const parent = dirname(current);
-      if (parent === current) return resolved;
-      trailing.unshift(basename(current));
-      current = parent;
-      try {
-        return join(await realpath(current), ...trailing);
-      } catch {
-        // Walk up until an existing ancestor can be canonicalized.
+    return await realpath(dir);
+  } catch (error) {
+    if (errnoCode(error) !== 'ENOENT') throw error;
+  }
+
+  const initial = splitPathSegments(dir);
+  let current = initial.root || (await realpath(process.cwd()));
+  const queue = [...initial.segments];
+  let symlinkDepth = 0;
+
+  while (queue.length > 0) {
+    const segment = queue.shift()!;
+    if (segment === '.') continue;
+    if (segment === '..') {
+      current = dirname(current);
+      continue;
+    }
+    const candidate = join(current, segment);
+    try {
+      const stats = await lstat(candidate);
+      if (stats.isSymbolicLink()) {
+        if (++symlinkDepth > maxSymlinkDepth) {
+          throw Object.assign(new Error(`Too many levels of symbolic links: ${candidate}`), {
+            code: 'ELOOP',
+          });
+        }
+        const target = await readlink(candidate);
+        const parsedTarget = splitPathSegments(target);
+        if (parsedTarget.root) {
+          current = parsedTarget.root;
+        }
+        queue.unshift(...parsedTarget.segments);
+        continue;
       }
+      current = candidate;
+    } catch (error) {
+      if (errnoCode(error) !== 'ENOENT') throw error;
+      current = candidate;
     }
   }
+
+  return current;
 }
 
-export function isWithinDirectory(baseDir: string, targetDir: string): boolean {
+export interface PathBoundaryOps {
+  relative(from: string, to: string): string;
+  isAbsolute(path: string): boolean;
+  sep: string;
+}
+
+export function isWithinDirectory(
+  baseDir: string,
+  targetDir: string,
+  pathOps: PathBoundaryOps = { relative, isAbsolute, sep },
+): boolean {
   if (targetDir === baseDir) return true;
-  const rel = relative(baseDir, targetDir);
-  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  const rel = pathOps.relative(baseDir, targetDir);
+  return (
+    rel === '' || (rel !== '..' && !rel.startsWith(`..${pathOps.sep}`) && !pathOps.isAbsolute(rel))
+  );
 }
 
-export async function assertDirectoryWithinProject(cwd: string, projectCwd: string): Promise<void> {
-  const [requestedDir, projectDir] = await Promise.all([
-    canonicalPath(cwd),
-    canonicalPath(projectCwd),
-  ]);
+export async function assertDirectoryWithinProject(
+  cwd: string,
+  projectCwd: string,
+): Promise<string> {
+  const projectDir = await canonicalPath(projectCwd);
+  let requestedDir: string;
+  try {
+    requestedDir = await canonicalPath(cwd);
+  } catch {
+    throw new PierError(
+      'invalid_directory',
+      `Antigravity App Sidecar 当前绑定项目目录为 ${projectDir}，目标目录无法访问或包含无效符号链接。`,
+      409,
+      undefined,
+      { boundCwd: projectDir },
+    );
+  }
   if (!isWithinDirectory(projectDir, requestedDir)) {
     throw new PierError(
       'invalid_directory',
@@ -59,6 +123,7 @@ export async function assertDirectoryWithinProject(cwd: string, projectCwd: stri
       { boundCwd: projectDir },
     );
   }
+  return requestedDir;
 }
 
 export async function saveUploadedImages(

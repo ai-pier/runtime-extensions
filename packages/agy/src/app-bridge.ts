@@ -154,9 +154,42 @@ function isUnavailableSocketError(error: unknown) {
   );
 }
 
+function normalizeBridgeHealth(response: BridgeResponse): BridgeHealth | undefined {
+  if (
+    response.ok !== true ||
+    !('protocolVersion' in response) ||
+    response.protocolVersion !== bridgeProtocolVersion
+  ) {
+    return undefined;
+  }
+  const projectCwd =
+    typeof response.projectCwd === 'string' && response.projectCwd.trim()
+      ? response.projectCwd.trim()
+      : undefined;
+  const projectId =
+    typeof response.projectId === 'string' && response.projectId.trim()
+      ? response.projectId.trim()
+      : undefined;
+  return {
+    ok: true,
+    protocolVersion: response.protocolVersion,
+    canSend: Boolean(response.canSend),
+    canCreate: Boolean(response.canCreate),
+    ...(projectId && { projectId }),
+    ...(projectCwd && { projectCwd }),
+  };
+}
+
 export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
   let cachedHealth: { at: number; value: BridgeHealth | undefined } | undefined;
   let inflightHealth: Promise<BridgeHealth | undefined> | undefined;
+  let probeGeneration = 0;
+
+  function invalidateHealthCache() {
+    probeGeneration++;
+    cachedHealth = undefined;
+    inflightHealth = undefined;
+  }
 
   async function probe(useCache: boolean): Promise<BridgeHealth | undefined> {
     if (useCache && cachedHealth && Date.now() - cachedHealth.at < 2_500) {
@@ -165,28 +198,29 @@ export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
     if (useCache && inflightHealth) {
       return inflightHealth;
     }
+    if (!useCache) {
+      cachedHealth = undefined;
+    }
+    const generation = ++probeGeneration;
     const request = (async () => {
       try {
         const response = await sendUdsRequest(socketPath, { op: 'health' }, 1_000);
-        const value =
-          response.ok === true &&
-          'protocolVersion' in response &&
-          response.protocolVersion === bridgeProtocolVersion
-            ? response
-            : undefined;
-        cachedHealth = { at: Date.now(), value };
+        const value = normalizeBridgeHealth(response);
+        if (generation === probeGeneration) {
+          cachedHealth = { at: Date.now(), value };
+        }
         return value;
       } catch {
-        cachedHealth = { at: Date.now(), value: undefined };
+        if (generation === probeGeneration) {
+          cachedHealth = { at: Date.now(), value: undefined };
+        }
         return undefined;
       }
     })();
-    if (useCache) {
-      inflightHealth = request;
-      void request.finally(() => {
-        if (inflightHealth === request) inflightHealth = undefined;
-      });
-    }
+    inflightHealth = request;
+    void request.finally(() => {
+      if (inflightHealth === request) inflightHealth = undefined;
+    });
     return request;
   }
 
@@ -197,8 +231,7 @@ export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
       try {
         response = await sendUdsRequest(socketPath, { op: 'send', ...input }, 35_000);
       } catch (error) {
-        cachedHealth = undefined;
-        inflightHealth = undefined;
+        invalidateHealthCache();
         if (wasWritten(error)) {
           throw new PierError(
             'delivery_unknown',
@@ -233,8 +266,7 @@ export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
       try {
         response = await sendUdsRequest(socketPath, { op: 'create', ...input }, 35_000);
       } catch (error) {
-        cachedHealth = undefined;
-        inflightHealth = undefined;
+        invalidateHealthCache();
         if (wasWritten(error)) {
           throw new PierError(
             'delivery_unknown',
@@ -269,8 +301,7 @@ export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
       try {
         response = await sendUdsRequest(socketPath, { op: 'metadata', conversationId }, 12_000);
       } catch (error) {
-        cachedHealth = undefined;
-        inflightHealth = undefined;
+        invalidateHealthCache();
         if (error instanceof PierError) throw error;
         throw new PierError('agy_app_bridge_error', '无法连接 Antigravity App Sidecar。', 503);
       }
@@ -301,29 +332,49 @@ export function createBridgeHealthTracker(
 ): BridgeHealthTracker {
   let cachedBoundCwd: string | undefined;
   let epoch = 0;
+  let inflightForce: Promise<BridgeHealth | undefined> | undefined;
   let closed = false;
+
+  async function runProbe(force: boolean): Promise<BridgeHealth | undefined> {
+    const currentEpoch = ++epoch;
+    const health = await Promise.resolve()
+      .then(() => bridge.health(force))
+      .catch(() => undefined);
+    if (closed || currentEpoch !== epoch) return health;
+    const rawProjectCwd = typeof health?.projectCwd === 'string' ? health.projectCwd.trim() : '';
+    if (!enableCreate || !health?.canCreate || !rawProjectCwd) {
+      cachedBoundCwd = undefined;
+      return health;
+    }
+    const resolved = await resolvePath(rawProjectCwd).catch(() => undefined);
+    if (!closed && currentEpoch === epoch) {
+      cachedBoundCwd = resolved;
+    }
+    return health;
+  }
 
   return {
     get boundCwd(): string | undefined {
       return enableCreate ? cachedBoundCwd : undefined;
     },
-    async probe(force = false): Promise<BridgeHealth | undefined> {
-      const currentEpoch = ++epoch;
-      const health = await bridge.health(force).catch(() => undefined);
-      if (closed || currentEpoch !== epoch) return health;
-      if (!enableCreate || !health?.canCreate || !health.projectCwd) {
-        cachedBoundCwd = undefined;
-        return health;
+    probe(force = false): Promise<BridgeHealth | undefined> {
+      if (!force && inflightForce) {
+        return inflightForce;
       }
-      const resolved = await resolvePath(health.projectCwd);
-      if (!closed && currentEpoch === epoch) {
-        cachedBoundCwd = resolved;
+      const task = runProbe(force);
+      if (force) {
+        inflightForce = task;
+        void task.finally(() => {
+          if (inflightForce === task) inflightForce = undefined;
+        });
       }
-      return health;
+      return task;
     },
     close() {
       closed = true;
+      epoch++;
       cachedBoundCwd = undefined;
+      inflightForce = undefined;
     },
   };
 }

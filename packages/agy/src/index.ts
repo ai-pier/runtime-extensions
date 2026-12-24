@@ -50,7 +50,12 @@ import { applyNativeDefaultCatalog, readNativeSettingsModel } from './native-set
 import { reconcileSubmittedTurns } from './turns.ts';
 export type { AgyOptions } from './session.ts';
 export type { AgyRpc } from './transport.ts';
-export { createAgyAppAdapter, resolveAppModelSlug, type AgyAppOptions } from './app.ts';
+export {
+  createAgyAppAdapter,
+  resolveAppModelSlug,
+  type AgyAppAdapter,
+  type AgyAppOptions,
+} from './app.ts';
 export {
   bridgeProtocolVersion,
   createAgyAppBridgeClient,

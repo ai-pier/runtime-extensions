@@ -536,9 +536,10 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
           409,
         );
       }
-      if (health.projectCwd) {
-        await assertDirectoryWithinProject(cwd, health.projectCwd);
-      }
+      const projectCwd = typeof health.projectCwd === 'string' ? health.projectCwd.trim() : '';
+      const sessionCwd = projectCwd
+        ? await assertDirectoryWithinProject(cwd, projectCwd)
+        : await canonicalPath(cwd).catch(() => resolve(cwd));
       const hasImages = Boolean(images?.length);
       let model: string | undefined;
       if (settings && (settings.model || settings.effort || settings.permissionMode)) {
@@ -564,7 +565,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       createdSessions.set(conversationId, {
         nativeId: conversationId,
         title: '',
-        cwd,
+        cwd: sessionCwd,
         updatedAt: now,
       });
       const overlay = getOverlay(conversationId);
