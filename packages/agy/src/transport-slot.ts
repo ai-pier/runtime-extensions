@@ -1,14 +1,18 @@
 import { PierError } from '@ai-pier/core';
 import type { AgyRpc } from './transport.ts';
 
+const MAX_AUTH_REOPENS = 3;
+
 interface SlotEntry {
   promise: Promise<AgyRpc>;
   rpc?: AgyRpc;
   authFingerprint?: string;
   closed: boolean;
   retired: boolean;
+  rotationNotified: boolean;
   nullNotified: boolean;
   leases: number;
+  retiredAt?: number;
   closing?: Promise<void>;
   stopObserver?: () => void;
 }
@@ -20,8 +24,20 @@ export interface AcquiredRpc {
   release(): void;
 }
 
+export interface AuthRotationEvent {
+  draining: boolean;
+  drainingCount: number;
+}
+
+export interface DrainingSettledEvent {
+  drainingCount: number;
+  residedMs: number;
+}
+
 export interface TransportSlotManager {
   acquire(): Promise<AcquiredRpc>;
+  /** Atomically lease an existing RPC only if it is still the active, non-stale transport. */
+  tryLease(rpc: AgyRpc): (() => void) | undefined;
   invalidate(staleRpc: AgyRpc): void;
   /** Retire a specific RPC if it is still active or draining; busy transports drain gracefully. */
   retire(staleRpc: AgyRpc): void;
@@ -29,7 +45,7 @@ export interface TransportSlotManager {
   reconcileAuth(): boolean;
   /** Close any retired transports whose active turns, approvals, and in-flight leases have all settled. */
   reapDraining(): void;
-  /** Report whether `rpc` was started under an auth fingerprint that differs from current on-disk state. */
+  /** Report whether `rpc` is retired, detached, closed, or behind current on-disk auth state. */
   isStale(rpc: AgyRpc): boolean;
   close(): Promise<void>;
 }
@@ -42,8 +58,10 @@ export interface TransportSlotConfig {
   readAuthFingerprint?: () => string | undefined;
   /** Returns true when `rpc` still owns active turns or pending approvals and must drain before closing. */
   isBusy?: (rpc: AgyRpc) => boolean;
-  /** Diagnostic callback invoked whenever an existing transport is retired for auth rotation. */
-  onAuthRotate?: (event: { draining: boolean }) => void;
+  /** Diagnostic callback invoked once per retired transport after state detachment completes. */
+  onAuthRotate?: (event: AuthRotationEvent) => void;
+  /** Diagnostic callback invoked when a previously draining transport finally closes and leaves the pool. */
+  onDrainingSettled?: (event: DrainingSettledEvent) => void;
 }
 
 /**
@@ -53,18 +71,30 @@ export interface TransportSlotConfig {
  * - Concurrent callers coalesce onto one in-flight `connect()` attempt.
  * - Failed or synchronously-closed connections never poison the slot.
  * - `onFrame(rpc, null)` runs at most once and before detaching observers.
- * - Closing or dead handles are never handed out; stale reused connections can be
- *   invalidated cleanly without tearing down a newer replacement connection.
- * - When on-disk auth credentials rotate, idle connections close gracefully and are
- *   replaced immediately, while busy connections (with active turns, approvals, or
- *   in-flight leases) detach into a draining set and close as soon as they become idle.
+ * - Stale connections are never silently returned; bounded reopens retry up to `MAX_AUTH_REOPENS`.
+ * - Background closes never block fresh session creation and are fully awaited on `close()`.
  */
 export function createTransportSlot(config: TransportSlotConfig): TransportSlotManager {
   let adapterClosed = false;
   let active: SlotEntry | undefined;
   const draining = new Set<SlotEntry>();
+  const closing = new Set<Promise<void>>();
   let fixedObserved = false;
   let fixedStopObserver: (() => void) | undefined;
+
+  const trackClosing = (task: Promise<void>): Promise<void> => {
+    const settled = task.catch(() => {});
+    closing.add(settled);
+    void settled.finally(() => {
+      closing.delete(settled);
+    });
+    return settled;
+  };
+
+  const closeRpcInBackground = (rpc: AgyRpc | undefined): Promise<void> => {
+    if (!rpc || rpc.closed) return Promise.resolve();
+    return trackClosing(Promise.resolve(rpc.close?.()));
+  };
 
   const notifyDisconnectOnce = (entry: SlotEntry) => {
     if (entry.nullNotified || !entry.rpc) return;
@@ -72,14 +102,28 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
     config.onFrame(entry.rpc, null);
   };
 
+  const notifyAuthRotationOnce = (entry: SlotEntry, isDraining: boolean) => {
+    if (entry.rotationNotified) return;
+    entry.rotationNotified = true;
+    config.onAuthRotate?.({ draining: isDraining, drainingCount: draining.size });
+  };
+
+  const notifyDrainingSettledIfNeeded = (entry: SlotEntry) => {
+    if (entry.retiredAt === undefined) return;
+    const residedMs = Math.max(0, Date.now() - entry.retiredAt);
+    entry.retiredAt = undefined;
+    config.onDrainingSettled?.({ drainingCount: draining.size, residedMs });
+  };
+
   const detachEntry = (entry: SlotEntry, stopObserver: boolean) => {
     entry.closed = true;
-    draining.delete(entry);
+    const wasDraining = draining.delete(entry);
     if (stopObserver) {
       entry.stopObserver?.();
       entry.stopObserver = undefined;
     }
     if (active === entry) active = undefined;
+    if (wasDraining) notifyDrainingSettledIfNeeded(entry);
   };
 
   const closeEntry = (entry: SlotEntry) => {
@@ -97,8 +141,7 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
     if (entry.closing) return entry.closing;
     const rpc = entry.rpc;
     closeEntry(entry);
-    const task =
-      rpc && !rpc.closed ? Promise.resolve(rpc.close?.()).catch(() => {}) : Promise.resolve();
+    const task = closeRpcInBackground(rpc);
     entry.closing = task;
     return task;
   };
@@ -114,43 +157,49 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
     }
   };
 
-  const retireEntry = (entry: SlotEntry, notifyRotation: boolean): Promise<void> | undefined => {
+  const retireEntry = (entry: SlotEntry, notifyRotation: boolean): void => {
     entry.retired = true;
     if (active === entry) active = undefined;
     if (!entry.rpc) {
-      // Still connecting: connectPromise handler observes `entry.retired` and closes it on arrival.
-      return undefined;
+      // Still connecting: connectPromise handler observes `entry.retired` and closes on arrival.
+      if (notifyRotation) notifyAuthRotationOnce(entry, false);
+      return;
     }
     if (entry.closed || entry.rpc.closed) {
       closeEntry(entry);
-      return entry.closing;
+      if (notifyRotation) notifyAuthRotationOnce(entry, false);
+      return;
     }
     if (isEntryBusy(entry)) {
-      const added = !draining.has(entry);
-      draining.add(entry);
-      if (notifyRotation && added) config.onAuthRotate?.({ draining: true });
-      return undefined;
+      if (!draining.has(entry)) {
+        entry.retiredAt = Date.now();
+        draining.add(entry);
+      }
+      if (notifyRotation) notifyAuthRotationOnce(entry, true);
+      return;
     }
-    if (notifyRotation) config.onAuthRotate?.({ draining: false });
-    return closeEntryTransport(entry);
+    void closeEntryTransport(entry);
+    if (notifyRotation) notifyAuthRotationOnce(entry, false);
   };
 
-  const grantLease = (entry: SlotEntry, rpc: AgyRpc, reused: boolean): AcquiredRpc => {
+  const createRelease = (entry: SlotEntry): (() => void) => {
     entry.leases += 1;
     let released = false;
-    return {
-      rpc,
-      reused,
-      release() {
-        if (released) return;
-        released = true;
-        entry.leases = Math.max(0, entry.leases - 1);
-        if (entry.retired) {
-          tryCloseDraining(entry);
-        }
-      },
+    return () => {
+      if (released) return;
+      released = true;
+      entry.leases = Math.max(0, entry.leases - 1);
+      if (entry.retired) {
+        tryCloseDraining(entry);
+      }
     };
   };
+
+  const grantLease = (entry: SlotEntry, rpc: AgyRpc, reused: boolean): AcquiredRpc => ({
+    rpc,
+    reused,
+    release: createRelease(entry),
+  });
 
   const findEntryByRpc = (rpc: AgyRpc): SlotEntry | undefined => {
     if (active?.rpc === rpc) return active;
@@ -160,10 +209,20 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
     return undefined;
   };
 
-  async function acquireInternal(allowReopenAfterStale: boolean): Promise<AcquiredRpc> {
-    if (adapterClosed) {
-      throw new PierError('agy_disconnected', 'Agy CLI 适配器已关闭。', 503);
-    }
+  const adapterClosedError = () => new PierError('agy_disconnected', 'Agy CLI 适配器已关闭。', 503);
+  const disconnectedError = () =>
+    new PierError('agy_disconnected', 'Agy CLI ACP 连接已关闭。', 503);
+  const reopenExhaustedError = () =>
+    new PierError('agy_disconnected', 'Agy CLI 凭据持续变更，ACP 连接未能稳定建立。', 503);
+  const reopenOrThrow = (remainingReopens: number): Promise<AcquiredRpc> => {
+    if (remainingReopens > 0) return acquireInternal(remainingReopens - 1);
+    throw reopenExhaustedError();
+  };
+  const isFingerprintStale = (expected: string | undefined): boolean =>
+    Boolean(config.readAuthFingerprint && config.readAuthFingerprint() !== expected);
+
+  async function acquireInternal(remainingReopens: number): Promise<AcquiredRpc> {
+    if (adapterClosed) throw adapterClosedError();
     if (config.fixedRpc) {
       const rpc = config.fixedRpc;
       if (!fixedObserved) {
@@ -174,20 +233,12 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
     }
 
     if (active && (active.closed || active.rpc?.closed)) {
-      if (active.closed) {
-        closeEntry(active);
-      } else {
-        // Process exited while stdout drain/close callback may still be pending:
-        // detach the slot immediately so new callers spawn a fresh connection.
-        detachEntry(active, false);
-      }
+      if (active.closed) closeEntry(active);
+      else detachEntry(active, false);
     }
 
     const currentFingerprint = config.readAuthFingerprint?.();
-    let previousClose: Promise<void> | undefined;
-    if (active && active.authFingerprint !== currentFingerprint) {
-      previousClose = retireEntry(active, true);
-    }
+    if (active && active.authFingerprint !== currentFingerprint) retireEntry(active, true);
 
     if (active) {
       const current = active;
@@ -196,27 +247,17 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
       try {
         rpc = await current.promise;
       } catch (error) {
-        if (current.retired && allowReopenAfterStale && !adapterClosed) {
-          return acquireInternal(false);
-        }
+        if (current.retired && !adapterClosed) return reopenOrThrow(remainingReopens);
         throw error;
       }
-      if (adapterClosed) {
-        throw new PierError('agy_disconnected', 'Agy CLI 适配器已关闭。', 503);
-      }
+      if (adapterClosed) throw adapterClosedError();
       if (current.closed || current.retired || rpc.closed || active !== current) {
-        if ((wasEstablished || current.retired) && allowReopenAfterStale) {
-          return acquireInternal(false);
-        }
-        throw new PierError('agy_disconnected', 'Agy CLI ACP 连接已关闭。', 503);
+        if (wasEstablished || current.retired) return reopenOrThrow(remainingReopens);
+        throw disconnectedError();
       }
-      if (
-        config.readAuthFingerprint &&
-        config.readAuthFingerprint() !== current.authFingerprint &&
-        allowReopenAfterStale
-      ) {
+      if (isFingerprintStale(current.authFingerprint)) {
         retireEntry(current, true);
-        return acquireInternal(false);
+        return reopenOrThrow(remainingReopens);
       }
       return grantLease(current, rpc, wasEstablished);
     }
@@ -235,6 +276,7 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
       authFingerprint: currentFingerprint,
       closed: false,
       retired: false,
+      rotationNotified: false,
       nullNotified: false,
       leases: 0,
     };
@@ -250,26 +292,19 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
     }
 
     connectPromise.then(
-      async (rpc) => {
-        if (previousClose) {
-          await previousClose.catch(() => {});
-        }
+      (rpc) => {
         if (adapterClosed || entry.closed || entry.retired || rpc.closed || active !== entry) {
           closeEntry(entry);
-          if (!rpc.closed) {
-            await rpc.close?.().catch(() => {});
-          }
-          rejectEntry(new PierError('agy_disconnected', 'Agy CLI ACP 连接已关闭。', 503));
+          rejectEntry(disconnectedError());
+          void closeRpcInBackground(rpc);
           return;
         }
-        if (config.readAuthFingerprint && config.readAuthFingerprint() !== entry.authFingerprint) {
+        if (isFingerprintStale(entry.authFingerprint)) {
           entry.retired = true;
-          config.onAuthRotate?.({ draining: false });
           closeEntry(entry);
-          if (!rpc.closed) {
-            await rpc.close?.().catch(() => {});
-          }
-          rejectEntry(new PierError('agy_disconnected', 'Agy CLI ACP 连接已关闭。', 503));
+          rejectEntry(disconnectedError());
+          void closeRpcInBackground(rpc);
+          notifyAuthRotationOnce(entry, false);
           return;
         }
         entry.rpc = rpc;
@@ -292,34 +327,45 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
     try {
       rpc = await entry.promise;
     } catch (error) {
-      if (entry.retired && allowReopenAfterStale && !adapterClosed) {
-        return acquireInternal(false);
-      }
+      if (entry.retired && !adapterClosed) return reopenOrThrow(remainingReopens);
       throw error;
     }
-    if (adapterClosed) {
-      throw new PierError('agy_disconnected', 'Agy CLI 适配器已关闭。', 503);
-    }
+    if (adapterClosed) throw adapterClosedError();
     if (entry.closed || entry.retired || rpc.closed || active !== entry) {
-      if (entry.retired && allowReopenAfterStale) {
-        return acquireInternal(false);
-      }
-      throw new PierError('agy_disconnected', 'Agy CLI ACP 连接已关闭。', 503);
+      if (entry.retired) return reopenOrThrow(remainingReopens);
+      throw disconnectedError();
+    }
+    if (isFingerprintStale(entry.authFingerprint)) {
+      retireEntry(entry, true);
+      return reopenOrThrow(remainingReopens);
     }
     return grantLease(entry, rpc, false);
   }
 
   return {
-    acquire: () => acquireInternal(true),
+    acquire: () => acquireInternal(MAX_AUTH_REOPENS),
+    tryLease(rpc) {
+      if (adapterClosed || rpc.closed) return undefined;
+      if (config.fixedRpc) {
+        return config.fixedRpc === rpc ? () => {} : undefined;
+      }
+      if (!active || active.rpc !== rpc || active.closed || active.retired) {
+        return undefined;
+      }
+      if (config.readAuthFingerprint && config.readAuthFingerprint() !== active.authFingerprint) {
+        retireEntry(active, true);
+        return undefined;
+      }
+      return createRelease(active);
+    },
     invalidate(staleRpc) {
       if (config.fixedRpc) return;
       const entry = findEntryByRpc(staleRpc);
       if (entry) {
-        closeEntry(entry);
+        void closeEntryTransport(entry);
+        return;
       }
-      if (!staleRpc.closed) {
-        void staleRpc.close?.().catch(() => {});
-      }
+      void closeRpcInBackground(staleRpc);
     },
     retire(staleRpc) {
       if (config.fixedRpc) return;
@@ -353,12 +399,12 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
       }
     },
     isStale(rpc) {
-      if (config.fixedRpc) return false;
-      const entry = findEntryByRpc(rpc);
-      if (!entry) return false;
-      if (entry.retired) return true;
+      if (rpc.closed) return true;
+      if (config.fixedRpc) return config.fixedRpc !== rpc;
+      if (!active || active.rpc !== rpc) return true;
+      if (active.closed || active.retired) return true;
       if (!config.readAuthFingerprint) return false;
-      return config.readAuthFingerprint() !== entry.authFingerprint;
+      return config.readAuthFingerprint() !== active.authFingerprint;
     },
     async close() {
       adapterClosed = true;
@@ -383,136 +429,10 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
           entry.stopObserver?.();
           entry.stopObserver = undefined;
           const rpc = entry.rpc ?? (await entry.promise.catch(() => undefined));
-          await rpc?.close?.().catch(() => {});
+          await closeRpcInBackground(rpc);
         }),
       );
-    },
-  };
-}
-
-export interface AgyTransportPoolConfig {
-  fixedRpc?: AgyRpc;
-  isClosed: () => boolean;
-  connect: (skipPermissions: boolean, onClose: () => void) => Promise<AgyRpc>;
-  onFrame: (rpc: AgyRpc, frame: Record<string, unknown> | null) => void;
-  readAuthFingerprint: () => string | undefined;
-  isBusy: (rpc: AgyRpc) => boolean;
-  onAuthRotate?: (event: { slot: 'standard' | 'bypass'; draining: boolean }) => void;
-}
-
-export interface AgyTransportPool {
-  slotFor(skipPermissions?: boolean): TransportSlotManager;
-  acquire(skipPermissions?: boolean): Promise<AcquiredRpc>;
-  withRpc<T>(skipPermissions: boolean, operation: (rpc: AgyRpc) => Promise<T>): Promise<T>;
-  runReadOnlyRpc<T>(skipPermissions: boolean, operation: (rpc: AgyRpc) => Promise<T>): Promise<T>;
-  reconcileAuth(): void;
-  reapDraining(): void;
-  close(): Promise<void>;
-}
-
-/**
- * Dual-slot (`standard` + `--dangerously-skip-permissions`) ACP transport pool.
- * Coordinates auth-rotation across both slots so switching accounts never leaves
- * either resident subprocess bound to stale credentials.
- */
-export function createAgyTransportPool(config: AgyTransportPoolConfig): AgyTransportPool {
-  let standardSlot!: TransportSlotManager;
-  let bypassSlot!: TransportSlotManager;
-
-  const handleAuthRotate = (slot: 'standard' | 'bypass', { draining }: { draining: boolean }) => {
-    config.onAuthRotate?.({ slot, draining });
-    const sibling = slot === 'standard' ? bypassSlot : standardSlot;
-    sibling?.reconcileAuth();
-  };
-
-  standardSlot = createTransportSlot({
-    fixedRpc: config.fixedRpc,
-    connect: (onClose) => config.connect(false, onClose),
-    onFrame: config.onFrame,
-    readAuthFingerprint: config.readAuthFingerprint,
-    isBusy: config.isBusy,
-    onAuthRotate: (event) => handleAuthRotate('standard', event),
-  });
-  bypassSlot = createTransportSlot({
-    fixedRpc: config.fixedRpc,
-    connect: (onClose) => config.connect(true, onClose),
-    onFrame: config.onFrame,
-    readAuthFingerprint: config.readAuthFingerprint,
-    isBusy: config.isBusy,
-    onAuthRotate: (event) => handleAuthRotate('bypass', event),
-  });
-
-  const slotFor = (skipPermissions = false): TransportSlotManager =>
-    config.fixedRpc ? standardSlot : skipPermissions ? bypassSlot : standardSlot;
-
-  const reconcileAuth = () => {
-    if (config.isClosed()) return;
-    standardSlot.reconcileAuth();
-    bypassSlot.reconcileAuth();
-  };
-
-  const reapDraining = () => {
-    if (config.isClosed()) return;
-    standardSlot.reapDraining();
-    bypassSlot.reapDraining();
-  };
-
-  const acquire = async (skipPermissions = false): Promise<AcquiredRpc> => {
-    if (config.isClosed()) {
-      throw new PierError('agy_disconnected', 'Agy CLI 适配器已关闭。', 503);
-    }
-    return slotFor(skipPermissions).acquire();
-  };
-
-  return {
-    slotFor,
-    acquire,
-    async withRpc<T>(skipPermissions: boolean, operation: (rpc: AgyRpc) => Promise<T>): Promise<T> {
-      const acquired = await acquire(skipPermissions);
-      try {
-        return await operation(acquired.rpc);
-      } catch (error) {
-        reconcileAuth();
-        throw error;
-      } finally {
-        acquired.release();
-      }
-    },
-    async runReadOnlyRpc<T>(
-      skipPermissions: boolean,
-      operation: (rpc: AgyRpc) => Promise<T>,
-    ): Promise<T> {
-      if (config.isClosed()) {
-        throw new PierError('agy_disconnected', 'Agy CLI 适配器已关闭。', 503);
-      }
-      const slot = slotFor(skipPermissions);
-      let acquired = await slot.acquire();
-      try {
-        return await operation(acquired.rpc);
-      } catch (error) {
-        if (
-          acquired.reused &&
-          !config.fixedRpc &&
-          !config.isClosed() &&
-          error instanceof PierError &&
-          (error.code === 'agy_disconnected' ||
-            (error.code === 'agy_auth_required' && slot.isStale(acquired.rpc)))
-        ) {
-          if (error.code === 'agy_disconnected') slot.invalidate(acquired.rpc);
-          else slot.retire(acquired.rpc);
-          acquired.release();
-          acquired = await slot.acquire();
-          return await operation(acquired.rpc);
-        }
-        throw error;
-      } finally {
-        acquired.release();
-      }
-    },
-    reconcileAuth,
-    reapDraining,
-    async close() {
-      await Promise.all([standardSlot.close(), bypassSlot.close()]);
+      await Promise.allSettled([...closing]);
     },
   };
 }

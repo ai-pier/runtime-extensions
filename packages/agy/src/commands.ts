@@ -7,26 +7,29 @@ import {
   type Receipt,
   type ReplyImage,
   type ReplyModels,
-  type ReplySettings,
 } from '@ai-pier/core';
 import {
   acpSessionInitResult,
   agyFullAccessModeId,
   buildAcpPromptParams,
   decodeAcp,
-  resolveAcpSelection,
   toAcpMcpServers,
   type AcpSessionInitResult,
 } from './protocol.ts';
+import {
+  applySessionSettings,
+  bindManagedSession,
+  promptTransition,
+  trackSubmission,
+} from './command-helpers.ts';
 import { readTranscriptSnapshot } from './store.ts';
 import { mergeNativeDefaultForCreate, readNativeSettingsModel } from './native-settings.ts';
 import { type AgyRpc } from './transport.ts';
-import { type AgyTransportPool } from './transport-slot.ts';
+import { type AgyTransportPool } from './transport-pool.ts';
 
 import {
   type ActiveTurn,
   type ManagedSession,
-  type SubmittedTurn,
   type AgyOptions,
   type SessionRegistry,
   type RecordAcpModels,
@@ -38,31 +41,9 @@ import {
 import type { ForkCapability } from './fork-capability.ts';
 import type { AgyHistory } from './history.ts';
 import type { createEventHandler } from './events.ts';
-import { textDigest, resolvePersistedTurnSpan } from './turns.ts';
+import { resolvePersistedTurnSpan } from './turns.ts';
 
 const admissionMs = 180;
-
-function promptTransition(stopReason: unknown) {
-  return stopReason === 'cancelled' || stopReason === 'canceled'
-    ? 'turn.interrupted'
-    : 'turn.completed';
-}
-
-// The active turn and its submission share a single ordered list of confirmed steers.
-function trackSubmission(entry: ManagedSession, turn: ActiveTurn) {
-  const text = turn.userText.trim();
-  const submitted: SubmittedTurn = {
-    baseTurnCount: turn.baseTurnCount,
-    localBaseAnchored: turn.localBaseAnchored,
-    requestId: turn.requestId,
-    userTextHash: text ? textDigest(text) : '',
-    hasUserImages: turn.userImages.length > 0,
-    steers: turn.steers,
-    segments: [],
-  };
-  turn.submittedTurn = submitted;
-  entry.submittedTurns.set(turn.baseTurnCount, submitted);
-}
 
 interface CommandContext {
   options: AgyOptions;
@@ -96,53 +77,6 @@ export function createCommands({
   const { mcp } = options;
   const { managed, getOrCreateManaged, scheduleIdleClose, unloadSession } = registry;
   const { resolveStoredOrRpcSession, accessFor, steerTarget } = history;
-
-  async function applySessionSettings(
-    rpc: AgyRpc,
-    entry: ManagedSession,
-    catalog: ReplyModels | undefined,
-    settings?: ReplySettings,
-  ) {
-    if (!settings) return;
-    const resolved = catalog ? resolveAcpSelection(catalog, settings) : settings;
-    if (resolved.permissionMode === agyFullAccessModeId) {
-      entry.currentSettings = { ...entry.currentSettings, permissionMode: agyFullAccessModeId };
-    } else if (
-      resolved.permissionMode &&
-      resolved.permissionMode !== entry.currentSettings?.permissionMode
-    ) {
-      await rpc.request(
-        'session/set_mode',
-        { sessionId: entry.nativeId, modeId: resolved.permissionMode },
-        { timeoutMs: 10_000 },
-      );
-      entry.currentSettings = { ...entry.currentSettings, permissionMode: resolved.permissionMode };
-    }
-    if (resolved.model && resolved.model !== entry.currentSettings?.model) {
-      const raw = await rpc.request(
-        'session/set_config_option',
-        { sessionId: entry.nativeId, configId: 'model', value: resolved.model },
-        { timeoutMs: 10_000 },
-      );
-      if (raw && typeof raw === 'object' && 'configOptions' in raw) {
-        recordAcpModels(raw as AcpSessionInitResult, entry);
-      } else {
-        entry.currentSettings = { ...entry.currentSettings, model: resolved.model };
-      }
-    }
-    if (resolved.effort && resolved.effort !== entry.currentSettings?.effort) {
-      const raw = await rpc.request(
-        'session/set_config_option',
-        { sessionId: entry.nativeId, configId: 'thought_level', value: resolved.effort },
-        { timeoutMs: 10_000 },
-      );
-      if (raw && typeof raw === 'object' && 'configOptions' in raw) {
-        recordAcpModels(raw as AcpSessionInitResult, entry);
-      } else {
-        entry.currentSettings = { ...entry.currentSettings, effort: resolved.effort };
-      }
-    }
-  }
 
   function watchPrompt(
     entry: ManagedSession,
@@ -362,22 +296,15 @@ export function createCommands({
         if (!nativeId) {
           throw new PierError('agy_protocol', 'Agy CLI 未返回新会话标识。', 502);
         }
-
-        if (mcpAccess) mcp!.remember(nativeId, mcpAccess);
-        const now = new Date().toISOString();
-        const entry = getOrCreateManaged({
+        const entry = bindManagedSession(registry, mcp, {
           nativeId,
           cwd,
           title: text.trim().slice(0, 80),
-          updatedAt: now,
+          rpc,
+          wantBypass,
+          permissionMode: settings?.permissionMode,
+          mcpAccess,
         });
-        entry.loaded = true;
-        entry.rpc = rpc;
-        entry.skipPermissions = wantBypass;
-        entry.rpcBypass = wantBypass;
-        entry.unloadAfterTurn = false;
-        if (settings?.permissionMode) entry.preferredMode = settings.permissionMode;
-        entry.mcpAccess = mcpAccess;
         const acpCatalog = recordAcpModels(created, entry);
         const effectiveCatalog = acpCatalog.models.length ? acpCatalog : catalog;
         const effectiveSettings =
@@ -389,7 +316,13 @@ export function createCommands({
               )
             : settings;
 
-        await applySessionSettings(rpc, entry, effectiveCatalog, effectiveSettings);
+        await applySessionSettings(
+          rpc,
+          entry,
+          effectiveCatalog,
+          recordAcpModels,
+          effectiveSettings,
+        );
 
         const receipt = await launchPromptTurn(
           rpc,
@@ -453,23 +386,16 @@ export function createCommands({
         if (forkedId === nativeId) {
           throw new PierError('agy_protocol', 'Agy CLI Fork 未生成独立的新会话标识。', 502);
         }
-
-        if (inheritedMcp) mcp!.remember(forkedId, inheritedMcp);
-        const now = new Date().toISOString();
-        const entry = getOrCreateManaged({
+        const entry = bindManagedSession(registry, mcp, {
           nativeId: forkedId,
           cwd,
           title: sourceSession.title || (text?.trim().slice(0, 80) ?? ''),
-          updatedAt: now,
+          rpc,
+          wantBypass,
+          permissionMode: settings?.permissionMode,
+          mcpAccess: inheritedMcp,
+          forked: true,
         });
-        entry.loaded = true;
-        entry.forked = true;
-        entry.rpc = rpc;
-        entry.skipPermissions = wantBypass;
-        entry.rpcBypass = wantBypass;
-        entry.unloadAfterTurn = false;
-        if (settings?.permissionMode) entry.preferredMode = settings.permissionMode;
-        entry.mcpAccess = inheritedMcp;
         const acpCatalog = recordAcpModels(forked, entry);
 
         try {
@@ -477,6 +403,7 @@ export function createCommands({
             rpc,
             entry,
             acpCatalog.models.length ? acpCatalog : catalog,
+            recordAcpModels,
             settings,
           );
         } catch (error) {
@@ -613,9 +540,11 @@ export function createCommands({
                 (error.code === 'agy_disconnected' ||
                   (error.code === 'agy_auth_required' && slot.isStale(rpc)))
               ) {
-                if (error.code === 'agy_disconnected') slot.invalidate(rpc);
-                else slot.retire(rpc);
+                const staleRpc = rpc;
+                // Release our own lease first so retiring an otherwise-idle transport does not misreport draining: true.
                 acquired.release();
+                if (error.code === 'agy_disconnected') slot.invalidate(staleRpc);
+                else slot.retire(staleRpc);
                 acquired = await slot.acquire();
                 rpc = acquired.rpc;
                 resumed = await resumeOn(rpc);
@@ -653,7 +582,7 @@ export function createCommands({
           effectiveMode && !settings?.permissionMode
             ? { ...settings, permissionMode: effectiveMode }
             : settings;
-        await applySessionSettings(rpc, entry, catalog, effectiveSettings);
+        await applySessionSettings(rpc, entry, catalog, recordAcpModels, effectiveSettings);
 
         return await launchPromptTurn(
           rpc,

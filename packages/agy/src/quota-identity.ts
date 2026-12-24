@@ -4,7 +4,7 @@ import {
   fstatSync,
   lstatSync,
   openSync,
-  readFileSync,
+  readSync,
   realpathSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -78,10 +78,29 @@ function verifyRealDirSegments(baseDir: string, segments: readonly string[]): st
   return current;
 }
 
+function readBoundedUtf8(fd: number, maxBytes: number): string | undefined {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const scratch = Buffer.allocUnsafe(Math.min(8192, maxBytes + 1));
+  while (true) {
+    const remaining = maxBytes + 1 - total;
+    const toRead = Math.min(scratch.length, remaining);
+    const bytesRead = readSync(fd, scratch, 0, toRead, null);
+    if (bytesRead <= 0) break;
+    total += bytesRead;
+    if (total > maxBytes) return undefined;
+    chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+  }
+  if (total === 0) return '';
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
 /**
  * Atomically open and read a local unified OAuth file using a single file descriptor
- * with `O_NOFOLLOW` + `fstatSync`, refusing silent fallback on POSIX platforms without
- * `O_NOFOLLOW` and re-verifying parent directories + inode identity after open.
+ * with `O_NOFOLLOW` + `fstatSync` + bounded `readSync`, refusing silent fallback on
+ * POSIX platforms without `O_NOFOLLOW` and re-verifying parent directories + inode
+ * identity after open. Retries at most once when a regular non-symlink file undergoes
+ * an atomic rename between `openSync` and `lstatSync`.
  * Never accesses, copies, logs, or returns the `token` field.
  */
 export function readUnifiedTokenFileMetadata(
@@ -92,48 +111,64 @@ export function readUnifiedTokenFileMetadata(
   if (process.platform !== 'win32' && typeof noFollow !== 'number') {
     return { exists: true, readable: false };
   }
-  let fd: number;
-  try {
-    const flags = typeof noFollow === 'number' ? constants.O_RDONLY | noFollow : constants.O_RDONLY;
-    fd = openSync(filePath, flags);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return { exists: false, readable: true };
-    }
-    return { exists: true, readable: false };
-  }
-  try {
-    const info = fstatSync(fd, { bigint: true });
-    if (!info.isFile()) {
-      return { exists: true, readable: false };
-    }
-    if (reverifyParents && !reverifyParents()) {
-      return { exists: true, readable: false };
-    }
-    const pathInfo = lstatSync(filePath, { bigint: true });
-    if (
-      pathInfo.isSymbolicLink() ||
-      !pathInfo.isFile() ||
-      pathInfo.dev !== info.dev ||
-      pathInfo.ino !== info.ino
-    ) {
-      return { exists: true, readable: false };
-    }
-    const fileStamp = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
-    if (info.size <= 0n || info.size > BigInt(MAX_OAUTH_FILE_BYTES)) {
-      return { exists: true, readable: true, fileStamp };
-    }
-    const fields = parseUnifiedTokenFields(readFileSync(fd, 'utf8'));
-    return { exists: true, readable: true, fileStamp, ...fields };
-  } catch {
-    return { exists: true, readable: false };
-  } finally {
+  const flags = typeof noFollow === 'number' ? constants.O_RDONLY | noFollow : constants.O_RDONLY;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let fd: number;
     try {
-      closeSync(fd);
+      fd = openSync(filePath, flags);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return { exists: false, readable: true };
+      }
+      return { exists: true, readable: false };
+    }
+    let retryAtomicRename = false;
+    try {
+      const info = fstatSync(fd, { bigint: true });
+      if (!info.isFile()) {
+        return { exists: true, readable: false };
+      }
+      if (reverifyParents && !reverifyParents()) {
+        return { exists: true, readable: false };
+      }
+      const pathInfo = lstatSync(filePath, { bigint: true });
+      if (pathInfo.isSymbolicLink() || !pathInfo.isFile()) {
+        return { exists: true, readable: false };
+      }
+      if (pathInfo.dev !== info.dev || pathInfo.ino !== info.ino) {
+        if (attempt === 0) {
+          retryAtomicRename = true;
+          continue;
+        }
+        return { exists: true, readable: false };
+      }
+      const fileStamp = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`;
+      if (info.size === 0n) {
+        return { exists: true, readable: true, fileStamp };
+      }
+      if (info.size < 0n || info.size > BigInt(MAX_OAUTH_FILE_BYTES)) {
+        return { exists: true, readable: true, fileStamp };
+      }
+      const raw = readBoundedUtf8(fd, MAX_OAUTH_FILE_BYTES);
+      if (raw === undefined) {
+        return { exists: true, readable: true, fileStamp };
+      }
+      const fields = parseUnifiedTokenFields(raw);
+      return { exists: true, readable: true, fileStamp, ...fields };
     } catch {
-      // Ignore descriptor close errors on teardown.
+      if (!retryAtomicRename) {
+        return { exists: true, readable: false };
+      }
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore descriptor close errors on teardown.
+      }
     }
   }
+  return { exists: true, readable: false };
 }
 
 export interface AgyQuotaIdentityOptions {

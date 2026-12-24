@@ -30,7 +30,7 @@ import {
 import { agyQuestionResult } from './questions.ts';
 import { closeSummaryDatabases, readTranscriptSnapshot } from './store.ts';
 import { connectAgy, type AgyRpc } from './transport.ts';
-import { createAgyTransportPool } from './transport-slot.ts';
+import { createAgyTransportPool } from './transport-pool.ts';
 import { observeAgyFiles } from './watch.ts';
 
 import {
@@ -98,6 +98,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     modelGroups: options.quotaModelGroups,
     resolveModels: async () => {
       if (options.listModels) return (await options.listModels()).models;
+      ensureModelCacheAuthFresh();
       try {
         return (await modelCache.read({ refresh: false })).models;
       } catch (error) {
@@ -154,9 +155,20 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     }
   };
 
+  const readAuthFingerprint = () => readAgyAuthFingerprint(profile);
+  let modelCacheAuthFingerprint: string | undefined;
+
+  function ensureModelCacheAuthFresh() {
+    const current = readAuthFingerprint();
+    if (modelCacheAuthFingerprint !== undefined && modelCacheAuthFingerprint !== current) {
+      modelCache.clear();
+    }
+    modelCacheAuthFingerprint = current;
+  }
+
   function isTransportBusy(rpc: AgyRpc): boolean {
     for (const entry of managed.values()) {
-      if (entry.rpc === rpc && entry.activeTurn) return true;
+      if (entry.activeTurn?.rpc === rpc) return true;
       for (const pending of entry.pendingApprovals.values()) {
         if (pending.rpc === rpc) return true;
       }
@@ -167,6 +179,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
   function recordAcpModels(result: AcpSessionInitResult, entry?: ManagedSession) {
     const catalog = parseModelsFromAcp(result, entry?.currentSettings?.model);
     if (catalog.models.length > 0) {
+      ensureModelCacheAuthFresh();
       modelCache.seed(catalog);
     }
     if (entry && catalog.current) {
@@ -194,6 +207,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       }
       return applyNativeDefaultCatalog(catalog, await readNativeSettingsModel(profile));
     }
+    ensureModelCacheAuthFresh();
     const catalog = quota.annotateCatalog(await modelCache.read(readOptions));
     if (fallbackSlug) {
       const current = currentSelection(catalog.models, fallbackSlug);
@@ -220,15 +234,25 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     connect: (skipPermissions, onClose) =>
       connector({ profile, executable, env, skipPermissions }, onClose),
     onFrame: events.handleRpcFrame,
-    readAuthFingerprint: () => readAgyAuthFingerprint(profile),
+    readAuthFingerprint,
     isBusy: isTransportBusy,
-    onAuthRotate: ({ slot, draining }) => {
+    onAuthRotate: ({ slot, draining, drainingCount }) => {
       modelCache.clear();
+      modelCacheAuthFingerprint = readAuthFingerprint();
       diagnostics.publish({
         stage: 'transport-rotation',
         slot,
         reason: 'auth_changed',
         draining,
+        drainingCount,
+      });
+    },
+    onDrainingSettled: ({ slot, drainingCount, residedMs }) => {
+      diagnostics.publish({
+        stage: 'transport-drain-settled',
+        slot,
+        drainingCount,
+        residedMs,
       });
     },
   });
@@ -247,9 +271,14 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     replayCaptures,
     isClosed,
     runReadOnlyRpc: transportPool.runReadOnlyRpc,
+    tryLeaseRpc: transportPool.tryLease,
+    unloadSession: registry.unloadSession,
     recordAcpModels,
     discoverModels,
-    currentModels: () => modelCache.peek(),
+    currentModels: () => {
+      ensureModelCacheAuthFresh();
+      return modelCache.peek();
+    },
     publish,
     forkCapability,
   });
@@ -436,17 +465,32 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         publish({ nativeId, scope: 'session' });
         return { permissionMode: mode };
       }
+      let unloadDeferred = false;
       if (liveRpc) {
-        await liveRpc.request(
-          'session/set_mode',
-          { sessionId: nativeId, modeId: mode },
-          { timeoutMs: 10_000 },
-        );
+        const release = transportPool.tryLease(liveRpc);
+        if (release) {
+          try {
+            await liveRpc.request(
+              'session/set_mode',
+              { sessionId: nativeId, modeId: mode },
+              { timeoutMs: 10_000 },
+            );
+          } finally {
+            release();
+          }
+        } else if (entry.loaded) {
+          if (!entry.activeTurn && entry.pendingApprovals.size === 0) {
+            await registry.unloadSession(entry);
+            transportPool.reconcileAuth();
+          } else {
+            unloadDeferred = true;
+          }
+        }
       }
       // Remembered even without a live connection: the send path applies it via
       // session/set_mode (or transport migration for full-access) on the next turn.
       entry.skipPermissions = false;
-      entry.unloadAfterTurn = false;
+      entry.unloadAfterTurn = unloadDeferred;
       entry.preferredMode = mode;
       entry.currentSettings = { ...entry.currentSettings, permissionMode: mode };
       publish({ nativeId, scope: 'session' });

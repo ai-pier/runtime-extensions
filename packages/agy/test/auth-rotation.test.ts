@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
-import { mkdir, mkdtemp, rm, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  rename,
+  rm,
+  symlink,
+  unlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -502,4 +512,497 @@ test('reused connection hitting agy_auth_required retries once only when disk au
   assert.equal(issues2.length, 1);
   assert.equal(issues2[0].code, 'agy_auth_required');
   assert.equal(connectCount, 2);
+});
+
+test('5 concurrent callers after account switch coalesce onto exactly one fresh process', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-auth-5way-'));
+  const profile = join(dir, 'profile');
+  await mkdir(profile, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeUnifiedOAuth(profile, 'acct1@example.com', 'ya29.1');
+  let connectCount = 0;
+  const handles: Array<{ id: number; isClosed: () => boolean }> = [];
+
+  const adapter = createAgyAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+    connectRpc: async (_opts, onClose) => {
+      connectCount += 1;
+      const id = connectCount;
+      await delay(20);
+      const handle = makeClosableRpc(() => ({ sessions: [] }), onClose);
+      handles.push({ id, isClosed: handle.isClosed });
+      return handle.rpc;
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  await adapter.list(undefined, 'reconcile');
+  assert.equal(connectCount, 1);
+
+  await writeUnifiedOAuth(profile, 'acct2@example.com', 'ya29.2');
+  const results = await Promise.all(
+    Array.from({ length: 5 }, () => adapter.list(undefined, 'reconcile')),
+  );
+  assert.equal(results.length, 5);
+  assert.equal(connectCount, 2, '5 concurrent post-rotation callers must spawn only 1 new process');
+  assert.equal(handles[0].isClosed(), true);
+  assert.equal(handles[1].isClosed(), false);
+});
+
+test('continuous auth churn during connect retries up to bound and never silently returns stale RPC', async () => {
+  // Case A: 2 mid-connect rotations recover cleanly within maxReopens=3 and emit rotation callback.
+  let fpA = 'fp-1';
+  let connectsA = 0;
+  let rotateEventsA = 0;
+  const closedA: boolean[] = [];
+
+  const slotA = createTransportSlot({
+    readAuthFingerprint: () => fpA,
+    onFrame: () => {},
+    onAuthRotate: () => {
+      rotateEventsA += 1;
+    },
+    connect: async (onClose) => {
+      connectsA += 1;
+      const idx = connectsA - 1;
+      const handle = makeClosableRpc(() => ({}), onClose);
+      closedA[idx] = false;
+      const wrapped: AgyRpc = {
+        ...handle.rpc,
+        get closed() {
+          return handle.isClosed();
+        },
+        async close() {
+          await handle.rpc.close?.();
+          closedA[idx] = true;
+        },
+      };
+      await delay(10);
+      if (connectsA === 1) fpA = 'fp-2';
+      if (connectsA === 2) fpA = 'fp-3';
+      return wrapped;
+    },
+  });
+
+  const acquiredA = await slotA.acquire();
+  assert.equal(connectsA, 3);
+  assert.equal(rotateEventsA, 2);
+  assert.equal(closedA[0], true);
+  assert.equal(closedA[1], true);
+  assert.equal(closedA[2], false);
+  acquiredA.release();
+  await slotA.close();
+
+  // Case B: Unbounded churn exhausts reopen budget and throws instead of returning stale RPC.
+  let fpB = 0;
+  let connectsB = 0;
+  const handlesB: Array<{ isClosed: () => boolean }> = [];
+  const slotB = createTransportSlot({
+    readAuthFingerprint: () => `churn-${fpB}`,
+    onFrame: () => {},
+    connect: async (onClose) => {
+      connectsB += 1;
+      const handle = makeClosableRpc(() => ({}), onClose);
+      handlesB.push({ isClosed: handle.isClosed });
+      await delay(5);
+      fpB += 1;
+      return handle.rpc;
+    },
+  });
+
+  await assert.rejects(() => slotB.acquire(), { code: 'agy_disconnected', status: 503 });
+  assert.equal(connectsB, 4, 'initial connect + 3 bounded reopens');
+  await slotB.close();
+  assert.ok(
+    handlesB.every((h) => h.isClosed()),
+    'every abandoned stale connection must close',
+  );
+});
+
+test('500ms slow close of stale idle process never blocks fresh session creation and converges on close()', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-auth-slow-close-'));
+  const work = join(dir, 'work');
+  const profile = join(dir, 'profile');
+  await mkdir(work, { recursive: true });
+  await mkdir(profile, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeUnifiedOAuth(profile, 'old@example.com', 'ya29.old');
+
+  let connectCount = 0;
+  let slowCloseStarted = false;
+  let slowCloseFinished = false;
+  const sid1 = randomUUID();
+  const sid2 = randomUUID();
+
+  const adapter = createAgyAdapter({
+    profile,
+    watchFiles: false,
+    listModels: async () => sampleModels,
+    checkWriters: async () => new Set(),
+    connectRpc: async (_opts, onClose) => {
+      connectCount += 1;
+      const id = connectCount;
+      const base = makeClosableRpc((method) => {
+        if (method === 'session/new') return { sessionId: id === 1 ? sid1 : sid2 };
+        if (method === 'session/prompt') return { stopReason: 'end_turn' };
+        if (method === 'session/close') return {};
+        throw new Error('Unexpected method: ' + method);
+      }, onClose);
+      if (id === 1) {
+        let isClosed = false;
+        const slowRpc: AgyRpc = {
+          ...base.rpc,
+          get closed() {
+            return isClosed;
+          },
+          async close() {
+            if (slowCloseStarted) return;
+            slowCloseStarted = true;
+            isClosed = true;
+            base.emit(null);
+            onClose?.();
+            await delay(500);
+            slowCloseFinished = true;
+          },
+        };
+        return slowRpc;
+      }
+      return base.rpc;
+    },
+  });
+
+  await adapter.create!(work, 'first session');
+  await delay(30);
+  assert.equal(connectCount, 1);
+
+  await writeUnifiedOAuth(profile, 'new@example.com', 'ya29.new');
+  const startedAt = Date.now();
+  const created = await adapter.create!(work, 'fresh session must not wait 500ms');
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(created.nativeId, sid2);
+  assert.equal(connectCount, 2);
+  assert.equal(slowCloseStarted, true);
+  assert.ok(elapsedMs < 350, `expected non-blocking creation (<350ms), got ${elapsedMs}ms`);
+  assert.equal(slowCloseFinished, false, '500ms close should still be settling in background');
+
+  await adapter.close?.();
+  assert.equal(slowCloseFinished, true, 'adapter.close() must await all background closes');
+});
+
+test('readAgyAuthFingerprint enforces profile symlink fail-closed, handles atomic rename, 0-byte, chmod 000, and ignores ctime-only chmod', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-auth-fs-edge-'));
+  const realProfile = join(dir, 'real-profile');
+  const profileLink = join(dir, 'profile-symlink');
+  const ancestorTarget = join(dir, 'ancestor-real');
+  const ancestorLink = join(dir, 'ancestor-link');
+  const nestedProfile = join(ancestorTarget, 'cli-profile');
+  await mkdir(realProfile, { recursive: true });
+  await mkdir(nestedProfile, { recursive: true });
+  await symlink(realProfile, profileLink);
+  await symlink(ancestorTarget, ancestorLink);
+  t.after(async () => {
+    await chmod(join(realProfile, UNIFIED_OAUTH_FILENAME), 0o600).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1. Profile directory itself being a symlink fails closed and ignores target credential edits.
+  await writeUnifiedOAuth(realProfile, 'target1@example.com', 'ya29.1');
+  const symFp1 = readAgyAuthFingerprint(profileLink);
+  await writeUnifiedOAuth(realProfile, 'target2@example.com', 'ya29.2');
+  const symFp2 = readAgyAuthFingerprint(profileLink);
+  assert.equal(symFp1, symFp2, 'symlinked profile directory must never read target OAuth file');
+
+  // 2. Ancestor directory symlink (like /home -> /data00/home) remains supported.
+  const viaAncestorLink = join(ancestorLink, 'cli-profile');
+  await writeUnifiedOAuth(nestedProfile, 'ancestor1@example.com', 'ya29.a1');
+  const ancFp1 = readAgyAuthFingerprint(viaAncestorLink);
+  await writeUnifiedOAuth(nestedProfile, 'ancestor2@example.com', 'ya29.a2');
+  const ancFp2 = readAgyAuthFingerprint(viaAncestorLink);
+  assert.notEqual(ancFp1, ancFp2);
+
+  // 3. Atomic write+rename cleanly rotates fingerprint without transient unreadable state.
+  const tmpFile = join(realProfile, '.oauth.tmp');
+  await writeFile(
+    tmpFile,
+    JSON.stringify({
+      token: 'ya29.atomic',
+      unified: true,
+      id_token_email: 'atomic@example.com',
+    }),
+  );
+  const beforeRename = readAgyAuthFingerprint(realProfile);
+  await rename(tmpFile, join(realProfile, UNIFIED_OAUTH_FILENAME));
+  const afterRename = readAgyAuthFingerprint(realProfile);
+  assert.notEqual(afterRename, beforeRename);
+
+  // 4. ctime-only chmod change must NOT churn fingerprint.
+  await chmod(join(realProfile, UNIFIED_OAUTH_FILENAME), 0o600);
+  const fpChmod600 = readAgyAuthFingerprint(realProfile);
+  await chmod(join(realProfile, UNIFIED_OAUTH_FILENAME), 0o640);
+  const fpChmod640 = readAgyAuthFingerprint(realProfile);
+  assert.equal(fpChmod640, fpChmod600, 'ctime-only chmod must not trigger false auth rotation');
+
+  // 5. 0-byte file stays deterministic and never throws.
+  await writeFile(join(realProfile, UNIFIED_OAUTH_FILENAME), '');
+  const fpZero1 = readAgyAuthFingerprint(realProfile);
+  const fpZero2 = readAgyAuthFingerprint(realProfile);
+  assert.match(fpZero1, /^[0-9a-f]{64}$/);
+  assert.equal(fpZero1, fpZero2);
+  assert.notEqual(fpZero1, fpChmod640);
+
+  // 6. chmod 000 (non-root) fails closed deterministically without throwing.
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    await chmod(join(realProfile, UNIFIED_OAUTH_FILENAME), 0o000);
+    const fpUnreadable = readAgyAuthFingerprint(realProfile);
+    assert.match(fpUnreadable, /^[0-9a-f]{64}$/);
+    assert.notEqual(fpUnreadable, fpZero1);
+    await chmod(join(realProfile, UNIFIED_OAUTH_FILENAME), 0o600);
+    assert.equal(readAgyAuthFingerprint(realProfile), fpZero1);
+  }
+});
+
+test('pendingApprovals prevent premature kill, stale entry.rpc is skipped by setPermissionMode/loadReplaySnapshot, and drain-settled emits diagnostics', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-auth-approval-drain-'));
+  const work = join(dir, 'work');
+  const profile = join(dir, 'profile');
+  await mkdir(work, { recursive: true });
+  await mkdir(profile, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeUnifiedOAuth(profile, 'old@example.com', 'ya29.old');
+
+  const sidApproval = randomUUID();
+  const sidIdle = randomUUID();
+  const sidFresh = randomUUID();
+  seedSummaryDb(profile, [
+    { id: sidIdle, cwd: work, title: 'Idle Loaded', updatedAt: '2026-12-24 22:00:00+00:00' },
+  ]);
+
+  let resolveApprovalPrompt!: (value: unknown) => void;
+  const approvalPrompt = new Promise((resolve) => {
+    resolveApprovalPrompt = resolve;
+  });
+
+  const diagEvents: Array<Record<string, unknown>> = [];
+  const onDiag = (message: unknown) => {
+    if (message && typeof message === 'object') diagEvents.push(message as Record<string, unknown>);
+  };
+  subscribe('ai-pier.agy.observation', onDiag);
+  t.after(() => unsubscribe('ai-pier.agy.observation', onDiag));
+
+  const setModeCallsByProcess: number[] = [];
+  const loadCallsByProcess: number[] = [];
+  const handles: Array<{
+    id: number;
+    emit: ReturnType<typeof mockRpc>['emit'];
+    isClosed: () => boolean;
+  }> = [];
+
+  const adapter = createAgyAdapter({
+    profile,
+    watchFiles: false,
+    listModels: async () => sampleModels,
+    checkWriters: async () => new Set(),
+    connectRpc: async (_opts, onClose) => {
+      const id = handles.length + 1;
+      const handle = makeClosableRpc((method, params) => {
+        if (method === 'session/new') {
+          return { sessionId: id === 1 ? sidApproval : sidFresh };
+        }
+        if (method === 'session/resume') return { sessionId: String(params.sessionId) };
+        if (method === 'session/set_mode') {
+          setModeCallsByProcess.push(id);
+          return {};
+        }
+        if (method === 'session/load') {
+          loadCallsByProcess.push(id);
+          return { sessionId: String(params.sessionId) };
+        }
+        if (method === 'session/prompt') {
+          if (params.sessionId === sidApproval) {
+            queueMicrotask(() => {
+              handle.emit({
+                jsonrpc: '2.0',
+                id: 'perm-drain-1',
+                method: 'session/request_permission',
+                params: {
+                  sessionId: sidApproval,
+                  toolCall: { toolCallId: 'tc-1', name: 'run_command', title: 'echo hi' },
+                  options: [
+                    { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                    { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+                  ],
+                },
+              });
+            });
+            return approvalPrompt;
+          }
+          return { stopReason: 'end_turn' };
+        }
+        if (method === 'session/close') return {};
+        throw new Error('Unexpected method: ' + method);
+      }, onClose);
+      handles.push({ id, emit: handle.emit, isClosed: handle.isClosed });
+      return handle.rpc;
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  // 1. Load an idle session and start an approval-waiting session on process #1.
+  await adapter.send(sidIdle, 'warm idle session');
+  await delay(20);
+  await adapter.create!(work, 'needs approval');
+  const approvals = await adapter.inspectApprovals!(sidApproval);
+  assert.equal(approvals.length, 1);
+
+  // 2. Rotate account -> new session spawns process #2 immediately, while process #1 stays alive.
+  await writeUnifiedOAuth(profile, 'new@example.com', 'ya29.new');
+  const created = await adapter.create!(work, 'fresh session');
+  assert.equal(created.nativeId, sidFresh);
+  assert.equal(handles.length, 2);
+  assert.equal(handles[0].isClosed(), false, 'process owning pending approval must not be killed');
+
+  // 3. setPermissionMode and read(loadReplaySnapshot) on stale loaded sidIdle must NOT reuse stale process #1.
+  await adapter.setPermissionMode!(sidIdle, 'accept-edits');
+  assert.deepEqual(setModeCallsByProcess, [], 'must not send session/set_mode to stale process #1');
+
+  await adapter.read(sidIdle);
+  assert.deepEqual(loadCallsByProcess, [2], 'loadReplaySnapshot must move to fresh process #2');
+
+  // 4. Decide approval on process #1 and finish turn -> process #1 reaps automatically with drain diagnostics.
+  await adapter.decideApproval!(sidApproval, approvals[0].key, 'accept');
+  assert.equal(handles[0].isClosed(), false, 'turn is still running after approval response');
+  resolveApprovalPrompt({ stopReason: 'end_turn' });
+  await delay(40);
+
+  assert.equal(
+    handles[0].isClosed(),
+    true,
+    'draining process must close once turn + approval settle',
+  );
+  assert.ok(
+    diagEvents.some(
+      (event) =>
+        event.stage === 'transport-drain-settled' &&
+        event.slot === 'standard' &&
+        event.drainingCount === 0 &&
+        typeof event.residedMs === 'number',
+    ),
+  );
+});
+
+test('send session/resume agy_auth_required retries once with draining=false only after rotation, and idle rotation invalidates modelCache', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-auth-send-resume-'));
+  const work = join(dir, 'work');
+  const profile = join(dir, 'profile');
+  await mkdir(work, { recursive: true });
+  await mkdir(profile, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeUnifiedOAuth(profile, 'acct1@example.com', 'ya29.1');
+  const sid1 = randomUUID();
+  const sid2 = randomUUID();
+  seedSummaryDb(profile, [
+    { id: sid1, cwd: work, title: 'Session 1', updatedAt: '2026-12-24 22:10:00+00:00' },
+    { id: sid2, cwd: work, title: 'Session 2', updatedAt: '2026-12-24 22:11:00+00:00' },
+  ]);
+
+  const diagEvents: Array<Record<string, unknown>> = [];
+  const onDiag = (message: unknown) => {
+    if (message && typeof message === 'object') diagEvents.push(message as Record<string, unknown>);
+  };
+  subscribe('ai-pier.agy.observation', onDiag);
+  t.after(() => unsubscribe('ai-pier.agy.observation', onDiag));
+
+  let connectCount = 0;
+  let resumeCallsOn2 = 0;
+
+  const adapter = createAgyAdapter({
+    profile,
+    watchFiles: false,
+    listModels: async () => sampleModels,
+    checkWriters: async () => new Set(),
+    connectRpc: async (_opts, onClose) => {
+      connectCount += 1;
+      const id = connectCount;
+      const handle = makeClosableRpc(async (method, params) => {
+        if (method === 'session/resume') {
+          if (id === 1 && params.sessionId === sid1) return { sessionId: sid1 };
+          if (id === 1 && params.sessionId === sid2) {
+            // Account rotates during in-flight resume before rejecting with agy_auth_required.
+            await writeUnifiedOAuth(profile, 'acct2@example.com', 'ya29.2');
+            throw new PierError('agy_auth_required', 'Agy CLI 未登录或凭据已失效。', 503);
+          }
+          if (id === 2) {
+            resumeCallsOn2 += 1;
+            if (resumeCallsOn2 === 1) return { sessionId: sid2 };
+            // Unchanged disk state -> must NOT retry.
+            throw new PierError('agy_auth_required', 'Agy CLI 未登录或凭据已失效。', 503);
+          }
+        }
+        if (method === 'session/prompt') return { stopReason: 'end_turn' };
+        if (method === 'session/close') return {};
+        throw new Error('Unexpected method: ' + method);
+      }, onClose);
+      return handle.rpc;
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  // Establish process #1 via sid1.
+  await adapter.send(sid1, 'warm up');
+  await delay(20);
+  assert.equal(connectCount, 1);
+
+  // Send to sid2 triggers mid-resume rotation + agy_auth_required -> releases lease before retiring (draining=false) and retries once on process #2.
+  await adapter.send(sid2, 'resume on new account');
+  await delay(20);
+  assert.equal(connectCount, 2);
+  const rotationEvent = diagEvents.find((event) => event.stage === 'transport-rotation');
+  assert.ok(rotationEvent);
+  assert.equal(rotationEvent.draining, false, 'self-lease must be released before retiring');
+
+  // Unchanged disk auth hitting agy_auth_required on sid1 must NOT spawn process #3.
+  await assert.rejects(() => adapter.send(sid1, 'no retry without rotation'), {
+    code: 'agy_auth_required',
+  });
+  assert.equal(connectCount, 2);
+
+  // Idle account rotation immediately invalidates modelCache before createModels reads it.
+  const modelsCli = join(dir, 'mock-agy-models.mjs');
+  const countFile = join(dir, 'models-calls.txt');
+  await writeFile(
+    modelsCli,
+    `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(countFile)}, '1\\n');
+process.stdout.write('  gemini-4-neon (Gemini 4 Neon)\\n');
+`,
+    { mode: 0o755 },
+  );
+  const modelAdapter = createAgyAdapter({
+    profile,
+    executable: modelsCli,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => modelAdapter.close?.());
+
+  await modelAdapter.createModels!(work);
+  await modelAdapter.createModels!(work);
+  const { readFile } = await import('node:fs/promises');
+  assert.equal((await readFile(countFile, 'utf8')).trim().split('\n').length, 1);
+
+  await writeUnifiedOAuth(profile, 'acct3@example.com', 'ya29.3');
+  await modelAdapter.createModels!(work);
+  assert.equal(
+    (await readFile(countFile, 'utf8')).trim().split('\n').length,
+    2,
+    'idle account switch must invalidate modelCache immediately on next createModels()',
+  );
 });

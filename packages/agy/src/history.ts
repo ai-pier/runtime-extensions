@@ -70,6 +70,8 @@ interface HistoryContext {
   replayCaptures: Map<string, AcpSessionUpdate[]>;
   isClosed: () => boolean;
   runReadOnlyRpc: RunReadOnlyRpc;
+  tryLeaseRpc: (rpc: AgyRpc) => (() => void) | undefined;
+  unloadSession: (entry: ManagedSession) => Promise<void>;
   recordAcpModels: RecordAcpModels;
   discoverModels: (model?: string, readOptions?: AgyModelReadOptions) => Promise<ReplyModels>;
   currentModels: () => ReplyModels | undefined;
@@ -85,6 +87,8 @@ export function createHistory({
   replayCaptures,
   isClosed,
   runReadOnlyRpc,
+  tryLeaseRpc,
+  unloadSession,
   recordAcpModels,
   discoverModels,
   currentModels,
@@ -287,7 +291,17 @@ export function createHistory({
         return buildSnapshotFromAcpUpdates(nativeId, updates);
       };
       if (wasLoaded && entry?.rpc) {
-        return runReplay(entry.rpc);
+        const release = tryLeaseRpc(entry.rpc);
+        if (release) {
+          try {
+            return await runReplay(entry.rpc);
+          } finally {
+            release();
+          }
+        }
+        if (!entry.activeTurn && entry.pendingApprovals.size === 0) {
+          await unloadSession(entry);
+        }
       }
       return runReadOnlyRpc(preferBypass, runReplay);
     })().finally(() => {
