@@ -58,6 +58,85 @@ function deferred<T = void>() {
 
 type Gate = ReturnType<typeof deferred<void>>;
 
+test('Codex scope and cached reads preserve the verified identity until logout, account switch or generation change', async (t) => {
+  let accountId = 'acct-a';
+  let notify!: (raw: unknown) => void;
+  const rpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return captureConfig;
+      if (method === 'account/read') return captureAccount;
+      return makeRateLimits(accountId);
+    },
+    observe(next) {
+      notify = next;
+      return () => {};
+    },
+  };
+
+  // QuotaStore preserves the legacy generation on first binding. Omitting a
+  // verified identity signals logout, even when the caller only wants to read.
+  let state: 'legacy' | 'verified' | 'detached' = 'legacy';
+  let boundIdentity: string | undefined;
+  let generation = 1;
+  let detaches = 0;
+  const identities: (string | undefined)[] = [];
+  function resolveScope(identity?: string) {
+    identities.push(identity);
+    if (identity === undefined && state === 'verified') {
+      state = 'detached';
+      detaches++;
+      generation++;
+    } else if (identity !== undefined) {
+      if (state !== 'legacy' && identity !== boundIdentity) generation++;
+      state = 'verified';
+    }
+    boundIdentity = identity;
+    return { quotaScopeId: 'scope', accountGeneration: `gen-${generation}` };
+  }
+  const quota = createCodexQuota(async () => rpc, resolveScope);
+  t.after(() => quota.close());
+
+  async function refreshAndCheck(expectedGeneration: string) {
+    const result = await quota.read({ mode: 'refresh' });
+    assert.equal(result.kind, 'available');
+    assert.deepEqual(result.snapshot.scope, {
+      quotaScopeId: 'scope',
+      accountGeneration: expectedGeneration,
+    });
+    for (let i = 0; i < 2; i++) {
+      assert.deepEqual(quota.scope(), result.snapshot.scope);
+      assert.deepEqual(await quota.read({ mode: 'cached' }), result);
+    }
+    assert.equal(boundIdentity, accountId);
+    assert.equal(detaches, 0);
+  }
+  async function checkUnavailable() {
+    assert.equal(quota.scope(), undefined);
+    assert.deepEqual(await quota.read({ mode: 'cached' }), {
+      kind: 'unavailable',
+      reason: 'not-observed',
+    });
+  }
+
+  await refreshAndCheck('gen-1');
+  notify({ method: 'account/logout' });
+  await checkUnavailable();
+  accountId = 'acct-b';
+  await refreshAndCheck('gen-2');
+  accountId = 'acct-c';
+  notify({
+    method: 'account/updated',
+    params: { authMode: 'chatgpt', reason: 'workspaceRoutingReady', accountId },
+  });
+  await checkUnavailable();
+  await refreshAndCheck('gen-3');
+
+  generation++;
+  await checkUnavailable();
+  assert.equal(identities.includes(undefined), false);
+  assert.equal(detaches, 0);
+});
+
 test('Finding 1: workspaceRoutingReady without accountId fails closed once an account is verified', async () => {
   const scopeA = { quotaScopeId: 'scope-a', accountGeneration: 'gen-a' };
   let listener: (raw: unknown) => void = () => {};

@@ -1579,7 +1579,10 @@ test('Codex quota.attach re-mounts cleanly across RPC reconnect without duplicat
   let currentRpc = rpc1;
   const quota = createCodexQuota(
     async () => currentRpc,
-    (identity) => (identity === 'acct-b' ? scopeB : activeHostScope),
+    (identity) => {
+      assert.equal(identity, accountId);
+      return activeHostScope;
+    },
   );
 
   try {
@@ -1646,7 +1649,9 @@ test('Codex quota.attach re-mounts cleanly across RPC reconnect without duplicat
     accountId = 'acct-b';
     activeHostScope = scopeB;
     assert.equal((await quota.read({ mode: 'refresh' })).kind, 'available');
-    activeHostScope = scopeA;
+    assert.deepEqual(quota.scope(), scopeB);
+    activeHostScope = { ...scopeB, quotaScopeId: 'scope-changed' };
+    assert.equal(quota.scope(), undefined);
     assert.deepEqual(await quota.read({ mode: 'cached' }), {
       kind: 'unavailable',
       reason: 'not-observed',

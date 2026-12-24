@@ -272,8 +272,8 @@ export function createCodexQuota(
     });
   }
   const currentVerifiedScope = () => {
-    if (closed || !verified || !resolveScope) return undefined;
-    const current = resolveScope();
+    if (closed || !verified || !accountIdentity || !resolveScope) return undefined;
+    const current = resolveScope(accountIdentity);
     return current.quotaScopeId === verified.quotaScopeId &&
       current.accountGeneration === verified.accountGeneration
       ? verified
