@@ -20,8 +20,10 @@ interface ParsedUnifiedTokenFields {
   unifiedFalse?: boolean;
 }
 
-interface ParsedUnifiedTokenFile extends ParsedUnifiedTokenFields {
+export interface UnifiedTokenFileMetadata extends ParsedUnifiedTokenFields {
   exists: boolean;
+  readable: boolean;
+  fileStamp?: string;
 }
 
 /**
@@ -80,14 +82,15 @@ function verifyRealDirSegments(baseDir: string, segments: readonly string[]): st
  * Atomically open and read a local unified OAuth file using a single file descriptor
  * with `O_NOFOLLOW` + `fstatSync`, refusing silent fallback on POSIX platforms without
  * `O_NOFOLLOW` and re-verifying parent directories + inode identity after open.
+ * Never accesses, copies, logs, or returns the `token` field.
  */
-function readUnifiedTokenFile(
+export function readUnifiedTokenFileMetadata(
   filePath: string,
   reverifyParents?: () => boolean,
-): ParsedUnifiedTokenFile {
+): UnifiedTokenFileMetadata {
   const noFollow = constants.O_NOFOLLOW;
   if (process.platform !== 'win32' && typeof noFollow !== 'number') {
-    return { exists: true };
+    return { exists: true, readable: false };
   }
   let fd: number;
   try {
@@ -95,31 +98,35 @@ function readUnifiedTokenFile(
     fd = openSync(filePath, flags);
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return { exists: false };
+      return { exists: false, readable: true };
     }
-    return { exists: true };
+    return { exists: true, readable: false };
   }
   try {
-    const info = fstatSync(fd);
-    if (!info.isFile() || info.size <= 0 || info.size > MAX_OAUTH_FILE_BYTES) {
-      return { exists: true };
+    const info = fstatSync(fd, { bigint: true });
+    if (!info.isFile()) {
+      return { exists: true, readable: false };
     }
     if (reverifyParents && !reverifyParents()) {
-      return { exists: true };
+      return { exists: true, readable: false };
     }
-    const pathInfo = lstatSync(filePath);
+    const pathInfo = lstatSync(filePath, { bigint: true });
     if (
       pathInfo.isSymbolicLink() ||
       !pathInfo.isFile() ||
       pathInfo.dev !== info.dev ||
       pathInfo.ino !== info.ino
     ) {
-      return { exists: true };
+      return { exists: true, readable: false };
+    }
+    const fileStamp = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+    if (info.size <= 0n || info.size > BigInt(MAX_OAUTH_FILE_BYTES)) {
+      return { exists: true, readable: true, fileStamp };
     }
     const fields = parseUnifiedTokenFields(readFileSync(fd, 'utf8'));
-    return { exists: true, ...fields };
+    return { exists: true, readable: true, fileStamp, ...fields };
   } catch {
-    return { exists: true };
+    return { exists: true, readable: false };
   } finally {
     try {
       closeSync(fd);
@@ -194,18 +201,22 @@ export function resolveAgyQuotaIdentity(options: AgyQuotaIdentityOptions): strin
 
   if (options.kind === 'cli') {
     if (!profileMatchesDefault(options.profile, homes, 'antigravity-cli')) return undefined;
-    return readUnifiedTokenFile(join(cliDir, UNIFIED_OAUTH_FILENAME), verifyCliParents).identity;
+    return readUnifiedTokenFileMetadata(join(cliDir, UNIFIED_OAUTH_FILENAME), verifyCliParents)
+      .identity;
   }
 
   if (!profileMatchesDefault(options.profile, homes, 'antigravity')) return undefined;
   const appDir = verifyRealDirSegments(homes.canonicalHome, ['.gemini', 'antigravity']);
   if (!appDir) return undefined;
 
-  const cliToken = readUnifiedTokenFile(join(cliDir, UNIFIED_OAUTH_FILENAME), verifyCliParents);
+  const cliToken = readUnifiedTokenFileMetadata(
+    join(cliDir, UNIFIED_OAUTH_FILENAME),
+    verifyCliParents,
+  );
   if (!cliToken.identity) return undefined;
 
   // If the app profile itself contains a unified token file, it must agree with CLI login.
-  const directAppToken = readUnifiedTokenFile(
+  const directAppToken = readUnifiedTokenFileMetadata(
     join(appDir, UNIFIED_OAUTH_FILENAME),
     verifyAppParents,
   );
@@ -216,7 +227,7 @@ export function resolveAgyQuotaIdentity(options: AgyQuotaIdentityOptions): strin
   }
 
   // Always verify sibling standalone Desktop App unified token when present (never bypassed).
-  const standaloneAppToken = readUnifiedTokenFile(
+  const standaloneAppToken = readUnifiedTokenFileMetadata(
     join(geminiDir, APP_STANDALONE_OAUTH_FILENAME),
     verifyGeminiParent,
   );

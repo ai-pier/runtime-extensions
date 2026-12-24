@@ -21,7 +21,7 @@ import {
 import { readTranscriptSnapshot } from './store.ts';
 import { mergeNativeDefaultForCreate, readNativeSettingsModel } from './native-settings.ts';
 import { type AgyRpc } from './transport.ts';
-import { type TransportSlotManager } from './transport-slot.ts';
+import { type AgyTransportPool } from './transport-slot.ts';
 
 import {
   type ActiveTurn,
@@ -72,8 +72,7 @@ interface CommandContext {
   history: AgyHistory;
   isClosed: () => boolean;
   publish: ChangePublisher;
-  slotFor: (skipPermissions?: boolean) => TransportSlotManager;
-  openRpc: (skipPermissions?: boolean) => Promise<AgyRpc>;
+  transportPool: AgyTransportPool;
   recordAcpModels: RecordAcpModels;
   discoverModels: (model?: string) => Promise<ReplyModels>;
   events: ReturnType<typeof createEventHandler>;
@@ -88,8 +87,7 @@ export function createCommands({
   history,
   isClosed,
   publish,
-  slotFor,
-  openRpc,
+  transportPool,
   recordAcpModels,
   discoverModels,
   events: { replayUpdate, closePromptStream, finishPromptTurn },
@@ -357,54 +355,55 @@ export function createCommands({
       }
       const mcpServers = toAcpMcpServers(mcpAccess ? mcp!.servers(mcpAccess) : undefined);
       const wantBypass = settings?.permissionMode === agyFullAccessModeId;
-      const rpc = await openRpc(wantBypass);
-      const rawNew = await rpc.request('session/new', { cwd, mcpServers }, { timeoutMs: 25_000 });
-      const created = decodeAcp(acpSessionInitResult, rawNew, 'session/new');
-      const nativeId = created.sessionId;
-      if (!nativeId) {
-        throw new PierError('agy_protocol', 'Agy CLI 未返回新会话标识。', 502);
-      }
+      return transportPool.withRpc(wantBypass, async (rpc) => {
+        const rawNew = await rpc.request('session/new', { cwd, mcpServers }, { timeoutMs: 25_000 });
+        const created = decodeAcp(acpSessionInitResult, rawNew, 'session/new');
+        const nativeId = created.sessionId;
+        if (!nativeId) {
+          throw new PierError('agy_protocol', 'Agy CLI 未返回新会话标识。', 502);
+        }
 
-      if (mcpAccess) mcp!.remember(nativeId, mcpAccess);
-      const now = new Date().toISOString();
-      const entry = getOrCreateManaged({
-        nativeId,
-        cwd,
-        title: text.trim().slice(0, 80),
-        updatedAt: now,
+        if (mcpAccess) mcp!.remember(nativeId, mcpAccess);
+        const now = new Date().toISOString();
+        const entry = getOrCreateManaged({
+          nativeId,
+          cwd,
+          title: text.trim().slice(0, 80),
+          updatedAt: now,
+        });
+        entry.loaded = true;
+        entry.rpc = rpc;
+        entry.skipPermissions = wantBypass;
+        entry.rpcBypass = wantBypass;
+        entry.unloadAfterTurn = false;
+        if (settings?.permissionMode) entry.preferredMode = settings.permissionMode;
+        entry.mcpAccess = mcpAccess;
+        const acpCatalog = recordAcpModels(created, entry);
+        const effectiveCatalog = acpCatalog.models.length ? acpCatalog : catalog;
+        const effectiveSettings =
+          !settings?.model || !settings?.effort
+            ? mergeNativeDefaultForCreate(
+                effectiveCatalog,
+                settings,
+                await readNativeSettingsModel(profile),
+              )
+            : settings;
+
+        await applySessionSettings(rpc, entry, effectiveCatalog, effectiveSettings);
+
+        const receipt = await launchPromptTurn(
+          rpc,
+          entry,
+          text,
+          images,
+          0,
+          true,
+          creation?.requestId,
+          creation?.onStream && ((update) => creation.onStream!(nativeId, update)),
+        );
+        publish({ nativeId, scope: 'session' });
+        return receipt;
       });
-      entry.loaded = true;
-      entry.rpc = rpc;
-      entry.skipPermissions = wantBypass;
-      entry.rpcBypass = wantBypass;
-      entry.unloadAfterTurn = false;
-      if (settings?.permissionMode) entry.preferredMode = settings.permissionMode;
-      entry.mcpAccess = mcpAccess;
-      const acpCatalog = recordAcpModels(created, entry);
-      const effectiveCatalog = acpCatalog.models.length ? acpCatalog : catalog;
-      const effectiveSettings =
-        !settings?.model || !settings?.effort
-          ? mergeNativeDefaultForCreate(
-              effectiveCatalog,
-              settings,
-              await readNativeSettingsModel(profile),
-            )
-          : settings;
-
-      await applySessionSettings(rpc, entry, effectiveCatalog, effectiveSettings);
-
-      const receipt = await launchPromptTurn(
-        rpc,
-        entry,
-        text,
-        images,
-        0,
-        true,
-        creation?.requestId,
-        creation?.onStream && ((update) => creation.onStream!(nativeId, update)),
-      );
-      publish({ nativeId, scope: 'session' });
-      return receipt;
     },
     async fork(nativeId, forkOptions) {
       const sourceSession = await resolveStoredOrRpcSession(nativeId);
@@ -432,78 +431,79 @@ export function createCommands({
       }
       const mcpServers = toAcpMcpServers(inheritedMcp ? mcp!.servers(inheritedMcp) : undefined);
       const wantBypass = settings?.permissionMode === agyFullAccessModeId;
-      const rpc = await openRpc(wantBypass);
-      forkCapability.record(rpc);
-      if (rpc.supportsFork !== true) {
-        throw new PierError(
-          'fork_unavailable',
-          '当前本机 Agy CLI 版本不支持原生 session/fork，请升级 agy CLI。',
-          409,
+      return transportPool.withRpc(wantBypass, async (rpc) => {
+        forkCapability.record(rpc);
+        if (rpc.supportsFork !== true) {
+          throw new PierError(
+            'fork_unavailable',
+            '当前本机 Agy CLI 版本不支持原生 session/fork，请升级 agy CLI。',
+            409,
+          );
+        }
+        const rawFork = await rpc.request(
+          'session/fork',
+          { sessionId: nativeId, cwd, mcpServers },
+          { timeoutMs: 25_000 },
         );
-      }
-      const rawFork = await rpc.request(
-        'session/fork',
-        { sessionId: nativeId, cwd, mcpServers },
-        { timeoutMs: 25_000 },
-      );
-      const forked = decodeAcp(acpSessionInitResult, rawFork, 'session/fork');
-      const forkedId = forked.sessionId;
-      if (!forkedId) {
-        throw new PierError('agy_protocol', 'Agy CLI Fork 未返回新会话标识。', 502);
-      }
-      if (forkedId === nativeId) {
-        throw new PierError('agy_protocol', 'Agy CLI Fork 未生成独立的新会话标识。', 502);
-      }
+        const forked = decodeAcp(acpSessionInitResult, rawFork, 'session/fork');
+        const forkedId = forked.sessionId;
+        if (!forkedId) {
+          throw new PierError('agy_protocol', 'Agy CLI Fork 未返回新会话标识。', 502);
+        }
+        if (forkedId === nativeId) {
+          throw new PierError('agy_protocol', 'Agy CLI Fork 未生成独立的新会话标识。', 502);
+        }
 
-      if (inheritedMcp) mcp!.remember(forkedId, inheritedMcp);
-      const now = new Date().toISOString();
-      const entry = getOrCreateManaged({
-        nativeId: forkedId,
-        cwd,
-        title: sourceSession.title || (text?.trim().slice(0, 80) ?? ''),
-        updatedAt: now,
-      });
-      entry.loaded = true;
-      entry.forked = true;
-      entry.rpc = rpc;
-      entry.skipPermissions = wantBypass;
-      entry.rpcBypass = wantBypass;
-      entry.unloadAfterTurn = false;
-      if (settings?.permissionMode) entry.preferredMode = settings.permissionMode;
-      entry.mcpAccess = inheritedMcp;
-      const acpCatalog = recordAcpModels(forked, entry);
+        if (inheritedMcp) mcp!.remember(forkedId, inheritedMcp);
+        const now = new Date().toISOString();
+        const entry = getOrCreateManaged({
+          nativeId: forkedId,
+          cwd,
+          title: sourceSession.title || (text?.trim().slice(0, 80) ?? ''),
+          updatedAt: now,
+        });
+        entry.loaded = true;
+        entry.forked = true;
+        entry.rpc = rpc;
+        entry.skipPermissions = wantBypass;
+        entry.rpcBypass = wantBypass;
+        entry.unloadAfterTurn = false;
+        if (settings?.permissionMode) entry.preferredMode = settings.permissionMode;
+        entry.mcpAccess = inheritedMcp;
+        const acpCatalog = recordAcpModels(forked, entry);
 
-      try {
-        await applySessionSettings(
+        try {
+          await applySessionSettings(
+            rpc,
+            entry,
+            acpCatalog.models.length ? acpCatalog : catalog,
+            settings,
+          );
+        } catch (error) {
+          publish({ nativeId: forkedId, scope: 'session' });
+          scheduleIdleClose(entry);
+          throw error;
+        }
+
+        if (!text?.trim() && !images.length) {
+          publish({ nativeId: forkedId, scope: 'session' });
+          scheduleIdleClose(entry);
+          return { nativeId: forkedId };
+        }
+
+        const receipt = await launchPromptTurn(
           rpc,
           entry,
-          acpCatalog.models.length ? acpCatalog : catalog,
-          settings,
+          text ?? '',
+          images,
+          0,
+          true,
+          requestId,
+          onStream && ((update) => onStream(forkedId, update)),
         );
-      } catch (error) {
         publish({ nativeId: forkedId, scope: 'session' });
-        scheduleIdleClose(entry);
-        throw error;
-      }
-
-      if (!text?.trim() && !images.length) {
-        publish({ nativeId: forkedId, scope: 'session' });
-        scheduleIdleClose(entry);
-        return { nativeId: forkedId };
-      }
-
-      const receipt = await launchPromptTurn(
-        rpc,
-        entry,
-        text ?? '',
-        images,
-        0,
-        true,
-        requestId,
-        onStream && ((update) => onStream(forkedId, update)),
-      );
-      publish({ nativeId: forkedId, scope: 'session' });
-      return receipt;
+        return receipt;
+      });
     },
     async send(nativeId, text, images = [], settings, context) {
       if (context?.delivery?.mode === 'queue') {
@@ -572,95 +572,105 @@ export function createCommands({
       const effectiveMode =
         requestedMode ?? entry.preferredMode ?? entry.currentSettings?.permissionMode;
       const wantBypass = effectiveMode === agyFullAccessModeId;
-      const slot = slotFor(wantBypass);
+      const slot = transportPool.slotFor(wantBypass);
       let acquired = await slot.acquire();
-      let rpc = acquired.rpc;
-      const mcpAccess = mcp?.access(nativeId);
-      if (
-        !entry.loaded ||
-        entry.mcpAccess !== mcpAccess ||
-        entry.rpc !== rpc ||
-        Boolean(entry.rpcBypass) !== wantBypass
-      ) {
-        if (entry.loaded) {
-          await unloadSession(entry);
-        }
-        const prevSkip = entry.skipPermissions;
-        const prevRpcBypass = entry.rpcBypass;
-        // Set skipPermissions BEFORE session/resume so mid-resume current_mode_update /
-        // permission notifications cannot downgrade a full-access session back to 'default'.
-        entry.skipPermissions = wantBypass;
-        const mcpServers = toAcpMcpServers(mcpAccess ? mcp!.servers(mcpAccess) : undefined);
-        const resumeOn = async (targetRpc: AgyRpc) => {
-          const rawResume = await targetRpc.request(
-            'session/resume',
-            { sessionId: nativeId, cwd: session.cwd, mcpServers },
-            { timeoutMs: 25_000 },
-          );
-          return decodeAcp(acpSessionInitResult, rawResume, 'session/resume');
-        };
-        let resumed: AcpSessionInitResult;
-        try {
-          try {
-            resumed = await resumeOn(rpc);
-          } catch (error) {
-            if (
-              acquired.reused &&
-              !options.rpc &&
-              !isClosed() &&
-              error instanceof PierError &&
-              error.code === 'agy_disconnected'
-            ) {
-              slot.invalidate(rpc);
-              acquired = await slot.acquire();
-              rpc = acquired.rpc;
-              resumed = await resumeOn(rpc);
-            } else {
-              throw error;
-            }
-          }
-        } catch (error) {
-          entry.skipPermissions = prevSkip;
-          entry.rpcBypass = prevRpcBypass;
-          throw error;
-        }
-        entry.loaded = true;
-        entry.rpc = rpc;
-        entry.rpcBypass = wantBypass;
-        entry.unloadAfterTurn = false;
-        entry.mcpAccess = mcpAccess;
-        const acpCatalog = recordAcpModels(resumed, entry);
-        if (acpCatalog.models.length) catalog = acpCatalog;
+      try {
+        let rpc = acquired.rpc;
+        const mcpAccess = mcp?.access(nativeId);
         if (
-          !acpCatalog.current?.permissionMode &&
-          !entry.skipPermissions &&
-          entry.currentSettings
+          !entry.loaded ||
+          entry.mcpAccess !== mcpAccess ||
+          entry.rpc !== rpc ||
+          Boolean(entry.rpcBypass) !== wantBypass
         ) {
-          const { permissionMode: _stale, ...rest } = entry.currentSettings;
-          entry.currentSettings = rest;
+          if (entry.loaded) {
+            await unloadSession(entry);
+          }
+          const prevSkip = entry.skipPermissions;
+          const prevRpcBypass = entry.rpcBypass;
+          // Set skipPermissions BEFORE session/resume so mid-resume current_mode_update /
+          // permission notifications cannot downgrade a full-access session back to 'default'.
+          entry.skipPermissions = wantBypass;
+          const mcpServers = toAcpMcpServers(mcpAccess ? mcp!.servers(mcpAccess) : undefined);
+          const resumeOn = async (targetRpc: AgyRpc) => {
+            const rawResume = await targetRpc.request(
+              'session/resume',
+              { sessionId: nativeId, cwd: session.cwd, mcpServers },
+              { timeoutMs: 25_000 },
+            );
+            return decodeAcp(acpSessionInitResult, rawResume, 'session/resume');
+          };
+          let resumed: AcpSessionInitResult;
+          try {
+            try {
+              resumed = await resumeOn(rpc);
+            } catch (error) {
+              if (
+                acquired.reused &&
+                !options.rpc &&
+                !isClosed() &&
+                error instanceof PierError &&
+                (error.code === 'agy_disconnected' ||
+                  (error.code === 'agy_auth_required' && slot.isStale(rpc)))
+              ) {
+                if (error.code === 'agy_disconnected') slot.invalidate(rpc);
+                else slot.retire(rpc);
+                acquired.release();
+                acquired = await slot.acquire();
+                rpc = acquired.rpc;
+                resumed = await resumeOn(rpc);
+              } else {
+                throw error;
+              }
+            }
+          } catch (error) {
+            entry.skipPermissions = prevSkip;
+            entry.rpcBypass = prevRpcBypass;
+            throw error;
+          }
+          entry.loaded = true;
+          entry.rpc = rpc;
+          entry.rpcBypass = wantBypass;
+          entry.unloadAfterTurn = false;
+          entry.mcpAccess = mcpAccess;
+          const acpCatalog = recordAcpModels(resumed, entry);
+          if (acpCatalog.models.length) catalog = acpCatalog;
+          if (
+            !acpCatalog.current?.permissionMode &&
+            !entry.skipPermissions &&
+            entry.currentSettings
+          ) {
+            const { permissionMode: _stale, ...rest } = entry.currentSettings;
+            entry.currentSettings = rest;
+          }
+        } else {
+          entry.skipPermissions = wantBypass;
+          entry.unloadAfterTurn = false;
         }
-      } else {
-        entry.skipPermissions = wantBypass;
-        entry.unloadAfterTurn = false;
+        if (effectiveMode) entry.preferredMode = effectiveMode;
+
+        const effectiveSettings =
+          effectiveMode && !settings?.permissionMode
+            ? { ...settings, permissionMode: effectiveMode }
+            : settings;
+        await applySessionSettings(rpc, entry, catalog, effectiveSettings);
+
+        return await launchPromptTurn(
+          rpc,
+          entry,
+          text,
+          images,
+          baseTurnCount,
+          localBaseAnchored,
+          context?.requestId,
+          context?.onStream,
+        );
+      } catch (error) {
+        transportPool.reconcileAuth();
+        throw error;
+      } finally {
+        acquired.release();
       }
-      if (effectiveMode) entry.preferredMode = effectiveMode;
-
-      const effectiveSettings =
-        effectiveMode && !settings?.permissionMode
-          ? { ...settings, permissionMode: effectiveMode }
-          : settings;
-      await applySessionSettings(rpc, entry, catalog, effectiveSettings);
-
-      return launchPromptTurn(
-        rpc,
-        entry,
-        text,
-        images,
-        baseTurnCount,
-        localBaseAnchored,
-        context?.requestId,
-        context?.onStream,
-      );
     },
   };
 }

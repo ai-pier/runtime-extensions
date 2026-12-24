@@ -1,3 +1,4 @@
+import { readAgyAuthFingerprint } from './auth-fingerprint.ts';
 import { createAgyCliQuota } from './cli-quota.ts';
 import { agyQuotaAttribution } from './quota-attribution.ts';
 import { resolveAgyQuotaIdentity } from './quota-identity.ts';
@@ -29,7 +30,7 @@ import {
 import { agyQuestionResult } from './questions.ts';
 import { closeSummaryDatabases, readTranscriptSnapshot } from './store.ts';
 import { connectAgy, type AgyRpc } from './transport.ts';
-import { createTransportSlot, type TransportSlotManager } from './transport-slot.ts';
+import { createAgyTransportPool } from './transport-slot.ts';
 import { observeAgyFiles } from './watch.ts';
 
 import {
@@ -153,38 +154,14 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     }
   };
 
-  function slotFor(skipPermissions = false): TransportSlotManager {
-    return options.rpc ? standardSlot : skipPermissions ? bypassSlot : standardSlot;
-  }
-
-  async function openRpc(skipPermissions = false): Promise<AgyRpc> {
-    if (closed) throw new PierError('agy_disconnected', 'Agy CLI 适配器已关闭。', 503);
-    return (await slotFor(skipPermissions).acquire()).rpc;
-  }
-
-  async function runReadOnlyRpc<T>(
-    skipPermissions: boolean,
-    operation: (rpc: AgyRpc) => Promise<T>,
-  ): Promise<T> {
-    if (closed) throw new PierError('agy_disconnected', 'Agy CLI 适配器已关闭。', 503);
-    const slot = slotFor(skipPermissions);
-    const { rpc, reused } = await slot.acquire();
-    try {
-      return await operation(rpc);
-    } catch (error) {
-      if (
-        reused &&
-        !options.rpc &&
-        !closed &&
-        error instanceof PierError &&
-        error.code === 'agy_disconnected'
-      ) {
-        slot.invalidate(rpc);
-        const fresh = await slot.acquire();
-        return await operation(fresh.rpc);
+  function isTransportBusy(rpc: AgyRpc): boolean {
+    for (const entry of managed.values()) {
+      if (entry.rpc === rpc && entry.activeTurn) return true;
+      for (const pending of entry.pendingApprovals.values()) {
+        if (pending.rpc === rpc) return true;
       }
-      throw error;
     }
+    return false;
   }
 
   function recordAcpModels(result: AcpSessionInitResult, entry?: ManagedSession) {
@@ -234,24 +211,33 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     publish,
     replayCaptures,
     recordAcpModels,
+    onTurnSettled: () => transportPool.reconcileAuth(),
   });
   const connector = options.connectRpc ?? connectAgy;
-  const standardSlot: TransportSlotManager = createTransportSlot({
+  const transportPool = createAgyTransportPool({
     fixedRpc: options.rpc,
-    connect: (onClose) => connector({ profile, executable, env, skipPermissions: false }, onClose),
+    isClosed,
+    connect: (skipPermissions, onClose) =>
+      connector({ profile, executable, env, skipPermissions }, onClose),
     onFrame: events.handleRpcFrame,
-  });
-  const bypassSlot: TransportSlotManager = createTransportSlot({
-    fixedRpc: options.rpc,
-    connect: (onClose) => connector({ profile, executable, env, skipPermissions: true }, onClose),
-    onFrame: events.handleRpcFrame,
+    readAuthFingerprint: () => readAgyAuthFingerprint(profile),
+    isBusy: isTransportBusy,
+    onAuthRotate: ({ slot, draining }) => {
+      modelCache.clear();
+      diagnostics.publish({
+        stage: 'transport-rotation',
+        slot,
+        reason: 'auth_changed',
+        draining,
+      });
+    },
   });
   const forkCapability = createForkCapability({
     options,
     executable,
     env,
     isClosed,
-    runReadOnlyRpc,
+    runReadOnlyRpc: transportPool.runReadOnlyRpc,
   });
   const history = createHistory({
     options,
@@ -260,7 +246,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     managed,
     replayCaptures,
     isClosed,
-    runReadOnlyRpc,
+    runReadOnlyRpc: transportPool.runReadOnlyRpc,
     recordAcpModels,
     discoverModels,
     currentModels: () => modelCache.peek(),
@@ -275,8 +261,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     history,
     isClosed,
     publish,
-    slotFor,
-    openRpc,
+    transportPool,
     recordAcpModels,
     discoverModels,
     events,
@@ -329,17 +314,24 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       if (!entry?.activeTurn || entry.activeTurn.turnId !== turnId) {
         throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
       }
-      const rpc = entry.rpc ?? (await openRpc(Boolean(entry.skipPermissions)));
-      if (!rpc.notify) {
-        throw new PierError('agy_protocol', '当前 Agy CLI 连接不支持发送中断通知。', 502);
-      }
-      const { questions } = entry.activeTurn;
-      rpc.notify('session/cancel', { sessionId: nativeId });
-      if (questions.size) {
-        const ids = [...questions.keys()];
-        questions.clear();
-        publish({ nativeId, scope: 'session' });
-        for (const id of ids) rpc.respond?.(id, { action: 'cancel' });
+      const acquired = entry.rpc
+        ? undefined
+        : await transportPool.acquire(Boolean(entry.skipPermissions));
+      try {
+        const rpc = entry.rpc ?? acquired!.rpc;
+        if (!rpc.notify) {
+          throw new PierError('agy_protocol', '当前 Agy CLI 连接不支持发送中断通知。', 502);
+        }
+        const { questions } = entry.activeTurn;
+        rpc.notify('session/cancel', { sessionId: nativeId });
+        if (questions.size) {
+          const ids = [...questions.keys()];
+          questions.clear();
+          publish({ nativeId, scope: 'session' });
+          for (const id of ids) rpc.respond?.(id, { action: 'cancel' });
+        }
+      } finally {
+        acquired?.release();
       }
     },
     async answerQuestion(nativeId, response) {
@@ -385,6 +377,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         outcome: { outcome: 'selected', optionId },
       });
       publish({ nativeId, scope: 'session' });
+      transportPool.reapDraining();
     },
     async setPermissionMode(nativeId: string, mode: string) {
       validateModeId(mode);
@@ -422,6 +415,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
           entry.staleApprovalAt = undefined;
         }
         publish({ nativeId, scope: 'session' });
+        transportPool.reapDraining();
         return { permissionMode: agyFullAccessModeId };
       }
       const liveRpc =
@@ -525,7 +519,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
           );
         }
       }
-      await Promise.all([standardSlot.close(), bypassSlot.close()]);
+      await transportPool.close();
       modelCache.clear();
       managed.clear();
       history.clear();
