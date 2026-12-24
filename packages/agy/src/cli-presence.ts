@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { access, stat } from 'node:fs/promises';
+import { access, realpath, stat } from 'node:fs/promises';
 import { delimiter, isAbsolute, join } from 'node:path';
 
 export interface ExecutableProbeOptions {
@@ -54,6 +54,33 @@ function resolveCommandCandidates(
 }
 
 /**
+ * Resolve the first runnable executable on PATH (or absolute path) and return
+ * a stable `(path, realpath, mtimeMs, size)` fingerprint without spawning it.
+ * Returns `undefined` when the binary is absent or not executable.
+ */
+export async function agyExecutableFingerprint(
+  command: string,
+  env: Readonly<NodeJS.ProcessEnv>,
+  options: ExecutableProbeOptions = {},
+): Promise<string | undefined> {
+  const win32 = (options.platform ?? process.platform) === 'win32';
+  const candidates = resolveCommandCandidates(command, env, win32);
+  for (const path of candidates) {
+    try {
+      const info = await stat(path);
+      if (!info.isFile()) continue;
+      await access(path, win32 ? constants.F_OK : constants.X_OK);
+      const real = await realpath(path).catch(() => path);
+      return `${path}\0${real}\0${info.mtimeMs}\0${info.size}`;
+    } catch (error) {
+      const code = error instanceof Error && 'code' in error ? String(error.code) : '';
+      if (!['ENOENT', 'ENOTDIR', 'EACCES', 'ELOOP'].includes(code)) throw error;
+    }
+  }
+  return undefined;
+}
+
+/**
  * Cheap executable presence check (PATH scan / absolute path) without spawning
  * the CLI. A missing binary is the canonical optional-capability signal.
  */
@@ -62,18 +89,5 @@ export async function agyExecutablePresent(
   env: Readonly<NodeJS.ProcessEnv>,
   options: ExecutableProbeOptions = {},
 ): Promise<boolean> {
-  const win32 = (options.platform ?? process.platform) === 'win32';
-  const candidates = resolveCommandCandidates(command, env, win32);
-  for (const path of candidates) {
-    try {
-      const info = await stat(path);
-      if (!info.isFile()) continue;
-      await access(path, win32 ? constants.F_OK : constants.X_OK);
-      return true;
-    } catch (error) {
-      const code = error instanceof Error && 'code' in error ? String(error.code) : '';
-      if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(code)) throw error;
-    }
-  }
-  return false;
+  return (await agyExecutableFingerprint(command, env, options)) !== undefined;
 }

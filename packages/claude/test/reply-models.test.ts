@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import type { ReplyModels } from '@ai-pier/core';
 import {
@@ -255,4 +258,107 @@ test('refresh option bypasses fresh cache and cross-cwd reuse without corrupting
   // Forced refresh on a new cwd bypasses cross-cwd reuse and waits for /repo/b.
   assert.equal((await reader('/repo/b', { refresh: true })).models[0].id, 'b-fresh');
   assert.equal(probes, 4);
+});
+
+test('slow background SWR finishing after an explicit refresh: true never overwrites the fresher catalog', async () => {
+  let now = 70_000;
+  let probes = 0;
+  const slowSwr = deferred<ReplyModels>();
+  const fastRefresh = deferred<ReplyModels>();
+  const reader = createReplyModelReader(
+    'claude',
+    {},
+    {
+      now: () => now,
+      discover: async () => {
+        probes += 1;
+        if (probes === 1) return catalog('v1-initial');
+        if (probes === 2) return slowSwr.promise;
+        return fastRefresh.promise;
+      },
+    },
+  );
+
+  // Seed initial catalog, then enter stale window to trigger a slow background SWR.
+  assert.equal((await reader('/repo/a')).models[0].id, 'v1-initial');
+  now += DEFAULT_MODEL_CATALOG_FRESH_TTL_MS;
+  assert.equal((await reader('/repo/a')).models[0].id, 'v1-initial');
+  assert.equal(probes, 2);
+
+  // Explicit refresh starts after slowSwr and finishes first with fresh data.
+  const refreshPromise = reader('/repo/a', { refresh: true });
+  assert.equal(probes, 3);
+  fastRefresh.resolve(catalog('v3-explicit-refresh'));
+  assert.equal((await refreshPromise).models[0].id, 'v3-explicit-refresh');
+
+  // Slow background SWR resolves later with older data -> must NOT overwrite v3-explicit-refresh.
+  slowSwr.resolve(catalog('v2-stale-swr'));
+  await flushMicrotasks();
+  assert.equal((await reader('/repo/a')).models[0].id, 'v3-explicit-refresh');
+});
+
+test('--help flag parsing never caches empty output, invalidates on executable (mtimeMs, size) change, and honors refresh: true', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'claude-help-cache-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const binPath = join(dir, 'fake-claude.mjs');
+  const statePath = join(dir, 'help-state.txt');
+  const countPath = join(dir, 'help-count.txt');
+
+  const writeCli = async (versionBanner: string) => {
+    await writeFile(
+      binPath,
+      `#!/usr/bin/env node
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+const statePath = ${JSON.stringify(statePath)};
+const countPath = ${JSON.stringify(countPath)};
+if (process.argv.includes('--help')) {
+  const n = existsSync(countPath) ? Number(readFileSync(countPath, 'utf8')) + 1 : 1;
+  writeFileSync(countPath, String(n));
+  const mode = readFileSync(statePath, 'utf8').trim();
+  if (mode === 'empty') {
+    process.stdout.write(${JSON.stringify(versionBanner)} + '\\n');
+  } else if (mode === 'model-only') {
+    process.stdout.write(${JSON.stringify(versionBanner)} + '\\n  --model <model>  Model name\\n');
+  } else {
+    process.stdout.write(${JSON.stringify(versionBanner)} + '\\n  --model <model>  Model name\\n  --effort <level>  Effort\\n');
+  }
+  process.exit(0);
+}
+// Non---help invocation (SDK control handshake) exits quickly with error so we only verify --help cache behavior.
+process.exit(1);
+`,
+      { mode: 0o755 },
+    );
+  };
+
+  await writeCli('v1');
+  const reader = createReplyModelReader(binPath, { PATH: process.env.PATH ?? '' });
+
+  // 1. Truncated/empty --help output returns empty controls and is NOT persisted in cache.
+  await writeFile(statePath, 'empty');
+  const first = await reader(dir);
+  assert.deepEqual(first, { controls: { model: false, effort: false }, models: [] });
+  assert.equal(Number(await readFile(countPath, 'utf8')), 1);
+
+  // Immediately re-reading after --help recovers (same mtime/size!) re-runs --help instead of sticking on empty.
+  await writeFile(statePath, 'model-only');
+  await assert.rejects(() => reader(dir), { code: 'model_catalog_unavailable' });
+  assert.equal(Number(await readFile(countPath, 'utf8')), 2);
+
+  // 2. Non-empty --help result IS cached for the same executable (mtimeMs, size).
+  await assert.rejects(() => reader(dir), { code: 'model_catalog_unavailable' });
+  assert.equal(Number(await readFile(countPath, 'utf8')), 2);
+
+  // 3. Explicit refresh: true bypasses the --help cache and re-runs --help.
+  await assert.rejects(() => reader(dir, { refresh: true }), { code: 'model_catalog_unavailable' });
+  assert.equal(Number(await readFile(countPath, 'utf8')), 3);
+
+  // 4. In-place binary upgrade changes (mtimeMs, size) -> invalidates --help cache automatically without refresh: true.
+  await writeFile(statePath, 'model-and-effort');
+  await writeCli('v2-upgraded-with-different-file-size');
+  const future = new Date(Date.now() + 5_000);
+  await utimes(binPath, future, future);
+  await assert.rejects(() => reader(dir), { code: 'model_catalog_unavailable' });
+  assert.equal(Number(await readFile(countPath, 'utf8')), 4);
 });

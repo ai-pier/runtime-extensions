@@ -197,8 +197,23 @@ test('Agy App adapter filters by app_data_dir, reads bounded history/tools/image
 
   const service = new PierService([{ source: profile, adapter, label: 'Agy App' }], () => true);
   assert.deepEqual(service.runtimeSources(), [
-    { id: 'agy-app', label: 'Agy App', canCreate: false },
+    {
+      id: 'agy-app',
+      label: 'Agy App',
+      sourceBindingId: service.sourceAgents[0].prefix,
+      canCreate: true,
+      canListModels: true,
+    },
   ]);
+  await assert.rejects(() => service.createModels('agy-app', work), {
+    code: 'create_unavailable',
+    status: 409,
+  });
+  const offlineCreate = await service.prepareCreate('agy-app', work, randomUUID(), 'too early');
+  await assert.rejects(() => offlineCreate.deliver(), {
+    code: 'create_unavailable',
+    status: 409,
+  });
 
   const listed = await adapter.list();
   assert.equal(listed.length, 2);

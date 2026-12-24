@@ -1,5 +1,5 @@
 import { accessSync, constants, statSync } from 'node:fs';
-import { access, stat } from 'node:fs/promises';
+import { access, realpath, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { PierError, agentName } from '@ai-pier/core';
@@ -156,6 +156,29 @@ export async function findExecutableOnPath(
     if (await isExecutableFile(candidate, win32)) return candidate;
   }
   return undefined;
+}
+
+/**
+ * Compute a `(resolvedPath, realpath, mtimeMs, size)` cache key for an executable
+ * so in-place CLI upgrades or symlink swaps immediately invalidate cached metadata.
+ */
+export async function claudeExecutableFingerprint(
+  command: string,
+  env: Readonly<NodeJS.ProcessEnv>,
+  platform: NodeJS.Platform = process.platform,
+): Promise<string | undefined> {
+  const win32 = platform === 'win32';
+  const resolved = await findExecutableOnPath(command, env, win32);
+  if (!resolved) return undefined;
+  try {
+    const info = await stat(resolved);
+    if (!info.isFile()) return undefined;
+    const real = await realpath(resolved).catch(() => resolved);
+    return `${resolved}\0${real}\0${info.mtimeMs}\0${info.size}`;
+  } catch (error) {
+    if (IGNORABLE_PROBE_CODES.has(errorCode(error))) return undefined;
+    throw error;
+  }
 }
 
 function detectLinuxMusl(platform: NodeJS.Platform): boolean {

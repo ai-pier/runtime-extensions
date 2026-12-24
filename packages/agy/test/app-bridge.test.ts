@@ -10,7 +10,8 @@ async function withSocketServer(
   t: { after: (fn: () => void) => void },
   handle: (socket: import('node:net').Socket) => void,
 ) {
-  const root = await mkdtemp(join(tmpdir(), 'agy-bridge-'));
+  const base = process.platform !== 'win32' && tmpdir().length > 60 ? '/tmp' : tmpdir();
+  const root = await mkdtemp(join(base, 'ab-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const socketPath = join(root, 'b.sock');
   const server: Server = createServer(handle);
@@ -52,9 +53,10 @@ test('create after write with no response is also delivery_unknown', async (t) =
 });
 
 test('pre-write missing socket keeps the read-only availability classification', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-bridge-missing-'));
+  const base = process.platform !== 'win32' && tmpdir().length > 60 ? '/tmp' : tmpdir();
+  const root = await mkdtemp(join(base, 'abm-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const bridge = createAgyAppBridgeClient(join(root, 'absent.sock'));
+  const bridge = createAgyAppBridgeClient(join(root, 'a.sock'));
   await assert.rejects(() => bridge.send({ conversationId: 'c1', text: 'hello' }), {
     code: 'session_read_only',
     status: 409,

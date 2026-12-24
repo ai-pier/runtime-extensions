@@ -222,3 +222,32 @@ test('Codex adapter caches model/list while keeping per-session current model an
   // All 5 calls shared a single model/list RPC.
   assert.equal(modelListCalls, 1);
 });
+
+test('Codex model cache never persists empty model lists and preserves prior non-empty snapshots', async () => {
+  let now = 5_000;
+  let calls = 0;
+  const rpc = makeModelRpc(() => {
+    calls += 1;
+    if (calls === 1) return { data: [], nextCursor: null };
+    if (calls === 2) return { data: [nativeEntry('gpt-5.4')], nextCursor: null };
+    return { data: [], nextCursor: null };
+  });
+
+  const cache = createCodexModelCache({ now: () => now });
+
+  // 1. Cold empty list is returned but NOT cached for 10m; immediate retry re-queries and heals.
+  const empty = await cache.read(rpc);
+  assert.deepEqual(empty.models, []);
+  assert.equal(calls, 1);
+
+  const recovered = await cache.read(rpc);
+  assert.equal(recovered.models[0]?.id, 'gpt-5.4');
+  assert.equal(calls, 2);
+
+  // 2. Refresh returning an empty list does not overwrite a previously valid non-empty snapshot.
+  const emptyRefresh = await cache.read(rpc, { refresh: true });
+  assert.deepEqual(emptyRefresh.models, []);
+  assert.equal(calls, 3);
+  assert.equal((await cache.read(rpc)).models[0]?.id, 'gpt-5.4');
+  assert.equal(calls, 3);
+});

@@ -33,11 +33,37 @@ export interface ConnectionOptions {
   extraArgs?: readonly string[];
   extraEnv?: Readonly<Record<string, string>>;
   forceStdio?: boolean;
+  /** Override per-request RPC timeout in ms (defaults to 30_000). */
+  requestTimeoutMs?: number;
 }
 
 const TIMEOUT_MS = 30_000;
 const STOP_KILL_MS = 2_000;
+const DELIVERY_UNCERTAIN_METHODS = new Set([
+  'turn/start',
+  'turn/steer',
+  'turn/interrupt',
+  'thread/queue/add',
+]);
+/** Slow disk-walk or upstream network RPCs that must not evict on a single timeout. */
+const SLOW_OR_NETWORK_METHODS = new Set(['account/rateLimits/read', 'thread/list']);
+const DEAD_CONTROL_SOCKET_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOENT',
+  'ECONNRESET',
+  'EPIPE',
+  'ECONNABORTED',
+]);
 const diagnostics = channel('ai-pier.codex.transport');
+
+function isDeadControlSocketError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (typeof code === 'string' && DEAD_CONTROL_SOCKET_CODES.has(code)) return true;
+  const message = error instanceof Error ? error.message : '';
+  return /socket hang up|opening handshake has timed out|ECONNREFUSED|ENOENT|ECONNRESET/i.test(
+    message,
+  );
+}
 
 /** JSON-RPC -32601 or a server-side "method not found" means this build/account lacks the quota RPC. */
 export function isUnsupportedMethod(code: unknown, detail: string): boolean {
@@ -131,7 +157,7 @@ function websocketEndpoint(endpoint: string) {
 
 interface Wire {
   send(frame: string): Promise<void>;
-  stop(): void | Promise<void>;
+  stop(force?: boolean): void | Promise<void>;
 }
 
 async function openWire(
@@ -208,6 +234,44 @@ async function openWire(
     };
   }
   const socket = new WebSocket(websocketEndpoint(endpoint), { handshakeTimeout: 5_000 });
+  let opened = false;
+  socket.on('message', (data) => {
+    if (opened) onFrame(data.toString());
+  });
+  await new Promise<void>((resolveOpen, rejectOpen) => {
+    const onOpen = () => {
+      opened = true;
+      socket.off('error', onHandshakeError);
+      socket.off('close', onHandshakeClose);
+      resolveOpen();
+    };
+    const onHandshakeError = (error: Error) => {
+      socket.off('open', onOpen);
+      socket.off('close', onHandshakeClose);
+      diagnostics.publish({
+        stage: 'socket-error',
+        code: 'code' in error ? error.code : error.name,
+        pending: pending(),
+      });
+      // Prevent late secondary error events during terminate() from escaping unhandled.
+      socket.on('error', () => {});
+      socket.terminate();
+      rejectOpen(error);
+    };
+    const onHandshakeClose = (code: number) => {
+      socket.off('open', onOpen);
+      socket.off('error', onHandshakeError);
+      diagnostics.publish({ stage: 'socket-close', code });
+      rejectOpen(
+        Object.assign(new Error(`WebSocket closed before open (${code})`), {
+          code: 'ECONNRESET',
+        }),
+      );
+    };
+    socket.once('open', onOpen);
+    socket.once('error', onHandshakeError);
+    socket.once('close', onHandshakeClose);
+  });
   socket.on('error', (error) => {
     diagnostics.publish({
       stage: 'socket-error',
@@ -220,14 +284,15 @@ async function openWire(
     diagnostics.publish({ stage: 'socket-close', code });
     onEnd();
   });
-  socket.on('message', (data) => onFrame(data.toString()));
-  await once(socket, 'open');
   return {
     send: (frame) =>
       new Promise((resolve, reject) =>
         socket.send(frame, (error) => (error ? reject(error) : resolve())),
       ),
-    stop: () => socket.close(),
+    stop: (force = false) => {
+      if (force) socket.terminate();
+      else socket.close();
+    },
   };
 }
 
@@ -236,9 +301,17 @@ export async function connectCodex(
   options: ConnectionOptions,
   disconnected: () => void,
 ): Promise<CodexRpc> {
+  const requestTimeoutMs =
+    options.requestTimeoutMs && options.requestTimeoutMs > 0
+      ? options.requestTimeoutMs
+      : TIMEOUT_MS;
   let wire: Wire | undefined;
   let ended = false;
   let protocolError = false;
+  let inboundSeq = 0;
+  let responseSeq = 0;
+  let consecutiveSilentTimeouts = 0;
+  let lastSilentTimeoutAt = 0;
   const requests = new Map<number, { method: string; threadId?: string }>();
   let requestNumber = 0;
   const observers = new Set<(frame: unknown) => void>();
@@ -260,10 +333,23 @@ export async function connectCodex(
     observers.clear();
     disconnected();
   };
+  const evictWedgedTransport = (method: string) => {
+    if (ended) return;
+    diagnostics.publish({
+      stage: 'timeout-evict',
+      method,
+      consecutiveTimeouts: consecutiveSilentTimeouts,
+    });
+    onEnd();
+    void wire?.stop(true);
+  };
   const onFrame = (frame: string) => {
     try {
       const msg = JSON.parse(frame);
       if (msg && typeof msg.method === 'string') {
+        inboundSeq += 1;
+        consecutiveSilentTimeouts = 0;
+        lastSilentTimeoutAt = 0;
         for (const observer of observers) observer(msg);
       } else if (
         msg &&
@@ -271,6 +357,10 @@ export async function connectCodex(
         !msg.method &&
         ('result' in msg || 'error' in msg)
       ) {
+        inboundSeq += 1;
+        responseSeq += 1;
+        consecutiveSilentTimeouts = 0;
+        lastSilentTimeoutAt = 0;
         client.receive({ ...msg, jsonrpc: '2.0' });
       }
     } catch (error) {
@@ -296,20 +386,51 @@ export async function connectCodex(
           ? new PierError('codex_protocol', 'Codex app-server sent a malformed JSON frame.', 502)
           : new PierError('codex_disconnected', 'Codex app-server connection was closed.', 503);
       const request = ++requestNumber;
+      const startedAt = performance.now();
+      const startInboundSeq = inboundSeq;
+      const startResponseSeq = responseSeq;
       requests.set(request, {
         method,
         ...(typeof params.threadId === 'string' && { threadId: params.threadId }),
       });
       try {
-        return await client.timeout(TIMEOUT_MS).request(method, params);
+        return await client.timeout(requestTimeoutMs).request(method, params);
       } catch (error) {
         const code = (error as { code?: number }).code;
         const detail = error instanceof Error ? error.message : 'RPC failed';
+        const isLocalTimeout =
+          !ended && (code === 0 || code == null) && /request timeout/i.test(detail);
+        const isWrite = DELIVERY_UNCERTAIN_METHODS.has(method);
+        if (isLocalTimeout) {
+          const silentDuringRequest = inboundSeq === startInboundSeq;
+          const noResponseDuringRequest = responseSeq === startResponseSeq;
+          const isSlowOrNetwork = SLOW_OR_NETWORK_METHODS.has(method);
+          if (silentDuringRequest) {
+            if (consecutiveSilentTimeouts === 0 || startedAt >= lastSilentTimeoutAt) {
+              consecutiveSilentTimeouts += 1;
+              lastSilentTimeoutAt = performance.now();
+            }
+          }
+          let hasOtherInFlightWrite = false;
+          for (const [reqId, entry] of requests) {
+            if (reqId !== request && DELIVERY_UNCERTAIN_METHODS.has(entry.method)) {
+              hasOtherInFlightWrite = true;
+              break;
+            }
+          }
+          // Non-initialize eviction requires complete transport silence during the timed-out
+          // call and no other in-flight write RPC, so streaming turns, abandoned slow
+          // thread/list scans, or concurrent slow reads never tear down a healthy process.
+          const shouldEvict =
+            method === 'initialize' ||
+            (silentDuringRequest &&
+              noResponseDuringRequest &&
+              !hasOtherInFlightWrite &&
+              ((!isWrite && !isSlowOrNetwork) || consecutiveSilentTimeouts >= 2));
+          if (shouldEvict) evictWedgedTransport(method);
+        }
         // json-rpc-2.0 uses code 0 for local disconnect, timeout and write errors.
-        if (
-          ['turn/start', 'turn/steer', 'turn/interrupt', 'thread/queue/add'].includes(method) &&
-          (code === 0 || code == null)
-        ) {
+        if (isWrite && (code === 0 || code == null)) {
           throw new PierError(
             'delivery_unknown',
             '提交操作后未收到 Codex 原生回执，请核对原会话',
@@ -317,6 +438,7 @@ export async function connectCodex(
           );
         }
         if (
+          !isLocalTimeout &&
           (code === 0 || code == null) &&
           (ended || /transport is closed|websocket is not open/i.test(detail))
         ) {
@@ -336,7 +458,7 @@ export async function connectCodex(
             429,
           );
         if (
-          ((code === 0 || code == null) && /request timeout/i.test(detail)) ||
+          isLocalTimeout ||
           (method === 'account/rateLimits/read' &&
             (code === 408 || code === 504 || isTimeoutRpcError(code, detail)))
         ) {
@@ -407,11 +529,26 @@ export async function connectCodex(
     },
   };
   try {
-    const endpoint = await nativeEndpoint(options);
-    if (endpoint === 'stdio://' && !options.forceStdio && !options.endpoint) {
+    const autoDiscovered = !options.forceStdio && !options.endpoint;
+    let endpoint = await nativeEndpoint(options);
+    if (endpoint === 'stdio://' && autoDiscovered) {
       rpc.fallbackStdio = true;
     }
-    wire = await openWire(options, endpoint, onFrame, onEnd, () => [...requests.values()]);
+    try {
+      wire = await openWire(options, endpoint, onFrame, onEnd, () => [...requests.values()]);
+    } catch (error) {
+      if (autoDiscovered && endpoint !== 'stdio://' && isDeadControlSocketError(error)) {
+        diagnostics.publish({
+          stage: 'control-socket-fallback',
+          code: (error as NodeJS.ErrnoException | null)?.code ?? 'unavailable',
+        });
+        endpoint = 'stdio://';
+        rpc.fallbackStdio = true;
+        wire = await openWire(options, endpoint, onFrame, onEnd, () => [...requests.values()]);
+      } else {
+        throw error;
+      }
+    }
     const hello = await rpc.request('initialize', {
       clientInfo: { name: codexClientName, version: '0.1.0' },
       ...(options.experimentalApi ? { capabilities: { experimentalApi: true } } : {}),
