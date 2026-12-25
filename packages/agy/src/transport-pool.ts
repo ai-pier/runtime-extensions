@@ -5,6 +5,7 @@ import {
   type AcquiredRpc,
   type AuthRotationEvent,
   type DrainingSettledEvent,
+  type TransportRecycleEvent,
   type TransportSlotManager,
 } from './transport-slot.ts';
 
@@ -17,7 +18,10 @@ export interface AgyTransportPoolConfig {
   onFrame: (rpc: AgyRpc, frame: Record<string, unknown> | null) => void;
   readAuthFingerprint: () => string | undefined;
   isBusy: (rpc: AgyRpc) => boolean;
+  maxSessionsPerTransport?: number;
+  idleTransportTimeoutMs?: number;
   onAuthRotate?: (event: AuthRotationEvent & { slot: TransportSlotName }) => void;
+  onRecycleRotate?: (event: TransportRecycleEvent & { slot: TransportSlotName }) => void;
   onDrainingSettled?: (event: DrainingSettledEvent & { slot: TransportSlotName }) => void;
 }
 
@@ -26,6 +30,8 @@ export interface AgyTransportPool {
   acquire(skipPermissions?: boolean): Promise<AcquiredRpc>;
   /** Lease an existing RPC only if it is currently the active, non-stale transport in either slot. */
   tryLease(rpc: AgyRpc): (() => void) | undefined;
+  /** Record a session open (`new`/`fork`/`resume`/`load`) on `rpc` in whichever slot owns it. */
+  recordSessionOpen(rpc: AgyRpc): void;
   withRpc<T>(skipPermissions: boolean, operation: (rpc: AgyRpc) => Promise<T>): Promise<T>;
   runReadOnlyRpc<T>(skipPermissions: boolean, operation: (rpc: AgyRpc) => Promise<T>): Promise<T>;
   reconcileAuth(): void;
@@ -61,7 +67,10 @@ export function createAgyTransportPool(config: AgyTransportPoolConfig): AgyTrans
     onFrame: config.onFrame,
     readAuthFingerprint: config.readAuthFingerprint,
     isBusy: config.isBusy,
+    maxSessionsPerTransport: config.maxSessionsPerTransport,
+    idleTransportTimeoutMs: config.idleTransportTimeoutMs,
     onAuthRotate: (event) => handleAuthRotate('standard', event),
+    onRecycleRotate: (event) => config.onRecycleRotate?.({ slot: 'standard', ...event }),
     onDrainingSettled: (event) => config.onDrainingSettled?.({ slot: 'standard', ...event }),
   });
   bypassSlot = createTransportSlot({
@@ -70,7 +79,10 @@ export function createAgyTransportPool(config: AgyTransportPoolConfig): AgyTrans
     onFrame: config.onFrame,
     readAuthFingerprint: config.readAuthFingerprint,
     isBusy: config.isBusy,
+    maxSessionsPerTransport: config.maxSessionsPerTransport,
+    idleTransportTimeoutMs: config.idleTransportTimeoutMs,
     onAuthRotate: (event) => handleAuthRotate('bypass', event),
+    onRecycleRotate: (event) => config.onRecycleRotate?.({ slot: 'bypass', ...event }),
     onDrainingSettled: (event) => config.onDrainingSettled?.({ slot: 'bypass', ...event }),
   });
 
@@ -102,6 +114,11 @@ export function createAgyTransportPool(config: AgyTransportPoolConfig): AgyTrans
     tryLease(rpc) {
       if (config.isClosed()) return undefined;
       return standardSlot.tryLease(rpc) ?? (config.fixedRpc ? undefined : bypassSlot.tryLease(rpc));
+    },
+    recordSessionOpen(rpc) {
+      if (config.isClosed() || config.fixedRpc) return;
+      standardSlot.recordSessionOpen(rpc);
+      bypassSlot.recordSessionOpen(rpc);
     },
     async withRpc<T>(skipPermissions: boolean, operation: (rpc: AgyRpc) => Promise<T>): Promise<T> {
       const acquired = await acquire(skipPermissions);

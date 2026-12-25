@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import {
   PierError,
   validateReplySettings,
@@ -19,6 +18,7 @@ import {
 import {
   applySessionSettings,
   bindManagedSession,
+  createActiveTurn,
   promptTransition,
   trackSubmission,
 } from './command-helpers.ts';
@@ -198,35 +198,18 @@ export function createCommands({
     onStream?: (update: NativeStreamUpdate) => void,
   ): Promise<Receipt> {
     clearIdleTimer(entry);
-    const turnId = `turn-${baseTurnCount}-${randomUUID().slice(0, 8)}`;
-    const startedAt = new Date().toISOString();
-    const turn: ActiveTurn = {
-      turnId,
+    const turn = createActiveTurn({
       rpc,
-      promptOwner: 1,
-      steerQueue: Promise.resolve(),
-      questions: new Map(),
-      requestId,
-      userText: text,
-      userImages: [...images],
+      text,
+      images,
       baseTurnCount,
       localBaseAnchored,
-      steers: [],
-      startedAt,
+      requestId,
       onStream,
-      closedStreams: new Set(),
-      streamSegmentSeq: 0,
-      streamedById: new Map(),
-      liveAccumulated: new Map(),
-      livePhases: new Map(),
-      liveChanged: new Set(),
-      liveSegmentIndex: 0,
-      seenToolCallIds: new Set(),
-      liveUpdates: [],
-      admitted: false,
-    };
+    });
+    const { turnId } = turn;
     entry.activeTurn = turn;
-    entry.updatedAt = startedAt;
+    entry.updatedAt = turn.startedAt;
     if (requestId || onStream) trackSubmission(entry, turn);
 
     publish({
@@ -291,6 +274,7 @@ export function createCommands({
       const wantBypass = settings?.permissionMode === agyFullAccessModeId;
       return transportPool.withRpc(wantBypass, async (rpc) => {
         const rawNew = await rpc.request('session/new', { cwd, mcpServers }, { timeoutMs: 25_000 });
+        transportPool.recordSessionOpen(rpc);
         const created = decodeAcp(acpSessionInitResult, rawNew, 'session/new');
         const nativeId = created.sessionId;
         if (!nativeId) throw new PierError('agy_protocol', 'Agy CLI 未返回新会话标识。', 502);
@@ -379,6 +363,7 @@ export function createCommands({
           { sessionId: nativeId, cwd, mcpServers },
           { timeoutMs: 25_000 },
         );
+        transportPool.recordSessionOpen(rpc);
         const forked = decodeAcp(acpSessionInitResult, rawFork, 'session/fork');
         const forkedId = forked.sessionId;
         if (!forkedId) throw new PierError('agy_protocol', 'Agy CLI Fork 未返回新会话标识。', 502);
@@ -521,6 +506,7 @@ export function createCommands({
               { sessionId: nativeId, cwd: session.cwd, mcpServers },
               { timeoutMs: 25_000 },
             );
+            transportPool.recordSessionOpen(targetRpc);
             return decodeAcp(acpSessionInitResult, rawResume, 'session/resume');
           };
           let resumed: AcpSessionInitResult;
