@@ -33,6 +33,7 @@ test('both presets coexist in PierService and reopen public IDs without listing 
       sourceBindingId: service.sourceAgents[0].prefix,
       canCreate: true,
       canListModels: true,
+      supportsPierMcp: true,
     },
     {
       id: 'acp-opencode',
@@ -40,6 +41,7 @@ test('both presets coexist in PierService and reopen public IDs without listing 
       sourceBindingId: service.sourceAgents[1].prefix,
       canCreate: true,
       canListModels: true,
+      supportsPierMcp: true,
     },
   ]);
   assert.deepEqual(g.launch.args, ['--acp']);

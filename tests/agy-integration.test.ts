@@ -128,6 +128,7 @@ test('Agy CLI full HTTP daemon flow: runtime discovery, create, stream, approval
       sourceBindingId: service.sourceAgents[0].prefix,
       canCreate: true,
       canListModels: true,
+      supportsPierMcp: true,
       canFork: true,
     },
   ]);

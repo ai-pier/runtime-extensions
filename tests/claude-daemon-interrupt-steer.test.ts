@@ -194,9 +194,9 @@ test(
     const writerPid = registrations()[0]?.pid;
     assert.ok(writerPid);
 
-    // 2. Ordinary concurrent send without delivery is still blocked with 409 send_in_progress.
+    // 2. Non-queued concurrent send without delivery is still blocked with 409 send_in_progress.
     const overlapId = randomUUID();
-    await assert.rejects(client.send(publicId, 'overlap', overlapId), {
+    await assert.rejects(client.send(publicId, 'overlap', overlapId, { queueIfBusy: false }), {
       status: 409,
       code: 'send_in_progress',
     });

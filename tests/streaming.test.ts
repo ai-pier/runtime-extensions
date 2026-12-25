@@ -264,8 +264,12 @@ test(
       b = await setup();
     const publicId = (await a.list()).sessions[0].id;
     const observed: string[] = [];
-    const stop = b.subscribe((event) => observed.push(event.type));
+    const ready = gate();
+    const stop = b.subscribe((event) => observed.push(event.type), {
+      onReady: () => ready.resolve(),
+    });
     t.after(stop);
+    await ready.promise;
     const send = a.send(publicId, 'a question', request);
     await first.promise;
     const partial = await b.read(publicId);
