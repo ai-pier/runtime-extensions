@@ -4,7 +4,9 @@ import { codexTurnEnd } from '@ai-pier/codex-runtime/protocol';
 import { z } from 'zod';
 import { PierError, validateQuestionResponse } from '@ai-pier/core';
 import type { PendingQuestion, QuestionResponse } from '@ai-pier/core';
+import { answerItem, questionSchema, questionCard } from '../../question-answers.ts';
 import { liveRequests } from './approvals.ts';
+import { argumentsOf, objectValue } from './legacy-tools.ts';
 import { decode, type FullThread } from './protocol.ts';
 import type { CodexRpc } from './transport.ts';
 
@@ -39,6 +41,63 @@ export function questionReplies(text: string) {
     return replies.safeParse(JSON.parse(text.slice(replyStart.length, -replyEnd.length))).data;
   } catch {
     return;
+  }
+}
+
+function asyncQuestionId(source: string, index: number) {
+  return JSON.stringify([asyncTool, source, index]);
+}
+
+export function asyncReplyItems(items: Item[], responses: z.infer<typeof replies>) {
+  const byId = new Map<string, z.infer<typeof questions>[number]>();
+  for (const item of items) {
+    const prompts = asyncQuestions(item);
+    if (!prompts) continue;
+    const source = typeof item.sourceMessageId === 'string' ? item.sourceMessageId : item.id;
+    if (prompts.length === 1) byId.set(source, prompts[0]);
+    prompts.forEach((prompt, index) => byId.set(asyncQuestionId(source, index), prompt));
+  }
+  return responses.map(({ questionItemId, question, answer }) => {
+    const prompt = byId.get(questionItemId);
+    return answerItem({ question: prompt?.title ?? question, options: prompt?.options }, [answer]);
+  });
+}
+
+const inputQuestions = z.object({
+  questions: z
+    .array(questionSchema.extend({ id: label, isSecret: z.literal(false).optional() }))
+    .min(1),
+});
+const values = z.array(label);
+const inputResult = z.object({
+  answers: z.record(
+    z.string(),
+    z.union([values, z.object({ answers: values }).transform((v) => v.answers)]),
+  ),
+});
+
+export function inputAnswers(item: Item) {
+  const input = inputQuestions.safeParse(argumentsOf(item.arguments)).data;
+  if (!input) return;
+  const ids = new Set(input.questions.map((q) => q.id));
+  if (ids.size !== input.questions.length) return;
+  const output = argumentsOf(item.contentItems);
+  const candidates = Array.isArray(output)
+    ? output.flatMap((part) => {
+        const block = objectValue(part);
+        return block?.type === 'text' || block?.type === 'input_text' || block?.type === 'inputText'
+          ? [argumentsOf(block.text)]
+          : [];
+      })
+    : [output];
+  for (const candidate of candidates) {
+    const result = inputResult.safeParse(candidate).data;
+    if (!result || Object.keys(result.answers).some((id) => !ids.has(id))) continue;
+    return questionCard(
+      input.questions.map((q) =>
+        answerItem(q, Object.hasOwn(result.answers, q.id) ? result.answers[q.id] : undefined),
+      ),
+    );
   }
 }
 
@@ -85,7 +144,7 @@ export function asyncCards(thread: FullThread, turnId: string): PendingQuestion[
     if (answered.has(source) || (thread.historyMode === 'legacy' && /^item-\d+$/.test(source)))
       continue;
     for (const [index, prompt] of prompts.entries()) {
-      const id = JSON.stringify([asyncTool, source, index]);
+      const id = asyncQuestionId(source, index);
       if (answered.has(id) || Buffer.byteLength(id) > 512) continue;
       const options = prompt.options?.map((label) => ({ label, value: label }));
       cards.set(id, {

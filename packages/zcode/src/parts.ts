@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { PierError, type Message, type ToolBody, type ToolBodyRef } from '@ai-pier/core';
 import { z } from 'zod';
+import { askUserQuestion } from '../../question-answers.ts';
 import { decodeJson, type MessageRow, type PartRow } from './schema.ts';
 
 const identities = {
@@ -132,6 +133,17 @@ export function projectPart(
     const state = data.state;
     const start = state.time?.start;
     const end = state.time?.end;
+    if (data.tool === 'AskUserQuestion' && state.status === 'completed') {
+      const card = askUserQuestion(state.input?.questions, state.output ?? '');
+      if (card)
+        return {
+          ...message,
+          role: 'tool',
+          nativeType: 'tool.completed',
+          ...(end !== undefined && { completedAt: new Date(end).toISOString() }),
+          ...card,
+        };
+    }
     const status =
       state.status === 'pending' ? 'unknown' : state.status === 'error' ? 'failed' : state.status;
     const ref: ToolBodyRef = { turnId, itemId: row.id, revision: revision(row) };

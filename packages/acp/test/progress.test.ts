@@ -110,3 +110,77 @@ test('ACP observation carries a superseding steps tool outside the delta without
     ['userMessage', 'toolCall'],
   );
 });
+
+test('ACP updates replace a running question in place and keep the answers inline', () => {
+  const start = [
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Choose' } },
+    {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'ask',
+      name: 'ask_question',
+      status: 'in_progress',
+      rawInput: {
+        questions: [
+          { question: 'Features?', options: ['One, two', 'Three'], is_multi_select: true },
+          { question: 'Notes?' },
+        ],
+      },
+    },
+  ];
+  const output = {
+    output: 'Duration: 1s\nA1: One, two, custom, text\nA2: line 1\nline 2 (write-in)',
+  };
+  const update = { sessionUpdate: 'tool_call_update', toolCallId: 'ask', rawOutput: output };
+  const pending = buildSnapshotFromAcpUpdates('s', [...start, update]);
+  assert.equal(pending.messages[1].presentation?.kind, 'tool');
+  assert.equal(pending.toolBodies.size, 1);
+  const finished = [...start, update, { ...update, status: 'completed' }];
+  const snapshot = buildSnapshotFromAcpUpdates('s', finished);
+  const { page } = projectSnapshot('s', snapshot, { state: 'idle' }, { toolBodies: 'on-demand' });
+  assert.equal(page.messages.length, 2);
+  assert.equal(page.messages[0].phase, 'commentary');
+  assert.equal(page.messages[1].id, pending.messages[1].id);
+  assert.equal(snapshot.toolBodies.size, 0);
+  assert.deepEqual(page.messages[1].presentation, {
+    kind: 'questions',
+    status: 'answered',
+    items: [
+      { question: 'Features?', answers: ['One, two', 'custom, text'], writeIn: true },
+      { question: 'Notes?', answers: ['line 1\nline 2'], writeIn: true },
+    ],
+  });
+  const failed = buildSnapshotFromAcpUpdates('s', [...finished, { ...update, status: 'failed' }]);
+  assert.equal(failed.messages[1].presentation?.kind, 'tool');
+  assert.equal(failed.toolBodies.size, 1);
+});
+
+test('only explicit skips or numbered answers complete an ACP question card', () => {
+  const project = (rawOutput: string, status = 'completed') =>
+    buildSnapshotFromAcpUpdates('s', [
+      {
+        sessionUpdate: 'tool_call',
+        title: 'ask_question',
+        status,
+        rawOutput,
+        args: { questions: [{ question: 'One?' }, { question: 'Two?' }] },
+      },
+    ]).messages[0].presentation;
+  for (const output of [
+    'User declined',
+    'User skipped',
+    'No answers provided.',
+    'A1:\nA2: (skipped)',
+  ]) {
+    assert.deepEqual(project('Created At: 1\nDuration: 2\n' + output), {
+      kind: 'questions',
+      status: 'skipped',
+      items: ['One?', 'Two?'].map((question) => ({ question, answers: [], skipped: true })),
+    });
+  }
+  for (const output of ['', 'not understood', 'A3: invalid', 'A1: x\nA1: y']) {
+    assert.equal(project(output)?.kind, 'tool');
+  }
+  for (const status of ['failed', 'cancelled', 'pending', 'unknown']) {
+    assert.equal(project('A1: Yes', status)?.kind, 'tool');
+  }
+});

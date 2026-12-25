@@ -402,9 +402,10 @@ export function buildSnapshotFromRows(
       }
 
       const calls = Array.isArray(row.tool_calls) ? row.tool_calls : [];
+      const plannerIndex = i;
+      let firstQuestion: number | undefined;
       let completedAtSetByTool = false;
       if (calls.length > 0) {
-        const plannerIndex = i;
         // Gather immediately following GENERIC tool outputs corresponding to this planner step.
         const genericOutputs: RawTranscriptRow[] = [];
         let cursor = i + 1;
@@ -435,6 +436,7 @@ export function buildSnapshotFromRows(
                 : undefined;
             if (cachedStatus === 'interrupted') batchHasInterrupted = true;
             else if (cachedStatus === 'running') batchHasRunning = true;
+            if (cachedMessage.presentation?.kind === 'questions') firstQuestion ??= messages.length;
             messages.push(cachedMessage);
             const cachedBody = reuse?.bodies.get(bodyKey);
             if (cachedBody) toolBodies.set(bodyKey, cachedBody);
@@ -483,7 +485,7 @@ export function buildSnapshotFromRows(
             messages.push(message);
             continue;
           }
-          const { presentation, body } = buildToolPresentation(
+          const { presentation, body, text } = buildToolPresentation(
             name,
             itemId,
             args,
@@ -491,21 +493,21 @@ export function buildSnapshotFromRows(
             status,
             exitCode,
           );
-          const rev = createHash('sha256').update(JSON.stringify(body)).digest('hex');
-          const bodyEntry: StoredToolBody = {
-            turnId: currentTurnId,
-            itemId,
-            revision: rev,
-            body,
-          };
-          toolBodies.set(bodyKey, bodyEntry);
-          reuse?.bodies.set(bodyKey, bodyEntry);
+          if (body) {
+            const revision = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+            const bodyEntry = { turnId: currentTurnId, itemId, revision, body };
+            toolBodies.set(bodyKey, bodyEntry);
+            reuse?.bodies.set(bodyKey, bodyEntry);
+          } else {
+            firstQuestion ??= messages.length;
+            reuse?.bodies.delete(bodyKey);
+          }
           const message: Message = {
             id: bodyKey,
             turnId: currentTurnId,
             nativeType: 'toolCall',
             role: 'tool',
-            text: presentation.command?.title || name,
+            text,
             ...(at && { at }),
             ...(resultAt && { completedAt: resultAt }),
             presentation,
@@ -520,7 +522,7 @@ export function buildSnapshotFromRows(
       }
 
       if (typeof row.content === 'string' && row.content.length > 0) {
-        const key = `agent:${i}`;
+        const key = `agent:${plannerIndex}`;
         const cached = reuse?.messages.get(key);
         if (cached) seedAt(cached.at);
         const at = cached ? cached.at : getAt();
@@ -537,7 +539,8 @@ export function buildSnapshotFromRows(
             ...(at && { at }),
           } satisfies Message);
         if (!cached) reuse?.messages.set(key, message);
-        messages.push(message);
+        if (firstQuestion === undefined) messages.push(message);
+        else messages.splice(firstQuestion, 0, message);
       }
       if (meta && !completedAtSetByTool) {
         const plannerAt = getAt();

@@ -900,3 +900,129 @@ test('Claude parallel TaskUpdate rollback recomputes subsequent snapshots accura
     ],
   });
 });
+
+test('AskUserQuestion upgrades the paired native call using structured answers before text', () => {
+  const questions = [
+    {
+      question: 'Cities?',
+      multiSelect: true,
+      options: [{ label: 'Paris, TX' }, { label: 'London' }],
+    },
+    { question: 'When?', options: [{ label: 'Today' }] },
+  ];
+  const call = row('ask', 'assistant', [
+    { type: 'tool_use', name: 'AskUserQuestion', id: 'q', input: { questions } },
+  ]);
+  const result = (content: string, is_error = false) =>
+    row('answer', 'user', [{ type: 'tool_result', tool_use_id: 'q', content, is_error }]);
+  const text =
+    'User has answered your questions: "Cities?"="London", "When?"="Today". You can now continue.';
+  const answers = { 'Cities?': 'Paris, TX, London', 'When?': 'Tomorrow' };
+  const messages = convertMessages([call, { ...result(text), toolUseResult: { answers } }], id);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].id, 'ask:0');
+  assert.match(messages[0].text, /Tomorrow/);
+  assert.deepEqual(messages[0].presentation, {
+    kind: 'questions',
+    status: 'answered',
+    items: [
+      { question: 'Cities?', answers: ['Paris, TX', 'London'] },
+      { question: 'When?', answers: ['Tomorrow'], writeIn: true },
+    ],
+  });
+  assert.deepEqual(convertMessages([call, result(text)], id)[0].presentation, {
+    kind: 'questions',
+    status: 'answered',
+    items: [
+      { question: 'Cities?', answers: ['London'] },
+      { question: 'When?', answers: ['Today'] },
+    ],
+  });
+  for (const rows of [[call], [call, result('unrecognized')], [call, result(text, true)]]) {
+    assert.equal(convertMessages(rows, id)[0].presentation?.kind, 'tool');
+  }
+});
+
+function answeredQuestions(questions: unknown[], toolUseResult: unknown, content = 'Result') {
+  const call = row('ask', 'assistant', [
+    { type: 'tool_use', name: 'AskUserQuestion', id: 'q', input: { questions } },
+  ]);
+  const result = row('answer', 'user', [{ type: 'tool_result', tool_use_id: 'q', content }]);
+  return convertMessages([call, { ...result, toolUseResult }], id)[0].presentation;
+}
+
+test('AskUserQuestion treats native no-preference and unanswered annotations as skips', () => {
+  const questions = ['One?', 'Two?'].map((question) => ({ question, options: [{ label: 'A' }] }));
+  for (const unanswered of ['skipped', 'replied_in_chat', 'dismissed']) {
+    const result = {
+      answers: { 'One?': '[No preference]', 'Two?': 'A' },
+      annotations: { 'Two?': { unanswered } },
+    };
+    assert.deepEqual(answeredQuestions(questions, result), {
+      kind: 'questions',
+      status: 'skipped',
+      items: questions.map(({ question }) => ({ question, answers: [], skipped: true })),
+    });
+  }
+  assert.deepEqual(
+    answeredQuestions(questions, {
+      answers: { 'One?': '[No preference]', 'Two?': 'A' },
+      annotations: { 'Two?': { unanswered: 'unknown' } },
+    }),
+    {
+      kind: 'questions',
+      status: 'answered',
+      items: [
+        { question: 'One?', answers: [], skipped: true },
+        { question: 'Two?', answers: ['A'] },
+      ],
+    },
+  );
+});
+
+test('AskUserQuestion preserves free responses without guessing between multiple questions', () => {
+  const question = { question: 'Where?' };
+  const result = { answers: {}, response: '  Near the lake\nby the park  ' };
+  assert.deepEqual(answeredQuestions([question], result), {
+    kind: 'questions',
+    status: 'answered',
+    items: [{ question: 'Where?', answers: ['Near the lake\nby the park'], writeIn: true }],
+  });
+  const ambiguous = answeredQuestions([question, { question: 'When?' }], result);
+  assert.ok(ambiguous?.kind === 'tool');
+  assert.match(JSON.stringify(ambiguous.output), /Near the lake/);
+});
+
+test('AskUserQuestion requires complete quoted pairs and prefers a complete multi-select match', () => {
+  const questions = [
+    {
+      question: 'Cities?',
+      multiSelect: true,
+      options: ['Paris', 'Paris, TX', 'TX, USA'].map((label) => ({ label })),
+    },
+    { question: 'Notes?' },
+  ];
+  const parse = (text: string) =>
+    answeredQuestions(questions, undefined, 'User has answered your questions: ' + text);
+  assert.deepEqual(
+    parse(
+      '"Cities?"="Paris, TX, USA", "Notes?"="say \\"hi\\"". You can now continue with the user\'s answers in mind.',
+    ),
+    {
+      kind: 'questions',
+      status: 'answered',
+      items: [
+        { question: 'Cities?', answers: ['Paris', 'TX, USA'] },
+        { question: 'Notes?', answers: ['say "hi"'] },
+      ],
+    },
+  );
+  for (const malformed of [
+    '"Cities?"="Paris", "Notes?"="unfinished',
+    '"Cities?"="Paris", "Cities?"="Paris, TX"',
+    '"Cities?"="Paris",',
+    '"Cities?"="Paris" trailing text',
+    'bad "Cities?"="Paris"',
+  ])
+    assert.equal(parse(malformed)?.kind, 'tool', malformed);
+});

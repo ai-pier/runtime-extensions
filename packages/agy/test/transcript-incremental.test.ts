@@ -382,3 +382,50 @@ test('same-inode same-length overwrite and middle-overwrite-then-append invalida
     true,
   );
 });
+
+test('answered ask_question follows its introduction across transcript appends and reuse', async (t) => {
+  const { profile, file } = await setupProfile();
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const questions = [
+    { question: 'Which?', options: ['A', 'A, B', 'B', 'C'], is_multi_select: true },
+    { question: 'Why?', options: ['Default'] },
+    { question: 'When?' },
+    { question: 'Where?', options: ['Home'] },
+  ];
+  const result = (content: string) => JSON.stringify({ type: 'GENERIC', status: 'DONE', content });
+  const planner = plannerRow(1, 'Please choose', {
+    tool_calls: [
+      { name: 'read_file' },
+      { name: 'ask_question', args: { questions } },
+      { name: 'write_file' },
+    ],
+  });
+  await writeFile(file, [userRow(0, 'Start'), planner, result('read')].join('\n') + '\n');
+  const pending = await readTranscriptSnapshot(profile, nativeId);
+  assert.equal(pending?.messages[2].presentation?.kind, 'tool');
+  const output =
+    'Created At: 1\nCompleted At: 2\nDuration: 1\nA1: A, B, C\nA2: First\nSecond (write-in)\nA4: Office';
+  await appendFile(file, [result(output), result('written')].join('\n') + '\n');
+  const answered = await readTranscriptSnapshot(profile, nativeId);
+  assert.ok(answered);
+  assert.deepEqual(
+    answered.messages.map((m) => m.presentation?.kind ?? m.text),
+    ['Start', 'tool', 'Please choose', 'questions', 'tool'],
+  );
+  assert.deepEqual(answered.messages[3].presentation, {
+    kind: 'questions',
+    status: 'answered',
+    items: [
+      { question: 'Which?', answers: ['A, B', 'C'] },
+      { question: 'Why?', answers: ['First\nSecond'], writeIn: true },
+      { question: 'When?', answers: [], skipped: true },
+      { question: 'Where?', answers: ['Office'], writeIn: true },
+    ],
+  });
+  await appendFile(file, plannerRow(5, 'Thanks') + '\n');
+  const reused = await readTranscriptSnapshot(profile, nativeId);
+  assert.ok(reused);
+  assert.equal(reused.messages[3], answered.messages[3]);
+  assert.equal(reused.messages.at(-1)?.text, 'Thanks');
+  assert.deepEqual([...reused.toolBodies.keys()], ['turn-0/step-1-tool-0', 'turn-0/step-1-tool-2']);
+});

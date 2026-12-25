@@ -7,6 +7,8 @@ import {
   type ToolBody,
   type TurnSummary,
 } from '@ai-pier/core';
+import { z } from 'zod';
+import { answerItem, explicitSkip, questionSchema, questionCard } from '../../question-answers.ts';
 import type { AcpSessionUpdate } from './protocol.ts';
 
 import { parsePlanSteps, parseProgress, projectAcpItems, type ProgressItem } from './progress.ts';
@@ -108,6 +110,30 @@ function fileChangesFromTool(
   return undefined;
 }
 
+const askQuestions = z
+  .array(questionSchema.extend({ is_multi_select: z.boolean().optional() }))
+  .min(1);
+
+function numberedAnswers(raw: unknown, output: string) {
+  const questions = askQuestions.safeParse(raw).data;
+  if (!questions) return;
+  const text = output.trim().replace(/^(?:(?:Created At|Completed At|Duration):[^\n]*\n\s*)+/i, '');
+  const parts = text.split(/^A(\d+):[ \t]*/m);
+  if (parts.length === 1 && !explicitSkip(text)) return;
+  if (/^Encountered error\b/i.test(parts[0])) return;
+  const answers = new Map<number, string>();
+  for (let i = 1; i < parts.length; i += 2) {
+    const index = Number(parts[i]) - 1;
+    if (index < 0 || index >= questions.length || answers.has(index)) return;
+    answers.set(index, parts[i + 1].trim());
+  }
+  return questionCard(
+    questions.map((q, index) =>
+      answerItem({ ...q, multiSelect: q.is_multi_select }, answers.get(index)),
+    ),
+  );
+}
+
 export function buildToolPresentation(
   name: string,
   callId: string,
@@ -118,7 +144,20 @@ export function buildToolPresentation(
   explicitTitle?: string,
   explicitKind?: string,
   explicitChanges?: FileChange[],
-): { presentation: Extract<Presentation, { kind: 'tool' }>; body: ToolBody } {
+): {
+  presentation: Extract<Presentation, { kind: 'tool' | 'questions' }>;
+  text: string;
+  body?: ToolBody;
+} {
+  if (
+    (name === 'ask_question' || (name === 'tool' && explicitTitle === 'ask_question')) &&
+    status === 'completed' &&
+    !exitCode &&
+    typeof output === 'string'
+  ) {
+    const card = numberedAnswers(args.questions, output);
+    if (card) return card;
+  }
   const commandText = str(args.CommandLine) || str(args.command);
   const commandTitle =
     str(args.toolSummary) || (explicitTitle && explicitTitle !== commandText ? explicitTitle : '');
@@ -157,7 +196,7 @@ export function buildToolPresentation(
     ...(changes && { changes }),
   };
 
-  return { presentation, body };
+  return { presentation, body, text: explicitTitle || command?.title || name };
 }
 
 export function buildSnapshotFromAcpUpdates(
@@ -366,9 +405,9 @@ export function buildSnapshotFromAcpUpdates(
           ? 'failed'
           : rawStatus === 'completed'
             ? 'completed'
-            : rawStatus === 'in_progress' || rawStatus === 'pending'
+            : rawStatus === 'in_progress' || rawStatus === 'pending' || rawStatus === 'running'
               ? 'running'
-              : rawStatus === 'cancelled' || rawStatus === 'canceled'
+              : rawStatus === 'cancelled' || rawStatus === 'canceled' || rawStatus === 'interrupted'
                 ? 'interrupted'
                 : (existing?.status ?? 'unknown');
       const exitCode = typeof outputText === 'string' ? parseExitCode(outputText) : undefined;
@@ -389,7 +428,7 @@ export function buildSnapshotFromAcpUpdates(
                 presentation: progress,
               };
       } else {
-        const { presentation, body } = buildToolPresentation(
+        const { presentation, body, text } = buildToolPresentation(
           name,
           itemId,
           args,
@@ -400,19 +439,18 @@ export function buildSnapshotFromAcpUpdates(
           toolKind,
           diffChanges,
         );
-        const rev = createHash('sha256').update(JSON.stringify(body)).digest('hex');
-        toolBodies.set(`${turnId}/${itemId}`, {
-          turnId,
-          itemId,
-          revision: rev,
-          body,
-        });
+        if (body) {
+          const revision = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+          toolBodies.set(`${turnId}/${itemId}`, { turnId, itemId, revision, body });
+        } else {
+          toolBodies.delete(`${turnId}/${itemId}`);
+        }
         items[msgIndex] = {
           id: `${turnId}/${itemId}`,
           turnId,
           nativeType: 'toolCall',
           role: 'tool',
-          text: title || name,
+          text,
           presentation,
         };
       }

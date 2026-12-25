@@ -14,7 +14,7 @@ import { imagesOf } from './images.ts';
 import { isRolloutTool, rolloutToolSource } from './legacy.ts';
 import { isCustomExec } from './legacy-tools.ts';
 import { isUpdatePlanTool, planExplanation, planSteps } from './plan.ts';
-import { asyncQuestions, questionReplies } from './questions.ts';
+import { asyncQuestions, asyncReplyItems, inputAnswers, questionReplies } from './questions.ts';
 import type { FullThread } from './protocol.ts';
 
 type Item = FullThread['turns'][number]['items'][number];
@@ -54,10 +54,16 @@ function lines(value: unknown, separator = '\n'): string {
 function status(native: unknown, success: unknown): StepStatus {
   if (success === false || native === 'failed' || native === 'error' || native === 'declined')
     return 'failed';
-  if (success === true || native === 'completed' || native === 'success') return 'completed';
-  if (native === 'inProgress' || native === 'running') return 'running';
+  if (
+    native === 'inProgress' ||
+    native === 'running' ||
+    native === 'pending' ||
+    native === 'in_progress'
+  )
+    return 'running';
   if (native === 'interrupted' || native === 'cancelled' || native === 'canceled')
     return 'interrupted';
+  if (success === true || native === 'completed' || native === 'success') return 'completed';
   return 'unknown';
 }
 
@@ -199,20 +205,17 @@ function display(p: Item, turn: Turn, threadId: string): Message[] {
   switch (p.type) {
     case 'userMessage': {
       const content = Array.isArray(p.content) ? p.content : [];
-      const text = content
-        .map((v) => {
-          if (v?.type === 'skill' || v?.type === 'mention') return '@' + str(v.name);
-          if (!['text', 'input_text', 'inputText'].includes(v?.type)) return '';
-          const value = str(v.text);
-          return (
-            questionReplies(value)
-              ?.map((reply) => reply.answer)
-              .join('\n') ?? value
-          );
-        })
-        .filter(Boolean)
-        .join('\n');
-      const messages = text ? [msg('user', text)] : [];
+      const text: string[] = [];
+      const replies: NonNullable<ReturnType<typeof questionReplies>> = [];
+      for (const part of content) {
+        if (part?.type === 'skill' || part?.type === 'mention') text.push('@' + str(part.name));
+        if (!['text', 'input_text', 'inputText'].includes(part?.type)) continue;
+        const value = str(part.text);
+        const answers = questionReplies(value);
+        if (answers) replies.push(...answers);
+        else if (value) text.push(value);
+      }
+      const messages = text.length ? [msg('user', text.join('\n'))] : [];
       const photos = imagesOf(p, turn.id, threadId);
       for (const [i, raw] of content.entries()) {
         const a = object(raw);
@@ -230,6 +233,15 @@ function display(p: Item, turn: Turn, threadId: string): Message[] {
           }),
           id: base.id + '/attachment/' + i,
         });
+      }
+      if (replies.length) {
+        const answer = msg('user', replies.map((reply) => reply.answer).join('\n'), {
+          kind: 'questions',
+          status: 'answered',
+          items: asyncReplyItems(turn.items, replies),
+        });
+        if (text.length) answer.id += '/questions';
+        messages.push(answer);
       }
       return messages;
     }
@@ -283,6 +295,23 @@ function display(p: Item, turn: Turn, threadId: string): Message[] {
     case 'dynamicToolCall': {
       const name = [str(p.namespace), str(p.tool)].filter(Boolean).join('.');
       const callStatus = status(p.status, p.success);
+      if (
+        p.tool === 'request_user_input' &&
+        (callStatus === 'completed' || (callStatus === 'unknown' && isRolloutTool(p)))
+      ) {
+        const card = inputAnswers(p);
+        if (card) {
+          const answer = msg('tool', card.text, card.presentation);
+          if (
+            !answer.completedAt &&
+            timestamp !== undefined &&
+            typeof p.durationMs === 'number' &&
+            p.durationMs >= 0
+          )
+            answer.completedAt = new Date(timestamp + p.durationMs).toISOString();
+          return [answer];
+        }
+      }
       if (isUpdatePlanTool(p.tool) && callStatus !== 'failed' && callStatus !== 'interrupted') {
         const steps = planSteps(p.arguments);
         if (steps?.length)

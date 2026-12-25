@@ -3,6 +3,7 @@ import { blocksFrom } from './synthetic-messages.ts';
 import { projectTurns, terminalStops, type HistoryRow } from './turns.ts';
 export { latestOpenTurn, unfinishedTurns } from './turns.ts';
 import { PierError, type Message, type Presentation } from '@ai-pier/core';
+import { askUserQuestion } from '../../question-answers.ts';
 import {
   applyResult,
   attachment,
@@ -615,7 +616,19 @@ export function convertMessages(
           if (!call) messages.push({ ...base, role: 'tool', text: tool.name, presentation: tool });
           if (
             call?.nativeType === 'tool_use' &&
-            call.presentation.name === 'TaskList' &&
+            tool.name === 'AskUserQuestion' &&
+            tool.status === 'completed'
+          ) {
+            const result = object(rowToolResult);
+            const text = extractResultText(block.content);
+            const card = askUserQuestion(object(tool.input).questions, text, result);
+            if (card) Object.assign(call, card);
+            else if (typeof result.response === 'string' && !text.includes(result.response.trim()))
+              tool.output = { content: tool.output, response: result.response };
+          }
+          if (
+            call?.nativeType === 'tool_use' &&
+            tool.name === 'TaskList' &&
             tool.status === 'completed'
           ) {
             let synced = false;
