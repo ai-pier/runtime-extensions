@@ -2,6 +2,7 @@ import { PierError } from '@ai-pier/core';
 import type { AgyRpc } from './transport.ts';
 
 const MAX_AUTH_REOPENS = 3;
+const MAX_TIMEOUT_DELAY_MS = 2_147_483_647;
 export const DEFAULT_MAX_SESSIONS_PER_TRANSPORT = 12;
 export const DEFAULT_IDLE_TRANSPORT_TIMEOUT_MS = 5 * 60_000;
 
@@ -104,9 +105,9 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
     config.maxSessionsPerTransport,
     DEFAULT_MAX_SESSIONS_PER_TRANSPORT,
   );
-  const idleTimeoutMs = resolvePositiveInt(
-    config.idleTransportTimeoutMs,
-    DEFAULT_IDLE_TRANSPORT_TIMEOUT_MS,
+  const idleTimeoutMs = Math.min(
+    resolvePositiveInt(config.idleTransportTimeoutMs, DEFAULT_IDLE_TRANSPORT_TIMEOUT_MS),
+    MAX_TIMEOUT_DELAY_MS,
   );
   let adapterClosed = false;
   let active: SlotEntry | undefined;
