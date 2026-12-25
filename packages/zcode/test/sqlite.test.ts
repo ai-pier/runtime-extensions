@@ -567,3 +567,58 @@ test('foreign tool aliases cannot replace native call identity or duration facts
     await f.close();
   }
 });
+
+test('SQLite keeps completed AskUserQuestion answers inline even when tool bodies are deferred', async (t) => {
+  const f = await sqliteFixture();
+  t.after(() => f.close());
+  f.message('u', 'user', 0);
+  f.message('a', 'assistant', 1);
+  const input = {
+    questions: [
+      { question: 'Where?', options: [{ label: 'Home', value: 'home_id' }] },
+      { question: 'Notes?' },
+    ],
+  };
+  const notes = 'x'.repeat(33000);
+  const output = JSON.stringify({ answers: { 'Where?': ['home_id'], 'Notes?': notes } });
+  for (const [index, [status, value]] of [
+    ['completed', output],
+    ['completed', 'User declined'],
+    ['completed', 'unrecognized'],
+    ['completed', 'User has answered your questions: "Where?"="home_id", "Notes?"="incomplete'],
+    ['running', output],
+    ['error', output],
+  ].entries()) {
+    f.part('p' + index, 'a', index, {
+      type: 'tool',
+      tool: 'AskUserQuestion',
+      callID: 'call' + index,
+      state: {
+        status,
+        input,
+        output: value,
+        time: { start: 1000, end: 2800 },
+        error: status === 'error' ? 'failed' : undefined,
+      },
+    });
+  }
+  const source = createZCodeStore(f.dbPath);
+  const page = source.read('s', { toolBodies: 'on-demand' });
+  const [answered, skipped, ...tools] = page.messages.map((m) => m.presentation);
+  assert.equal(page.messages[0].completedAt, new Date(2800).toISOString());
+  assert.deepEqual(answered, {
+    kind: 'questions',
+    status: 'answered',
+    items: [
+      { question: 'Where?', answers: ['Home'] },
+      { question: 'Notes?', answers: [notes] },
+    ],
+  });
+  assert.deepEqual(source.read('s').messages[0].presentation, answered);
+  assert.deepEqual(skipped, {
+    kind: 'questions',
+    status: 'skipped',
+    items: input.questions.map(({ question }) => ({ question, answers: [], skipped: true })),
+  });
+  assert.ok(tools.every((tool) => tool?.kind === 'tool' && tool.bodyRef));
+});

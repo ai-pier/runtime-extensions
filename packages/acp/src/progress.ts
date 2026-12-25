@@ -129,7 +129,12 @@ export function projectAcpItems(items: readonly ProgressItem[], currentTurnId: s
       lastToolIndexByTurn.set(item.turnId, messages.length);
       continue;
     }
-    if (item.turnId && (item.presentation?.kind === 'tool' || item.presentation?.kind === 'plan')) {
+    if (
+      item.turnId &&
+      (item.presentation?.kind === 'tool' ||
+        item.presentation?.kind === 'plan' ||
+        item.presentation?.kind === 'questions')
+    ) {
       lastToolIndexByTurn.set(item.turnId, messages.length);
     }
     messages.push(item);

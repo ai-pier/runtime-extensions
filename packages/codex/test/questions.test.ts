@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createCodexAdapter, type CodexRpc } from '../src/index.ts';
+import { history } from '../src/messages.ts';
+import { applyLegacyToolOutput, legacyToolCall } from '../src/legacy-tools.ts';
 import type { FullThread } from '../src/protocol.ts';
 import { paginatedFixture } from './pagination-fixture.ts';
 
@@ -115,7 +117,13 @@ test('async questions steer only the current turn and reconcile native replies b
   assert.deepEqual((await fresh.adapter.read('one')).pendingQuestions, [next]);
   const refreshed = await adapter.read('one');
   assert.deepEqual(refreshed.pendingQuestions, [next]);
-  assert.equal(refreshed.messages.find((m) => m.role === 'user')?.text, 'Away');
+  const reply = refreshed.messages.find((m) => m.role === 'user');
+  assert.equal(reply?.text, 'Away');
+  assert.deepEqual(reply?.presentation, {
+    kind: 'questions',
+    status: 'answered',
+    items: [{ question: 'Where?', answers: ['Away'] }],
+  });
   await assert.rejects(adapter.answerQuestion!('one', response, 'again'), {
     code: 'question_stale',
   });
@@ -274,4 +282,182 @@ test('stdio owners consume only outstanding input frames without rejoining their
     });
   }
   stop();
+});
+
+test('mixed user input keeps plain text separate from structured asynchronous replies', () => {
+  const { thread } = fixture();
+  const replies = [
+    { questionItemId: 'a', question: 'Where?', answer: 'Home' },
+    { questionItemId: 'b', question: 'When?', answer: 'Now' },
+  ];
+  thread.turns[0].items = [
+    {
+      id: 'mixed',
+      type: 'userMessage',
+      content: [
+        { type: 'input_text', text: 'Continue' },
+        {
+          type: 'text',
+          text:
+            '<send_user_message_question_reply>' +
+            JSON.stringify(replies) +
+            '</send_user_message_question_reply>',
+        },
+      ],
+    },
+  ];
+  const messages = history(thread, 'on-demand');
+  assert.deepEqual(
+    messages.map((m) => [m.role, m.text]),
+    [
+      ['user', 'Continue'],
+      ['user', 'Home\nNow'],
+    ],
+  );
+  assert.notEqual(messages[0].id, messages[1].id);
+  assert.equal(messages[0].presentation, undefined);
+  assert.deepEqual(messages[1].presentation, {
+    kind: 'questions',
+    status: 'answered',
+    items: [
+      { question: 'Where?', answers: ['Home'] },
+      { question: 'When?', answers: ['Now'] },
+    ],
+  });
+});
+
+test('async replies recover full titles and identify write-ins by the original question ID', () => {
+  const { thread } = fixture();
+  const title = '界'.repeat(180) + '\nWhere?';
+  const reply = {
+    questionItemId: '["request_user_input_async","original",1]',
+    question: title.slice(0, 170),
+    answer: 'Garden',
+  };
+  thread.turns[0].items = [
+    {
+      ...ask,
+      sourceMessageId: 'original',
+      questions: [{ title: 'Why?' }, { title, options: ['Home', 'Away'] }],
+    },
+    {
+      id: 'reply',
+      type: 'userMessage',
+      content: [
+        {
+          type: 'inputText',
+          text:
+            '<send_user_message_question_reply>' +
+            JSON.stringify([reply]) +
+            '</send_user_message_question_reply>',
+        },
+      ],
+    },
+  ];
+  assert.deepEqual(history(thread).at(-1)?.presentation, {
+    kind: 'questions',
+    status: 'answered',
+    items: [{ question: title, answers: ['Garden'], writeIn: true }],
+  });
+});
+
+test('paginated inputText requires completion and uses duration only without an end time', () => {
+  const { thread } = fixture();
+  const project = (answers: unknown, status: string, completedAtMs?: number) => {
+    thread.turns[0].items = [
+      {
+        id: 'input',
+        type: 'dynamicToolCall',
+        tool: 'request_user_input',
+        arguments: { questions: [{ id: 'a', question: 'Where?' }] },
+        contentItems: [{ type: 'inputText', text: JSON.stringify({ answers }) }],
+        status,
+        startedAtMs: 1000,
+        durationMs: 450,
+        completedAtMs,
+      },
+    ];
+    return history(thread, 'on-demand')[0];
+  };
+  const answers = { a: { answers: ['Home'] } };
+  const answered = project(answers, 'completed');
+  assert.deepEqual(answered.presentation, {
+    kind: 'questions',
+    status: 'answered',
+    items: [{ question: 'Where?', answers: ['Home'] }],
+  });
+  assert.equal(answered.completedAt, new Date(1450).toISOString());
+  const skipped = project({}, 'completed', 1800);
+  assert.deepEqual(skipped.presentation, {
+    kind: 'questions',
+    status: 'skipped',
+    items: [{ question: 'Where?', answers: [], skipped: true }],
+  });
+  assert.equal(skipped.completedAt, new Date(1800).toISOString());
+  assert.equal(project(answers, 'unknown').presentation?.kind, 'tool');
+  assert.equal(project({}, 'unknown').presentation?.kind, 'tool');
+});
+
+test('blocking user input matches IDs in RPC and rollout results and preserves tool diagnostics', () => {
+  const { thread } = fixture();
+  const questions = [
+    { id: 'a', question: 'Where?', options: [{ label: 'Home' }] },
+    { id: 'b', question: 'When?', options: [{ label: 'Now' }] },
+    { id: 'c', question: 'Why?' },
+  ];
+  const custom = 'x'.repeat(1500);
+  const answers = { b: [custom], a: { answers: ['Home'] } };
+  const result = JSON.stringify({ answers });
+  const expected = {
+    kind: 'questions',
+    status: 'answered',
+    items: [
+      { question: 'Where?', answers: ['Home'] },
+      { question: 'When?', answers: [custom], writeIn: true },
+      { question: 'Why?', answers: [], skipped: true },
+    ],
+  };
+  const project = (contentItems: unknown, status = 'completed', success?: boolean) => {
+    thread.turns[0].items = [
+      {
+        id: 'ask',
+        type: 'dynamicToolCall',
+        tool: 'request_user_input',
+        arguments: { questions },
+        contentItems,
+        status,
+        success,
+      },
+    ];
+    return history(thread, 'on-demand')[0].presentation;
+  };
+  for (const output of [result, { answers }, [{ type: 'text', text: result }]]) {
+    assert.deepEqual(project(output), expected);
+  }
+  assert.deepEqual(project({ answers: {} }), {
+    kind: 'questions',
+    status: 'skipped',
+    items: questions.map(({ question }) => ({ question, answers: [], skipped: true })),
+  });
+  for (const status of ['running', 'inProgress', 'failed', 'interrupted', 'unknown']) {
+    assert.equal(project(result, status)?.kind, 'tool');
+  }
+  assert.equal(project(result, 'completed', false)?.kind, 'tool');
+  for (const invalid of ['{', {}, { answers: { wrong: [] } }, { answers: { a: [1] } }]) {
+    assert.equal(project(invalid)?.kind, 'tool');
+  }
+  const item = legacyToolCall(
+    {
+      type: 'function_call',
+      call_id: 'call',
+      name: 'request_user_input',
+      arguments: JSON.stringify({ questions }),
+    },
+    undefined,
+  );
+  assert.ok(item);
+  applyLegacyToolOutput(item, { output: [{ type: 'input_text', text: result }] }, undefined);
+  thread.turns[0].items = [item];
+  thread.historyMode = 'legacy';
+  assert.deepEqual(history(thread, 'on-demand')[0].presentation, expected);
 });

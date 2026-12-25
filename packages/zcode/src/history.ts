@@ -55,13 +55,15 @@ export function readHistorySnapshot(
     );
   // Remove heavy tool bodies inside SQLite before transferring them to the daemon.
   const strip = `(CASE WHEN json_valid(data) THEN json_extract(data, '$.type') = 'tool' AND (${options.toolBodies === 'on-demand' ? '1' : 'length(CAST(data AS BLOB)) > 32768'}) ELSE 0 END)`;
+  // Read completed answers before deferral. Unrecognized results still use the original bodyRef.
+  const question = `json_extract(data, '$.tool') IS 'AskUserQuestion' AND json_extract(data, '$.state.status') IS 'completed'`;
   const liveOwner = schema.deleted.has('message')
     ? ' AND NOT EXISTS (SELECT 1 FROM message AS owner WHERE owner.id = part.message_id AND owner.session_id = part.session_id AND owner.time_deleted IS NOT NULL)'
     : '';
   const rows = budget.rows(
     db,
     `SELECT id, message_id, session_id, sequence, time_created, time_updated, length(CAST(data AS BLOB)) AS raw_bytes, ${strip} AS body_omitted,
-    CASE WHEN ${strip} THEN json_remove(data, '$.state.input', '$.state.output', '$.state.error', '$.state.raw') ELSE data END AS data
+    CASE WHEN ${strip} AND NOT (${question}) THEN json_remove(data, '$.state.input', '$.state.output', '$.state.error', '$.state.raw') ELSE data END AS data
     FROM part WHERE session_id = ?${notDeleted(schema, 'part')}${liveOwner} ORDER BY sequence, time_created, id LIMIT ?`,
     [nativeId, readBudgets.parts + 1],
     readBudgets.parts,
