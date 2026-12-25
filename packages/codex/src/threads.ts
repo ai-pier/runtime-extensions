@@ -18,12 +18,29 @@ function statusPriority(type: string): number {
   }
 }
 
+function validRecencyAt(value: number | null | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function mergeOptionalRecencyAt(
+  primary: number | null | undefined,
+  secondary: number | null | undefined,
+): number | null | undefined {
+  const a = validRecencyAt(primary);
+  const b = validRecencyAt(secondary);
+  if (a !== undefined && b !== undefined) return Math.max(a, b);
+  if (a !== undefined) return a;
+  if (b !== undefined) return b;
+  return primary !== undefined ? primary : secondary;
+}
+
 function preserveGroupMetadata(primary: Thread, samePathCandidates: readonly Thread[]): Thread {
   let section = primary.section;
   let projectId = primary.projectId;
+  let recencyAt = primary.recencyAt;
   // Resolve each group field independently by freshness (newest updatedAt, then later observation).
   // A newer explicit `null` (ungrouped) blocks any older grouped snapshot from backfilling it.
-  if (section === undefined || projectId === undefined) {
+  if (section === undefined || projectId === undefined || validRecencyAt(recencyAt) === undefined) {
     const orderedByFreshness = samePathCandidates
       .map((candidate, index) => ({ candidate, index }))
       .sort((a, b) => b.candidate.updatedAt - a.candidate.updatedAt || b.index - a.index);
@@ -31,14 +48,28 @@ function preserveGroupMetadata(primary: Thread, samePathCandidates: readonly Thr
       if (section === undefined && candidate.section !== undefined) section = candidate.section;
       if (projectId === undefined && candidate.projectId !== undefined)
         projectId = candidate.projectId;
-      if (section !== undefined && projectId !== undefined) break;
+      recencyAt = mergeOptionalRecencyAt(recencyAt, candidate.recencyAt);
+      if (
+        section !== undefined &&
+        projectId !== undefined &&
+        validRecencyAt(recencyAt) !== undefined
+      ) {
+        break;
+      }
     }
   }
-  if (section === primary.section && projectId === primary.projectId) return primary;
+  if (
+    section === primary.section &&
+    projectId === primary.projectId &&
+    recencyAt === primary.recencyAt
+  ) {
+    return primary;
+  }
   return {
     ...primary,
     ...(section !== undefined && { section }),
     ...(projectId !== undefined && { projectId }),
+    ...(recencyAt !== undefined && { recencyAt }),
   };
 }
 
@@ -174,10 +205,12 @@ export async function reconcileListedThreads(
       if (!authoritative || authoritative.ephemeral) continue;
       const matched = await findMatchingPathCandidate(candidates, authoritative.path);
       if (matched) {
+        const mergedRecencyAt = mergeOptionalRecencyAt(authoritative.recencyAt, matched.recencyAt);
         result.push({
           ...matched,
           ...authoritative,
           updatedAt: Math.max(matched.updatedAt, authoritative.updatedAt),
+          ...(mergedRecencyAt !== undefined && { recencyAt: mergedRecencyAt }),
           name: authoritative.name ?? matched.name,
           preview: authoritative.preview || matched.preview,
           section: authoritative.section !== undefined ? authoritative.section : matched.section,

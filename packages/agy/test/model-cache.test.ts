@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -10,6 +11,7 @@ import {
   DEFAULT_AGY_MODEL_FRESH_TTL_MS,
   DEFAULT_AGY_MODEL_STALE_TTL_MS,
 } from '../src/model-cache.ts';
+import { mockRpc } from './mock-rpc.ts';
 
 function catalog(modelId: string, current?: ReplyModels['current']): ReplyModels {
   return {
@@ -195,4 +197,130 @@ printf 'gemini-4-neon-high  Gemini 4 Neon (High)\\n'
   assert.ok(appFirst.models.some((m) => m.id === 'gemini-4-neon'));
   assert.ok(appSecond.models.some((m) => m.id === 'pro'));
   assert.equal((await readFile(countFile, 'utf8')).trim().split('\n').length, 2);
+});
+
+test('configOptions-only ACP responses and updates do not poison cached model efforts or aliases', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-cache-poison-'));
+  const work = join(dir, 'work');
+  const profile = join(dir, 'profile');
+  await mkdir(work, { recursive: true });
+  await mkdir(profile, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const stubCli = join(dir, 'fake-agy');
+  await writeFile(
+    stubCli,
+    `#!/bin/sh
+printf 'gemini-4-neon-low     Gemini Neon (Low)\\n'
+printf 'gemini-4-neon-high    Gemini Neon (High)\\n'
+printf 'gemini-4-neon-xhigh   Gemini Neon (XHigh)\\n'
+printf 'gemini-helium-medium  Gemini Helium (Medium)\\n'
+printf 'gemini-helium-high    Gemini Helium (High)\\n'
+`,
+  );
+  await chmod(stubCli, 0o755);
+
+  const partialConfigOptions = (currentModel: string, currentEffort: string) => [
+    {
+      id: 'model',
+      currentValue: currentModel,
+      options: [
+        { value: 'gemini-4-neon', name: 'Gemini Neon' },
+        { value: 'gemini-helium', name: 'Gemini Helium' },
+      ],
+    },
+    {
+      id: 'thought_level',
+      currentValue: currentEffort,
+      options:
+        currentModel === 'gemini-helium'
+          ? [
+              { value: 'medium', name: 'Medium' },
+              { value: 'high', name: 'High' },
+            ]
+          : [
+              { value: 'low', name: 'Low' },
+              { value: 'high', name: 'High' },
+              { value: 'xhigh', name: 'XHigh' },
+            ],
+    },
+  ];
+
+  const { rpc, emit } = mockRpc((method, params) => {
+    if (method === 'session/new') {
+      return {
+        sessionId: randomUUID(),
+        models: {
+          currentModelId: 'gemini-4-neon-high',
+          availableModels: [
+            { modelId: 'gemini-4-neon-low', name: 'Gemini Neon (Low)' },
+            { modelId: 'gemini-4-neon-high', name: 'Gemini Neon (High)' },
+            { modelId: 'gemini-4-neon-xhigh', name: 'Gemini Neon (XHigh)' },
+            { modelId: 'gemini-helium-medium', name: 'Gemini Helium (Medium)' },
+            { modelId: 'gemini-helium-high', name: 'Gemini Helium (High)' },
+          ],
+        },
+        modes: { currentModeId: 'default', availableModes: [] },
+        configOptions: partialConfigOptions('gemini-4-neon', 'high'),
+      };
+    }
+    if (method === 'session/set_config_option') {
+      if (params.configId === 'model' && params.value === 'gemini-helium') {
+        return { configOptions: partialConfigOptions('gemini-helium', 'high') };
+      }
+      return { configOptions: partialConfigOptions('gemini-helium', String(params.value)) };
+    }
+    if (method === 'session/prompt') return { stopReason: 'end_turn' };
+    if (method === 'session/list') return { sessions: [] };
+    if (method === 'session/close') return {};
+    throw new Error('Unexpected RPC method: ' + method);
+  });
+
+  const adapter = createAgyAdapter({
+    profile,
+    executable: stubCli,
+    rpc,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => adapter.close?.());
+
+  // Switch model via session/set_config_option returning configOptions without availableModels.
+  const first = await adapter.create!(work, 'Start on helium', [], {
+    model: 'gemini-helium',
+    effort: 'medium',
+  });
+
+  // Also emit a live config_option_update notification without availableModels.
+  emit({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: first.nativeId,
+      update: {
+        sessionUpdate: 'config_option_update',
+        configOptions: partialConfigOptions('gemini-helium', 'high'),
+      },
+    },
+  });
+
+  // Session-local currentSettings still tracks the config_option_update, while the
+  // shared model cache keeps full efforts and aliases for non-current model `gemini-4-neon`.
+  const replyCatalog = await adapter.replyModels!(first.nativeId);
+  assert.equal(replyCatalog.current?.model, 'gemini-helium');
+  assert.equal(replyCatalog.current?.effort, 'high');
+
+  const catalog = await adapter.createModels!(work);
+  const neon = catalog.models.find((m) => m.id === 'gemini-4-neon');
+  assert.deepEqual(
+    neon?.efforts.map((e) => e.id),
+    ['low', 'high', 'xhigh'],
+  );
+  assert.ok(neon?.aliases?.includes('gemini-4-neon-xhigh'));
+
+  // Subsequent create on `gemini-4-neon` with `xhigh` must succeed rather than throwing 409.
+  await adapter.create!(work, 'Use neon xhigh', [], {
+    model: 'gemini-4-neon',
+    effort: 'xhigh',
+  });
 });

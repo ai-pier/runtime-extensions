@@ -178,7 +178,10 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
 
   function recordAcpModels(result: AcpSessionInitResult, entry?: ManagedSession) {
     const catalog = parseModelsFromAcp(result, entry?.currentSettings?.model);
-    if (catalog.models.length > 0) {
+    // Only seed the shared model cache from full ACP model listings; configOptions-only
+    // responses (e.g. session/set_config_option or config_option_update) omit effort variants
+    // and aliases for every non-current model and would poison the cache for subsequent turns.
+    if (catalog.models.length > 0 && (result.models?.availableModels?.length ?? 0) > 0) {
       ensureModelCacheAuthFresh();
       modelCache.seed(catalog);
     }

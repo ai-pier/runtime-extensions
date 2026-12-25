@@ -413,11 +413,15 @@ export function createHistory({
       activity: currentActivity,
     } = projectAgySnapshot(nativeId, snapshot, activity, selection);
 
+    const transcriptSelection = snapshot.lastReplyModel
+      ? currentSelection(currentModels()?.models ?? [], snapshot.lastReplyModel)
+      : undefined;
     const baseSelection =
-      entry?.currentSettings ??
-      (snapshot.lastReplyModel
-        ? currentSelection(currentModels()?.models ?? [], snapshot.lastReplyModel)
-        : undefined);
+      entry?.currentSettings?.model || entry?.currentSettings?.effort
+        ? entry.currentSettings
+        : transcriptSelection || entry?.currentSettings
+          ? { ...transcriptSelection, ...entry?.currentSettings }
+          : undefined;
     const effectivePermissionMode = entry?.skipPermissions
       ? agyFullAccessModeId
       : entry?.loaded

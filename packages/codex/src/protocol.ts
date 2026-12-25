@@ -15,6 +15,7 @@ export const thread = z.object({
   path: z.string().nullish(),
   cwd: z.string(),
   updatedAt: z.number(),
+  recencyAt: z.number().nullish(),
   name: z.string().nullish(),
   preview: z.string(),
   historyMode: z.enum(['legacy', 'paginated']).optional(),
@@ -77,16 +78,26 @@ export function normalizeThreadUpdatedAt(
     : data.updatedAt;
 }
 
+export function normalizeThreadRecencyAt(data: Pick<Thread, 'recencyAt'>): number | undefined {
+  return typeof data.recencyAt === 'number' && Number.isFinite(data.recencyAt) && data.recencyAt > 0
+    ? data.recencyAt
+    : undefined;
+}
+
 export function summary(
   data: Thread,
   rolloutUpdatedAtSec?: number,
   nativeGroups?: readonly SessionNativeGroup[],
 ): NativeSession {
+  const recencyAtSec = normalizeThreadRecencyAt(data);
   return {
     nativeId: data.id,
     title: data.name || data.preview.slice(0, 180) || `Codex · ${data.id.slice(0, 8)}`,
     cwd: data.cwd,
     updatedAt: new Date(normalizeThreadUpdatedAt(data, rolloutUpdatedAtSec) * 1000).toISOString(),
+    ...(recencyAtSec !== undefined && {
+      recencyAt: new Date(recencyAtSec * 1000).toISOString(),
+    }),
     ...(nativeGroups?.length && { nativeGroups }),
   };
 }
