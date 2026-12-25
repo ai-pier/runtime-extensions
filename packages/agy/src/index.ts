@@ -117,7 +117,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
   const observerId = randomUUID();
   const listeners = new Set<(hint: NativeChange) => void>();
   const fileWatchers = new Set<() => void>();
-  const registry = createSessionRegistry();
+  const registry = createSessionRegistry(() => transportPool.reapDraining());
   const { managed } = registry;
   const replayCaptures = new Map<string, AcpSessionUpdate[]>();
 
@@ -239,6 +239,8 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     onFrame: events.handleRpcFrame,
     readAuthFingerprint,
     isBusy: isTransportBusy,
+    maxSessionsPerTransport: options.maxSessionsPerTransport,
+    idleTransportTimeoutMs: options.idleTransportTimeoutMs,
     onAuthRotate: ({ slot, draining, drainingCount }) => {
       modelCache.clear();
       modelCacheAuthFingerprint = readAuthFingerprint();
@@ -248,6 +250,16 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         reason: 'auth_changed',
         draining,
         drainingCount,
+      });
+    },
+    onRecycleRotate: ({ slot, reason, draining, drainingCount, sessionOpens }) => {
+      diagnostics.publish({
+        stage: 'transport-rotation',
+        slot,
+        reason,
+        draining,
+        drainingCount,
+        sessionOpens,
       });
     },
     onDrainingSettled: ({ slot, drainingCount, residedMs }) => {
@@ -275,6 +287,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     isClosed,
     runReadOnlyRpc: transportPool.runReadOnlyRpc,
     tryLeaseRpc: transportPool.tryLease,
+    recordSessionOpen: transportPool.recordSessionOpen,
     unloadSession: registry.unloadSession,
     recordAcpModels,
     discoverModels,

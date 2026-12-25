@@ -40,6 +40,10 @@ export interface AgyOptions {
   checkWriters?: (profile: string, nativeIds: readonly string[]) => Promise<Set<string>>;
   watchFiles?: boolean;
   observeFiles?: (profile: string, publish: (change: NativeChange) => void) => Promise<() => void>;
+  /** Maximum session opens (`new`/`fork`/`resume`/`load`) per transport before graceful rotation. Defaults to 12. */
+  maxSessionsPerTransport?: number;
+  /** Idle timeout (ms) before recycling a transport that opened at least one session. Defaults to 5 minutes. */
+  idleTransportTimeoutMs?: number;
 }
 
 export interface StreamedAssistantSegment {
@@ -233,7 +237,7 @@ export type ChangePublisher = (change: NativeChange) => void;
 const idleSessionTimeoutMs = 30_000;
 const maxIdleLoadedSessions = 8;
 
-export function createSessionRegistry() {
+export function createSessionRegistry(onSessionUnloaded?: () => void) {
   const managed = new Map<string, ManagedSession>();
   function getOrCreateManaged(
     info: Pick<NativeSession, 'nativeId' | 'cwd' | 'title' | 'updatedAt'>,
@@ -290,6 +294,8 @@ export function createSessionRegistry() {
       await rpc?.request('session/close', { sessionId: entry.nativeId }, { timeoutMs: 5_000 });
     } catch {
       // Ignore close failures on disconnected transports.
+    } finally {
+      onSessionUnloaded?.();
     }
   }
 

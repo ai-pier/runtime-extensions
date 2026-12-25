@@ -1,4 +1,12 @@
-import type { PierMcpAccess, ReplyModels, ReplySettings, SessionMcpProvider } from '@ai-pier/core';
+import { randomUUID } from 'node:crypto';
+import type {
+  NativeStreamUpdate,
+  PierMcpAccess,
+  ReplyImage,
+  ReplyModels,
+  ReplySettings,
+  SessionMcpProvider,
+} from '@ai-pier/core';
 import { agyFullAccessModeId, resolveAcpSelection, type AcpSessionInitResult } from './protocol.ts';
 import type {
   ActiveTurn,
@@ -14,6 +22,42 @@ export function promptTransition(stopReason: unknown) {
   return stopReason === 'cancelled' || stopReason === 'canceled'
     ? 'turn.interrupted'
     : 'turn.completed';
+}
+
+export function createActiveTurn(params: {
+  rpc: AgyRpc;
+  text: string;
+  images: readonly ReplyImage[];
+  baseTurnCount: number;
+  localBaseAnchored: boolean;
+  requestId?: string;
+  onStream?: (update: NativeStreamUpdate) => void;
+}): ActiveTurn {
+  return {
+    turnId: `turn-${params.baseTurnCount}-${randomUUID().slice(0, 8)}`,
+    rpc: params.rpc,
+    promptOwner: 1,
+    steerQueue: Promise.resolve(),
+    questions: new Map(),
+    requestId: params.requestId,
+    userText: params.text,
+    userImages: [...params.images],
+    baseTurnCount: params.baseTurnCount,
+    localBaseAnchored: params.localBaseAnchored,
+    steers: [],
+    startedAt: new Date().toISOString(),
+    onStream: params.onStream,
+    closedStreams: new Set(),
+    streamSegmentSeq: 0,
+    streamedById: new Map(),
+    liveAccumulated: new Map(),
+    livePhases: new Map(),
+    liveChanged: new Set(),
+    liveSegmentIndex: 0,
+    seenToolCallIds: new Set(),
+    liveUpdates: [],
+    admitted: false,
+  };
 }
 
 // The active turn and its submission share a single ordered list of confirmed steers.

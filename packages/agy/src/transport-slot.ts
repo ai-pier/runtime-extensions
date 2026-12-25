@@ -2,6 +2,14 @@ import { PierError } from '@ai-pier/core';
 import type { AgyRpc } from './transport.ts';
 
 const MAX_AUTH_REOPENS = 3;
+export const DEFAULT_MAX_SESSIONS_PER_TRANSPORT = 12;
+export const DEFAULT_IDLE_TRANSPORT_TIMEOUT_MS = 5 * 60_000;
+
+function resolvePositiveInt(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+export type TransportRotationReason = 'auth_changed' | 'session_budget' | 'idle_recycle';
 
 interface SlotEntry {
   promise: Promise<AgyRpc>;
@@ -12,6 +20,8 @@ interface SlotEntry {
   rotationNotified: boolean;
   nullNotified: boolean;
   leases: number;
+  sessionOpens: number;
+  idleTimer?: NodeJS.Timeout;
   retiredAt?: number;
   closing?: Promise<void>;
   stopObserver?: () => void;
@@ -29,6 +39,13 @@ export interface AuthRotationEvent {
   drainingCount: number;
 }
 
+export interface TransportRecycleEvent {
+  reason: Exclude<TransportRotationReason, 'auth_changed'>;
+  draining: boolean;
+  drainingCount: number;
+  sessionOpens: number;
+}
+
 export interface DrainingSettledEvent {
   drainingCount: number;
   residedMs: number;
@@ -38,12 +55,14 @@ export interface TransportSlotManager {
   acquire(): Promise<AcquiredRpc>;
   /** Atomically lease an existing RPC only if it is still the active, non-stale transport. */
   tryLease(rpc: AgyRpc): (() => void) | undefined;
+  /** Record a session open (`new`/`fork`/`resume`/`load`) on `rpc`; gracefully rotates when budget is reached. */
+  recordSessionOpen(rpc: AgyRpc): void;
   invalidate(staleRpc: AgyRpc): void;
   /** Retire a specific RPC if it is still active or draining; busy transports drain gracefully. */
   retire(staleRpc: AgyRpc): void;
   /** Re-check current active transport against on-disk auth state and reap any now-idle retired transports. */
   reconcileAuth(): boolean;
-  /** Close any retired transports whose active turns, approvals, and in-flight leases have all settled. */
+  /** Close any retired transports whose active turns, approvals, and in-flight leases have all settled, and sync idle recycle. */
   reapDraining(): void;
   /** Report whether `rpc` is retired, detached, closed, or behind current on-disk auth state. */
   isStale(rpc: AgyRpc): boolean;
@@ -58,8 +77,14 @@ export interface TransportSlotConfig {
   readAuthFingerprint?: () => string | undefined;
   /** Returns true when `rpc` still owns active turns or pending approvals and must drain before closing. */
   isBusy?: (rpc: AgyRpc) => boolean;
-  /** Diagnostic callback invoked once per retired transport after state detachment completes. */
+  /** Maximum session opens per transport before graceful rotation. Defaults to 12. */
+  maxSessionsPerTransport?: number;
+  /** Idle timeout (ms) before recycling a transport that opened at least one session. Defaults to 5 minutes. */
+  idleTransportTimeoutMs?: number;
+  /** Diagnostic callback invoked once per retired transport when auth changes. */
   onAuthRotate?: (event: AuthRotationEvent) => void;
+  /** Diagnostic callback invoked once per retired transport for non-auth recycling (`session_budget` / `idle_recycle`). */
+  onRecycleRotate?: (event: TransportRecycleEvent) => void;
   /** Diagnostic callback invoked when a previously draining transport finally closes and leaves the pool. */
   onDrainingSettled?: (event: DrainingSettledEvent) => void;
 }
@@ -75,6 +100,14 @@ export interface TransportSlotConfig {
  * - Background closes never block fresh session creation and are fully awaited on `close()`.
  */
 export function createTransportSlot(config: TransportSlotConfig): TransportSlotManager {
+  const maxSessions = resolvePositiveInt(
+    config.maxSessionsPerTransport,
+    DEFAULT_MAX_SESSIONS_PER_TRANSPORT,
+  );
+  const idleTimeoutMs = resolvePositiveInt(
+    config.idleTransportTimeoutMs,
+    DEFAULT_IDLE_TRANSPORT_TIMEOUT_MS,
+  );
   let adapterClosed = false;
   let active: SlotEntry | undefined;
   const draining = new Set<SlotEntry>();
@@ -82,6 +115,13 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
   const pendingConnects = new Set<Promise<void>>();
   let fixedObserved = false;
   let fixedStopObserver: (() => void) | undefined;
+
+  const clearEntryIdleTimer = (entry: SlotEntry) => {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = undefined;
+    }
+  };
 
   const trackClosing = (task: Promise<void>): Promise<void> => {
     const settled = task.catch(() => {});
@@ -109,10 +149,23 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
     config.onFrame(entry.rpc, null);
   };
 
-  const notifyAuthRotationOnce = (entry: SlotEntry, isDraining: boolean) => {
+  const notifyRotationOnce = (
+    entry: SlotEntry,
+    reason: TransportRotationReason,
+    isDraining: boolean,
+  ) => {
     if (entry.rotationNotified) return;
     entry.rotationNotified = true;
-    config.onAuthRotate?.({ draining: isDraining, drainingCount: draining.size });
+    if (reason === 'auth_changed') {
+      config.onAuthRotate?.({ draining: isDraining, drainingCount: draining.size });
+    } else {
+      config.onRecycleRotate?.({
+        reason,
+        draining: isDraining,
+        drainingCount: draining.size,
+        sessionOpens: entry.sessionOpens,
+      });
+    }
   };
 
   const notifyDrainingSettledIfNeeded = (entry: SlotEntry) => {
@@ -123,6 +176,7 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
   };
 
   const detachEntry = (entry: SlotEntry, stopObserver: boolean) => {
+    clearEntryIdleTimer(entry);
     entry.closed = true;
     const wasDraining = draining.delete(entry);
     if (stopObserver) {
@@ -144,6 +198,28 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
   const isEntryBusy = (entry: SlotEntry): boolean =>
     entry.leases > 0 || (entry.rpc !== undefined && config.isBusy?.(entry.rpc) === true);
 
+  const syncActiveIdleTimer = () => {
+    if (adapterClosed || config.fixedRpc || !active) return;
+    const entry = active;
+    if (!entry.rpc || entry.closed || entry.retired || entry.rpc.closed) {
+      clearEntryIdleTimer(entry);
+      return;
+    }
+    if (entry.sessionOpens <= 0 || isEntryBusy(entry)) {
+      clearEntryIdleTimer(entry);
+      return;
+    }
+    if (entry.idleTimer) return;
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = undefined;
+      if (adapterClosed || active !== entry) return;
+      if (!entry.rpc || entry.closed || entry.retired || entry.rpc.closed) return;
+      if (entry.sessionOpens <= 0 || isEntryBusy(entry)) return;
+      retireEntry(entry, 'idle_recycle');
+    }, idleTimeoutMs);
+    entry.idleTimer.unref();
+  };
+
   const closeEntryTransport = (entry: SlotEntry): Promise<void> => {
     if (entry.closing) return entry.closing;
     const rpc = entry.rpc;
@@ -164,17 +240,18 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
     }
   };
 
-  const retireEntry = (entry: SlotEntry, notifyRotation: boolean): void => {
+  const retireEntry = (entry: SlotEntry, reason: TransportRotationReason): void => {
     entry.retired = true;
+    clearEntryIdleTimer(entry);
     if (active === entry) active = undefined;
     if (!entry.rpc) {
       // Still connecting: connectPromise handler observes `entry.retired` and closes on arrival.
-      if (notifyRotation) notifyAuthRotationOnce(entry, false);
+      notifyRotationOnce(entry, reason, false);
       return;
     }
     if (entry.closed || entry.rpc.closed) {
       closeEntry(entry);
-      if (notifyRotation) notifyAuthRotationOnce(entry, false);
+      notifyRotationOnce(entry, reason, false);
       return;
     }
     if (isEntryBusy(entry)) {
@@ -182,14 +259,15 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
         entry.retiredAt = Date.now();
         draining.add(entry);
       }
-      if (notifyRotation) notifyAuthRotationOnce(entry, true);
+      notifyRotationOnce(entry, reason, true);
       return;
     }
     void closeEntryTransport(entry);
-    if (notifyRotation) notifyAuthRotationOnce(entry, false);
+    notifyRotationOnce(entry, reason, false);
   };
 
   const createRelease = (entry: SlotEntry): (() => void) => {
+    clearEntryIdleTimer(entry);
     entry.leases += 1;
     let released = false;
     return () => {
@@ -198,6 +276,8 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
       entry.leases = Math.max(0, entry.leases - 1);
       if (entry.retired) {
         tryCloseDraining(entry);
+      } else if (active === entry) {
+        syncActiveIdleTimer();
       }
     };
   };
@@ -245,7 +325,8 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
     }
 
     const currentFingerprint = config.readAuthFingerprint?.();
-    if (active && active.authFingerprint !== currentFingerprint) retireEntry(active, true);
+    if (active && active.authFingerprint !== currentFingerprint)
+      retireEntry(active, 'auth_changed');
 
     if (active) {
       const current = active;
@@ -263,7 +344,7 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
         throw disconnectedError();
       }
       if (isFingerprintStale(current.authFingerprint)) {
-        retireEntry(current, true);
+        retireEntry(current, 'auth_changed');
         return reopenOrThrow(remainingReopens);
       }
       return grantLease(current, rpc, wasEstablished);
@@ -286,6 +367,7 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
       rotationNotified: false,
       nullNotified: false,
       leases: 0,
+      sessionOpens: 0,
     };
     active = entry;
 
@@ -311,7 +393,7 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
             closeEntry(entry);
             rejectEntry(disconnectedError());
             const closingTask = closeRpcInBackground(rpc);
-            notifyAuthRotationOnce(entry, false);
+            notifyRotationOnce(entry, 'auth_changed', false);
             return closingTask;
           }
           entry.rpc = rpc;
@@ -347,7 +429,7 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
       throw disconnectedError();
     }
     if (isFingerprintStale(entry.authFingerprint)) {
-      retireEntry(entry, true);
+      retireEntry(entry, 'auth_changed');
       return reopenOrThrow(remainingReopens);
     }
     return grantLease(entry, rpc, false);
@@ -364,10 +446,23 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
         return undefined;
       }
       if (config.readAuthFingerprint && config.readAuthFingerprint() !== active.authFingerprint) {
-        retireEntry(active, true);
+        retireEntry(active, 'auth_changed');
         return undefined;
       }
       return createRelease(active);
+    },
+    recordSessionOpen(rpc) {
+      if (adapterClosed || config.fixedRpc) return;
+      const entry = findEntryByRpc(rpc);
+      if (!entry || entry.closed) return;
+      entry.sessionOpens += 1;
+      if (active === entry && !entry.retired && entry.sessionOpens >= maxSessions) {
+        retireEntry(entry, 'session_budget');
+        return;
+      }
+      if (active === entry) {
+        syncActiveIdleTimer();
+      }
     },
     invalidate(staleRpc) {
       if (config.fixedRpc) return;
@@ -383,7 +478,7 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
       const entry = findEntryByRpc(staleRpc);
       if (!entry) return;
       if (active === entry) {
-        retireEntry(entry, true);
+        retireEntry(entry, 'auth_changed');
       } else {
         tryCloseDraining(entry);
       }
@@ -394,13 +489,14 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
       if (active && !active.closed && !active.rpc?.closed) {
         const currentFingerprint = config.readAuthFingerprint?.();
         if (active.authFingerprint !== currentFingerprint) {
-          retireEntry(active, true);
+          retireEntry(active, 'auth_changed');
           rotated = true;
         }
       }
       for (const entry of [...draining]) {
         tryCloseDraining(entry);
       }
+      syncActiveIdleTimer();
       return rotated;
     },
     reapDraining() {
@@ -408,6 +504,7 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
       for (const entry of [...draining]) {
         tryCloseDraining(entry);
       }
+      syncActiveIdleTimer();
     },
     isStale(rpc) {
       if (rpc.closed) return true;
@@ -436,6 +533,7 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
       draining.clear();
       await Promise.all(
         entries.map(async (entry) => {
+          clearEntryIdleTimer(entry);
           entry.closed = true;
           entry.stopObserver?.();
           entry.stopObserver = undefined;

@@ -18,25 +18,15 @@ import {
   type ReplyModels,
   type ToolBodyRef,
 } from '@ai-pier/core';
-import {
-  acpSessionInitResult,
-  acpSessionListResult,
-  agyFullAccessModeId,
-  currentSelection,
-  decodeAcp,
-  toAcpMcpServers,
-  type AcpSessionUpdate,
-} from './protocol.ts';
+import { agyFullAccessModeId, currentSelection, type AcpSessionUpdate } from './protocol.ts';
 import { projectAgySnapshot } from './progress.ts';
 import {
   buildHistoryPage,
-  buildSnapshotFromAcpUpdates,
   listActiveChildSummaries,
   listStoredSessions,
   lookupStoredSession,
   mapWithConcurrency,
   mergeSnapshots,
-  normalizeTimestamp,
   readStoredImage,
   readTranscriptSnapshot,
   resolveStoredToolBody,
@@ -45,6 +35,7 @@ import {
   type StoredSession,
   type TranscriptSnapshot,
 } from './store.ts';
+import { createHistoryRpc } from './history-rpc.ts';
 import { groupChildrenByParent, resolveSessionWaitItems } from './wait-tracker.ts';
 import { agyExecutablePresent } from './cli-presence.ts';
 import { resolveAgySessionAccess, type ForkCapability } from './fork-capability.ts';
@@ -71,6 +62,7 @@ interface HistoryContext {
   isClosed: () => boolean;
   runReadOnlyRpc: RunReadOnlyRpc;
   tryLeaseRpc: (rpc: AgyRpc) => (() => void) | undefined;
+  recordSessionOpen: (rpc: AgyRpc) => void;
   unloadSession: (entry: ManagedSession) => Promise<void>;
   recordAcpModels: RecordAcpModels;
   discoverModels: (model?: string, readOptions?: AgyModelReadOptions) => Promise<ReplyModels>;
@@ -88,6 +80,7 @@ export function createHistory({
   isClosed,
   runReadOnlyRpc,
   tryLeaseRpc,
+  recordSessionOpen,
   unloadSession,
   recordAcpModels,
   discoverModels,
@@ -96,8 +89,17 @@ export function createHistory({
   forkCapability,
 }: HistoryContext) {
   const { mcp } = options;
-  const replayReads = new Map<string, Promise<TranscriptSnapshot>>();
   const inheritedPrefixes = new LRUCache<string, TranscriptSnapshot>({ max: 32 });
+  const { listFromRpc, loadReplaySnapshot } = createHistoryRpc({
+    mcp,
+    managed,
+    replayCaptures,
+    runReadOnlyRpc,
+    tryLeaseRpc,
+    recordSessionOpen,
+    unloadSession,
+    recordAcpModels,
+  });
 
   // Single convergence point for the approval projection: a request whose owning
   // transport is gone can never be answered, so drop it before any state is derived.
@@ -105,35 +107,6 @@ export function createHistory({
     if (!entry) return;
     const staleAt = reconcilePendingApprovals(entry);
     if (staleAt) publish({ nativeId: entry.nativeId, scope: 'session' });
-  }
-  async function listFromRpc(): Promise<StoredSession[]> {
-    return runReadOnlyRpc(false, async (rpc) => {
-      const sessions: StoredSession[] = [];
-      const seenCursors = new Set<string>();
-      let cursor: string | undefined;
-      do {
-        const raw = await rpc.request('session/list', cursor ? { cursor } : {}, {
-          timeoutMs: 15_000,
-        });
-        const page = decodeAcp(acpSessionListResult, raw, 'session/list');
-        for (const item of page.sessions) {
-          sessions.push({
-            nativeId: item.sessionId,
-            title: (item.title ?? '').trim(),
-            cwd: item.cwd,
-            updatedAt: normalizeTimestamp(item.updatedAt),
-          });
-        }
-        cursor = page.nextCursor ?? undefined;
-        if (cursor) {
-          if (seenCursors.has(cursor)) {
-            throw new PierError('agy_protocol', 'Agy CLI 返回了重复的分页游标。', 502);
-          }
-          seenCursors.add(cursor);
-        }
-      } while (cursor);
-      return sessions;
-    });
   }
 
   async function resolveStoredOrRpcSession(nativeId: string): Promise<StoredSession> {
@@ -252,65 +225,6 @@ export function createHistory({
     const entry = managed.get(session.nativeId);
     pruneStaleApprovals(entry);
     return resolveAgySessionAccess(session, writers, entry, Boolean(steerTarget(entry)));
-  }
-
-  async function loadReplaySnapshot(nativeId: string, cwd: string): Promise<TranscriptSnapshot> {
-    const inFlight = replayReads.get(nativeId);
-    if (inFlight) return inFlight;
-
-    const task = (async () => {
-      const entry = managed.get(nativeId);
-      const wasLoaded = entry?.loaded === true && Boolean(entry.rpc && !entry.rpc.closed);
-      const preferBypass = Boolean(
-        entry?.skipPermissions || entry?.preferredMode === agyFullAccessModeId,
-      );
-      const runReplay = async (rpc: AgyRpc, keepLoaded: boolean) => {
-        const replayMcp =
-          keepLoaded && entry?.mcpAccess && mcp
-            ? toAcpMcpServers(mcp.servers(entry.mcpAccess))
-            : [];
-        const updates: AcpSessionUpdate[] = [];
-        replayCaptures.set(nativeId, updates);
-        try {
-          const raw = await rpc.request(
-            'session/load',
-            { sessionId: nativeId, cwd, mcpServers: replayMcp },
-            { timeoutMs: 25_000 },
-          );
-          const init = decodeAcp(acpSessionInitResult, raw, 'session/load');
-          // Avoid clobbering an unloaded session's remembered preferredMode with a cold replay's default mode.
-          recordAcpModels(init, keepLoaded ? entry : undefined);
-        } finally {
-          replayCaptures.delete(nativeId);
-        }
-        if (!keepLoaded && !entry?.activeTurn) {
-          try {
-            await rpc.request('session/close', { sessionId: nativeId }, { timeoutMs: 5_000 });
-          } catch {
-            // Ignore close error after read-only replay.
-          }
-        }
-        return buildSnapshotFromAcpUpdates(nativeId, updates);
-      };
-      if (wasLoaded && entry?.rpc) {
-        const release = tryLeaseRpc(entry.rpc);
-        if (release) {
-          try {
-            return await runReplay(entry.rpc, true);
-          } finally {
-            release();
-          }
-        }
-        if (!entry.activeTurn && entry.pendingApprovals.size === 0) {
-          await unloadSession(entry);
-        }
-      }
-      return runReadOnlyRpc(preferBypass, (rpc) => runReplay(rpc, false));
-    })().finally(() => {
-      replayReads.delete(nativeId);
-    });
-    replayReads.set(nativeId, task);
-    return task;
   }
 
   async function hydrateInheritedPrefix(
