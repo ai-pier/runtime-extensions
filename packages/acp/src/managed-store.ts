@@ -16,21 +16,23 @@ import { coldSummary, evictIdleSessions, summary, type ManagedSession } from './
 // Evictable idle sessions are evicted oldest-first past this bound; active and unrecoverable entries stay.
 export const MANAGED_SESSION_LIMIT = 512;
 
+export type AcpLoadConfigEvent =
+  | { kind: 'config_option_update'; config: AcpSessionInitResult }
+  | { kind: 'current_mode_update'; currentModeId: string };
+
 export interface AcpSingleFlightLoadResult {
   result: AcpSessionInitResult;
   replay: AcpSessionUpdate[];
   title?: string;
   updatedAt?: string;
-  configUpdates: AcpSessionInitResult[];
-  currentModeId?: string;
+  configEvents: AcpLoadConfigEvent[];
 }
 
 interface ActiveLoadCapture {
   replay: AcpSessionUpdate[];
   title?: string;
   updatedAt?: string;
-  configUpdates: AcpSessionInitResult[];
-  currentModeId?: string;
+  configEvents: AcpLoadConfigEvent[];
   promise?: Promise<AcpSingleFlightLoadResult>;
 }
 
@@ -116,8 +118,8 @@ export function createManagedSessionStore(
     capabilities?: NegotiatedAcpCapabilities,
   ) {
     if (!externalUpdatedAt || externalUpdatedAt <= entry.info.updatedAt) return;
+    if (entry.turn || entry.loading) return;
     if (entry.rpc && capabilities?.supportsLoadSession) {
-      if (entry.turn || entry.loading) return;
       entry.rpc = undefined;
       entry.historyComplete = false;
     }
@@ -230,7 +232,7 @@ export function createManagedSessionStore(
     const existing = byId.get(rawSessionId);
     if (existing?.promise) return existing.promise;
 
-    const active: ActiveLoadCapture = { replay: [], configUpdates: [] };
+    const active: ActiveLoadCapture = { replay: [], configEvents: [] };
     byId.set(rawSessionId, active);
     const promise = (async (): Promise<AcpSingleFlightLoadResult> => {
       try {
@@ -240,8 +242,7 @@ export function createManagedSessionStore(
           replay: active.replay,
           ...(active.title !== undefined && { title: active.title }),
           ...(active.updatedAt !== undefined && { updatedAt: active.updatedAt }),
-          configUpdates: active.configUpdates,
-          ...(active.currentModeId !== undefined && { currentModeId: active.currentModeId }),
+          configEvents: active.configEvents,
         };
       } finally {
         if (byId.get(rawSessionId) === active) byId.delete(rawSessionId);
@@ -265,9 +266,15 @@ export function createManagedSessionStore(
         capture.updatedAt = normalizeTimestamp(update.updatedAt);
       }
     } else if (kind === 'config_option_update') {
-      capture.configUpdates.push(decodeAcp(acpSessionInitResult, update, kind));
+      capture.configEvents.push({
+        kind: 'config_option_update',
+        config: decodeAcp(acpSessionInitResult, update, kind),
+      });
     } else if (kind === 'current_mode_update' && typeof update.currentModeId === 'string') {
-      capture.currentModeId = update.currentModeId;
+      capture.configEvents.push({
+        kind: 'current_mode_update',
+        currentModeId: update.currentModeId,
+      });
     } else if (REPLAY_CONTENT_KINDS.has(kind)) {
       capture.replay.push(update);
     }

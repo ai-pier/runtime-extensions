@@ -426,3 +426,155 @@ test('R3/3: load-only cold probe captures session_info_update title and non-1970
   assert.equal(stored?.title, expectedTitle);
   assert.equal(stored?.updatedAt, expectedUpdatedAt);
 });
+
+test('R4/P1-1: external locator timestamp advance during initial in-flight load (before entry.rpc binds) does not mask stale snapshot', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const caps = JSON.stringify({ loadSession: true, sessionCapabilities: { list: {} } });
+
+  const rtA = await mount('inflight-ts', {
+    preset: 'gemini',
+    env: { MOCK_CAPS: caps, MOCK_LOAD_DELAY_MS: '180' },
+  });
+  const rtB = await mount('inflight-ts', {
+    preset: 'gemini',
+    env: { MOCK_CAPS: caps },
+  });
+
+  const t1 = '2026-12-26T12:34:56.789Z';
+  const t2 = '2026-12-26T12:34:56.790Z';
+  const nativeFile = join(rtA.data, 'native.json');
+  await writeFile(
+    nativeFile,
+    JSON.stringify({
+      sessions: {
+        'inflight-1': {
+          cwd: dir,
+          title: 'InFlight Session',
+          updatedAt: t1,
+          updates: [
+            { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Q' } },
+            { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'A' } },
+          ],
+        },
+      },
+    }),
+  );
+
+  // 1. Instance A discovers session at .789Z (cold, not in managed yet).
+  await rtA.adapter.list();
+
+  // 2. Start Instance A's initial read() (180ms delayed session/load; entry.loading is set, entry.rpc is NOT bound yet!).
+  const firstReadPromise = rtA.adapter.read('inflight-1');
+  await new Promise((r) => setTimeout(r, 25));
+
+  // 3. While Instance A's initial load is STILL in flight, native appends [Q2, A2] at .790Z,
+  //    Instance B updates shared SQLite via list(), AND Instance A runs list() observing .790Z!
+  await writeFile(
+    nativeFile,
+    JSON.stringify({
+      sessions: {
+        'inflight-1': {
+          cwd: dir,
+          title: 'InFlight Session',
+          updatedAt: t2,
+          updates: [
+            { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Q' } },
+            { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'A' } },
+            { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Q2' } },
+            { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'A2' } },
+          ],
+        },
+      },
+    }),
+  );
+  await rtB.adapter.list();
+  await rtA.adapter.list();
+
+  // Initial read resolves with the older [Q, A] snapshot that was in flight at .789Z.
+  const firstRead = await firstReadPromise;
+  assert.deepEqual(
+    firstRead.messages.map((m) => m.text),
+    ['Q', 'A'],
+  );
+  assert.equal(rtA.frames('session/load').length, 1);
+
+  // 4. Subsequent read() on Instance A MUST observe shared locator .790Z > entry.info.updatedAt (.789Z),
+  //    invalidate the stale snapshot, and reload complete [Q, A, Q2, A2]!
+  const afterRead = await rtA.adapter.read('inflight-1');
+  assert.deepEqual(
+    afterRead.messages.map((m) => m.text),
+    ['Q', 'A', 'Q2', 'A2'],
+  );
+  assert.equal(afterRead.session.updatedAt, t2);
+  assert.equal(rtA.frames('session/load').length, 2);
+});
+
+test('R4/P1-2: session/load applies replay mode/config updates in received order before final load response', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const caps = JSON.stringify({ loadSession: true, sessionCapabilities: { list: {} } });
+  const loadResponseSettings = JSON.stringify({
+    configOptions: [
+      {
+        id: 'policy',
+        category: 'mode',
+        type: 'select',
+        currentValue: 'ask',
+        options: [
+          { value: 'ask', name: 'Ask' },
+          { value: 'plan', name: 'Plan' },
+          { value: 'auto', name: 'Auto' },
+        ],
+      },
+    ],
+  });
+  const rt = await mount('replay-order', {
+    preset: 'gemini',
+    env: {
+      MOCK_CAPS: caps,
+      MOCK_ID: 'order-1',
+      MOCK_SETTINGS: loadResponseSettings,
+    },
+  });
+
+  await writeFile(
+    join(rt.data, 'native.json'),
+    JSON.stringify({
+      sessions: {
+        'order-1': {
+          cwd: dir,
+          title: 'Order Check',
+          updatedAt: '2026-12-26T16:00:00.000Z',
+          updates: [
+            { sessionUpdate: 'current_mode_update', currentModeId: 'plan' },
+            {
+              sessionUpdate: 'config_option_update',
+              configOptions: [
+                {
+                  id: 'policy',
+                  category: 'mode',
+                  type: 'select',
+                  currentValue: 'ask',
+                  options: [
+                    { value: 'ask', name: 'Ask' },
+                    { value: 'plan', name: 'Plan' },
+                    { value: 'auto', name: 'Auto' },
+                  ],
+                },
+              ],
+            },
+            { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'hello' } },
+            { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'world' } },
+          ],
+        },
+      },
+    }),
+  );
+
+  await rt.adapter.list();
+  const detail = await rt.adapter.read('order-1');
+  assert.equal(
+    detail.replySelection?.permissionMode,
+    'ask',
+    'current_mode_update(plan) -> config_option_update(ask) -> load response(ask) must settle on ask, not inverted plan',
+  );
+});

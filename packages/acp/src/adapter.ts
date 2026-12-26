@@ -255,11 +255,14 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
           entry.historyComplete = false;
           throw new PierError('acp_disconnected', 'ACP 会话在恢复过程中已失效或断开。', 503);
         }
-        recordConfig(loaded.result, entry);
-        for (const cfg of loaded.configUpdates) recordConfig(cfg, entry);
-        if (loaded.currentModeId) {
-          recordConfig(applyCurrentModeUpdate(entry.config, loaded.currentModeId), entry);
+        for (const event of loaded.configEvents) {
+          if (event.kind === 'config_option_update') {
+            recordConfig(event.config, entry);
+          } else {
+            recordConfig(applyCurrentModeUpdate(entry.config, event.currentModeId), entry);
+          }
         }
+        recordConfig(loaded.result, entry);
         const turnRequests = locators.findByPublicId(source, nativeId)?.turnRequests;
         entry.snapshot = buildSnapshotFromAcpUpdates(
           nativeId,

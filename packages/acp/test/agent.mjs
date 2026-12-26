@@ -147,8 +147,12 @@ for await (const line of createInterface({ input: process.stdin })) {
         send({ id, error: scopedError });
         continue;
       }
+      const snapshotTarget = {
+        ...sessionsById[targetId],
+        updates: [...sessionsById[targetId].updates],
+      };
       const replyLoad = () => {
-        const target = sessionsById[targetId];
+        const target = snapshotTarget;
         if (method === 'session/load') {
           if (env.MOCK_LOAD_SESSION_INFO === '1' || target.emitSessionInfoOnLoad) {
             replay(
