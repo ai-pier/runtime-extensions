@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -101,6 +101,148 @@ test('inspectCodexConfigPollution is strictly read-only across missing, clean, a
     polluted: true,
   });
   assert.equal(await readFile(configPath, 'utf8'), pollutedContent);
+});
+
+test('inspectCodexConfigPollution handles empty home, ENOTDIR, EISDIR, and EACCES safely without fallback or throw', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-codex-pollution-edge-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // Explicit empty/blank home must NOT silently fall back to process.env.CODEX_HOME or ~/.codex
+  for (const blank of ['', '   ']) {
+    assert.deepEqual(await inspectCodexConfigPollution(blank), {
+      configPath: '',
+      exists: false,
+      hasModelCatalogJson: false,
+      hasModelContextWindow: false,
+      polluted: false,
+    });
+  }
+
+  // ENOTDIR: home itself is a regular file
+  const fileAsHome = join(root, 'not-a-dir');
+  await writeFile(fileAsHome, 'plain file\n', 'utf8');
+  assert.deepEqual(await inspectCodexConfigPollution(fileAsHome), {
+    configPath: join(fileAsHome, 'config.toml'),
+    exists: false,
+    hasModelCatalogJson: false,
+    hasModelContextWindow: false,
+    polluted: false,
+  });
+
+  // EISDIR: config.toml itself is a directory
+  const dirConfigHome = join(root, 'eisdir-home');
+  const dirConfigPath = join(dirConfigHome, 'config.toml');
+  await mkdir(dirConfigPath, { recursive: true });
+  assert.deepEqual(await inspectCodexConfigPollution(dirConfigHome), {
+    configPath: dirConfigPath,
+    exists: false,
+    hasModelCatalogJson: false,
+    hasModelContextWindow: false,
+    polluted: false,
+    readError: 'EISDIR',
+  });
+
+  // EACCES: unreadable config.toml must surface exists: true + readError without crashing
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const eaccesHome = join(root, 'eacces-home');
+    const eaccesPath = join(eaccesHome, 'config.toml');
+    await mkdir(eaccesHome, { recursive: true });
+    await writeFile(eaccesPath, 'model_context_window = 922000\n', 'utf8');
+    await chmod(eaccesPath, 0o000);
+    try {
+      assert.deepEqual(await inspectCodexConfigPollution(eaccesHome), {
+        configPath: eaccesPath,
+        exists: true,
+        hasModelCatalogJson: false,
+        hasModelContextWindow: false,
+        polluted: false,
+        readError: 'EACCES',
+      });
+    } finally {
+      await chmod(eaccesPath, 0o600);
+    }
+  }
+});
+
+test('runCodexProtocolFidelityCheck fails closed against missing additional_tools and unrounded delta > 15% regressions', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-codex-fidelity-mock-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const writeMockCodex = async (name: string, proxyBodyExpr: string): Promise<string> => {
+    const bin = join(root, name);
+    await writeFile(
+      bin,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  process.stdout.write('codex-cli 0.0.0-mock\\n');
+  process.exit(0);
+}
+if (args[0] === 'debug' && args[1] === 'models' && args[2] === '--bundled') {
+  process.stdout.write(JSON.stringify({
+    models: [{
+      slug: 'gpt-9.1-mock',
+      display_name: 'GPT-9.1-Mock',
+      description: 'Mock bundled model',
+      supported_reasoning_levels: [],
+      shell_type: 'unified_exec',
+      visibility: 'list',
+      supported_in_api: true,
+      priority: 1,
+      support_verbosity: true,
+      truncation_policy: { mode: 'tokens', limit: 10000 },
+      supports_search_tool: true,
+      multi_agent_version: 'v2',
+      tool_mode: 'code_mode_only',
+      experimental_supported_tools: [],
+      base_instructions: 'Mock instructions',
+    }],
+  }));
+  process.exit(0);
+}
+if (args[0] === 'debug' && args[1] === 'prompt-input') {
+  const isProxy = args.some((a) => a.startsWith('model_provider='));
+  const isNonGpt = args.some((a) => a.includes('custom/acme-coder-v1'));
+  if (!isProxy) {
+    process.stdout.write(JSON.stringify([{ type: 'additional_tools', pad: 'x'.repeat(10000) }]));
+  } else if (isNonGpt) {
+    process.stdout.write(JSON.stringify([{ type: 'message', content: 'ok' }]));
+  } else {
+    process.stdout.write(${proxyBodyExpr});
+  }
+  process.exit(0);
+}
+process.exit(1);
+`,
+      { mode: 0o700 },
+    );
+    return bin;
+  };
+
+  // Regression 1: proxy loses V8 Code Mode (missing additional_tools) even with matching byte size
+  const noCodeModeBin = await writeMockCodex(
+    'mock-no-code-mode.mjs',
+    `JSON.stringify([{ type: 'message', pad: 'x'.repeat(10009) }])`,
+  );
+  const noCodeModeReport = await runCodexProtocolFidelityCheck({ codexBin: noCodeModeBin });
+  assert.equal(noCodeModeReport.passed, false);
+  assert.equal(noCodeModeReport.hasCodeMode, false);
+  assert.ok(noCodeModeReport.errors.some((e) => e.includes('missing additional_tools')));
+
+  // Regression 2: proxy shrinks just past 15% (raw ~-15.004% that would round to -15.00% if checked post-rounding)
+  const nativeLen = Buffer.byteLength(
+    JSON.stringify([{ type: 'additional_tools', pad: 'x'.repeat(10000) }]),
+    'utf8',
+  );
+  const overBudgetPad = 10000 - Math.ceil(nativeLen * 0.15004);
+  const overDeltaBin = await writeMockCodex(
+    'mock-over-delta.mjs',
+    `JSON.stringify([{ type: 'additional_tools', pad: 'x'.repeat(${overBudgetPad}) }])`,
+  );
+  const overDeltaReport = await runCodexProtocolFidelityCheck({ codexBin: overDeltaBin });
+  assert.equal(overDeltaReport.passed, false);
+  assert.equal(overDeltaReport.cases[0]?.withinDeltaBudget, false);
+  assert.ok(overDeltaReport.errors.some((e) => e.includes('exceeds ±15%')));
 });
 
 test('hasAdditionalToolsEntry and checkCatalogEntryPolicy enforce structural checks', () => {

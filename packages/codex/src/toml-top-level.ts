@@ -11,6 +11,7 @@ export interface CodexConfigTomlPollution {
 export interface CodexConfigPollutionReport extends CodexConfigTomlPollution {
   readonly configPath: string;
   readonly exists: boolean;
+  readonly readError?: string;
 }
 
 function isBareKeyChar(ch: string): boolean {
@@ -242,14 +243,24 @@ export function inspectCodexConfigToml(content: string): CodexConfigTomlPollutio
 
 /**
  * Strictly read-only inspection of `CODEX_HOME/config.toml` (defaults to `process.env.CODEX_HOME`
- * or `~/.codex`) for top-level `model_catalog_json` / `model_context_window` pollution.
- * Never creates or mutates any file on disk.
+ * or `~/.codex` only when `home` is omitted). Passing an explicit blank `home` string never falls
+ * back to the host profile. Never creates or mutates files on disk, and surfaces `EISDIR`/`EACCES`/
+ * `EPERM` via `readError` instead of throwing or silently pretending the file does not exist.
  */
 export async function inspectCodexConfigPollution(
   home?: string,
 ): Promise<CodexConfigPollutionReport> {
+  if (home !== undefined && home.trim() === '') {
+    return {
+      configPath: '',
+      exists: false,
+      hasModelCatalogJson: false,
+      hasModelContextWindow: false,
+      polluted: false,
+    };
+  }
   const resolvedHome = resolve(
-    home?.trim() || process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'),
+    home !== undefined ? home.trim() : process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'),
   );
   const configPath = join(resolvedHome, 'config.toml');
   let content: string;
@@ -266,7 +277,25 @@ export async function inspectCodexConfigPollution(
         polluted: false,
       };
     }
-    throw error;
+    if (code === 'EACCES' || code === 'EPERM') {
+      return {
+        configPath,
+        exists: true,
+        hasModelCatalogJson: false,
+        hasModelContextWindow: false,
+        polluted: false,
+        readError: code,
+      };
+    }
+    const readError = code || (error instanceof Error ? error.message : String(error));
+    return {
+      configPath,
+      exists: false,
+      hasModelCatalogJson: false,
+      hasModelContextWindow: false,
+      polluted: false,
+      readError,
+    };
   }
   return {
     configPath,
@@ -280,9 +309,5 @@ export async function inspectCodexConfigPollution(
  * which overrides catalog `context_window` unless explicitly neutralized per thread.
  */
 export async function hasConfigModelContextWindow(home: string): Promise<boolean> {
-  try {
-    return (await inspectCodexConfigPollution(home)).hasModelContextWindow;
-  } catch {
-    return false;
-  }
+  return (await inspectCodexConfigPollution(home)).hasModelContextWindow;
 }

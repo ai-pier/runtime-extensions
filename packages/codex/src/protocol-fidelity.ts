@@ -78,8 +78,8 @@ export interface CodexFidelityOptions {
 }
 
 const roundPct = (value: number): number => Number(value.toFixed(2));
-const computeDeltaPct = (proxyBytes: number, nativeBytes: number): number | null =>
-  nativeBytes > 0 ? roundPct(((proxyBytes - nativeBytes) / nativeBytes) * 100) : null;
+const computeRawDeltaPct = (proxyBytes: number, nativeBytes: number): number | null =>
+  nativeBytes > 0 ? ((proxyBytes - nativeBytes) / nativeBytes) * 100 : null;
 
 function failReport(
   codexVersion: string,
@@ -143,7 +143,9 @@ export async function runCodexProtocolFidelityCheck(
       errors.push(`bundled model load emitted diagnostics: ${JSON.stringify(bundledDiagnostics)}`);
     }
     if (bundled.length === 0) errors.push('loadBundledCodexModels returned empty model list');
-    const referenceModel = bundled.find((model) => model.tool_mode === 'code_mode_only');
+    const referenceModel =
+      bundled.find((model) => model.tool_mode === 'code_mode_only' && model.slug.includes('.')) ??
+      bundled.find((model) => model.tool_mode === 'code_mode_only');
     if (!referenceModel) {
       errors.push('bundled catalog contains no model with tool_mode === "code_mode_only"');
     }
@@ -209,15 +211,17 @@ export async function runCodexProtocolFidelityCheck(
       );
       const proxyBytes = attempt.ok ? attempt.bytes : 0;
       const hasCodeMode = attempt.ok ? attempt.hasCodeMode : false;
-      const deltaPct = attempt.ok ? computeDeltaPct(proxyBytes, nativeRun.bytes) : null;
-      const withinDeltaBudget = deltaPct !== null && Math.abs(deltaPct) <= maxDeltaPct;
+      const rawDeltaPct = attempt.ok ? computeRawDeltaPct(proxyBytes, nativeRun.bytes) : null;
+      const deltaPct = rawDeltaPct !== null ? roundPct(rawDeltaPct) : null;
+      const withinDeltaBudget = rawDeltaPct !== null && Math.abs(rawDeltaPct) <= maxDeltaPct;
       if (!attempt.ok) {
         errors.push(`${label} (${slug}): prompt-input failed: ${attempt.error}`);
       } else {
         if (!hasCodeMode) errors.push(`${label} (${slug}): missing additional_tools`);
         if (!withinDeltaBudget) {
+          const renderedDelta = rawDeltaPct !== null ? rawDeltaPct.toFixed(3) : 'null';
           errors.push(
-            `${label} (${slug}): delta ${deltaPct}% exceeds ±${maxDeltaPct}% (${proxyBytes} vs ${nativeRun.bytes} bytes)`,
+            `${label} (${slug}): delta ${renderedDelta}% exceeds ±${maxDeltaPct}% (${proxyBytes} vs ${nativeRun.bytes} bytes)`,
           );
         }
         if (!catalogPolicy.valid) {
@@ -332,7 +336,9 @@ export async function runCodexProtocolFidelityCheck(
     };
   } finally {
     clearBundledCodexModelCache();
-    await writtenCatalog?.cleanup();
-    await rm(root, { recursive: true, force: true });
+    await Promise.allSettled([
+      writtenCatalog?.cleanup(),
+      rm(root, { recursive: true, force: true }),
+    ]);
   }
 }
