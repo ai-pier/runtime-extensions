@@ -34,10 +34,17 @@ import {
   summaryStats,
 } from './summary-cache.ts';
 import { convertMessages } from './timeline.ts';
-import { readConversationRows } from './transcript-cache.ts';
+import { getClaudeParsedCacheStats, readConversationRows } from './transcript-cache.ts';
+import { projectClaudeCachedProse, readClaudeProseTranscript } from './transcript-prose-reader.ts';
 import { latestOpenTurn, projectTurns } from './turns.ts';
 import { object, string } from './tool-step.ts';
 import { readWaitItems } from './wait-reader.ts';
+
+export { getClaudeParsedCacheStats };
+export interface ClaudeHistoryReadOptions {
+  bypassCache?: boolean;
+  proseOnly?: boolean;
+}
 
 export {
   clearClaudeSummaryCache,
@@ -394,9 +401,13 @@ function turnRanges(messages: readonly Message[], summaries: ReadonlyMap<string,
   return turns;
 }
 
-async function readSnapshot(id: string, file: TranscriptFile) {
+async function readSnapshot(id: string, file: TranscriptFile, bypassCache = false) {
   const start = performance.now();
-  const rows = await readConversationRows(id, file);
+  const rows = await readConversationRows(
+    id,
+    file,
+    bypassCache ? { bypassCache: true } : undefined,
+  );
   const projection = projectTurns(rows);
   const messages = convertMessages(rows, id, projection);
   const ranges = turnRanges(messages, projection.turns);
@@ -410,9 +421,11 @@ async function readSnapshot(id: string, file: TranscriptFile) {
     lastReplyModel: lastModel(rows),
     openTurn: projection.openTurn,
   };
-  // An append during the SDK read can change the branch selected by the next read.
-  const current = await fileAt(file.path);
-  if (current?.revision === file.revision) snapshots.set(file.path, snapshot);
+  if (!bypassCache) {
+    // An append during the SDK read can change the branch selected by the next read.
+    const current = await fileAt(file.path);
+    if (current?.revision === file.revision) snapshots.set(file.path, snapshot);
+  }
   diagnostics.publish({
     stage: 'snapshot',
     bytes: snapshot.bytes,
@@ -434,14 +447,22 @@ const snapshots = new LRUCache<string, Snapshot>({
 });
 const reading = new Map<string, Promise<Snapshot>>();
 
-function cachedSnapshot(file: TranscriptFile) {
-  const value = snapshots.get(file.path);
+export function getClaudeSnapshotCacheStats(): { size: number; has: (path: string) => boolean } {
+  return {
+    size: snapshots.size,
+    has: (path: string) => snapshots.peek(path) !== undefined,
+  };
+}
+
+function cachedSnapshot(file: TranscriptFile, peekOnly = false) {
+  const value = peekOnly ? snapshots.peek(file.path) : snapshots.get(file.path);
   return value?.revision === file.revision ? value : undefined;
 }
 
-function snapshotFor(id: string, file: TranscriptFile) {
-  const cached = cachedSnapshot(file);
+function snapshotFor(id: string, file: TranscriptFile, bypassCache = false) {
+  const cached = cachedSnapshot(file, bypassCache);
   if (cached) return cached;
+  if (bypassCache) return readSnapshot(id, file, true);
   const key = JSON.stringify([file.path, file.revision]);
   let pending = reading.get(key);
   if (!pending) {
@@ -500,11 +521,31 @@ export const readClaudeHistory = (
   profile: string,
   id: string,
   selection?: number | HistoryObservationRequest,
+  readOptions?: ClaudeHistoryReadOptions,
 ) =>
   readOriginal(profile, id, async (_, original): Promise<HistoryProjection> => {
+    if (readOptions?.proseOnly && readOptions?.bypassCache && typeof selection !== 'object') {
+      const hot = cachedSnapshot(original, true);
+      const [session, prose, waiting] = await Promise.all([
+        summary(id, original),
+        hot
+          ? Promise.resolve(projectClaudeCachedProse(hot.messages, selection))
+          : readClaudeProseTranscript(original.path, id, { recentTurns: selection }),
+        readWaitItems(original),
+      ]);
+      return {
+        session,
+        openTurn: hot?.openTurn,
+        lastReplyModel: hot?.lastReplyModel,
+        waiting,
+        turns: [],
+        messages: prose.messages,
+        ...(prose.truncated && { history: { before: 'prose-truncated' } }),
+      };
+    }
     const [session, snapshot, waiting] = await Promise.all([
       summary(id, original),
-      snapshotFor(id, original),
+      snapshotFor(id, original, readOptions?.bypassCache === true),
       readWaitItems(original),
     ]);
     const { openTurn, lastReplyModel } = snapshot;

@@ -47,7 +47,17 @@ export {
   formatPromptWithImagePaths,
   pierAttachmentHeader,
 } from './transcript.ts';
-export { readTranscriptSnapshot } from './transcript-reader.ts';
+export {
+  getAgyTranscriptCacheStats,
+  peekCachedTranscriptSnapshot,
+  readTranscriptSnapshot,
+} from './transcript-reader.ts';
+export {
+  buildAgyProseDetail,
+  readAgyProseTranscript,
+  type InternalDetailReadOptions,
+  type ProseTranscriptResult,
+} from './transcript-prose-reader.ts';
 export function parseWorkspaceCwd(raw: unknown): string {
   if (typeof raw !== 'string' || !raw.trim()) return '';
   try {

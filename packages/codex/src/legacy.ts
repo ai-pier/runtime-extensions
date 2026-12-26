@@ -137,12 +137,21 @@ export class LegacyHistory {
     };
   }
 
-  async readPermissionMode(t: Thread): Promise<string | undefined> {
+  cacheStats(): { legacy: number; plan: number; permission: number } {
+    return {
+      legacy: this.cache.size,
+      plan: this.planCache.size,
+      permission: this.permissionCache.size,
+    };
+  }
+
+  async readPermissionMode(t: Thread, bypassCache = false): Promise<string | undefined> {
     const located = await this.resolveRollout(t);
     if (!located) return undefined;
     const { file, dev, ino, size, revision } = located;
-    const cached = this.permissionCache.get(file);
+    const cached = bypassCache ? this.permissionCache.peek(file) : this.permissionCache.get(file);
     if (cached?.revision === revision) return cached.permissionMode;
+    if (bypassCache) return (await readPermissionModeSnapshot(file, size)).permissionMode;
     return this.runSerialized(this.permissionInFlight, file, revision, async () => {
       const latest = this.permissionCache.get(file);
       if (latest?.revision === revision) return latest.permissionMode;
@@ -168,13 +177,14 @@ export class LegacyHistory {
     });
   }
 
-  private async facts(t: Thread) {
+  private async facts(t: Thread, bypassCache = false) {
     if (t.historyMode !== 'legacy') return;
     const located = await this.resolveRollout(t);
     if (!located) return;
     const { file, dev, ino, size, revision } = located;
-    const cached = this.cache.get(file);
+    const cached = bypassCache ? this.cache.peek(file) : this.cache.get(file);
     if (cached?.revision === revision && cached.nativeId === t.id) return cached.turns;
+    if (bypassCache) return (await readLegacyHistorySnapshot(file, t.id, size)).turns;
     return this.runSerialized(this.legacyInFlight, file, `${t.id}\0${revision}`, async () => {
       const latest = this.cache.get(file);
       if (latest?.revision === revision && latest.nativeId === t.id) return latest.turns;
@@ -208,13 +218,14 @@ export class LegacyHistory {
     });
   }
 
-  private async planFacts(t: Thread) {
+  private async planFacts(t: Thread, bypassCache = false) {
     if (t.historyMode !== 'paginated') return;
     const located = await this.resolveRollout(t);
     if (!located) return;
     const { file, dev, ino, size, revision } = located;
-    const cached = this.planCache.get(file);
+    const cached = bypassCache ? this.planCache.peek(file) : this.planCache.get(file);
     if (cached?.revision === revision && cached.nativeId === t.id) return cached.turns;
+    if (bypassCache) return (await readPaginatedPlanSnapshot(file, t.id, size)).result;
     return this.runSerialized(this.planInFlight, file, `${t.id}\0${revision}`, async () => {
       const latest = this.planCache.get(file);
       if (latest?.revision === revision && latest.nativeId === t.id) return latest.turns;
@@ -249,8 +260,8 @@ export class LegacyHistory {
     });
   }
 
-  private async projectPaginatedPlans(t: FullThread): Promise<FullThread> {
-    const byTurn = await this.planFacts(t);
+  private async projectPaginatedPlans(t: FullThread, bypassCache = false): Promise<FullThread> {
+    const byTurn = await this.planFacts(t, bypassCache);
     if (!byTurn?.size) return t;
     let changed = false;
     const turns = t.turns.map((turn) => {
@@ -327,10 +338,10 @@ export class LegacyHistory {
     return (await this.facts(t))?.get(turnId)?.calls.get(itemId)?.item;
   }
 
-  async project(t: FullThread): Promise<FullThread> {
+  async project(t: FullThread, bypassCache = false): Promise<FullThread> {
     if (!t.turns.length) return t;
-    if (t.historyMode === 'paginated') return this.projectPaginatedPlans(t);
-    const byTurn = await this.facts(t);
+    if (t.historyMode === 'paginated') return this.projectPaginatedPlans(t, bypassCache);
+    const byTurn = await this.facts(t, bypassCache);
     if (!byTurn) return t;
     return {
       ...t,

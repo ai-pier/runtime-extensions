@@ -44,6 +44,27 @@ export interface ReadTranscriptSnapshotOptions {
   stat?: TranscriptStat;
   readTail?: TranscriptReadTail;
   readErrors?: (profile: string, nativeId: string) => Promise<NativeErrorSet>;
+  bypassCache?: boolean;
+}
+
+export function peekCachedTranscriptSnapshot(
+  filePath: string,
+  fileRevision: string,
+): TranscriptSnapshot | undefined {
+  const cached = snapshots.peek(filePath);
+  return cached?.revision.startsWith(`${fileRevision}#`) ? cached : undefined;
+}
+
+export function getAgyTranscriptCacheStats(): {
+  snapshots: number;
+  buildStates: number;
+  hasSnapshot: (filePath: string) => boolean;
+} {
+  return {
+    snapshots: snapshots.size,
+    buildStates: buildStates.size,
+    hasSnapshot: (filePath: string) => snapshots.peek(filePath) !== undefined,
+  };
 }
 
 function enqueueFileRead<T>(filePath: string, task: () => Promise<T>): Promise<T> {
@@ -367,6 +388,32 @@ async function readRevision(
   return snapshot;
 }
 
+async function readRevisionUncached(
+  filePath: string,
+  nativeId: string,
+  info: BigIntStats,
+  revision: string,
+  readTailImpl: TranscriptReadTail | undefined,
+  errors: NativeErrorSet,
+): Promise<TranscriptSnapshot> {
+  const bytes = Number(info.size);
+  const state = createBuildState(info.dev, info.ino, info.mtimeNs, info.ctimeNs);
+  if (readTailImpl) {
+    const buffer = await readTailImpl(filePath, 0, bytes - 1);
+    ingestBuffer(state, buffer);
+    finishPendingLine(state);
+    state.size = bytes;
+  } else {
+    const handle = await open(filePath, 'r');
+    try {
+      await readHandleRangeIntoState(handle, 0, bytes, state);
+    } finally {
+      await handle.close();
+    }
+  }
+  return buildSnapshotFromRows(nativeId, state.rows, revision, bytes, undefined, errors.steps);
+}
+
 export async function readTranscriptSnapshot(
   profile: string,
   nativeId: string,
@@ -394,6 +441,11 @@ export async function readTranscriptSnapshot(
   }
   const errors = await readErrors(profile, nativeId);
   const revision = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}#${errors.revision}`;
+  if (options.bypassCache) {
+    const hot = snapshots.peek(filePath);
+    if (hot?.revision === revision) return hot;
+    return readRevisionUncached(filePath, nativeId, info, revision, readTailImpl, errors);
+  }
   const cached = snapshots.get(filePath);
   if (cached?.revision === revision) return cached;
 

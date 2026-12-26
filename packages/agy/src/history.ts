@@ -7,7 +7,6 @@ import {
   type ActivityWaitItem,
   type Adapter,
   type CatalogScan,
-  type DetailReadOptions,
   type HistoryObservationRequest,
   type HistoryRequest,
   type NativeDetail,
@@ -21,17 +20,20 @@ import {
 import { agyFullAccessModeId, currentSelection, type AcpSessionUpdate } from './protocol.ts';
 import { projectAgySnapshot } from './progress.ts';
 import {
+  buildAgyProseDetail,
   buildHistoryPage,
   listActiveChildSummaries,
   listStoredSessions,
   lookupStoredSession,
   mapWithConcurrency,
   mergeSnapshots,
+  readAgyProseTranscript,
   readStoredImage,
   readTranscriptSnapshot,
   resolveStoredToolBody,
   slicePrefixSnapshot,
   type ActiveChildSummary,
+  type InternalDetailReadOptions,
   type StoredSession,
   type TranscriptSnapshot,
 } from './store.ts';
@@ -230,16 +232,17 @@ export function createHistory({
   async function hydrateInheritedPrefix(
     session: StoredSession,
     local: TranscriptSnapshot,
+    bypassCache?: boolean,
   ): Promise<TranscriptSnapshot | undefined> {
     const firstStep = local.firstStepIndex;
     if (!firstStep || firstStep <= 0) return undefined;
     const key = `${profile}\0${session.nativeId}\0${firstStep}`;
-    const cached = inheritedPrefixes.get(key);
+    const cached = bypassCache ? inheritedPrefixes.peek(key) : inheritedPrefixes.get(key);
     if (cached) return cached;
     const entry = managed.get(session.nativeId);
     if (entry?.preForkReplay) {
       const prefix = slicePrefixSnapshot(entry.preForkReplay, entry.preForkReplay.ranges.length);
-      inheritedPrefixes.set(key, prefix);
+      if (!bypassCache) inheritedPrefixes.set(key, prefix);
       return prefix;
     }
     // Never run session/load while a turn is active on this session (would intercept live updates).
@@ -248,7 +251,7 @@ export function createHistory({
       const replayed = await loadReplaySnapshot(session.nativeId, session.cwd || profile);
       const prefixTurns = Math.max(0, replayed.ranges.length - local.ranges.length);
       const prefix = slicePrefixSnapshot(replayed, prefixTurns);
-      inheritedPrefixes.set(key, prefix);
+      if (!bypassCache) inheritedPrefixes.set(key, prefix);
       return prefix;
     } catch (error) {
       diagnostics.publish({
@@ -259,12 +262,17 @@ export function createHistory({
     }
   }
 
-  async function snapshotFor(session: StoredSession): Promise<TranscriptSnapshot> {
+  async function snapshotFor(
+    session: StoredSession,
+    bypassCache?: boolean,
+  ): Promise<TranscriptSnapshot> {
     const entry = managed.get(session.nativeId);
-    const local = await readTranscriptSnapshot(profile, session.nativeId);
+    const local = await readTranscriptSnapshot(profile, session.nativeId, {
+      ...(bypassCache && { bypassCache: true }),
+    });
     if (local) {
       const withSubmitted = applySubmittedRequestIds(entry, session.nativeId, local);
-      const prefix = await hydrateInheritedPrefix(session, local);
+      const prefix = await hydrateInheritedPrefix(session, local, bypassCache);
       return prefix ? mergeSnapshots(prefix, withSubmitted) : withSubmitted;
     }
 
@@ -297,12 +305,14 @@ export function createHistory({
 
   async function readDetail(
     nativeId: string,
-    selection?: DetailReadOptions | { observe: HistoryObservationRequest },
+    selection?: InternalDetailReadOptions | { observe: HistoryObservationRequest },
   ): Promise<NativeObservation> {
+    const bypassCache =
+      selection && !('observe' in selection) ? selection.bypassCache === true : false;
     const session = await resolveStoredOrRpcSession(nativeId);
     const writersPromise = checkWriters(profile, [nativeId]);
     const [snapshot, writers, waiting] = await Promise.all([
-      snapshotFor(session),
+      snapshotFor(session, bypassCache),
       writersPromise,
       writersPromise.then((active) => waitingForSession(session, active.has(session.nativeId))),
     ]);
@@ -531,7 +541,22 @@ export function createHistory({
         activity: await activityFor(session, writers, waiting),
       };
     },
-    async read(nativeId: string, readOptions?: DetailReadOptions) {
+    async read(nativeId: string, readOptions?: InternalDetailReadOptions) {
+      if (readOptions?.proseOnly && readOptions?.bypassCache) {
+        const session = await resolveStoredOrRpcSession(nativeId);
+        const writersPromise = checkWriters(profile, [nativeId]);
+        const [prose, writers, waiting] = await Promise.all([
+          readAgyProseTranscript(profile, nativeId, { recentTurns: readOptions.recentTurns }),
+          writersPromise,
+          writersPromise.then((active) => waitingForSession(session, active.has(session.nativeId))),
+        ]);
+        if (!prose && options.rpc) return (await readDetail(nativeId, readOptions)).detail;
+        const [activity, access] = await Promise.all([
+          activityFor(session, writers, waiting),
+          accessFor(session, writers),
+        ]);
+        return buildAgyProseDetail({ session, access, activity, prose });
+      }
       return (await readDetail(nativeId, readOptions)).detail;
     },
     async readObserved(nativeId: string, request: HistoryObservationRequest) {

@@ -460,9 +460,12 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
 
   async function snapshotFor(
     nativeId: string,
-    applyOptions?: { isRunning?: boolean },
+    applyOptions?: { isRunning?: boolean; bypassCache?: boolean },
   ): Promise<TranscriptSnapshot> {
-    const base = (await readTranscriptSnapshot(profile, nativeId)) ?? emptySnapshot();
+    const base =
+      (await readTranscriptSnapshot(profile, nativeId, {
+        ...(applyOptions?.bypassCache && { bypassCache: true }),
+      })) ?? emptySnapshot();
     return applyOverlay(nativeId, base, applyOptions);
   }
 

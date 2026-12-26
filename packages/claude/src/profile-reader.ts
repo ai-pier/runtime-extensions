@@ -5,6 +5,7 @@ import {
   type HistoryObservationRequest,
   type HistoryRequest as PageRequest,
 } from '@ai-pier/core';
+import type { ClaudeHistoryReadOptions } from './history.ts';
 import type { HistoryRequest, HistoryRequests, HistoryWorkerMessage } from './history-worker.ts';
 
 /** Native error codes are diagnostic identities; never copy error text, paths or credentials. */
@@ -178,8 +179,11 @@ export function createProfileReader(profile: string, options: ProfileReaderOptio
   return {
     list: () => request('list'),
     lookup: (id: string, newInputId?: string) => request('lookup', id, newInputId),
-    read: (id: string, selection?: number | HistoryObservationRequest) =>
-      request('read', id, selection),
+    read: (
+      id: string,
+      selection?: number | HistoryObservationRequest,
+      readOptions?: ClaudeHistoryReadOptions,
+    ) => request('read', id, selection, readOptions),
     page: (id: string, options: PageRequest) => request('page', id, options),
     openTurn: (id: string) => request('openTurn', id),
     terminals: (id: string, baselineBytes: number) => request('terminals', id, baselineBytes),

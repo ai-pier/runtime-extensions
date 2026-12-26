@@ -35,6 +35,8 @@ import { providerResolver } from './provider.ts';
 import { createWriters } from './writers.ts';
 import { createReplyModelReader, type ReplyModelReadOptions } from './reply-models.ts';
 import { createPermissionReader } from './permissions.ts';
+import type { InternalDetailReadOptions } from '../../prose-stream.ts';
+import type { ClaudeHistoryReadOptions } from './history.ts';
 import { LRUCache } from 'lru-cache';
 
 /** One remembered permission mode per native session; only cold sessions evict. */
@@ -189,9 +191,10 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   async function readNative(
     nativeId: string,
     selection?: number | HistoryObservationRequest,
+    readOptions?: ClaudeHistoryReadOptions,
   ): Promise<NativeObservation> {
     const [transcript, inventory] = await Promise.all([
-      history.read(nativeId, selection),
+      history.read(nativeId, selection, readOptions),
       readInventory(),
     ]);
     const { session, messages, lastReplyModel, openTurn, turns, waiting } = transcript;
@@ -300,8 +303,15 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       const { session, inventory } = await lookupOriginal(nativeId);
       return withActivity(session, inventory, undefined, session.waitItems);
     },
-    async read(nativeId, options) {
-      return (await readNative(nativeId, options?.recentTurns)).detail;
+    async read(nativeId, options?: InternalDetailReadOptions) {
+      const readOptions: ClaudeHistoryReadOptions | undefined =
+        options?.bypassCache || options?.proseOnly
+          ? {
+              ...(options.bypassCache && { bypassCache: true }),
+              ...(options.proseOnly && { proseOnly: true }),
+            }
+          : undefined;
+      return (await readNative(nativeId, options?.recentTurns, readOptions)).detail;
     },
     readImage: history.image,
     async replyModels(nativeId, readOptions?: ReplyModelReadOptions) {

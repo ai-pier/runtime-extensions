@@ -8,7 +8,6 @@ import {
   type Access,
   type ActivityWaitItem,
   type Adapter,
-  type DetailReadOptions,
   type HistoryObservationRequest,
   type HistoryRequest,
   type NativeChange,
@@ -32,16 +31,19 @@ import {
 } from './app-bridge.ts';
 import { heldAgyAppWriters } from './locks.ts';
 import {
+  buildAgyProseDetail,
   buildHistoryPage,
   formatPromptWithImagePaths,
   listActiveChildSummaries,
   listStoredSessions,
   lookupStoredSession,
   mapWithConcurrency,
+  readAgyProseTranscript,
   readStoredImage,
   readTranscriptSnapshot,
   resolveStoredToolBody,
   type ActiveChildSummary,
+  type InternalDetailReadOptions,
   type StoredSession,
 } from './store.ts';
 import { groupChildrenByParent, resolveSessionWaitItems } from './wait-tracker.ts';
@@ -223,8 +225,10 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
 
   async function readDetail(
     nativeId: string,
-    selection?: DetailReadOptions | { observe: HistoryObservationRequest },
+    selection?: InternalDetailReadOptions | { observe: HistoryObservationRequest },
   ): Promise<NativeObservation> {
+    const bypassCache =
+      selection && !('observe' in selection) ? selection.bypassCache === true : false;
     const session = await requireSession(nativeId);
     const [writers, health] = await Promise.all([
       checkWriters(profile, [nativeId]),
@@ -232,10 +236,12 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     ]);
     const isRunning = isNativeSessionRunning(session, writers);
     const settledSnapshot = hasActivePendingTurn(nativeId, isRunning)
-      ? await snapshotFor(nativeId, { isRunning })
+      ? await snapshotFor(nativeId, { isRunning, bypassCache })
       : undefined;
     const [snapshot, waiting] = await Promise.all([
-      settledSnapshot ? Promise.resolve(settledSnapshot) : snapshotFor(nativeId, { isRunning }),
+      settledSnapshot
+        ? Promise.resolve(settledSnapshot)
+        : snapshotFor(nativeId, { isRunning, bypassCache }),
       waitingForSession(session, undefined, isRunning),
     ]);
     const activity = activityFor(session, writers, waiting);
@@ -342,7 +348,22 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     // permission tier (only model/title/text); do not derive one from a global
     // permission preset, since that could escalate cross-runtime inheritance.
     // replySelection.permissionMode therefore stays undefined for cold app sessions.
-    async read(nativeId: string, readOptions?: DetailReadOptions) {
+    async read(nativeId: string, readOptions?: InternalDetailReadOptions) {
+      if (readOptions?.proseOnly && readOptions?.bypassCache) {
+        const session = await requireSession(nativeId);
+        const [writers, health] = await Promise.all([
+          checkWriters(profile, [nativeId]),
+          healthTracker.probe(),
+        ]);
+        const isRunning = isNativeSessionRunning(session, writers);
+        const [prose, waiting] = await Promise.all([
+          readAgyProseTranscript(profile, nativeId, { recentTurns: readOptions.recentTurns }),
+          waitingForSession(session, undefined, isRunning),
+        ]);
+        const activity = activityFor(session, writers, waiting);
+        const access: Access = health?.canSend ? { mode: 'reply' } : readOnlyAccess;
+        return buildAgyProseDetail({ session, access, activity, prose });
+      }
       return (await readDetail(nativeId, readOptions)).detail;
     },
     async readObserved(nativeId: string, request: HistoryObservationRequest) {

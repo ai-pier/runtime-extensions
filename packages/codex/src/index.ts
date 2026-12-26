@@ -36,6 +36,8 @@ import { isUpdatePlanTool, planExplanation, planFingerprint, planSteps } from '.
 import { readVisualization } from './visualization.ts';
 import { readNativeImage } from './images.ts';
 import { LegacyHistory } from './legacy.ts';
+import type { InternalDetailReadOptions } from '../../prose-stream.ts';
+import { readCodexRolloutProseDetail } from './rollout-prose-reader.ts';
 import { history, liveInputs, readToolBody } from './messages.ts';
 import { mergeReconciledThreads, reconcileListedThreads } from './threads.ts';
 import { ActivityReader } from './activity.ts';
@@ -1068,16 +1070,21 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     if (submission) throw new PierError('question_stale', '该问题已失效或会话已变更。', 409);
     return [];
   }
-  async function detail(rpc: CodexRpc, source: ThreadHistory, toolBodies?: 'on-demand') {
+  async function detail(
+    rpc: CodexRpc,
+    source: ThreadHistory,
+    toolBodies?: 'on-demand',
+    bypassCache = false,
+  ) {
     const read = source.observation && new Set(source.observation.readTurns);
     const projectTarget = read
       ? { ...source, turns: source.turns.filter(({ id }) => read.has(id)) }
       : source;
     const [observed, legacyProjected, context, permissionMode, nativeGroups] = await Promise.all([
       activity.observe(source),
-      legacy.project(projectTarget),
+      legacy.project(projectTarget, bypassCache),
       nativeRoute(rpc, source),
-      rememberedPermissions.get(source.id) ?? legacy.readPermissionMode(source),
+      rememberedPermissions.get(source.id) ?? legacy.readPermissionMode(source, bypassCache),
       activity.resolveNativeGroups(source),
     ]);
     const t = projectObservedTurn(source, observed.activeTurnId);
@@ -1596,15 +1603,26 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       }
       return activity.sessions(uniqueThreads);
     },
-    async read(nativeId, options) {
+    async read(nativeId, options?: InternalDetailReadOptions) {
       const rpc = await readRpcFor(nativeId);
+      if (options?.proseOnly && options?.bypassCache) {
+        const metadata = await readThread(rpc, nativeId, thread, false);
+        const fast = await readCodexRolloutProseDetail({
+          home: config.home,
+          metadata,
+          resolveContext: () => nativeRoute(rpc, metadata),
+          resolveNativeGroups: () => activity.resolveNativeGroups(metadata),
+          recentTurns: options.recentTurns,
+        });
+        if (fast) return fast;
+      }
       const t = await readTurns(
         rpc,
         nativeId,
         options?.recentTurns !== undefined ? { turns: options.recentTurns } : 'full',
         (metadata) => observeLoaded(rpc, metadata),
       );
-      return detail(rpc, t, options?.toolBodies);
+      return detail(rpc, t, options?.toolBodies, options?.bypassCache === true);
     },
     async readObserved(nativeId, request) {
       const rpc = await readRpcFor(nativeId);

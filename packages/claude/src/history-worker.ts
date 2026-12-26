@@ -13,6 +13,7 @@ import {
   readClaudeImage,
   readClaudeOpenTurn,
   readClaudeTerminals,
+  type ClaudeHistoryReadOptions,
 } from './history.ts';
 
 type ErrorInfo = { code: string; message: string; status: number };
@@ -29,7 +30,11 @@ export type HistoryRequests = {
     value: Awaited<ReturnType<typeof findClaudeSession>>;
   };
   read: {
-    args: [id: string, selection?: number | HistoryObservationRequest];
+    args: [
+      id: string,
+      selection?: number | HistoryObservationRequest,
+      readOptions?: ClaudeHistoryReadOptions,
+    ];
     value: Awaited<ReturnType<typeof readClaudeHistory>>;
   };
   page: {
@@ -69,8 +74,11 @@ const methods = {
     return { sessions, ...(conflict && { conflict: errorInfo(conflict) }) };
   },
   lookup: (id: string, newInputId?: string) => findClaudeSession(profile, id, newInputId),
-  read: (id: string, selection?: number | HistoryObservationRequest) =>
-    readClaudeHistory(profile, id, selection),
+  read: (
+    id: string,
+    selection?: number | HistoryObservationRequest,
+    readOptions?: ClaudeHistoryReadOptions,
+  ) => readClaudeHistory(profile, id, selection, readOptions),
   page: (id: string, request: PageRequest) => readClaudeHistoryPage(profile, id, request),
   openTurn: (id: string) => readClaudeOpenTurn(profile, id),
   terminals: (id: string, baselineBytes: number) => readClaudeTerminals(profile, id, baselineBytes),

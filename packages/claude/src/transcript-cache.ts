@@ -52,6 +52,16 @@ const parsedCache = new LRUCache<string, ParsedTranscriptCache>({
   ttl: 90_000,
 });
 
+export function getClaudeParsedCacheStats(): {
+  size: number;
+  has: (path: string) => boolean;
+} {
+  return {
+    size: parsedCache.size,
+    has: (path: string) => parsedCache.peek(path) !== undefined,
+  };
+}
+
 // Keep only a public label on this SDK-selected row. API payloads can contain private text.
 function nativeFailure(message: unknown, error: unknown) {
   const { model, content, stop_reason } = object(message);
@@ -149,9 +159,10 @@ function sameRevision(
 async function loadSegments(
   id: string,
   file: TranscriptFileIdentity,
+  bypassCache = false,
 ): Promise<readonly ParsedSegment[]> {
   const fileSize = Number(file.size);
-  const cached = parsedCache.get(file.path);
+  const cached = bypassCache ? parsedCache.peek(file.path) : parsedCache.get(file.path);
   let baseSegments: ParsedSegment[] | undefined;
   let startOffset = 0;
 
@@ -176,13 +187,13 @@ async function loadSegments(
         if (await verifyPrefixFingerprint(handle, cached.prefix)) {
           baseSegments = cloneSegments(cached.segments);
           startOffset = cached.completeOffset;
-        } else {
+        } else if (!bypassCache) {
           parsedCache.delete(file.path);
         }
       } finally {
         await handle.close();
       }
-    } else {
+    } else if (!bypassCache) {
       // Same-size in-place modification (mtimeNs/ctimeNs changed) or truncation: force cold read.
       parsedCache.delete(file.path);
     }
@@ -206,31 +217,33 @@ async function loadSegments(
     try {
       appendRecordsToSegments(segments, completeRecords);
     } catch (error) {
-      parsedCache.delete(file.path);
+      if (!bypassCache) parsedCache.delete(file.path);
       throw error;
     }
-    const handle = await open(file.path, 'r');
-    try {
-      const before = await handle.stat({ bigint: true });
-      if (sameRevision(before, file)) {
-        const prefix = await capturePrefixFingerprint(handle, completeOffset);
-        const after = await handle.stat({ bigint: true });
-        if (prefix && sameRevision(after, file)) {
-          parsedCache.set(file.path, {
-            id,
-            dev: file.dev,
-            ino: file.ino,
-            size: file.size,
-            mtimeNs: file.mtimeNs,
-            ctimeNs: file.ctimeNs,
-            completeOffset,
-            prefix,
-            segments,
-          });
+    if (!bypassCache) {
+      const handle = await open(file.path, 'r');
+      try {
+        const before = await handle.stat({ bigint: true });
+        if (sameRevision(before, file)) {
+          const prefix = await capturePrefixFingerprint(handle, completeOffset);
+          const after = await handle.stat({ bigint: true });
+          if (prefix && sameRevision(after, file)) {
+            parsedCache.set(file.path, {
+              id,
+              dev: file.dev,
+              ino: file.ino,
+              size: file.size,
+              mtimeNs: file.mtimeNs,
+              ctimeNs: file.ctimeNs,
+              completeOffset,
+              prefix,
+              segments,
+            });
+          }
         }
+      } finally {
+        await handle.close();
       }
-    } finally {
-      await handle.close();
     }
   }
 
@@ -246,8 +259,9 @@ async function loadSegments(
 export async function readConversationRows(
   id: string,
   file: TranscriptFileIdentity,
+  options?: { bypassCache?: boolean },
 ): Promise<HistoryRow[]> {
-  const segments = await loadSegments(id, file);
+  const segments = await loadSegments(id, file, options?.bypassCache === true);
   const result: HistoryRow[] = [];
   for (const segment of segments) {
     const rows = await getSessionMessages(id, {
