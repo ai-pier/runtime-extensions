@@ -117,7 +117,12 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     profile,
     executable,
     env,
-    resolveModels: async () => (await discoverModels(undefined, { refresh: false })).models,
+    resolveModels: async () => {
+      if (options.listModels) return (await options.listModels()).models;
+      const cached = modelCache.peek();
+      void modelCache.read({ refresh: false }).catch(() => undefined);
+      return cached?.models;
+    },
   });
   const listeners = new Set<(hint: NativeChange) => void>();
   const { enqueuePendingTurn, hasActivePendingTurn, activityFor, snapshotFor, clear } =

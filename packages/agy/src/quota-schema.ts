@@ -7,6 +7,7 @@ export const agyQuotaBucketSchema = z.object({
   window: text,
   remaining_fraction: z.number().finite().min(0).max(1),
   reset_time: z.iso.datetime().optional(),
+  disabled: z.boolean().optional(),
 });
 export const agyUsageSchema = z.object({
   conversation_id: z.literal(''),

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { channel } from 'node:diagnostics_channel';
-import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -803,4 +803,269 @@ test('Agy enforces cross-group uniqueness across explicit+dynamic+aliases, clear
     annotatedAfterFailure.models.find((m) => m.id === 'partner-opus')?.quotaGroupRef,
     undefined,
   );
+});
+
+test('Agy maps upstream disabled:true and exhausted (remaining_fraction=0) windows from real fixture', () => {
+  const realFixture = {
+    conversation_id: '',
+    status: 'SUCCESS',
+    num_turns: 0,
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Primary Models',
+            buckets: [
+              {
+                id: 'primary-weekly',
+                name: 'Weekly Limit Remaining',
+                window: 'weekly',
+                remaining_fraction: 0.78,
+                reset_time: '2026-12-31T17:23:05Z',
+              },
+            ],
+          },
+          {
+            name: 'Partner Models',
+            buckets: [
+              {
+                id: '3p-weekly',
+                name: 'Weekly Limit Remaining',
+                window: 'weekly',
+                remaining_fraction: 0,
+                reset_time: '2026-12-31T17:23:05Z',
+              },
+              {
+                id: '3p-5h',
+                name: 'Five Hour Limit Remaining',
+                window: '5h',
+                disabled: true,
+                remaining_fraction: 1,
+              },
+              {
+                id: '3p-disabled-zero',
+                name: 'Disabled Zero Window',
+                window: '5h',
+                disabled: true,
+                remaining_fraction: 0,
+              },
+            ],
+          },
+        ],
+      },
+    },
+  };
+
+  const snapshot = normalizeAgyQuota(realFixture, scope, '2026-12-27T00:00:00.000Z');
+  const primaryWeekly = snapshot.windows.find((w) => w.id === 'Primary Models:primary-weekly')!;
+  const weeklyExhausted = snapshot.windows.find((w) => w.id === 'Partner Models:3p-weekly')!;
+  const fiveHourDisabled = snapshot.windows.find((w) => w.id === 'Partner Models:3p-5h')!;
+  const disabledZero = snapshot.windows.find((w) => w.id === 'Partner Models:3p-disabled-zero')!;
+
+  assert.equal(primaryWeekly.state, undefined);
+
+  assert.equal(weeklyExhausted.state, 'exhausted');
+  assert.equal(weeklyExhausted.windowSeconds, 604800);
+  assert.equal(weeklyExhausted.resetsAt, '2026-12-31T17:23:05Z');
+  assert.deepEqual(weeklyExhausted.metric, {
+    kind: 'percent',
+    remainingPercent: 0,
+    usedPercent: 100,
+  });
+
+  assert.equal(fiveHourDisabled.state, 'disabled');
+  assert.equal(fiveHourDisabled.windowSeconds, 18000);
+  assert.equal(fiveHourDisabled.resetsAt, undefined);
+  assert.deepEqual(fiveHourDisabled.metric, {
+    kind: 'percent',
+    remainingPercent: 100,
+    usedPercent: 0,
+  });
+
+  assert.equal(disabledZero.state, 'disabled');
+});
+
+test('Agy App and CLI refresh never block on 10s hanging listModels or cold modelCache startup', async () => {
+  const usageWithDesc = {
+    conversation_id: '',
+    status: 'SUCCESS',
+    num_turns: 0,
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Primary Models',
+            description: 'Models within this group: Alpha Pro',
+            buckets: [
+              {
+                id: 'primary-weekly',
+                name: 'Weekly Limit Remaining',
+                window: 'weekly',
+                remaining_fraction: 0.65,
+                reset_time: '2026-12-31T17:23:05Z',
+              },
+            ],
+          },
+        ],
+      },
+    },
+  };
+
+  const pendingTimers: Array<ReturnType<typeof setTimeout>> = [];
+  const hangingListModels = () =>
+    new Promise<import('@ai-pier/core').ReplyModels>((_resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('late slow models failure')), 10_000);
+      timer.unref?.();
+      pendingTimers.push(timer);
+    });
+
+  const seenTimeouts: number[] = [];
+  const appSlow = createAgyAppAdapter({
+    profile: '/isolated/app-slow-models',
+    executable: 'agy-test',
+    watchFiles: false,
+    quotaScope: () => ({ quotaScopeId: 'app-slow', accountGeneration: 'gen-1' }),
+    quotaCommand: async (_executable, _args, opts) => {
+      seenTimeouts.push(opts.timeout);
+      return { stdout: JSON.stringify(usageWithDesc) };
+    },
+    listModels: hangingListModels,
+  });
+  const cliSlow = createAgyAdapter({
+    profile: '/isolated/cli-slow-models',
+    executable: 'agy-test',
+    watchFiles: false,
+    quotaScope: () => ({ quotaScopeId: 'cli-slow', accountGeneration: 'gen-1' }),
+    quotaCommand: async (_executable, _args, opts) => {
+      seenTimeouts.push(opts.timeout);
+      return { stdout: JSON.stringify(usageWithDesc) };
+    },
+    listModels: hangingListModels,
+  });
+
+  const tempDir = await mkdtemp(join(tmpdir(), 'pier-agy-cold-models-'));
+  const fakeAgy = join(tempDir, 'fake-agy.mjs');
+  await writeFile(
+    fakeAgy,
+    [
+      '#!/usr/bin/env node',
+      'setTimeout(() => {',
+      '  console.log("alpha-pro-high\\tAlpha Pro (High)");',
+      '}, 400);',
+    ].join('\n'),
+  );
+  await chmod(fakeAgy, 0o755);
+
+  const appCold = createAgyAppAdapter({
+    profile: '/isolated/app-cold-cache',
+    executable: fakeAgy,
+    watchFiles: false,
+    quotaScope: () => ({ quotaScopeId: 'app-cold', accountGeneration: 'gen-1' }),
+    quotaCommand: async () => ({ stdout: JSON.stringify(usageWithDesc) }),
+  });
+  const cliCold = createAgyAdapter({
+    profile: '/isolated/cli-cold-cache',
+    executable: fakeAgy,
+    watchFiles: false,
+    quotaScope: () => ({ quotaScopeId: 'cli-cold', accountGeneration: 'gen-1' }),
+    quotaCommand: async () => ({ stdout: JSON.stringify(usageWithDesc) }),
+  });
+
+  try {
+    const appStart = Date.now();
+    const appResult = await appSlow.readQuota!({ mode: 'refresh' });
+    const appElapsed = Date.now() - appStart;
+    assert.equal(appResult.kind, 'available');
+    assert.ok(appElapsed < 1500, `appSlow took ${appElapsed}ms, expected < 1500ms`);
+
+    const cliStart = Date.now();
+    const cliResult = await cliSlow.readQuota!({ mode: 'refresh' });
+    const cliElapsed = Date.now() - cliStart;
+    assert.equal(cliResult.kind, 'available');
+    assert.ok(cliElapsed < 1500, `cliSlow took ${cliElapsed}ms, expected < 1500ms`);
+    assert.deepEqual(seenTimeouts, [15_000, 15_000]);
+
+    // Cold cache without listModels must return immediately without awaiting slow `agy models`
+    // and silently warm modelCache for the subsequent refresh.
+    const appColdStart = Date.now();
+    const appColdFirst = await appCold.readQuota!({ mode: 'refresh' });
+    const appColdElapsed = Date.now() - appColdStart;
+    assert.equal(appColdFirst.kind, 'available');
+    assert.ok(appColdElapsed < 250, `appColdFirst took ${appColdElapsed}ms, expected < 250ms`);
+
+    const cliColdStart = Date.now();
+    const cliColdFirst = await cliCold.readQuota!({ mode: 'refresh' });
+    const cliColdElapsed = Date.now() - cliColdStart;
+    assert.equal(cliColdFirst.kind, 'available');
+    assert.ok(cliColdElapsed < 250, `cliColdFirst took ${cliColdElapsed}ms, expected < 250ms`);
+
+    // Wait for background warmup to complete, then confirm warm cache hits immediately.
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    const appWarm = await appCold.readQuota!({ mode: 'refresh' });
+    const cliWarm = await cliCold.readQuota!({ mode: 'refresh' });
+    assert.equal(appWarm.kind, 'available');
+    assert.equal(cliWarm.kind, 'available');
+    if (appWarm.kind === 'available' && appWarm.snapshot.windows[0]?.modelMatch.kind === 'group') {
+      assert.ok(appWarm.snapshot.windows[0].modelMatch.modelIds?.includes('alpha-pro'));
+    } else {
+      assert.fail('expected warmed app modelIds');
+    }
+    if (cliWarm.kind === 'available' && cliWarm.snapshot.windows[0]?.modelMatch.kind === 'group') {
+      assert.ok(cliWarm.snapshot.windows[0].modelMatch.modelIds?.includes('alpha-pro'));
+    } else {
+      assert.fail('expected warmed cli modelIds');
+    }
+  } finally {
+    for (const timer of pendingTimers) clearTimeout(timer);
+    await appSlow.close?.();
+    await cliSlow.close?.();
+    await appCold.close?.();
+    await cliCold.close?.();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('Agy classifies ETIMEDOUT and killed SIGTERM subprocess errors as timeout without leaking output', async () => {
+  const timeoutByCode = createAgyCliQuota({
+    profile: '/isolated/cli-etimedout',
+    executable: 'agy-test',
+    scope: () => scope,
+    execute: async () => {
+      throw Object.assign(new Error('ETIMEDOUT sensitive-stderr-should-not-leak'), {
+        code: 'ETIMEDOUT',
+      });
+    },
+  });
+  const resCode = await timeoutByCode.read({ mode: 'refresh' });
+  assert.deepEqual(resCode, { kind: 'failed', code: 'timeout' });
+  assert.equal(JSON.stringify(resCode).includes('sensitive-stderr'), false);
+
+  const timeoutBySignal = createAgyCliQuota({
+    profile: '/isolated/cli-sigterm',
+    executable: 'agy-test',
+    scope: () => scope,
+    execute: async () => {
+      throw Object.assign(new Error('Command timed out: secret-stdout'), {
+        killed: true,
+        signal: 'SIGTERM',
+      });
+    },
+  });
+  const resSignal = await timeoutBySignal.read({ mode: 'refresh' });
+  assert.deepEqual(resSignal, { kind: 'failed', code: 'timeout' });
+  assert.equal(JSON.stringify(resSignal).includes('secret-stdout'), false);
+
+  const upstreamErr = createAgyCliQuota({
+    profile: '/isolated/cli-upstream',
+    executable: 'agy-test',
+    scope: () => scope,
+    execute: async () => {
+      throw Object.assign(new Error('exit 1: secret-upstream'), { code: 1 });
+    },
+  });
+  const resUpstream = await upstreamErr.read({ mode: 'refresh' });
+  assert.deepEqual(resUpstream, { kind: 'failed', code: 'upstream-error' });
+  assert.equal(JSON.stringify(resUpstream).includes('secret-upstream'), false);
 });

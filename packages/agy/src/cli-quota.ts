@@ -19,6 +19,40 @@ import {
 } from './quota-model-groups.ts';
 const execute = promisify(execFile);
 const quotaDiagnostics = channel('ai-pier.agy.quota');
+const USAGE_COMMAND_TIMEOUT_MS = 15_000;
+const RESOLVE_MODELS_BUDGET_MS = 1_000;
+
+function isTimeoutError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { code?: unknown; killed?: unknown; signal?: unknown };
+  return (
+    candidate.code === 'ETIMEDOUT' || (candidate.killed === true && candidate.signal === 'SIGTERM')
+  );
+}
+
+function raceModelsWithBudget(
+  modelsPromise: Promise<readonly ReplyModel[] | undefined>,
+  budgetMs: number,
+  signal: AbortSignal,
+): Promise<readonly ReplyModel[] | undefined> {
+  if (signal.aborted || budgetMs <= 0) return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: readonly ReplyModel[] | undefined, timedOut = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      if (timedOut) quotaDiagnostics.publish({ stage: 'models', code: 'timeout' });
+      resolve(value);
+    };
+    const onAbort = () => finish(undefined);
+    const timer = setTimeout(() => finish(undefined, true), budgetMs);
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+    void modelsPromise.then((models) => finish(models));
+  });
+}
 export interface AgyQuotaCommand {
   (
     executable: string,
@@ -62,6 +96,11 @@ export function normalizeAgyQuota(
           ? { windowSeconds: 18000 }
           : {}),
       ...(bucket.reset_time ? { resetsAt: bucket.reset_time } : {}),
+      ...(bucket.disabled === true
+        ? { state: 'disabled' as const }
+        : bucket.remaining_fraction <= 0
+          ? { state: 'exhausted' as const }
+          : {}),
       observedAt,
       source: 'active' as const,
     }));
@@ -151,17 +190,42 @@ export function createAgyCliQuota(options: {
       }
       const scope = resolved.scope;
       const signal = input.signal
-        ? AbortSignal.any([input.signal, AbortSignal.timeout(10000)])
-        : AbortSignal.timeout(10000);
+        ? AbortSignal.any([input.signal, AbortSignal.timeout(USAGE_COMMAND_TIMEOUT_MS)])
+        : AbortSignal.timeout(USAGE_COMMAND_TIMEOUT_MS);
       try {
         signal.throwIfAborted();
         const command = options.execute ?? execute;
+        const modelsDeadline = Date.now() + RESOLVE_MODELS_BUDGET_MS;
+        let modelsSettled = false;
+        let resolvedModels: readonly ReplyModel[] | undefined;
+        const modelsPromise = options.resolveModels
+          ? Promise.resolve()
+              .then(() => options.resolveModels!())
+              .then(
+                (models) => {
+                  modelsSettled = true;
+                  resolvedModels = models;
+                  return models;
+                },
+                (error: unknown) => {
+                  modelsSettled = true;
+                  quotaDiagnostics.publish({
+                    stage: 'models',
+                    code:
+                      error instanceof Error && 'code' in error
+                        ? String(error.code)
+                        : 'unavailable',
+                  });
+                  return undefined;
+                },
+              )
+          : undefined;
         // agy 1.6.x `usage` accepts only `--json/--output-format`; it has no
         // profile-dir flags and resolves the shared Antigravity login itself.
         const { stdout } = await command(options.executable, ['usage', '--json'], {
           env: options.env,
           signal,
-          timeout: 10000,
+          timeout: USAGE_COMMAND_TIMEOUT_MS,
           maxBuffer: 65536,
         });
         let raw: unknown;
@@ -172,15 +236,22 @@ export function createAgyCliQuota(options: {
         }
         const usage = agyUsageSchema.parse(raw);
         let catalogModels: readonly ReplyModel[] | undefined;
-        if (options.resolveModels) {
-          try {
-            catalogModels = await options.resolveModels();
-          } catch (error) {
-            quotaDiagnostics.publish({
-              stage: 'models',
-              code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
-            });
-            catalogModels = undefined;
+        if (modelsPromise) {
+          if (modelsSettled) {
+            catalogModels = resolvedModels;
+          } else {
+            const remainingMs = modelsDeadline - Date.now();
+            if (remainingMs > 0) {
+              catalogModels = await raceModelsWithBudget(modelsPromise, remainingMs, signal);
+            } else {
+              await Promise.resolve();
+              if (modelsSettled) {
+                catalogModels = resolvedModels;
+              } else {
+                quotaDiagnostics.publish({ stage: 'models', code: 'timeout' });
+                catalogModels = undefined;
+              }
+            }
           }
         }
         signal.throwIfAborted();
@@ -207,7 +278,7 @@ export function createAgyCliQuota(options: {
         return { kind: 'available', snapshot };
       } catch (error) {
         if (input.signal?.aborted) throw input.signal.reason;
-        if (signal.aborted) return { kind: 'failed', code: 'timeout' };
+        if (signal.aborted || isTimeoutError(error)) return { kind: 'failed', code: 'timeout' };
         if (error instanceof z.ZodError) return { kind: 'failed', code: 'protocol-error' };
         // Never copy stdout/stderr or upstream messages to the hub/logs.
         return { kind: 'failed', code: 'upstream-error' };
