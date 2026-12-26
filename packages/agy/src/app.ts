@@ -12,16 +12,17 @@ import {
   type HistoryObservationRequest,
   type HistoryRequest,
   type NativeChange,
-  type NativeDetail,
   type NativeHistoryPage,
   type NativeObservation,
   type NativeSession,
+  type NativeStreamUpdate,
   type NativeToolBody,
   type Receipt,
   type ReplyImage,
   type ReplyModels,
   type ReplySettings,
   type ToolBodyRef,
+  type TurnDelivery,
 } from '@ai-pier/core';
 import {
   createAgyAppBridgeClient,
@@ -57,6 +58,12 @@ import {
   type SavedUpload,
 } from './app-input.ts';
 import { createAppOverlay, emptySnapshot, isNativeSessionRunning } from './app-overlay.ts';
+import {
+  assertSupportedAppDelivery,
+  buildAgyAppDetail,
+  createSummaryChangeTracker,
+  waitSignatureFor,
+} from './app-detail.ts';
 import { createAgyAppQuota, type AgyAppQuotaHooks } from './app-quota.ts';
 import { agyAppQuotaAttribution } from './quota-attribution.ts';
 export { resolveAppModelSlug } from './app-models.ts';
@@ -116,9 +123,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
   const { enqueuePendingTurn, hasActivePendingTurn, activityFor, snapshotFor, clear } =
     createAppOverlay(profile, { now: options.now });
   const createdSessions = new Map<string, StoredSession>();
-  const summarySignatures = new Map<string, string>();
-  const waitSignatures = new Map<string, string>();
-  let summaryInitialized = false;
+  const summaryTracker = createSummaryChangeTracker();
   let reconcilingSummary = false;
   let summaryPending = false;
   const healthTracker = createBridgeHealthTracker(bridge, enableCreate, canonicalPath);
@@ -127,22 +132,6 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     env,
     onError: (error) => diagnostics.publish({ stage: 'models', code: diagnosticCode(error) }),
   });
-
-  function summarySignature(session: StoredSession): string {
-    return [
-      session.nativeStatus ?? '',
-      session.notFullyIdle ? '1' : '0',
-      session.updatedAt,
-      session.title,
-    ].join('\0');
-  }
-
-  function waitSignatureFor(children: readonly ActiveChildSummary[]): string {
-    return children
-      .map((child) => `${child.id}:${child.status}:${child.notFullyIdle ? 1 : 0}`)
-      .sort()
-      .join('|');
-  }
 
   async function loadActiveChildren(): Promise<Map<string, ActiveChildSummary[]>> {
     try {
@@ -169,35 +158,6 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     });
   }
 
-  function recordSummarySnapshot(
-    sessions: readonly StoredSession[],
-    waitByParent?: ReadonlyMap<string, string>,
-  ): string[] {
-    const changed: string[] = [];
-    const seen = new Set<string>();
-    for (const session of sessions) {
-      seen.add(session.nativeId);
-      const next = summarySignature(session);
-      const prev = summarySignatures.get(session.nativeId);
-      const nextWait = waitByParent?.get(session.nativeId) ?? '';
-      const prevWait = waitSignatures.get(session.nativeId) ?? '';
-      if (summaryInitialized && (prev !== next || (waitByParent && prevWait !== nextWait))) {
-        changed.push(session.nativeId);
-      }
-      summarySignatures.set(session.nativeId, next);
-      waitSignatures.set(session.nativeId, nextWait);
-    }
-    for (const id of [...summarySignatures.keys()]) {
-      if (!seen.has(id)) {
-        summarySignatures.delete(id);
-        waitSignatures.delete(id);
-        if (summaryInitialized) changed.push(id);
-      }
-    }
-    summaryInitialized = true;
-    return changed;
-  }
-
   async function reconcileSummaryChanges(): Promise<void> {
     if (reconcilingSummary) {
       summaryPending = true;
@@ -213,7 +173,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         const waitByParent = new Map(
           [...children].map(([parentId, rows]) => [parentId, waitSignatureFor(rows)]),
         );
-        for (const nativeId of recordSummarySnapshot(stored, waitByParent)) {
+        for (const nativeId of summaryTracker.record(stored, waitByParent)) {
           publish({ nativeId, scope: 'session' });
         }
       } while (summaryPending);
@@ -266,8 +226,11 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       healthTracker.probe(),
     ]);
     const isRunning = isNativeSessionRunning(session, writers);
+    const settledSnapshot = hasActivePendingTurn(nativeId, isRunning)
+      ? await snapshotFor(nativeId, { isRunning })
+      : undefined;
     const [snapshot, waiting] = await Promise.all([
-      snapshotFor(nativeId, { isRunning }),
+      settledSnapshot ? Promise.resolve(settledSnapshot) : snapshotFor(nativeId, { isRunning }),
       waitingForSession(session, undefined, isRunning),
     ]);
     const activity = activityFor(session, writers, waiting);
@@ -278,19 +241,13 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       activity: currentActivity,
     } = projectAgySnapshot(nativeId, snapshot, activity, selection);
 
-    const detail: NativeDetail = {
-      session: {
-        nativeId: session.nativeId,
-        title: session.title,
-        cwd: session.cwd,
-        updatedAt: session.updatedAt,
-        activity: currentActivity,
-      },
+    const detail = buildAgyAppDetail({
+      session,
       access,
-      ...(access.mode === 'reply' && { canConfigureReply: true }),
-      ...page,
-      ...(snapshot.lastReplyModel && { lastReplyModel: snapshot.lastReplyModel }),
-    };
+      activity: currentActivity,
+      page,
+      snapshot,
+    });
 
     return { detail, ...(observation && { history: observation }) };
   }
@@ -311,6 +268,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       }
       return agyAppQuotaAttribution(quota.verifiedUnifiedScope());
     },
+    supportsTurnDelivery: true,
     supportsImageInput: true,
     async list() {
       const [rawStored] = await Promise.all([
@@ -322,7 +280,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       const waitByParent = new Map(
         [...childrenByParent].map(([parentId, rows]) => [parentId, waitSignatureFor(rows)]),
       );
-      recordSummarySnapshot(stored, waitByParent);
+      summaryTracker.record(stored, waitByParent);
       const seen = new Set(stored.map((s) => s.nativeId));
       const merged = [...stored];
       for (const [id, created] of createdSessions) {
@@ -410,8 +368,13 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       text: string,
       images?: readonly ReplyImage[],
       settings?: ReplySettings,
-      context?: { requestId?: string },
+      context?: {
+        requestId?: string;
+        delivery?: TurnDelivery;
+        onStream?: (update: NativeStreamUpdate) => void;
+      },
     ): Promise<Receipt> {
+      const { isSteer } = assertSupportedAppDelivery(context?.delivery);
       await requireSession(nativeId);
       const health = await healthTracker.probe(true);
       if (!health?.canSend) {
@@ -420,7 +383,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       const snapshot = (await readTranscriptSnapshot(profile, nativeId)) ?? emptySnapshot();
       const hasImages = Boolean(images?.length);
       let model: string | undefined;
-      if (settings && (settings.model || settings.effort || settings.permissionMode)) {
+      if (!isSteer && settings && (settings.model || settings.effort || settings.permissionMode)) {
         const catalog = await discoverModels(snapshot.lastReplyModel);
         model = resolveAppModelSlug(catalog, settings, hasImages);
       }
@@ -451,8 +414,10 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       }
       const now = new Date((options.now ?? Date.now)()).toISOString();
       const baseTurnCount = snapshot.ranges.length;
+      const baseMessageCount = snapshot.messages.length;
       enqueuePendingTurn(nativeId, {
         baseTurnCount,
+        baseMessageCount,
         turnId: `pending-${randomUUID().slice(0, 8)}`,
         ...(context?.requestId && { requestId: context.requestId }),
         text,
@@ -468,9 +433,9 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     },
     async observe(listener: (hint: NativeChange) => void) {
       listeners.add(listener);
-      if (!summaryInitialized) {
+      if (!summaryTracker.initialized) {
         const initial = await listStoredSessions(profile).catch(() => undefined);
-        if (initial) recordSummarySnapshot(initial);
+        if (initial) summaryTracker.record(initial);
       }
       let stopFiles: (() => void) | undefined;
       if (options.watchFiles !== false) {
@@ -566,6 +531,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       });
       enqueuePendingTurn(conversationId, {
         baseTurnCount: 0,
+        baseMessageCount: 0,
         turnId: `pending-${randomUUID().slice(0, 8)}`,
         ...(creation?.requestId && { requestId: creation.requestId }),
         text,

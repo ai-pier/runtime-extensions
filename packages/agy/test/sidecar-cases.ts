@@ -29,7 +29,8 @@ import {
 import { seedAppDb } from './app-fixture.ts';
 
 test('Agy App Sidecar UDS bridge unlocks reply, model selection, metadata, and project-scoped create', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'a')));
+  const base = process.platform !== 'win32' && tmpdir().length > 60 ? '/tmp' : tmpdir();
+  const root = await realpath(await mkdtemp(join(base, 'a')));
   // Keep the native Unix socket fixture below the platform pathname limit.
   const profile = root;
   const configDir = join(root, 'config');
@@ -405,7 +406,8 @@ test('Agy App Sidecar CLI starts cleanly when invoked via a symlinked directory 
 });
 
 test('Agy App persists uploaded images for reply and create, strips attachment block in history, and cleans up on failure', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'i')));
+  const base = process.platform !== 'win32' && tmpdir().length > 60 ? '/tmp' : tmpdir();
+  const root = await realpath(await mkdtemp(join(base, 'i')));
   // Keep the native Unix socket fixture below the platform pathname limit.
   const profile = root;
   const configDir = join(root, 'config');
@@ -775,7 +777,8 @@ test('isWithinDirectory handles trailing slashes, Windows case-insensitivity, an
 });
 
 test('Agy App health probe prevents forced/cached race, ignores malformed projectCwd, clears on close, and suppresses startup rejections', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'c')));
+  const base = process.platform !== 'win32' && tmpdir().length > 60 ? '/tmp' : tmpdir();
+  const root = await realpath(await mkdtemp(join(base, 'c')));
   const dirA = join(root, 'proj-a');
   const dirB = join(root, 'proj-b');
   await mkdir(dirA, { recursive: true });

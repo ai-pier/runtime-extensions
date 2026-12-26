@@ -7,7 +7,6 @@ import {
   type Message,
 } from '@ai-pier/core';
 import {
-  assignTurnInputSourceMessageId,
   readTranscriptSnapshot,
   type StoredSession,
   type TranscriptSnapshot,
@@ -22,6 +21,7 @@ const MAX_TRACKED_RANGES = 512;
 
 export interface PendingTurn {
   baseTurnCount: number;
+  baseMessageCount?: number;
   turnId: string;
   requestId?: string;
   text: string;
@@ -33,6 +33,7 @@ export interface PendingTurn {
 
 export interface EnqueuePendingTurnInput {
   baseTurnCount: number;
+  baseMessageCount?: number;
   turnId: string;
   requestId?: string;
   text: string;
@@ -41,8 +42,8 @@ export interface EnqueuePendingTurnInput {
 }
 
 export interface SessionOverlay {
-  submittedRequests: Map<number, string>;
-  settledRanges: Set<number>;
+  submittedRequests: Map<string, string>;
+  settledInputs: Set<string>;
   pendingTurns: PendingTurn[];
 }
 
@@ -80,12 +81,85 @@ function isUserAttachment(message: Message): boolean {
   return message.nativeType === 'userImage' || message.presentation?.kind === 'attachment';
 }
 
-function rangeMatchesPendingTurn(
+interface UserInputGroup {
+  key: string;
+  rangeIndex: number;
+  start: number;
+  end: number;
+  isFirstInRange: boolean;
+}
+
+function collectUserInputGroups(
   messages: readonly Message[],
-  range: TurnRange,
+  ranges: readonly TurnRange[],
+): UserInputGroup[] {
+  const groups: UserInputGroup[] = [];
+  for (let rangeIndex = 0; rangeIndex < ranges.length; rangeIndex++) {
+    const range = ranges[rangeIndex];
+    let idx = range.start;
+    let seenInRange = false;
+    while (idx < range.end) {
+      const first = messages[idx];
+      if (!first || first.role !== 'user' || first.provisional) {
+        idx++;
+        continue;
+      }
+      const originalSourceId = first.sourceMessageId;
+      let end = idx + 1;
+      while (end < range.end) {
+        const next = messages[end];
+        if (!next || next.role !== 'user' || next.provisional) break;
+        if (
+          originalSourceId ? next.sourceMessageId !== originalSourceId : !isUserAttachment(next)
+        ) {
+          break;
+        }
+        end++;
+      }
+      groups.push({
+        key: first.id || `${range.id}:${idx}`,
+        rangeIndex,
+        start: idx,
+        end,
+        isFirstInRange: !seenInRange,
+      });
+      seenInRange = true;
+      idx = end;
+    }
+  }
+  return groups;
+}
+
+function isEligibleGroupForPending(group: UserInputGroup, pending: PendingTurn): boolean {
+  const minRangeIdx = Math.max(0, pending.baseTurnCount);
+  if (group.rangeIndex >= minRangeIdx) return true;
+  if (pending.baseTurnCount > 0 && group.rangeIndex === pending.baseTurnCount - 1) {
+    if (pending.baseMessageCount !== undefined) {
+      return group.start >= pending.baseMessageCount;
+    }
+    return !group.isFirstInRange;
+  }
+  return false;
+}
+
+function assignGroupSourceMessageId(
+  messages: Message[],
+  group: Pick<UserInputGroup, 'start' | 'end'>,
+  sourceMessageId: string,
+): void {
+  for (let idx = group.start; idx < group.end; idx++) {
+    const msg = messages[idx];
+    if (!msg || msg.role !== 'user') continue;
+    messages[idx] = { ...msg, sourceMessageId };
+  }
+}
+
+function groupMatchesPendingTurn(
+  messages: readonly Message[],
+  group: Pick<UserInputGroup, 'start' | 'end'>,
   pending: PendingTurn,
 ): boolean {
-  for (let idx = range.start; idx < range.end; idx++) {
+  for (let idx = group.start; idx < group.end; idx++) {
     const msg = messages[idx];
     if (msg.role !== 'user' || msg.provisional) continue;
     if (pending.requestId && msg.sourceMessageId === pending.requestId) return true;
@@ -93,7 +167,7 @@ function rangeMatchesPendingTurn(
 
   const expectedText = normalizePendingText(pending.text);
   if (expectedText) {
-    for (let idx = range.start; idx < range.end; idx++) {
+    for (let idx = group.start; idx < group.end; idx++) {
       const msg = messages[idx];
       if (msg.role !== 'user' || msg.provisional || isUserAttachment(msg)) continue;
       if (normalizePendingText(msg.text) === expectedText) return true;
@@ -103,7 +177,7 @@ function rangeMatchesPendingTurn(
 
   if (pending.uploadedImages.length > 0) {
     const diskImageNames = new Set<string>();
-    for (let idx = range.start; idx < range.end; idx++) {
+    for (let idx = group.start; idx < group.end; idx++) {
       const msg = messages[idx];
       if (msg.role !== 'user' || msg.provisional || !isUserAttachment(msg)) continue;
       const candidate =
@@ -122,7 +196,7 @@ function rangeMatchesPendingTurn(
     return diskImageNames.size > 0;
   }
 
-  for (let idx = range.start; idx < range.end; idx++) {
+  for (let idx = group.start; idx < group.end; idx++) {
     const msg = messages[idx];
     if (msg.role === 'user' && !msg.provisional && normalizePendingText(msg.text) === '') {
       return true;
@@ -159,7 +233,7 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
     if (!overlay) {
       overlay = {
         submittedRequests: new Map(),
-        settledRanges: new Set(),
+        settledInputs: new Set(),
         pendingTurns: [],
       };
       overlays.set(nativeId, overlay);
@@ -262,29 +336,30 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
     const toolBodies = new Map(snapshot.toolBodies);
     const images = new Map(snapshot.images);
 
+    const groups = collectUserInputGroups(messages, ranges);
     const activePending = prunePendingTurns(nativeId, applyOptions?.isRunning);
     if (activePending.length) {
-      const claimedRanges = new Set<number>([
-        ...overlay.settledRanges,
+      const claimedInputs = new Set<string>([
+        ...overlay.settledInputs,
         ...overlay.submittedRequests.keys(),
       ]);
       const remaining: PendingTurn[] = [];
       for (const pending of activePending) {
-        let matchedIdx = -1;
-        const startIdx = Math.max(0, pending.baseTurnCount);
-        for (let idx = startIdx; idx < ranges.length; idx++) {
-          if (claimedRanges.has(idx)) continue;
-          if (rangeMatchesPendingTurn(messages, ranges[idx], pending)) {
-            matchedIdx = idx;
+        let matched: UserInputGroup | undefined;
+        for (const group of groups) {
+          if (claimedInputs.has(group.key)) continue;
+          if (!isEligibleGroupForPending(group, pending)) continue;
+          if (groupMatchesPendingTurn(messages, group, pending)) {
+            matched = group;
             break;
           }
         }
-        if (matchedIdx >= 0) {
-          claimedRanges.add(matchedIdx);
-          overlay.settledRanges.add(matchedIdx);
-          trimBoundedSet(overlay.settledRanges, MAX_TRACKED_RANGES);
+        if (matched) {
+          claimedInputs.add(matched.key);
+          overlay.settledInputs.add(matched.key);
+          trimBoundedSet(overlay.settledInputs, MAX_TRACKED_RANGES);
           if (pending.requestId) {
-            overlay.submittedRequests.set(matchedIdx, pending.requestId);
+            overlay.submittedRequests.set(matched.key, pending.requestId);
             trimBoundedMap(overlay.submittedRequests, MAX_TRACKED_RANGES);
           }
         } else {
@@ -295,10 +370,10 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
     }
 
     if (overlay.submittedRequests.size) {
-      for (const [turnIdx, reqId] of overlay.submittedRequests) {
-        const range = ranges[turnIdx];
-        if (!range) continue;
-        assignTurnInputSourceMessageId(messages, range, reqId);
+      for (const group of groups) {
+        const reqId = overlay.submittedRequests.get(group.key);
+        if (!reqId) continue;
+        assignGroupSourceMessageId(messages, group, reqId);
       }
     }
 
