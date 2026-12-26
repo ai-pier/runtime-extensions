@@ -1,13 +1,34 @@
 import type { FileHandle } from 'node:fs/promises';
-import type { DetailReadOptions, Message } from '@ai-pier/core';
 
-export type InternalDetailReadOptions = DetailReadOptions & {
+/** Structural mirror of `@ai-pier/core` `Message` fields for input projection (keeps shared `packages/*.ts` workspace-agnostic). */
+export interface ProseMessageInput {
+  id: string;
+  role: 'user' | 'assistant' | 'tool' | 'system';
+  text: string;
+  at?: string;
+  completedAt?: string;
+  sourceMessageId?: string;
+  phase?: 'commentary' | 'final_answer';
+  turnId?: string;
+  nativeType?: string;
+  presentation?: unknown;
+}
+
+/** Structural mirror of `@ai-pier/core` `Message` prose output (guaranteed free of tool/card `presentation`). */
+export interface ProseMessage extends Omit<ProseMessageInput, 'presentation'> {
+  presentation?: undefined;
+}
+
+/** Structural mirror of `@ai-pier/core` `AdapterDetailReadOptions`. */
+export interface InternalDetailReadOptions {
+  toolBodies?: 'on-demand';
+  recentTurns?: number;
   bypassCache?: boolean;
   proseOnly?: boolean;
-};
+}
 
-export interface ProseTranscriptResult {
-  messages: Message[];
+export interface ProseTranscriptResult<T extends ProseMessageInput = ProseMessage> {
+  messages: T[];
   truncated: boolean;
 }
 
@@ -17,10 +38,10 @@ export interface ProseWindowOptions {
   tailBytes?: number;
 }
 
-export interface IndexedProseMessage {
+export interface IndexedProseMessage<T extends ProseMessageInput = ProseMessage> {
   offset: number;
   turnOrder: number;
-  message: Message;
+  message: T;
 }
 
 export const PROSE_HEAD_BYTES = 512 * 1024;
@@ -153,16 +174,16 @@ export function normalizeRecentTurns(recentTurns?: number): number {
   return Math.max(1, Math.trunc(recentTurns ?? PROSE_DEFAULT_RECENT_TURNS));
 }
 
-export function windowProseEntries(
-  entries: readonly IndexedProseMessage[],
+export function windowProseEntries<T extends ProseMessageInput = ProseMessage>(
+  entries: readonly IndexedProseMessage<T>[],
   recentTurns: number,
   preserveHeadUsers: boolean,
-): { kept: IndexedProseMessage[]; truncated: boolean } {
+): { kept: IndexedProseMessage<T>[]; truncated: boolean } {
   if (!entries.length) return { kept: [], truncated: false };
   const turns = [...new Set(entries.map((entry) => entry.turnOrder))];
   if (turns.length <= recentTurns) return { kept: [...entries], truncated: false };
   const keepTurns = new Set(turns.slice(-recentTurns));
-  const kept: IndexedProseMessage[] = [];
+  const kept: IndexedProseMessage<T>[] = [];
   const keptIds = new Set<string>();
   let headUsers = 0;
   for (const entry of entries) {
@@ -207,7 +228,7 @@ export function mergeHeadAndTailProse(
 
 /** Project visible user/assistant prose from an already-hot cached message list without mutating caches. */
 export function projectCachedProseMessages(
-  messages: readonly Message[],
+  messages: readonly ProseMessageInput[],
   recentTurns?: number,
 ): ProseTranscriptResult {
   const entries: IndexedProseMessage[] = [];
@@ -224,7 +245,8 @@ export function projectCachedProseMessages(
       lastTurnId = key;
     }
     const text = safeClipUtf16(msg.text, PROSE_MAX_CHARS);
-    entries.push({ offset: i, turnOrder, message: text === msg.text ? msg : { ...msg, text } });
+    const { presentation: _ignored, ...rest } = msg;
+    entries.push({ offset: i, turnOrder, message: { ...rest, text } });
   }
   const { kept, truncated } = windowProseEntries(entries, normalizeRecentTurns(recentTurns), true);
   return { messages: kept.map((entry) => entry.message), truncated };
