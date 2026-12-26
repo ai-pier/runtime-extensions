@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import test from 'node:test';
@@ -77,6 +77,55 @@ test('resolveSteerableTurnId and buildAgyAppDetail expose steerableTurnId only w
     'turn-1',
   );
   assert.equal(
+    resolveSteerableTurnId(
+      { mode: 'reply' },
+      { state: 'running' },
+      { turns: [{ id: '  turn-9  ', status: 'running' }] },
+      snapshotWithRanges,
+    ),
+    'turn-9',
+  );
+  assert.equal(
+    resolveSteerableTurnId(
+      { mode: 'reply' },
+      { state: 'running' },
+      { turns: [{ id: '   ', status: 'running' }] },
+      {
+        ranges: [
+          {
+            id: '  turn-2  ',
+            start: 0,
+            end: 1,
+            status: 'running',
+            revision: 'r2',
+            previousRevision: '',
+          },
+        ],
+      },
+    ),
+    'turn-2',
+  );
+  assert.equal(
+    resolveSteerableTurnId(
+      { mode: 'reply' },
+      { state: 'running' },
+      { turns: [{ id: '   ', status: 'running' }] },
+      {
+        ranges: [
+          {
+            id: '   ',
+            start: 0,
+            end: 1,
+            status: 'running',
+            revision: 'r3',
+            previousRevision: '',
+          },
+        ],
+      },
+    ),
+    'active',
+  );
+  assert.equal(
     resolveSteerableTurnId({ mode: 'reply' }, { state: 'running' }, {}, emptySnapshot()),
     'active',
   );
@@ -131,6 +180,13 @@ test('resolveSteerableTurnId and buildAgyAppDetail expose steerableTurnId only w
     code: 'delivery_unavailable',
     status: 409,
   });
+  for (const invalidTurnId of [undefined, '', '   ']) {
+    assert.throws(
+      () => assertSupportedAppDelivery({ mode: 'steer', turnId: invalidTurnId }),
+      { code: 'delivery_unavailable', status: 409 },
+      `expected 409 delivery_unavailable for turnId=${JSON.stringify(invalidTurnId)}`,
+    );
+  }
 });
 
 test('Agy App adapter exposes steerableTurnId on running reply sessions, delivers steer without model via PierService, and reconciles multiple steers', async (t) => {
@@ -590,4 +646,384 @@ test('createAppOverlay reconciles multiple steered USER_INPUTs landing inside th
   assert.equal(afterSecondInline.messages[2].sourceMessageId, 'req-steer-1');
   assert.equal(afterSecondInline.messages[3].sourceMessageId, 'req-steer-2');
   assert.equal(overlay.hasActivePendingTurn(nativeId, false), false);
+});
+
+test('Agy App lookup() and list() immediately settle flushed steer turns to idle without read(), and rejected deliveries leave zero uploaded images', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-steer-r1-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  await mkdir(profile, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const lookupSessionId = randomUUID();
+  const listSessionId = randomUUID();
+  let lookupStatus = 'CASCADE_RUN_STATUS_RUNNING';
+  let listStatus = 'CASCADE_RUN_STATUS_RUNNING';
+
+  const writeDb = () =>
+    seedAppDb(profile, [
+      {
+        id: lookupSessionId,
+        cwd: work,
+        title: 'Lookup Settle Session',
+        updatedAt: '2026-12-26 14:00:00+00:00',
+        status: lookupStatus,
+        notFullyIdle: lookupStatus === 'CASCADE_RUN_STATUS_RUNNING' ? 1 : 0,
+        appDataDir: basename(profile),
+      },
+      {
+        id: listSessionId,
+        cwd: work,
+        title: 'List Settle Session',
+        updatedAt: '2026-12-26 14:00:05+00:00',
+        status: listStatus,
+        notFullyIdle: listStatus === 'CASCADE_RUN_STATUS_RUNNING' ? 1 : 0,
+        appDataDir: basename(profile),
+      },
+    ]);
+  writeDb();
+
+  const initTranscript = async (sid: string) => {
+    const logsDir = join(profile, 'brain', sid, '.system_generated', 'logs');
+    await mkdir(logsDir, { recursive: true });
+    const file = join(logsDir, 'transcript_full.jsonl');
+    await writeFile(
+      file,
+      [
+        userStep(0, 'Initial task', '2026-12-26T14:00:00Z'),
+        modelStep(1, 'Working...', '2026-12-26T14:00:02Z', 'RUNNING'),
+      ].join('\n') + '\n',
+    );
+    return file;
+  };
+  const lookupTranscript = await initTranscript(lookupSessionId);
+  const listTranscript = await initTranscript(listSessionId);
+
+  let sendCount = 0;
+  const bridge: AgyAppBridge = {
+    async health() {
+      return { ok: true, protocolVersion: 1, canSend: true, canCreate: false };
+    },
+    async send(input) {
+      sendCount += 1;
+      return { conversationId: input.conversationId };
+    },
+    async create() {
+      return { conversationId: randomUUID() };
+    },
+  };
+
+  const fakeNow = Date.parse('2026-12-26T14:00:10Z');
+  const adapter = createAgyAppAdapter({
+    profile,
+    bridge,
+    watchFiles: false,
+    checkWriters: async () => new Set([lookupSessionId, listSessionId]),
+    now: () => fakeNow,
+  });
+  t.after(() => adapter.close?.());
+
+  // 1. Rejected deliveries with attached images must fail closed before saving any upload file.
+  const pngBase64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const uploadDir = join(profile, 'brain', lookupSessionId, '.user_uploaded');
+  for (const invalidDelivery of [
+    { mode: 'queue' as const, turnId: 'turn-0' },
+    { mode: 'steer' as const, turnId: undefined },
+    { mode: 'steer' as const, turnId: '' },
+    { mode: 'steer' as const, turnId: '   ' },
+  ]) {
+    await assert.rejects(
+      () =>
+        adapter.send(
+          lookupSessionId,
+          'should not save image',
+          [{ mediaType: 'image/png', data: pngBase64 }],
+          undefined,
+          { requestId: randomUUID(), delivery: invalidDelivery },
+        ),
+      { code: 'delivery_unavailable', status: 409 },
+    );
+  }
+  assert.equal(sendCount, 0);
+  const uploadedFiles = await readdir(uploadDir).catch(() => []);
+  assert.deepEqual(uploadedFiles, []);
+
+  // 2. Steer both sessions, flush both transcripts, flip DB to IDLE, then call lookup() & list() directly without read().
+  await adapter.send(lookupSessionId, 'steer for lookup', undefined, undefined, {
+    requestId: randomUUID(),
+    delivery: { mode: 'steer', turnId: 'turn-0' },
+  });
+  await adapter.send(listSessionId, 'steer for list', undefined, undefined, {
+    requestId: randomUUID(),
+    delivery: { mode: 'steer', turnId: 'turn-0' },
+  });
+
+  await writeFile(
+    lookupTranscript,
+    [
+      userStep(2, 'steer for lookup', '2026-12-26T14:00:15Z'),
+      modelStep(3, 'Done lookup steer', '2026-12-26T14:00:18Z'),
+    ].join('\n') + '\n',
+    { flag: 'a' },
+  );
+  await writeFile(
+    listTranscript,
+    [
+      userStep(2, 'steer for list', '2026-12-26T14:00:15Z'),
+      modelStep(3, 'Done list steer', '2026-12-26T14:00:18Z'),
+    ].join('\n') + '\n',
+    { flag: 'a' },
+  );
+  lookupStatus = 'CASCADE_RUN_STATUS_IDLE';
+  listStatus = 'CASCADE_RUN_STATUS_IDLE';
+  writeDb();
+
+  // Without calling read(), lookup() settles lookupSessionId immediately to idle (never stuck 60s).
+  const lookedUp = await adapter.lookup(lookupSessionId);
+  assert.equal(lookedUp.activity?.state, 'idle');
+
+  // Without calling read(), list() settles listSessionId immediately to idle.
+  const listed = await adapter.list();
+  assert.equal(listed.find((s) => s.nativeId === listSessionId)?.activity?.state, 'idle');
+});
+
+test('createAppOverlay requires matching uploaded image for mixed text+image pending turns and keeps sourceless adjacent images separate', () => {
+  const fakeNow = 6_000_000;
+  const overlay = createAppOverlay('/tmp/fake-profile', { now: () => fakeNow });
+
+  // 1. Mixed text+image pending turn must NOT be consumed by text-only or wrong-image messages with identical text.
+  const mixedId = 'sess-mixed-guard';
+  overlay.enqueuePendingTurn(mixedId, {
+    baseTurnCount: 0,
+    baseMessageCount: 0,
+    turnId: 'pending-mixed',
+    requestId: 'req-mixed-guard',
+    text: 'inspect this',
+    uploadedImages: [
+      {
+        path: '/tmp/uploads/expected-shot.png',
+        name: 'expected-shot.png',
+        mediaType: 'image/png',
+      },
+    ],
+    startedAt: '2026-12-26T14:10:00Z',
+  });
+
+  const externalSameTextOnly = overlay.applyOverlay(
+    mixedId,
+    {
+      revision: 'rev-1',
+      bytes: 120,
+      messages: [
+        {
+          id: 'turn-0/step-0',
+          turnId: 'turn-0',
+          sourceMessageId: 'step-0',
+          nativeType: 'userMessage',
+          role: 'user',
+          text: 'inspect this',
+          at: '2026-12-26T14:10:01Z',
+        },
+        {
+          id: 'turn-1/step-1',
+          turnId: 'turn-1',
+          sourceMessageId: 'step-1',
+          nativeType: 'userMessage',
+          role: 'user',
+          text: 'inspect this',
+          at: '2026-12-26T14:10:02Z',
+        },
+        {
+          id: 'turn-1/step-1/img',
+          turnId: 'turn-1',
+          sourceMessageId: 'step-1',
+          nativeType: 'userImage',
+          role: 'user',
+          text: 'wrong-shot.png',
+          at: '2026-12-26T14:10:02Z',
+          presentation: {
+            kind: 'attachment',
+            mediaType: 'image/png',
+            name: 'wrong-shot.png',
+            imageKey: 'k-wrong',
+            imageSource: 'input',
+          },
+        },
+      ],
+      ranges: [
+        {
+          id: 'turn-0',
+          start: 0,
+          end: 1,
+          status: 'completed',
+          revision: 'r0',
+          previousRevision: '',
+        },
+        {
+          id: 'turn-1',
+          start: 1,
+          end: 3,
+          status: 'completed',
+          revision: 'r1',
+          previousRevision: 'r0',
+        },
+      ],
+      toolBodies: new Map(),
+      images: new Map(),
+    },
+    { isRunning: true },
+  );
+  assert.equal(externalSameTextOnly.messages[0].sourceMessageId, 'step-0');
+  assert.equal(externalSameTextOnly.messages[1].sourceMessageId, 'step-1');
+  assert.equal(externalSameTextOnly.messages.filter((m) => m.provisional).length, 2);
+
+  // Once the real text + expected-shot.png lands, it settles cleanly onto turn-2 only.
+  const matchedMixed = overlay.applyOverlay(
+    mixedId,
+    {
+      revision: 'rev-2',
+      bytes: 240,
+      messages: [
+        ...externalSameTextOnly.messages.filter((m) => !m.provisional),
+        {
+          id: 'turn-2/step-2',
+          turnId: 'turn-2',
+          sourceMessageId: 'step-2',
+          nativeType: 'userMessage',
+          role: 'user',
+          text: 'inspect this',
+          at: '2026-12-26T14:10:03Z',
+        },
+        {
+          id: 'turn-2/step-2/img',
+          turnId: 'turn-2',
+          sourceMessageId: 'step-2',
+          nativeType: 'userImage',
+          role: 'user',
+          text: 'expected-shot.png',
+          at: '2026-12-26T14:10:03Z',
+          presentation: {
+            kind: 'attachment',
+            mediaType: 'image/png',
+            name: 'expected-shot.png',
+            imageKey: 'k-expected',
+            imageSource: 'input',
+          },
+        },
+      ],
+      ranges: [
+        {
+          id: 'turn-0',
+          start: 0,
+          end: 1,
+          status: 'completed',
+          revision: 'r0',
+          previousRevision: '',
+        },
+        {
+          id: 'turn-1',
+          start: 1,
+          end: 3,
+          status: 'completed',
+          revision: 'r1',
+          previousRevision: 'r0',
+        },
+        {
+          id: 'turn-2',
+          start: 3,
+          end: 5,
+          status: 'completed',
+          revision: 'r2',
+          previousRevision: 'r1',
+        },
+      ],
+      toolBodies: new Map(),
+      images: new Map(),
+    },
+    { isRunning: false },
+  );
+  assert.equal(matchedMixed.messages.filter((m) => m.provisional).length, 0);
+  assert.equal(matchedMixed.messages[0].sourceMessageId, 'step-0');
+  assert.equal(matchedMixed.messages[1].sourceMessageId, 'step-1');
+  assert.equal(matchedMixed.messages[3].sourceMessageId, 'req-mixed-guard');
+  assert.equal(matchedMixed.messages[4].sourceMessageId, 'req-mixed-guard');
+
+  // 2. Two adjacent image-only messages lacking sourceMessageId must NOT be merged into one group.
+  const imgSplitId = 'sess-sourceless-images';
+  overlay.enqueuePendingTurn(imgSplitId, {
+    baseTurnCount: 0,
+    baseMessageCount: 0,
+    turnId: 'pending-img-a',
+    requestId: 'req-img-a',
+    text: '',
+    uploadedImages: [{ path: '/tmp/uploads/a.png', name: 'a.png', mediaType: 'image/png' }],
+    startedAt: '2026-12-26T14:11:00Z',
+  });
+  overlay.enqueuePendingTurn(imgSplitId, {
+    baseTurnCount: 0,
+    baseMessageCount: 0,
+    turnId: 'pending-img-b',
+    requestId: 'req-img-b',
+    text: '',
+    uploadedImages: [{ path: '/tmp/uploads/b.png', name: 'b.png', mediaType: 'image/png' }],
+    startedAt: '2026-12-26T14:11:01Z',
+  });
+
+  const settledSplit = overlay.applyOverlay(
+    imgSplitId,
+    {
+      revision: 'rev-split',
+      bytes: 160,
+      messages: [
+        {
+          id: 'disk-img-a',
+          turnId: 'turn-0',
+          nativeType: 'userImage',
+          role: 'user',
+          text: 'a.png',
+          at: '2026-12-26T14:11:02Z',
+          presentation: {
+            kind: 'attachment',
+            mediaType: 'image/png',
+            name: 'a.png',
+            imageKey: 'k-a',
+            imageSource: 'input',
+          },
+        },
+        {
+          id: 'disk-img-b',
+          turnId: 'turn-0',
+          nativeType: 'userImage',
+          role: 'user',
+          text: 'b.png',
+          at: '2026-12-26T14:11:03Z',
+          presentation: {
+            kind: 'attachment',
+            mediaType: 'image/png',
+            name: 'b.png',
+            imageKey: 'k-b',
+            imageSource: 'input',
+          },
+        },
+      ],
+      ranges: [
+        {
+          id: 'turn-0',
+          start: 0,
+          end: 2,
+          status: 'completed',
+          revision: 'r0',
+          previousRevision: '',
+        },
+      ],
+      toolBodies: new Map(),
+      images: new Map(),
+    },
+    { isRunning: false },
+  );
+  assert.equal(settledSplit.messages.filter((m) => m.provisional).length, 0);
+  assert.equal(settledSplit.messages[0].sourceMessageId, 'req-img-a');
+  assert.equal(settledSplit.messages[1].sourceMessageId, 'req-img-b');
 });

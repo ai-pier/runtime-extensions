@@ -295,10 +295,14 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         merged.map((s) => s.nativeId),
       );
       return mapWithConcurrency(merged, 2, async (session): Promise<NativeSession> => {
+        const isRunning = isNativeSessionRunning(session, writers);
+        if (hasActivePendingTurn(session.nativeId, isRunning)) {
+          await snapshotFor(session.nativeId, { isRunning });
+        }
         const waiting = await waitingForSession(
           session,
           childrenByParent.get(session.nativeId) ?? [],
-          isNativeSessionRunning(session, writers),
+          isRunning,
         );
         return {
           nativeId: session.nativeId,
@@ -316,11 +320,11 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     async lookup(nativeId: string) {
       const session = await requireSession(nativeId);
       const writers = await checkWriters(profile, [nativeId]);
-      const waiting = await waitingForSession(
-        session,
-        undefined,
-        isNativeSessionRunning(session, writers),
-      );
+      const isRunning = isNativeSessionRunning(session, writers);
+      if (hasActivePendingTurn(session.nativeId, isRunning)) {
+        await snapshotFor(session.nativeId, { isRunning });
+      }
+      const waiting = await waitingForSession(session, undefined, isRunning);
       return {
         nativeId: session.nativeId,
         title: session.title,

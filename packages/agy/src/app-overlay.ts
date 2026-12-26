@@ -105,13 +105,16 @@ function collectUserInputGroups(
         continue;
       }
       const originalSourceId = first.sourceMessageId;
+      const firstIsAttachment = isUserAttachment(first);
       let end = idx + 1;
       while (end < range.end) {
         const next = messages[end];
         if (!next || next.role !== 'user' || next.provisional) break;
-        if (
-          originalSourceId ? next.sourceMessageId !== originalSourceId : !isUserAttachment(next)
-        ) {
+        if (originalSourceId) {
+          if (next.sourceMessageId !== originalSourceId) break;
+        } else if (firstIsAttachment || !isUserAttachment(next) || next.sourceMessageId) {
+          // Without a shared sourceMessageId, only attach trailing images to a preceding
+          // text prompt; adjacent image-only messages remain independent groups.
           break;
         }
         end++;
@@ -154,6 +157,29 @@ function assignGroupSourceMessageId(
   }
 }
 
+function groupMatchesUploadedImages(
+  messages: readonly Message[],
+  group: Pick<UserInputGroup, 'start' | 'end'>,
+  uploadedImages: readonly SavedUpload[],
+): boolean {
+  const diskImageNames = new Set<string>();
+  for (let idx = group.start; idx < group.end; idx++) {
+    const msg = messages[idx];
+    if (msg.role !== 'user' || msg.provisional || !isUserAttachment(msg)) continue;
+    const candidate =
+      msg.presentation?.kind === 'attachment' && msg.presentation.name
+        ? msg.presentation.name
+        : msg.text.trim();
+    const name = candidate ? basename(candidate) : '';
+    if (name) diskImageNames.add(name);
+  }
+  const expectedNames = uploadedImages.map((img) => basename(img.path || img.name)).filter(Boolean);
+  if (expectedNames.length > 0) {
+    return expectedNames.every((name) => diskImageNames.has(name));
+  }
+  return diskImageNames.size > 0;
+}
+
 function groupMatchesPendingTurn(
   messages: readonly Message[],
   group: Pick<UserInputGroup, 'start' | 'end'>,
@@ -167,33 +193,24 @@ function groupMatchesPendingTurn(
 
   const expectedText = normalizePendingText(pending.text);
   if (expectedText) {
+    let textMatched = false;
     for (let idx = group.start; idx < group.end; idx++) {
       const msg = messages[idx];
       if (msg.role !== 'user' || msg.provisional || isUserAttachment(msg)) continue;
-      if (normalizePendingText(msg.text) === expectedText) return true;
+      if (normalizePendingText(msg.text) === expectedText) {
+        textMatched = true;
+        break;
+      }
     }
-    return false;
+    if (!textMatched) return false;
+    if (pending.uploadedImages.length > 0) {
+      return groupMatchesUploadedImages(messages, group, pending.uploadedImages);
+    }
+    return true;
   }
 
   if (pending.uploadedImages.length > 0) {
-    const diskImageNames = new Set<string>();
-    for (let idx = group.start; idx < group.end; idx++) {
-      const msg = messages[idx];
-      if (msg.role !== 'user' || msg.provisional || !isUserAttachment(msg)) continue;
-      const candidate =
-        msg.presentation?.kind === 'attachment' && msg.presentation.name
-          ? msg.presentation.name
-          : msg.text.trim();
-      const name = candidate ? basename(candidate) : '';
-      if (name) diskImageNames.add(name);
-    }
-    const expectedNames = pending.uploadedImages
-      .map((img) => basename(img.path || img.name))
-      .filter(Boolean);
-    if (expectedNames.length > 0) {
-      return expectedNames.every((name) => diskImageNames.has(name));
-    }
-    return diskImageNames.size > 0;
+    return groupMatchesUploadedImages(messages, group, pending.uploadedImages);
   }
 
   for (let idx = group.start; idx < group.end; idx++) {

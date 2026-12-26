@@ -17,7 +17,7 @@ export function resolveSteerableTurnId(
   if (access.mode !== 'reply' || activity.state !== 'running') {
     return undefined;
   }
-  return page.turns?.at(-1)?.id || snapshot.ranges.at(-1)?.id || 'active';
+  return page.turns?.at(-1)?.id?.trim() || snapshot.ranges.at(-1)?.id?.trim() || 'active';
 }
 
 export interface BuildAgyAppDetailInput {
@@ -45,6 +45,8 @@ export function buildAgyAppDetail({
       activity,
     },
     access,
+    // Agy App allows pre-configuring next-turn/queued model settings while running;
+    // Web/React clients withhold `settings` during live steer to align with Core's 409 guard.
     ...(access.mode === 'reply' && { canConfigureReply: true }),
     ...page,
     ...(steerableTurnId && { steerableTurnId }),
@@ -60,6 +62,9 @@ export function assertSupportedAppDelivery(delivery?: TurnDelivery): { isSteer: 
       'Agy App 运行中仅支持直接插话（steer）或由 Pier 排队发送。',
       409,
     );
+  }
+  if (!delivery.turnId?.trim()) {
+    throw new PierError('delivery_unavailable', '缺少有效的活跃轮次标识，无法直接插话。', 409);
   }
   return { isSteer: true };
 }
