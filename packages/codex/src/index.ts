@@ -892,6 +892,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           requiresOpenAiAuth: false,
           supportsWebSockets: false,
           streamMaxRetries: 0,
+          disableApps: true,
           ...(resolved.profile.publicHeaders && { publicHeaders: resolved.profile.publicHeaders }),
         },
         resolved.apiKey ? { apiKey: resolved.apiKey } : undefined,

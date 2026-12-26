@@ -42,6 +42,7 @@ function buildProviderEnv(
   }
   next.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
   next.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = '1';
+  next.ENABLE_CLAUDEAI_MCP_SERVERS = 'false';
   return next;
 }
 
@@ -57,6 +58,7 @@ async function writeProviderSettingsFile(
   const envOverrides: Record<string, string> = {
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1',
+    ENABLE_CLAUDEAI_MCP_SERVERS: 'false',
     ANTHROPIC_AUTH_TOKEN: resolved.apiKey ?? '',
     ANTHROPIC_API_KEY: resolved.apiKey ?? '',
     ANTHROPIC_CUSTOM_HEADERS:

@@ -16,6 +16,7 @@ const fields = [
   'requestMaxRetries',
   'streamMaxRetries',
   'disableFeature',
+  'disableApps',
   'publicHeaders',
 ];
 function invalid(field) {
@@ -128,6 +129,10 @@ function compile(selection) {
     if (selection[field] === undefined) continue;
     if (!Number.isSafeInteger(selection[field]) || selection[field] < 0) invalid(field);
     setting(provider + native, selection[field]);
+  }
+  if (selection.disableApps !== undefined) {
+    if (typeof selection.disableApps !== 'boolean') invalid('disableApps');
+    if (selection.disableApps) setting('features.apps', false);
   }
   if (selection.publicHeaders !== undefined)
     args.push('-c', provider + 'http_headers=' + headerTable(selection.publicHeaders));
