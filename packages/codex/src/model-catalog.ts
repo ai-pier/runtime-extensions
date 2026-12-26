@@ -16,15 +16,17 @@ import {
   loadBundledCodexModels,
   type CodexBundledModel,
 } from './model-catalog-bundled.ts';
-import { hasConfigModelContextWindow, hasTopLevelTomlKey } from './toml-top-level.ts';
+import { hasConfigModelContextWindow } from './toml-top-level.ts';
 
+export { clearBundledCodexModelCache, loadBundledCodexModels, type CodexBundledModel };
 export {
-  clearBundledCodexModelCache,
   hasConfigModelContextWindow,
   hasTopLevelTomlKey,
-  loadBundledCodexModels,
-  type CodexBundledModel,
-};
+  inspectCodexConfigPollution,
+  inspectCodexConfigToml,
+  type CodexConfigPollutionReport,
+  type CodexConfigTomlPollution,
+} from './toml-top-level.ts';
 
 const DEFAULT_NON_GPT_BASE_INSTRUCTIONS = 'You are a helpful coding assistant.';
 const ROUTING_PREFIX_RE =

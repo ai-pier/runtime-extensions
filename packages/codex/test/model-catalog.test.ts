@@ -12,6 +12,8 @@ import {
   collectProxyModelSpecs,
   hasConfigModelContextWindow,
   hasTopLevelTomlKey,
+  inspectCodexConfigPollution,
+  inspectCodexConfigToml,
   loadBundledCodexModels,
   matchBundledCodexModel,
   normalizeModelLookupCandidates,
@@ -485,14 +487,55 @@ test('readProviderRemoteCompaction, hasConfigModelContextWindow, and collectProx
 
   const home = await mkdtemp(join(tmpdir(), 'pier-codex-ctx-check-'));
   t.after(() => rm(home, { recursive: true, force: true }));
+  const configPath = join(home, 'config.toml');
   assert.equal(await hasConfigModelContextWindow(home), false);
-  await writeFile(
-    join(home, 'config.toml'),
-    '# model_context_window = 922000\n[profiles.x]\nmodel_context_window = 922000\n',
-  );
+  assert.deepEqual(await inspectCodexConfigPollution(home), {
+    configPath,
+    exists: false,
+    hasModelCatalogJson: false,
+    hasModelContextWindow: false,
+    polluted: false,
+  });
+
+  const cleanToml =
+    '# model_catalog_json = "/tmp/bad.json"\n# model_context_window = 922000\nnote = """\nmodel_catalog_json = "/tmp/bad.json"\n"""\n[profiles.x]\nmodel_catalog_json = "/tmp/bad.json"\nmodel_context_window = 922000\n[model_providers.gw]\nmodel_catalog_json = "/tmp/bad.json"\n';
+  assert.deepEqual(inspectCodexConfigToml(cleanToml), {
+    hasModelCatalogJson: false,
+    hasModelContextWindow: false,
+    polluted: false,
+  });
+  await writeFile(configPath, cleanToml);
   assert.equal(await hasConfigModelContextWindow(home), false);
-  await writeFile(join(home, 'config.toml'), 'model_context_window = 922000\n');
+  assert.deepEqual(await inspectCodexConfigPollution(home), {
+    configPath,
+    exists: true,
+    hasModelCatalogJson: false,
+    hasModelContextWindow: false,
+    polluted: false,
+  });
+
+  const catalogOnlyToml = 'model_catalog_json = "/tmp/bad.json"\n';
+  await writeFile(configPath, catalogOnlyToml);
+  assert.equal(await hasConfigModelContextWindow(home), false);
+  assert.deepEqual(await inspectCodexConfigPollution(home), {
+    configPath,
+    exists: true,
+    hasModelCatalogJson: true,
+    hasModelContextWindow: false,
+    polluted: true,
+  });
+
+  const bothToml = 'model_catalog_json = "/tmp/bad.json"\nmodel_context_window = 922000\n';
+  await writeFile(configPath, bothToml);
   assert.equal(await hasConfigModelContextWindow(home), true);
+  assert.deepEqual(await inspectCodexConfigPollution(home), {
+    configPath,
+    exists: true,
+    hasModelCatalogJson: true,
+    hasModelContextWindow: true,
+    polluted: true,
+  });
+  assert.equal(await readFile(configPath, 'utf8'), bothToml);
 });
 
 test(

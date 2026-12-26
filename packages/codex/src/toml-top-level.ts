@@ -1,5 +1,17 @@
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+export interface CodexConfigTomlPollution {
+  readonly hasModelCatalogJson: boolean;
+  readonly hasModelContextWindow: boolean;
+  readonly polluted: boolean;
+}
+
+export interface CodexConfigPollutionReport extends CodexConfigTomlPollution {
+  readonly configPath: string;
+  readonly exists: boolean;
+}
 
 function isBareKeyChar(ch: string): boolean {
   return /[A-Za-z0-9_-]/.test(ch);
@@ -136,13 +148,14 @@ function skipLiteralString(raw: string, start: number): number {
 }
 
 /**
- * Strictly inspect TOML 1.0 top-level statements (before the first `[table]` header)
- * for a direct key assignment matching `targetKey`. Handles UTF-8 BOM, bare and quoted
+ * Strictly scan TOML 1.0 top-level statements (before the first `[table]` header)
+ * and return all direct top-level assigned keys. Handles UTF-8 BOM, bare and quoted
  * keys, single/multi-line basic & literal strings, nested `[...]` / `{...}` expressions,
  * and `#` comments without false positives or early table termination.
  */
-export function hasTopLevelTomlKey(source: string, targetKey: string): boolean {
+function collectTopLevelTomlKeys(source: string): ReadonlySet<string> {
   const raw = source.startsWith('\uFEFF') ? source.slice(1) : source;
+  const keys = new Set<string>();
   let i = 0;
   let nestDepth = 0;
   let atStatementStart = true;
@@ -164,13 +177,13 @@ export function hasTopLevelTomlKey(source: string, targetKey: string): boolean {
     }
 
     if (atStatementStart && nestDepth === 0) {
-      if (ch === '[') return false;
+      if (ch === '[') break;
       const key = parseKeySegment(raw, i);
       if (key) {
         let j = key.next;
         while (j < raw.length && (raw[j] === ' ' || raw[j] === '\t')) j += 1;
         if (raw[j] === '=') {
-          if (key.value === targetKey) return true;
+          keys.add(key.value);
           i = j + 1;
           atStatementStart = false;
           continue;
@@ -200,7 +213,66 @@ export function hasTopLevelTomlKey(source: string, targetKey: string): boolean {
       i += 1;
     }
   }
-  return false;
+  return keys;
+}
+
+/**
+ * Strictly inspect TOML 1.0 top-level statements (before the first `[table]` header)
+ * for a direct key assignment matching `targetKey`.
+ */
+export function hasTopLevelTomlKey(source: string, targetKey: string): boolean {
+  return collectTopLevelTomlKeys(source).has(targetKey);
+}
+
+/**
+ * Pure read-only check of raw `config.toml` content for top-level pollution keys
+ * (`model_catalog_json`, `model_context_window`), ignoring comments, multiline strings,
+ * inline tables, dotted keys, and subtables such as `[profiles.*]` or `[model_providers.*]`.
+ */
+export function inspectCodexConfigToml(content: string): CodexConfigTomlPollution {
+  const keys = collectTopLevelTomlKeys(content);
+  const hasModelCatalogJson = keys.has('model_catalog_json');
+  const hasModelContextWindow = keys.has('model_context_window');
+  return {
+    hasModelCatalogJson,
+    hasModelContextWindow,
+    polluted: hasModelCatalogJson || hasModelContextWindow,
+  };
+}
+
+/**
+ * Strictly read-only inspection of `CODEX_HOME/config.toml` (defaults to `process.env.CODEX_HOME`
+ * or `~/.codex`) for top-level `model_catalog_json` / `model_context_window` pollution.
+ * Never creates or mutates any file on disk.
+ */
+export async function inspectCodexConfigPollution(
+  home?: string,
+): Promise<CodexConfigPollutionReport> {
+  const resolvedHome = resolve(
+    home?.trim() || process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'),
+  );
+  const configPath = join(resolvedHome, 'config.toml');
+  let content: string;
+  try {
+    content = await readFile(configPath, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return {
+        configPath,
+        exists: false,
+        hasModelCatalogJson: false,
+        hasModelContextWindow: false,
+        polluted: false,
+      };
+    }
+    throw error;
+  }
+  return {
+    configPath,
+    exists: true,
+    ...inspectCodexConfigToml(content),
+  };
 }
 
 /**
@@ -209,10 +281,7 @@ export function hasTopLevelTomlKey(source: string, targetKey: string): boolean {
  */
 export async function hasConfigModelContextWindow(home: string): Promise<boolean> {
   try {
-    return hasTopLevelTomlKey(
-      await readFile(join(home, 'config.toml'), 'utf8'),
-      'model_context_window',
-    );
+    return (await inspectCodexConfigPollution(home)).hasModelContextWindow;
   } catch {
     return false;
   }
