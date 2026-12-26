@@ -37,7 +37,7 @@ import { convertMessages } from './timeline.ts';
 import { readConversationRows } from './transcript-cache.ts';
 import { latestOpenTurn, projectTurns } from './turns.ts';
 import { object, string } from './tool-step.ts';
-import { readWaitItems } from './wait-reader.ts';
+import { readCatalogWaitItems, readWaitItems } from './wait-reader.ts';
 
 export {
   clearClaudeSummaryCache,
@@ -47,6 +47,12 @@ export {
 
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const diagnostics = channel('ai-pier.claude.history');
+/**
+ * Time one catalog read may spend waiting for transcript wait scans, not its total duration. Core
+ * drops a source after 20 s and the profile reader restarts the worker after 30 s, so this leaves
+ * room for reading summaries.
+ */
+const CATALOG_WAIT_BUDGET_MS = 3_000;
 const missing = () => new PierError('session_not_found', '原生来源中没有找到这段会话', 404);
 const conflict = () =>
   new PierError(
@@ -127,7 +133,10 @@ export interface ClaudeSessionFacts extends NativeSession {
   waitItems?: ActivityWaitItem[];
 }
 
-export async function listClaudeSessions(profile: string) {
+export async function listClaudeSessions(
+  profile: string,
+  { waitBudgetMs = CATALOG_WAIT_BUDGET_MS }: { waitBudgetMs?: number } = {},
+) {
   // Scan project directories once per catalog snapshot using stat-only metadata.
   // When every transcript and sidecar stat matches the previous snapshot, skip the
   // SDK's full-directory head+tail file read while still evaluating live wait expiry.
@@ -150,6 +159,8 @@ export async function listClaudeSessions(profile: string) {
   const owners = new Map<string, TranscriptFile>();
   const sessions: ClaudeSessionFacts[] = [];
   let ambiguous = false;
+  let deferredWaits = 0;
+  const waitDeadline = performance.now() + waitBudgetMs;
   const batchSize = 16;
   for (let i = 0; i < listed.length; i += batchSize) {
     const batch = await Promise.all(
@@ -220,20 +231,25 @@ export async function listClaudeSessions(profile: string) {
                     }
                     throw error;
                   }),
-            readWaitItems(owner).catch((error) => {
-              if (absent(error)) throw error;
-              diagnostics.publish({
-                stage: 'wait-scan',
-                code:
-                  error instanceof PierError
-                    ? error.code
-                    : error instanceof Error
-                      ? error.name
-                      : 'unknown',
-                sessionId: info.sessionId,
-              });
-              return [] as ActivityWaitItem[];
-            }),
+            readCatalogWaitItems(owner, waitDeadline)
+              .then(({ items, deferred }) => {
+                if (deferred) deferredWaits += 1;
+                return items;
+              })
+              .catch((error) => {
+                if (absent(error)) throw error;
+                diagnostics.publish({
+                  stage: 'wait-scan',
+                  code:
+                    error instanceof PierError
+                      ? error.code
+                      : error instanceof Error
+                        ? error.name
+                        : 'unknown',
+                  sessionId: info.sessionId,
+                });
+                return [] as ActivityWaitItem[];
+              }),
           ]);
           owners.set(info.sessionId, owner);
           return waitItems.length ? { ...session, waitItems } : session;
@@ -254,6 +270,8 @@ export async function listClaudeSessions(profile: string) {
     );
     for (const session of batch) if (session) sessions.push(session);
   }
+  if (deferredWaits)
+    diagnostics.publish({ stage: 'wait-scan', code: 'deferred', sessions: deferredWaits });
   const after = await scanProjectsSnapshot(profile);
   const vanished = new Set<string>();
   for (const [id, owner] of owners) {

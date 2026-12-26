@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
-import { appendFile, mkdir, mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { PierError } from '@ai-pier/core';
+import { listClaudeSessions } from '../src/history.ts';
 import { createClaudeCompatibleAdapter } from '../src/index.ts';
 import {
   clearClaudeWaitCache,
   getClaudeWaitCacheStats,
+  readCatalogWaitItems,
   readWaitItems,
   type ClaudeWaitFile,
 } from '../src/wait-reader.ts';
@@ -572,4 +574,107 @@ test('wait-reader isolates malformed lines with diagnostics by default and rejec
     `ication","timestamp":"${later}","task_id":"task-live-1","status":"completed"}\n`,
   );
   assert.deepEqual(await readWaitItems(await waitFileFor(partialFile)), []);
+});
+
+test('catalog read past its wait budget lists every session, keeps last known waits, and finishes scans once', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'pier-claude-wait-budget-'));
+  const oldConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = profile;
+  const deferred: number[] = [];
+  const failures: { code: string; sessionId?: string }[] = [];
+  const onDiagnostic = (event: unknown) => {
+    const { code, sessions, sessionId } = event as {
+      code?: string;
+      sessions?: number;
+      sessionId?: string;
+    };
+    if (code === 'deferred' && sessions) deferred.push(sessions);
+    if (code === 'EACCES') failures.push({ code, sessionId });
+  };
+  subscribe('ai-pier.claude.history', onDiagnostic);
+  t.after(async () => {
+    unsubscribe('ai-pier.claude.history', onDiagnostic);
+    if (oldConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = oldConfigDir;
+    await rm(profile, { recursive: true, force: true });
+  });
+  clearClaudeWaitCache();
+
+  const project = join(profile, 'projects', 'demo');
+  await mkdir(project, { recursive: true });
+  const row = (sessionId: string, type: 'user' | 'assistant', content: unknown) =>
+    JSON.stringify({
+      sessionId,
+      cwd: profile,
+      timestamp: new Date().toISOString(),
+      isSidechain: false,
+      parentUuid: null,
+      type,
+      uuid: randomUUID(),
+      message: { role: type, content },
+    }) + '\n';
+  const agentCall = (sessionId: string, toolId: string) =>
+    row(sessionId, 'assistant', [
+      {
+        type: 'tool_use',
+        id: toolId,
+        name: 'Agent',
+        input: { description: 'Background worker', run_in_background: true },
+      },
+    ]);
+  const ids = Array.from({ length: 40 }, () => randomUUID());
+  for (const id of ids)
+    await writeFile(
+      join(project, `${id}.jsonl`),
+      row(id, 'user', 'hello') + agentCall(id, 'toolu_' + id),
+    );
+  const waitIds = async (waitBudgetMs?: number) => {
+    const { sessions } = await listClaudeSessions(profile, { waitBudgetMs });
+    return new Map(
+      sessions.map(({ nativeId, waitItems }) => [nativeId, waitItems?.map(({ id }) => id) ?? []]),
+    );
+  };
+  const settled = async (fullReads: number, incrementalReads: number) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const stats = getClaudeWaitCacheStats();
+      if (stats.fullReads >= fullReads && stats.incrementalReads >= incrementalReads) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    // One more read must find nothing left to scan.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const { fullReads: full, incrementalReads: incremental } = getClaudeWaitCacheStats();
+    assert.deepEqual({ full, incremental }, { full: fullReads, incremental: incrementalReads });
+  };
+
+  // An exhausted budget still returns the whole catalog, and repeated reads do not queue more scans.
+  const [cold] = await Promise.all([waitIds(0), waitIds(0), waitIds(0)]);
+  assert.equal(cold.size, ids.length);
+  assert.ok(deferred.length > 0);
+  await settled(ids.length, 0);
+  const warm = await waitIds(0);
+  for (const id of ids) assert.deepEqual(warm.get(id), ['toolu_' + id]);
+
+  // An append past the budget reports the last known waits until its scan lands.
+  const [live] = ids;
+  await appendFile(join(project, `${live}.jsonl`), agentCall(live, 'toolu_appended'));
+  assert.deepEqual((await waitIds(0)).get(live), ['toolu_' + live]);
+  await settled(ids.length, 1);
+  assert.deepEqual((await waitIds(0)).get(live), ['toolu_' + live, 'toolu_appended']);
+
+  // A scan nobody waits for still reports its failure.
+  if (process.getuid?.() !== 0) {
+    await chmod(join(project, `${live}.jsonl`), 0);
+    clearClaudeWaitCache();
+    const failed = readCatalogWaitItems(await waitFileFor(join(project, `${live}.jsonl`)), 0);
+    assert.deepEqual(await failed, { items: [], deferred: true });
+    for (let attempt = 0; attempt < 200 && !failures.length; attempt++)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(failures, [{ code: 'EACCES', sessionId: live }]);
+    await chmod(join(project, `${live}.jsonl`), 0o600);
+  }
+
+  // The default budget waits for ordinary scans.
+  clearClaudeWaitCache();
+  const complete = await waitIds();
+  for (const id of ids) assert.ok(complete.get(id)?.includes('toolu_' + id));
 });
