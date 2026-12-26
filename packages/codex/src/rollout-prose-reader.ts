@@ -2,6 +2,7 @@ import { open, type FileHandle } from 'node:fs/promises';
 import { PierError, type Access, type NativeDetail } from '@ai-pier/core';
 import {
   PROSE_MAX_CHARS,
+  PROSE_MAX_PARSEABLE_LINE_BYTES,
   readBoundedProseHandle,
   safeClipUtf16,
   scanProseLines,
@@ -48,14 +49,9 @@ function mayContainCodexProse(prefix: string, userOnly: boolean): boolean {
   return topType === 'response_item' && (!payloadType || ALLOWED_RESPONSE_ITEMS.has(payloadType));
 }
 
-function isSystemWrappedUserText(text: string): boolean {
-  return SYSTEM_USER_PREFIX_RE.test(text.trimStart());
-}
-
 function extractMessageText(content: unknown, role: 'user' | 'assistant'): string {
-  if (typeof content === 'string') {
-    return role === 'user' && isSystemWrappedUserText(content) ? '' : content.trim();
-  }
+  const isWrapped = (t: string) => role === 'user' && SYSTEM_USER_PREFIX_RE.test(t.trimStart());
+  if (typeof content === 'string') return isWrapped(content) ? '' : content.trim();
   if (!Array.isArray(content)) return '';
   const parts: string[] = [];
   for (const raw of content) {
@@ -67,7 +63,7 @@ function extractMessageText(content: unknown, role: 'user' | 'assistant'): strin
         : type === 'output_text' || type === 'text';
     if (!ok || typeof part?.text !== 'string') continue;
     const text = part.text.trim();
-    if (text && !(role === 'user' && isSystemWrappedUserText(text))) parts.push(text);
+    if (text && !isWrapped(text)) parts.push(text);
   }
   return parts.join('\n').trim();
 }
@@ -186,32 +182,37 @@ function createCodexScanner(userOnly: boolean) {
   };
 }
 
+const identityError = () =>
+  new PierError('codex_identity', 'Codex rollout 与原生会话标识不一致。', 502);
+
 async function verifySessionMeta(
   handle: FileHandle,
   size: number,
   nativeId: string,
 ): Promise<void> {
+  let verified = false;
   await scanProseLines(
     handle,
     0,
-    Math.min(size, 64 * 1024),
+    Math.min(size, PROSE_MAX_PARSEABLE_LINE_BYTES + 1),
     { skipFirstPartialLine: false, acceptTrailingPartial: false, mayContainProse: () => true },
     (line) => {
-      if (!line.length) return;
+      const text = line.toString('utf8').trim();
+      if (!text) return;
       let parsed: unknown;
       try {
-        parsed = JSON.parse(line.toString('utf8'));
+        parsed = JSON.parse(text);
       } catch {
-        return false;
+        throw identityError();
       }
       const record = objectValue(parsed);
       const p = objectValue(record?.payload);
-      if (record?.type !== 'session_meta' || p?.id !== nativeId) {
-        throw new PierError('codex_identity', 'Codex rollout 与原生会话标识不一致。', 502);
-      }
+      if (record?.type !== 'session_meta' || p?.id !== nativeId) throw identityError();
+      verified = true;
       return false;
     },
   );
+  if (!verified) throw identityError();
 }
 
 export async function readCodexRolloutProse(
@@ -255,12 +256,14 @@ export async function readCodexRolloutProseDetail(input: {
     throw error;
   });
   if (!file) return undefined;
-  const [prose, context, nativeGroups] = await Promise.all([
-    readCodexRolloutProse(file, input.metadata.id, { recentTurns: input.recentTurns }),
+  const prose = await readCodexRolloutProse(file, input.metadata.id, {
+    recentTurns: input.recentTurns,
+  });
+  if (!prose) return undefined;
+  const [context, nativeGroups] = await Promise.all([
     input.resolveContext(),
     input.resolveNativeGroups(),
   ]);
-  if (!prose) return undefined;
   const activity =
     nativeStatus(input.metadata) ??
     ({ state: input.metadata.status.type === 'idle' ? 'idle' : 'unknown' } as const);

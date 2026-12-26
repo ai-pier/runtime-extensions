@@ -15,27 +15,27 @@ import { object, string } from './tool-step.ts';
 export { projectCachedProseMessages as projectClaudeCachedProse };
 export type ReadClaudeProseOptions = ProseWindowOptions;
 
-const PREFIX_PEEK_BYTES = 512;
+const NON_PROSE_FLAG_RE =
+  /"(?:isSidechain|isMeta|is_meta|isCompactSummary|isVisibleInTranscriptOnly|isApiErrorMessage)"\s*:\s*true\b/;
+const NON_NULL_TOOL_RESULT_RE = /"toolUseResult"\s*:\s*(?!null\b)/;
+const NON_DIALOGUE_TOP_TYPE_RE =
+  /"type"\s*:\s*"(?:file-history-snapshot|progress|queue-operation|summary|system|custom-title|last-prompt)"/;
 
+/**
+ * Conservative pre-check used ONLY when a raw line exceeds 256 KiB before full buffering.
+ * Never rejects nested message/block `type` values (`message`/`text`/`thinking`/`tool_use`/`image`)
+ * or `"toolUseResult":null`; uncertain prefixes conservatively return `true` for exact JSON.parse.
+ */
 function mayContainClaudeProse(prefix: string, userOnly: boolean): boolean {
-  if (
-    prefix.includes('"isSidechain":true') ||
-    prefix.includes('"isMeta":true') ||
-    prefix.includes('"is_meta":true') ||
-    prefix.includes('"isCompactSummary":true') ||
-    prefix.includes('"isVisibleInTranscriptOnly":true') ||
-    prefix.includes('"isApiErrorMessage":true') ||
-    prefix.includes('"type":"tool_result"') ||
-    prefix.includes('"toolUseResult":')
-  ) {
+  if (NON_PROSE_FLAG_RE.test(prefix) || NON_NULL_TOOL_RESULT_RE.test(prefix)) return false;
+  if (NON_DIALOGUE_TOP_TYPE_RE.test(prefix)) return false;
+  if (/"type"\s*:\s*"tool_result"/.test(prefix) && !/"type"\s*:\s*"text"/.test(prefix)) {
     return false;
   }
-  const typeMatch = /"type"\s*:\s*"([^"]+)"/.exec(prefix);
-  if (!typeMatch) return true;
-  const type = typeMatch[1];
-  if (type === 'user') return true;
-  if (type === 'assistant') return !userOnly;
-  return false;
+  if (userOnly && /"type"\s*:\s*"assistant"/.test(prefix) && !/"type"\s*:\s*"user"/.test(prefix)) {
+    return false;
+  }
+  return true;
 }
 
 function createClaudeScanner(sessionId: string, userOnly: boolean) {
@@ -43,8 +43,6 @@ function createClaudeScanner(sessionId: string, userOnly: boolean) {
   let turnOrder = 0;
 
   return (line: Buffer, lineOffset: number, out: IndexedProseMessage[]): void => {
-    const prefix = line.subarray(0, Math.min(PREFIX_PEEK_BYTES, line.length)).toString('utf8');
-    if (!mayContainClaudeProse(prefix, userOnly)) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(line.toString('utf8'));

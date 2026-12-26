@@ -153,6 +153,67 @@ test('readCodexRolloutProse streams >5MB rollouts with Head(5 users) + Tail, ski
   );
 });
 
+test('readCodexRolloutProse verifies >64KiB session_meta and fails closed on foreign, corrupt, or missing session_meta', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-codex-prose-meta-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const id = 'codex-long-meta-1';
+  const longBaseInstructions = 'policy '.repeat(11_000); // > 70 KiB first line
+  const validFile = join(dir, `rollout-${id}.jsonl`);
+  await writeFile(
+    validFile,
+    [
+      row('session_meta', { id, base_instructions: longBaseInstructions }),
+      row('event_msg', { type: 'task_started', turn_id: 'turn-1' }),
+      row('event_msg', { type: 'user_message', message: '70KB 元数据首行校验通过' }),
+      row('event_msg', { type: 'agent_message', message: '已安全读取正文' }),
+      row('event_msg', { type: 'task_complete', turn_id: 'turn-1' }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  const ok = await readCodexRolloutProse(validFile, id, { recentTurns: 200 });
+  assert.ok(ok);
+  assert.deepEqual(
+    ok.messages.map((m) => m.text),
+    ['70KB 元数据首行校验通过', '已安全读取正文'],
+  );
+
+  // >64KiB foreign session_meta must still fail closed with codex_identity (never leak prose).
+  await assert.rejects(
+    readCodexRolloutProse(validFile, 'wrong-session-id', { recentTurns: 200 }),
+    (err: unknown) => err instanceof PierError && err.code === 'codex_identity',
+  );
+
+  // Corrupt JSON on the first line must fail closed instead of bypassing identity verification.
+  const corruptFile = join(dir, 'rollout-corrupt.jsonl');
+  await writeFile(
+    corruptFile,
+    [
+      '{corrupt first line without closing brace',
+      row('event_msg', { type: 'user_message', message: 'leaked secret' }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  await assert.rejects(
+    readCodexRolloutProse(corruptFile, id, { recentTurns: 200 }),
+    (err: unknown) => err instanceof PierError && err.code === 'codex_identity',
+  );
+
+  // Missing session_meta (only blank lines or non-meta first row) must fail closed.
+  const missingMetaFile = join(dir, 'rollout-missing-meta.jsonl');
+  await writeFile(
+    missingMetaFile,
+    ['\n', row('event_msg', { type: 'user_message', message: 'unverified prose' })].join('\n') +
+      '\n',
+    'utf8',
+  );
+  await assert.rejects(
+    readCodexRolloutProse(missingMetaFile, id, { recentTurns: 200 }),
+    (err: unknown) => err instanceof PierError && err.code === 'codex_identity',
+  );
+});
+
 test('codex adapter proseOnly+bypassCache avoids turns/items RPCs, falls back when rollout missing, and never pollutes LegacyHistory caches', async (t) => {
   const home = await mkdtemp(join(tmpdir(), 'pier-codex-adapter-prose-'));
   t.after(() => rm(home, { recursive: true, force: true }));

@@ -18,23 +18,23 @@ import { peekCachedTranscriptSnapshot } from './transcript-reader.ts';
 export type { InternalDetailReadOptions, ProseTranscriptResult };
 export type ReadAgyProseOptions = ProseWindowOptions;
 
-const PREFIX_PEEK_BYTES = 512;
-
+/**
+ * Conservative pre-check used ONLY when a raw line exceeds 256 KiB before full buffering.
+ * Never rejects uncertain prefixes or nested `tool_calls` key orderings.
+ */
 function mayContainAgyProse(prefix: string, userOnly: boolean): boolean {
   if (prefix.includes('USER_INPUT') || prefix.includes('USER_EXPLICIT')) return true;
   if (!userOnly && prefix.includes('PLANNER_RESPONSE')) return true;
   if (/"type"\s*:\s*"GENERIC"/.test(prefix)) return false;
-  return !/"type"\s*:\s*"[A-Z0-9_]+"/.test(prefix);
+  if (userOnly && /"type"\s*:\s*"PLANNER_RESPONSE"/.test(prefix)) return false;
+  return true;
 }
 
 function createAgyScanner(userOnly: boolean) {
   let currentTurnId = 'turn-0';
   let turnOrder = 0;
-  let lineSeq = 0;
 
   return (line: Buffer, lineOffset: number, out: IndexedProseMessage[]): void => {
-    const prefix = line.subarray(0, Math.min(PREFIX_PEEK_BYTES, line.length)).toString('utf8');
-    if (!mayContainAgyProse(prefix, userOnly)) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(line.toString('utf8'));
@@ -45,11 +45,12 @@ function createAgyScanner(userOnly: boolean) {
     const row = parsed as RawTranscriptRow;
     const type = typeof row.type === 'string' ? row.type : '';
     const source = typeof row.source === 'string' ? row.source : '';
-    const stepIndex = typeof row.step_index === 'number' ? row.step_index : lineSeq++;
+    const hasStep = typeof row.step_index === 'number';
+    const stepTag = hasStep ? `step-${row.step_index}` : `offset-${lineOffset}`;
     const at = typeof row.created_at === 'string' ? normalizeTimestamp(row.created_at) : undefined;
 
     if (type === 'USER_INPUT' || source === 'USER_EXPLICIT') {
-      currentTurnId = `turn-${stepIndex}`;
+      currentTurnId = hasStep ? `turn-${row.step_index}` : `turn-offset-${lineOffset}`;
       turnOrder += 1;
       const { text } = extractUserInput(typeof row.content === 'string' ? row.content : '');
       if (!text.trim()) return;
@@ -57,9 +58,9 @@ function createAgyScanner(userOnly: boolean) {
         offset: lineOffset,
         turnOrder,
         message: {
-          id: `${currentTurnId}/step-${stepIndex}`,
+          id: `${currentTurnId}/${stepTag}`,
           turnId: currentTurnId,
-          sourceMessageId: `step-${stepIndex}`,
+          sourceMessageId: stepTag,
           nativeType: 'userMessage',
           role: 'user',
           text: safeClipUtf16(text, PROSE_MAX_CHARS),
@@ -80,9 +81,9 @@ function createAgyScanner(userOnly: boolean) {
         offset: lineOffset,
         turnOrder,
         message: {
-          id: `${currentTurnId}/step-${stepIndex}`,
+          id: `${currentTurnId}/${stepTag}`,
           turnId: currentTurnId,
-          sourceMessageId: `step-${stepIndex}`,
+          sourceMessageId: stepTag,
           nativeType: 'agentMessage',
           phase,
           role: 'assistant',

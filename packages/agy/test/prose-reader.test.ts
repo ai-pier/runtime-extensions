@@ -159,6 +159,50 @@ test('readAgyProseTranscript streams >5MB files with Head(5 users) + Tail, skips
   );
 });
 
+test('readAgyProseTranscript handles missing step_index across >5MB Head+Tail windows and key-order-insensitive PLANNER_RESPONSE lines', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'pier-agy-prose-offset-id-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+
+  const id = 'agy-no-step-index';
+  const lines: string[] = [];
+  for (let i = 1; i <= 6; i++) {
+    lines.push(row({ type: 'USER_INPUT', content: `无step开篇提问-${i}` }));
+    lines.push(row({ type: 'PLANNER_RESPONSE', content: `无step开篇回复-${i}` }));
+  }
+  const hugeGeneric = 'X'.repeat(480_000);
+  for (let i = 0; i < 12; i++) {
+    lines.push(row({ type: 'GENERIC', content: hugeGeneric }));
+  }
+  // Tail messages omit `step_index` and place nested `tool_calls` with `"type":"CUSTOM_ENUM"`
+  // BEFORE top-level `"type":"PLANNER_RESPONSE"` (both small and >256KiB lines).
+  for (let i = 1; i <= 3; i++) {
+    lines.push(row({ type: 'USER_INPUT', content: `无step尾部提问-${i}` }));
+    lines.push(
+      row({
+        tool_calls: [{ name: 'search', args: { type: 'CUSTOM_ENUM', query: 'abc' } }],
+        thinking: i === 3 ? '思'.repeat(100_000) : 'brief',
+        content: `无step尾部回复-${i}`,
+        type: 'PLANNER_RESPONSE',
+      }),
+    );
+  }
+
+  await writeTranscript(profile, id, lines);
+  const result = await readAgyProseTranscript(profile, id, { recentTurns: 200 });
+  assert.ok(result);
+  assert.equal(result.truncated, true);
+  const texts = result.messages.map((m) => m.text);
+  for (let i = 1; i <= 5; i++) {
+    assert.ok(texts.includes(`无step开篇提问-${i}`), `missing head user #${i}`);
+  }
+  assert.ok(!texts.includes('无step开篇提问-6'));
+  for (let i = 1; i <= 3; i++) {
+    assert.ok(texts.includes(`无step尾部提问-${i}`), `missing tail user #${i}`);
+    assert.ok(texts.includes(`无step尾部回复-${i}`), `missing tail assistant #${i}`);
+  }
+  assert.equal(new Set(result.messages.map((m) => m.id)).size, result.messages.length);
+});
+
 test('agy CLI and agy-app proseOnly+bypassCache reads never pollute hot LRU caches and preserve normal read behavior', async (t) => {
   const profile = await mkdtemp(join(tmpdir(), 'pier-agy-lru-'));
   t.after(() => rm(profile, { recursive: true, force: true }));

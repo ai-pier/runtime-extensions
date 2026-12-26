@@ -28,9 +28,9 @@ export const PROSE_TAIL_BYTES = 4 * 1024 * 1024;
 export const PROSE_HEAD_USER_LIMIT = 5;
 export const PROSE_DEFAULT_RECENT_TURNS = 200;
 export const PROSE_MAX_CHARS = 12_000;
+export const PROSE_MAX_PARSEABLE_LINE_BYTES = 2 * 1024 * 1024;
 const READ_CHUNK_BYTES = 256 * 1024;
 const OVERSIZED_PRECHECK_BYTES = 256 * 1024;
-const MAX_PARSEABLE_LINE_BYTES = 2 * 1024 * 1024;
 const PREFIX_PEEK_BYTES = 512;
 
 /** Clip UTF-16 text to `maxChars` without splitting a surrogate pair. */
@@ -87,7 +87,7 @@ export async function scanProseLines(
     }
     lineBytes += seg.length;
     if (
-      lineBytes > MAX_PARSEABLE_LINE_BYTES ||
+      lineBytes > PROSE_MAX_PARSEABLE_LINE_BYTES ||
       (lineBytes > OVERSIZED_PRECHECK_BYTES && !options.mayContainProse(prefixBuf.toString('utf8')))
     ) {
       dropping = true;
@@ -123,7 +123,7 @@ export async function scanProseLines(
         if (parts.length) {
           append(seg);
           if (!dropping) full = Buffer.concat(parts, lineBytes);
-        } else if (seg.length <= MAX_PARSEABLE_LINE_BYTES) {
+        } else if (seg.length <= PROSE_MAX_PARSEABLE_LINE_BYTES) {
           full = seg;
         }
         const trimmed = trimCr(full);

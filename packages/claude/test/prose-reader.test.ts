@@ -99,6 +99,75 @@ test('readClaudeProseTranscript filters meta, synthetic, compact, tool_result, t
   assert.equal(prose.messages[1].id, `${a1}:2`);
 });
 
+test('readClaudeProseTranscript handles message-before-type key order, nested type:message/text, and toolUseResult:null (including >256KiB lines)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-claude-prose-keyorder-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const id = randomUUID();
+  const file = join(dir, `${id}.jsonl`);
+  const u1 = randomUUID();
+  const a1 = randomUUID();
+  const a2 = randomUUID();
+  const longThinking = '思'.repeat(100_000); // > 256 KiB raw UTF-8 line
+
+  // Real Claude Code key ordering: `message` (containing nested `"type":"message"` / `"type":"text"`)
+  // and `"toolUseResult":null` serialized BEFORE top-level `"type":"user"` / `"type":"assistant"`.
+  const lines = [
+    JSON.stringify({
+      toolUseResult: null,
+      message: {
+        role: 'user',
+        content: [{ type: 'text', text: '键序靠后的真实用户提问' }],
+      },
+      type: 'user',
+      uuid: u1,
+      sessionId: id,
+      timestamp: '2026-12-26T06:00:00.000Z',
+    }),
+    JSON.stringify({
+      message: {
+        id: 'msg_01',
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'text', text: '键序靠后的真实助手回复' }],
+        stop_reason: 'end_turn',
+      },
+      type: 'assistant',
+      uuid: a1,
+      sessionId: id,
+      timestamp: '2026-12-26T06:00:05.000Z',
+    }),
+    JSON.stringify({
+      message: {
+        id: 'msg_02',
+        type: 'message',
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: longThinking },
+          { type: 'text', text: '超256KB助手行中的最终结论' },
+        ],
+        stop_reason: 'end_turn',
+      },
+      type: 'assistant',
+      uuid: a2,
+      sessionId: id,
+      timestamp: '2026-12-26T06:00:10.000Z',
+    }),
+  ];
+  await writeFile(file, lines.join('\n') + '\n', 'utf8');
+
+  const prose = await readClaudeProseTranscript(file, id, { recentTurns: 200 });
+  assert.equal(prose.truncated, false);
+  assert.deepEqual(
+    prose.messages.map((m) => [m.role, m.text]),
+    [
+      ['user', '键序靠后的真实用户提问'],
+      ['assistant', '键序靠后的真实助手回复'],
+      ['assistant', '超256KB助手行中的最终结论'],
+    ],
+  );
+});
+
 test('readClaudeProseTranscript streams >5MB files with Head(5 users) + Tail, skips huge tool_result rows, and preserves multibyte UTF-8', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-claude-prose-large-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
