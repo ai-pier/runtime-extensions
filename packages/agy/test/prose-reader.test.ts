@@ -343,3 +343,121 @@ test('agy CLI and agy-app proseOnly+bypassCache reads never pollute hot LRU cach
   assert.equal(afterAppStats.buildStates, beforeStats.buildStates);
   assert.equal(afterAppStats.hasSnapshot(appColdFile), false);
 });
+
+test('E26: readAgyProseTranscript preserves tail line when tailStart aligns to LF, handles mid-line/UTF-8/CRLF/oversized/trailing partial', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'pier-agy-prose-e26-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+
+  const headLines = [
+    row({ step_index: 1, type: 'USER_INPUT', content: 'E26 开篇提问' }),
+    row({ step_index: 2, type: 'GENERIC', content: 'P'.repeat(200) }),
+  ];
+  const tailFirst = row({
+    step_index: 3,
+    type: 'USER_INPUT',
+    content: '对齐行首的第一条尾部正文🎯',
+  });
+  const tailSecond = row({
+    step_index: 4,
+    type: 'PLANNER_RESPONSE',
+    content: '紧随其后的尾部回复✅',
+  });
+
+  const headBytes = Buffer.byteLength(`${headLines[0]}\n`, 'utf8');
+  const crlfHeadBytes = Buffer.byteLength(`${headLines[0]}\r\n`, 'utf8');
+
+  // 1. Exact LF alignment: tailStart === byte length of head + '\n', so byte at tailStart - 1 === 0x0a.
+  const exactContent = `${headLines.join('\n')}\n${tailFirst}\n${tailSecond}\n`;
+  const exactTailBytes = Buffer.byteLength(`${tailFirst}\n${tailSecond}\n`, 'utf8');
+  const exactId = 'agy-e26-exact';
+  const exactFile = agyTranscriptPath(profile, exactId);
+  await mkdir(join(profile, 'brain', exactId, '.system_generated', 'logs'), { recursive: true });
+  await writeFile(exactFile, exactContent, 'utf8');
+
+  const exactRes = await readAgyProseTranscript(profile, exactId, {
+    headBytes,
+    tailBytes: exactTailBytes,
+    recentTurns: 50,
+  });
+  assert.ok(exactRes);
+  assert.deepEqual(
+    exactRes.messages.map((m) => m.text),
+    ['E26 开篇提问', '对齐行首的第一条尾部正文🎯', '紧随其后的尾部回复✅'],
+  );
+
+  // 2. Mid-line UTF-8 boundary: tailStart lands inside a 4-byte emoji on a middle line -> partial skipped, next line intact.
+  const midEmojiLine = row({ step_index: 9, type: 'USER_INPUT', content: '中间汉字😀🚀🔥尾部' });
+  const midContent = `${headLines.join('\n')}\n${midEmojiLine}\n${tailFirst}\n${tailSecond}\n`;
+  const midTailBytes =
+    Buffer.byteLength(`${tailFirst}\n${tailSecond}\n`, 'utf8') +
+    Math.floor(Buffer.byteLength(midEmojiLine, 'utf8') / 2);
+  const midId = 'agy-e26-mid-utf8';
+  const midFile = agyTranscriptPath(profile, midId);
+  await mkdir(join(profile, 'brain', midId, '.system_generated', 'logs'), { recursive: true });
+  await writeFile(midFile, midContent, 'utf8');
+
+  const midRes = await readAgyProseTranscript(profile, midId, {
+    headBytes,
+    tailBytes: midTailBytes,
+    recentTurns: 50,
+  });
+  assert.ok(midRes);
+  assert.deepEqual(
+    midRes.messages.map((m) => m.text),
+    ['E26 开篇提问', '对齐行首的第一条尾部正文🎯', '紧随其后的尾部回复✅'],
+  );
+  assert.ok(midRes.messages.every((m) => !m.text.includes('\uFFFD')));
+
+  // 3. CRLF line endings (aligned after \r\n AND split between \r and \n) + trailing partial without trailing \n.
+  const crlfTail = `${tailFirst}\r\n${tailSecond}`;
+  const crlfContent = `${headLines.join('\r\n')}\r\n${crlfTail}`;
+  const crlfTailBytes = Buffer.byteLength(crlfTail, 'utf8');
+  const crlfId = 'agy-e26-crlf';
+  const crlfFile = agyTranscriptPath(profile, crlfId);
+  await mkdir(join(profile, 'brain', crlfId, '.system_generated', 'logs'), { recursive: true });
+  await writeFile(crlfFile, crlfContent, 'utf8');
+
+  // Aligned right after \r\n (tailStart - 1 is 0x0a)
+  const crlfAligned = await readAgyProseTranscript(profile, crlfId, {
+    headBytes: crlfHeadBytes,
+    tailBytes: crlfTailBytes,
+    recentTurns: 50,
+  });
+  assert.ok(crlfAligned);
+  assert.deepEqual(
+    crlfAligned.messages.map((m) => m.text),
+    ['E26 开篇提问', '对齐行首的第一条尾部正文🎯', '紧随其后的尾部回复✅'],
+  );
+
+  // Split right between \r and \n (tailStart - 1 is 0x0d, tailStart is 0x0a)
+  const crlfSplit = await readAgyProseTranscript(profile, crlfId, {
+    headBytes: crlfHeadBytes,
+    tailBytes: crlfTailBytes + 1,
+    recentTurns: 50,
+  });
+  assert.ok(crlfSplit);
+  assert.deepEqual(
+    crlfSplit.messages.map((m) => m.text),
+    ['E26 开篇提问', '对齐行首的第一条尾部正文🎯', '紧随其后的尾部回复✅'],
+  );
+
+  // 4. Oversized non-prose line (>256 KiB) followed by exact-aligned tail prose line.
+  const oversizedGeneric = row({ step_index: 10, type: 'GENERIC', content: 'G'.repeat(300_000) });
+  const bigContent = `${headLines[0]}\n${oversizedGeneric}\n${tailFirst}\n${tailSecond}\n`;
+  const bigTailBytes = Buffer.byteLength(`${tailFirst}\n${tailSecond}\n`, 'utf8');
+  const bigId = 'agy-e26-oversized';
+  const bigFile = agyTranscriptPath(profile, bigId);
+  await mkdir(join(profile, 'brain', bigId, '.system_generated', 'logs'), { recursive: true });
+  await writeFile(bigFile, bigContent, 'utf8');
+
+  const bigRes = await readAgyProseTranscript(profile, bigId, {
+    headBytes: 128,
+    tailBytes: bigTailBytes,
+    recentTurns: 50,
+  });
+  assert.ok(bigRes);
+  assert.deepEqual(
+    bigRes.messages.map((m) => m.text),
+    ['E26 开篇提问', '对齐行首的第一条尾部正文🎯', '紧随其后的尾部回复✅'],
+  );
+});

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,7 +8,7 @@ import type { InternalDetailReadOptions } from '../../prose-stream.ts';
 import { createCodexAdapter } from '../src/index.ts';
 import { LegacyHistory } from '../src/legacy.ts';
 import type { FullThread } from '../src/protocol.ts';
-import { readCodexRolloutProse } from '../src/rollout-prose-reader.ts';
+import { readCodexRolloutProse, readCodexRolloutProseDetail } from '../src/rollout-prose-reader.ts';
 import { paginatedFixture } from './pagination-fixture.ts';
 
 const row = (type: string, payload: unknown, timestamp = '2026-12-26T08:00:00.000Z') =>
@@ -313,4 +313,147 @@ test('codex adapter proseOnly+bypassCache avoids turns/items RPCs, falls back wh
   await legacy.project(legacyThread, true);
   await legacy.readPermissionMode(legacyThread, true);
   assert.deepEqual(legacy.cacheStats(), { legacy: 0, plan: 0, permission: 0 });
+});
+
+test('E26: readCodexRolloutProse preserves tail line when tailStart aligns to LF and handles mid-line UTF-8, CRLF, and trailing partial', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-codex-prose-e26-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const id = 'codex-e26-1';
+  const metaLine = row('session_meta', { id });
+  const headUser = row('event_msg', { type: 'user_message', message: 'Codex E26 首条问题' });
+  const padLine = row('response_item', {
+    type: 'function_call_output',
+    call_id: 'pad-1',
+    output: '中文输出🔥'.repeat(60),
+  });
+  const tailFirst = row('event_msg', {
+    type: 'user_message',
+    message: 'Codex 行首对齐尾部问题🎯',
+  });
+  const tailSecond = row('event_msg', {
+    type: 'agent_message',
+    message: 'Codex 尾部回复✅',
+  });
+
+  // 1. Exact LF alignment (tailStart - 1 === 0x0a)
+  const exactFile = join(dir, `rollout-${id}-exact.jsonl`);
+  const headBlock = `${metaLine}\n${headUser}\n`;
+  const tailBlock = `${tailFirst}\n${tailSecond}\n`;
+  await writeFile(exactFile, `${headBlock}${padLine}\n${tailBlock}`, 'utf8');
+
+  const exact = await readCodexRolloutProse(exactFile, id, {
+    headBytes: Buffer.byteLength(headBlock, 'utf8'),
+    tailBytes: Buffer.byteLength(tailBlock, 'utf8'),
+    recentTurns: 50,
+  });
+  assert.ok(exact);
+  assert.deepEqual(
+    exact.messages.map((m) => m.text),
+    ['Codex E26 首条问题', 'Codex 行首对齐尾部问题🎯', 'Codex 尾部回复✅'],
+  );
+
+  // 2. Mid-line UTF-8 boundary inside padLine -> partial skipped, tail lines intact with zero U+FFFD.
+  const mid = await readCodexRolloutProse(exactFile, id, {
+    headBytes: Buffer.byteLength(headBlock, 'utf8'),
+    tailBytes: Buffer.byteLength(tailBlock, 'utf8') + 41,
+    recentTurns: 50,
+  });
+  assert.ok(mid);
+  assert.deepEqual(
+    mid.messages.map((m) => m.text),
+    ['Codex E26 首条问题', 'Codex 行首对齐尾部问题🎯', 'Codex 尾部回复✅'],
+  );
+  assert.ok(mid.messages.every((m) => !m.text.includes('\uFFFD')));
+
+  // 3. CRLF alignment + trailing incomplete JSON line at EOF (must be ignored safely).
+  const crlfFile = join(dir, `rollout-${id}-crlf.jsonl`);
+  const trailingIncomplete =
+    '{"type":"event_msg","payload":{"type":"agent_message","message":"未完';
+  const crlfTail = `${tailFirst}\r\n${tailSecond}\r\n${trailingIncomplete}`;
+  await writeFile(crlfFile, `${metaLine}\r\n${headUser}\r\n${padLine}\r\n${crlfTail}`, 'utf8');
+  for (const delta of [0, 1]) {
+    const res = await readCodexRolloutProse(crlfFile, id, {
+      headBytes: Buffer.byteLength(`${metaLine}\r\n${headUser}\r\n`, 'utf8'),
+      tailBytes: Buffer.byteLength(crlfTail, 'utf8') + delta,
+      recentTurns: 50,
+    });
+    assert.ok(res);
+    assert.deepEqual(
+      res.messages.map((m) => m.text),
+      ['Codex E26 首条问题', 'Codex 行首对齐尾部问题🎯', 'Codex 尾部回复✅'],
+    );
+  }
+});
+
+test('Codex prose reader preserves millisecond mtime precision across two updates within the same second', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-prose-ms-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await mkdir(join(home, 'sessions'), { recursive: true });
+
+  const id = 'codex-ms-1';
+  const file = join(home, 'sessions', `rollout-${id}.jsonl`);
+  const baseSec = 1_766_700_123;
+  const metadata: FullThread = {
+    id,
+    cwd: home,
+    path: file,
+    updatedAt: baseSec,
+    preview: 'ms precision check',
+    historyMode: 'paginated',
+    status: { type: 'idle' },
+    turns: [],
+  };
+
+  // First write at baseSec + 125ms
+  await writeFile(
+    file,
+    [
+      row('session_meta', { id }),
+      row('event_msg', { type: 'user_message', message: '第一版问题' }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  await utimes(file, baseSec + 0.125, baseSec + 0.125);
+
+  const prose1 = await readCodexRolloutProse(file, id);
+  const detail1 = await readCodexRolloutProseDetail({
+    home,
+    metadata,
+    resolveContext: async () => ({ mode: 'available' }),
+    resolveNativeGroups: async () => undefined,
+  });
+  assert.ok(prose1 && detail1);
+  assert.equal(prose1.rolloutUpdatedAtSec, baseSec);
+  assert.equal(prose1.rolloutUpdatedAtMs, baseSec * 1000 + 125);
+  assert.equal(detail1.session.updatedAt, new Date(baseSec * 1000 + 125).toISOString());
+
+  // Second write within the EXACT same second at baseSec + 785ms
+  await writeFile(
+    file,
+    [
+      row('session_meta', { id }),
+      row('event_msg', { type: 'user_message', message: '第一版问题' }),
+      row('event_msg', { type: 'agent_message', message: '同秒追加答案' }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  await utimes(file, baseSec + 0.785, baseSec + 0.785);
+
+  const prose2 = await readCodexRolloutProse(file, id);
+  const detail2 = await readCodexRolloutProseDetail({
+    home,
+    metadata,
+    resolveContext: async () => ({ mode: 'available' }),
+    resolveNativeGroups: async () => undefined,
+  });
+  assert.ok(prose2 && detail2);
+  assert.equal(prose2.rolloutUpdatedAtSec, baseSec);
+  assert.equal(prose2.rolloutUpdatedAtMs, baseSec * 1000 + 785);
+  assert.equal(detail2.session.updatedAt, new Date(baseSec * 1000 + 785).toISOString());
+  assert.notEqual(
+    detail1.session.updatedAt,
+    detail2.session.updatedAt,
+    'two writes within the same second must yield distinct millisecond ISO updatedAt values',
+  );
 });

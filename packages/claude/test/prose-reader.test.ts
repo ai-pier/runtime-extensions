@@ -375,3 +375,71 @@ test('readClaudeHistory proseOnly+bypassCache and bypassCache-only never pollute
     ['cold backfill question', 'cold backfill reply'],
   );
 });
+
+test('E26: readClaudeProseTranscript preserves tail line when tailStart aligns to LF and handles mid-line UTF-8 & CRLF', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-claude-prose-e26-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const id = randomUUID();
+  const uHead = randomUUID();
+  const uPad = randomUUID();
+  const uTail = randomUUID();
+  const aTail = randomUUID();
+
+  const headLine = claudeRow(id, dir, uHead, null, 'user', 'Claude E26 首条问题');
+  const padLine = claudeRow(
+    id,
+    dir,
+    uPad,
+    uHead,
+    'user',
+    [{ type: 'tool_result', tool_use_id: 't1', content: '中文字节填充🚀'.repeat(40) }],
+    { toolUseResult: { truncated: false } },
+  );
+  const tailFirst = claudeRow(id, dir, uTail, uPad, 'user', 'Claude 行首对齐尾部问题✨');
+  const tailSecond = claudeRow(id, dir, aTail, uTail, 'assistant', [
+    { type: 'text', text: 'Claude 尾部回复🎉' },
+  ]);
+
+  // 1. Exact LF alignment (tailStart - 1 === 0x0a)
+  const exactFile = join(dir, `${id}-exact.jsonl`);
+  const tailBlock = `${tailFirst}\n${tailSecond}\n`;
+  await writeFile(exactFile, `${headLine}\n${padLine}\n${tailBlock}`, 'utf8');
+  const exact = await readClaudeProseTranscript(exactFile, id, {
+    headBytes: Buffer.byteLength(`${headLine}\n`, 'utf8'),
+    tailBytes: Buffer.byteLength(tailBlock, 'utf8'),
+    recentTurns: 50,
+  });
+  assert.deepEqual(
+    exact.messages.map((m) => m.text),
+    ['Claude E26 首条问题', 'Claude 行首对齐尾部问题✨', 'Claude 尾部回复🎉'],
+  );
+
+  // 2. Mid-line UTF-8 cut inside padLine -> padLine skipped cleanly, tailFirst & tailSecond preserved.
+  const mid = await readClaudeProseTranscript(exactFile, id, {
+    headBytes: Buffer.byteLength(`${headLine}\n`, 'utf8'),
+    tailBytes: Buffer.byteLength(tailBlock, 'utf8') + 37,
+    recentTurns: 50,
+  });
+  assert.deepEqual(
+    mid.messages.map((m) => m.text),
+    ['Claude E26 首条问题', 'Claude 行首对齐尾部问题✨', 'Claude 尾部回复🎉'],
+  );
+  assert.ok(mid.messages.every((m) => !m.text.includes('\uFFFD')));
+
+  // 3. CRLF alignment (both right after \r\n and between \r and \n).
+  const crlfFile = join(dir, `${id}-crlf.jsonl`);
+  const crlfTail = `${tailFirst}\r\n${tailSecond}\r\n`;
+  await writeFile(crlfFile, `${headLine}\r\n${padLine}\r\n${crlfTail}`, 'utf8');
+  for (const delta of [0, 1]) {
+    const res = await readClaudeProseTranscript(crlfFile, id, {
+      headBytes: Buffer.byteLength(`${headLine}\r\n`, 'utf8'),
+      tailBytes: Buffer.byteLength(crlfTail, 'utf8') + delta,
+      recentTurns: 50,
+    });
+    assert.deepEqual(
+      res.messages.map((m) => m.text),
+      ['Claude E26 首条问题', 'Claude 行首对齐尾部问题✨', 'Claude 尾部回复🎉'],
+    );
+  }
+});

@@ -260,6 +260,13 @@ export interface BoundedProseDriver {
   ) => (line: Buffer, offset: number, out: IndexedProseMessage[]) => void;
 }
 
+async function isTailAlignedToLineStart(handle: FileHandle, tailStart: number): Promise<boolean> {
+  if (tailStart <= 0) return true;
+  const probe = Buffer.allocUnsafe(1);
+  const { bytesRead } = await handle.read(probe, 0, 1, tailStart - 1);
+  return bytesRead === 1 && probe[0] === 0x0a;
+}
+
 /**
  * Shared Head (512 KiB, first 5 user prompts) + Tail (4 MiB, LF-aligned) streaming driver.
  * Small files (`<= headBytes + tailBytes`) are scanned in one streaming pass without caching.
@@ -312,14 +319,16 @@ export async function readBoundedProseHandle(
   );
   if (headEntries.length > PROSE_HEAD_USER_LIMIT) headEntries.length = PROSE_HEAD_USER_LIMIT;
 
+  const tailStart = Math.max(0, size - tailBytes);
+  const alignedToLineStart = await isTailAlignedToLineStart(handle, tailStart);
   const tailEntries: IndexedProseMessage[] = [];
   const onTail = driver.createScanner(false);
   const tailScan = await scanProseLines(
     handle,
-    size - tailBytes,
+    tailStart,
     size,
     {
-      skipFirstPartialLine: true,
+      skipFirstPartialLine: !alignedToLineStart,
       acceptTrailingPartial: driver.acceptTrailingPartial,
       mayContainProse: (prefix) => driver.mayContainProse(prefix, false),
     },

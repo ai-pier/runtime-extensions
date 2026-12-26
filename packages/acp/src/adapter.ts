@@ -40,6 +40,7 @@ import {
   type ManagedSession,
   buildDetailObservation,
   cancelled,
+  evictIdleSessions,
   summary,
   identity,
   snapshotFor,
@@ -200,6 +201,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
   }: AcpLocatorRecord) {
     let entry = managed.get(rawSessionId);
     if (!entry) {
+      evictIdleSessions(managed, rawSessionId, MANAGED_SESSION_LIMIT - 1);
       entry = {
         rawSessionId,
         info: { nativeId, cwd, title: '', updatedAt: normalizeTimestamp(null) },
@@ -209,13 +211,8 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         config: {},
       };
       managed.set(rawSessionId, entry);
-      if (managed.size > MANAGED_SESSION_LIMIT)
-        for (const key of managed.keys()) {
-          const idle = managed.peek(key);
-          if (idle && !idle.turn && !idle.loading && !idle.replay && !idle.configuring)
-            managed.delete(key);
-          if (managed.size <= MANAGED_SESSION_LIMIT) break;
-        }
+    } else if (managed.size > MANAGED_SESSION_LIMIT) {
+      evictIdleSessions(managed, rawSessionId, MANAGED_SESSION_LIMIT);
     }
     entry.info.cwd = cwd;
     entry.additionalDirectories = [...additionalDirectories];
@@ -259,6 +256,10 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         : undefined;
     if (!method)
       throw new PierError('session_resume_unavailable', 'ACP Agent 不支持恢复这段会话。', 409);
+    if (managed.peek(sessionId) !== entry) {
+      entry.historyComplete = false;
+      throw new PierError('session_not_found', 'ACP 会话缓存已失效，请重试。', 409);
+    }
     const replay: AcpSessionUpdate[] = [];
     entry.replay = replay;
     entry.config = rpc.initializeResult ?? {};
@@ -271,6 +272,10 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       const result = decodeAcp(acpSessionInitResult, raw, method);
       if (result.sessionId && result.sessionId !== sessionId)
         throw new PierError('source_identity_mismatch', '原生会话身份不一致。', 502);
+      if (managed.peek(sessionId) !== entry || rpc.closed === true) {
+        entry.historyComplete = false;
+        throw new PierError('acp_disconnected', 'ACP 会话在恢复过程中已失效或断开。', 503);
+      }
       recordConfig(result, entry);
       if (method === 'session/load') {
         const turnRequests = locators.findByPublicId(source, nativeId)?.turnRequests;
@@ -283,6 +288,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       }
       entry.rpc = rpc;
     } catch (error) {
+      entry.historyComplete = false;
       if (error instanceof PierError && error.code === 'session_not_found') {
         locators.remove(source, nativeId);
         managed.delete(sessionId);

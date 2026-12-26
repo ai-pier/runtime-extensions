@@ -18,6 +18,7 @@ import { isIgnorableRolloutLine } from './rollout-scan.ts';
 export type ReadCodexProseOptions = ProseWindowOptions;
 export interface CodexRolloutProseResult extends ProseTranscriptResult {
   rolloutUpdatedAtSec: number;
+  rolloutUpdatedAtMs: number;
 }
 
 const ALLOWED_EVENTS = new Set(
@@ -237,7 +238,11 @@ export async function readCodexRolloutProse(
       mayContainProse: mayContainCodexProse,
       createScanner: createCodexScanner,
     });
-    return { ...prose, rolloutUpdatedAtSec: Number(info.mtimeNs / 1_000_000_000n) };
+    return {
+      ...prose,
+      rolloutUpdatedAtSec: Number(info.mtimeNs / 1_000_000_000n),
+      rolloutUpdatedAtMs: Number(info.mtimeNs / 1_000_000n),
+    };
   } finally {
     await handle.close();
   }
@@ -267,8 +272,17 @@ export async function readCodexRolloutProseDetail(input: {
   const activity =
     nativeStatus(input.metadata) ??
     ({ state: input.metadata.status.type === 'idle' ? 'idle' : 'unknown' } as const);
+  const baseSession = summary(input.metadata, prose.rolloutUpdatedAtSec, nativeGroups);
+  const metadataUpdatedAtMs = Math.trunc(input.metadata.updatedAt * 1000);
+  const updatedAtMs = Number.isFinite(prose.rolloutUpdatedAtMs)
+    ? Math.max(metadataUpdatedAtMs, prose.rolloutUpdatedAtMs)
+    : metadataUpdatedAtMs;
   return {
-    session: { ...summary(input.metadata, prose.rolloutUpdatedAtSec, nativeGroups), activity },
+    session: {
+      ...baseSession,
+      updatedAt: new Date(updatedAtMs).toISOString(),
+      activity,
+    },
     access: context.mode === 'read-only' ? context : { mode: 'reply' },
     canFork: false,
     messages: prose.messages,

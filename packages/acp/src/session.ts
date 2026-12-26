@@ -53,6 +53,32 @@ export interface ManagedSession {
 
 export const cancelled = { outcome: { outcome: 'cancelled' } };
 
+/** True while a session has in-flight work (running/pending-approval turn, loading, replay, or configuring). */
+export function isActiveSession(entry: ManagedSession): boolean {
+  return Boolean(entry.turn || entry.loading || entry.replay || entry.configuring);
+}
+
+/** Evict the oldest idle sessions (LRU tail first) down to `targetSize`, never evicting `protectedKey` or active entries. */
+export function evictIdleSessions(
+  managed: {
+    readonly size: number;
+    rkeys(): IterableIterator<string>;
+    peek(key: string): ManagedSession | undefined;
+    delete(key: string): boolean;
+  },
+  protectedKey: string,
+  targetSize: number,
+) {
+  if (managed.size <= targetSize) return;
+  for (const key of managed.rkeys()) {
+    if (key === protectedKey) continue;
+    const idle = managed.peek(key);
+    if (!idle || isActiveSession(idle)) continue;
+    managed.delete(key);
+    if (managed.size <= targetSize) break;
+  }
+}
+
 export function summary({ info, turn }: ManagedSession): NativeSession & { activity: Activity } {
   const first = turn?.approvals.values().next().value;
   return {
