@@ -35,6 +35,7 @@ import { listAcpSessions } from './list-sessions.ts';
 import { createManagedSessionStore } from './managed-store.ts';
 import {
   type ManagedSession,
+  applyCurrentModeUpdate,
   buildDetailObservation,
   cancelled,
   summary,
@@ -138,7 +139,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     recordConfig,
     readPreferredMode: store.readPreferredMode,
     rememberPreferredMode: store.rememberPreferredMode,
-    recordProbeUpdate: store.recordProbeUpdate,
+    routeInFlightLoadUpdate: store.routeInFlightLoadUpdate,
   });
 
   async function openRpc(tier: McpTier = 'none'): Promise<AcpRpc> {
@@ -236,6 +237,61 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       entry.historyComplete = false;
       throw new PierError('session_not_found', 'ACP 会话缓存已失效，请重试。', 409);
     }
+    if (method === 'session/load') {
+      entry.config = rpc.initializeResult ?? {};
+      try {
+        const loaded = await store.runSingleFlightLoad(rpc, sessionId, async () => {
+          const raw = await rpc.request(
+            'session/load',
+            { sessionId, cwd, ...mcpParams(mcp?.access(nativeId), { nativeId }) },
+            { timeoutMs: 25_000 },
+          );
+          const result = decodeAcp(acpSessionInitResult, raw, 'session/load');
+          if (result.sessionId && result.sessionId !== sessionId)
+            throw new PierError('source_identity_mismatch', '原生会话身份不一致。', 502);
+          return result;
+        });
+        if (!store.isAttached(entry) || rpc.closed === true) {
+          entry.historyComplete = false;
+          throw new PierError('acp_disconnected', 'ACP 会话在恢复过程中已失效或断开。', 503);
+        }
+        recordConfig(loaded.result, entry);
+        for (const cfg of loaded.configUpdates) recordConfig(cfg, entry);
+        if (loaded.currentModeId) {
+          recordConfig(applyCurrentModeUpdate(entry.config, loaded.currentModeId), entry);
+        }
+        const turnRequests = locators.findByPublicId(source, nativeId)?.turnRequests;
+        entry.snapshot = buildSnapshotFromAcpUpdates(
+          nativeId,
+          loaded.replay,
+          0,
+          undefined,
+          turnRequests,
+        );
+        entry.historyComplete = true;
+        if (loaded.title) entry.info.title = loaded.title;
+        entry.info.title ||=
+          entry.snapshot.messages.find((m) => m.role === 'user')?.text.slice(0, 100) ?? '';
+        if (loaded.updatedAt && loaded.updatedAt > entry.info.updatedAt) {
+          entry.info.updatedAt = loaded.updatedAt;
+        }
+        if (entry.info.title || loaded.updatedAt) {
+          locators.updateMetadata(source, nativeId, {
+            ...(entry.info.title && { title: entry.info.title }),
+            ...(loaded.updatedAt && { updatedAt: loaded.updatedAt }),
+          });
+        }
+        entry.rpc = rpc;
+        store.rememberProbed(rpc, sessionId, summary(entry));
+      } catch (error) {
+        entry.historyComplete = false;
+        if (error instanceof PierError && error.code === 'session_not_found') {
+          store.forget(sessionId, nativeId);
+        }
+        throw error;
+      }
+      return;
+    }
     const replay: AcpSessionUpdate[] = [];
     entry.replay = replay;
     entry.config = rpc.initializeResult ?? {};
@@ -253,18 +309,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         throw new PierError('acp_disconnected', 'ACP 会话在恢复过程中已失效或断开。', 503);
       }
       recordConfig(result, entry);
-      if (method === 'session/load') {
-        const turnRequests = locators.findByPublicId(source, nativeId)?.turnRequests;
-        entry.snapshot = buildSnapshotFromAcpUpdates(nativeId, replay, 0, undefined, turnRequests);
-        entry.historyComplete = true;
-        entry.info.title ||=
-          entry.snapshot.messages.find((m) => m.role === 'user')?.text.slice(0, 100) ?? '';
-        if (entry.info.title) {
-          locators.updateMetadata(source, nativeId, { title: entry.info.title });
-        }
-      } else {
-        entry.historyComplete = false;
-      }
+      entry.historyComplete = false;
       entry.rpc = rpc;
       store.rememberProbed(rpc, sessionId, summary(entry));
     } catch (error) {

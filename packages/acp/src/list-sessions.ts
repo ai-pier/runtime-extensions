@@ -6,10 +6,10 @@ import {
   buildSnapshotFromAcpUpdates,
   decodeAcp,
   extractAdditionalDirectories,
+  normalizeTimestamp,
   toAcpMcpServers,
   type AcpRpc,
   type AcpSessionInitResult,
-  type AcpSessionUpdate,
   type NegotiatedAcpCapabilities,
 } from './core.ts';
 import type { AcpLocatorRecord, AcpLocatorStore } from './locator.ts';
@@ -53,27 +53,35 @@ export async function probeColdAcpRecord<Tier extends string>(
   const rpc = await deps.openRpc(deps.tierFor(access));
   const cached = deps.store.getProbed(rpc, sessionId);
   if (cached) return cached;
-  const replay: AcpSessionUpdate[] = [];
-  const stopReplay = deps.store.beginProbeReplay(sessionId, replay);
   try {
-    const raw = await rpc.request(
-      'session/load',
-      { sessionId, cwd, ...deps.mcpParams(access, { nativeId }) },
-      { timeoutMs: 25_000 },
-    );
-    const result = decodeAcp(acpSessionInitResult, raw, 'session/load');
-    if (result.sessionId && result.sessionId !== sessionId)
-      throw new PierError('source_identity_mismatch', '原生会话身份不一致。', 502);
-    if (!deps.hasInitConfig()) deps.recordConfig(result);
+    const loaded = await deps.store.runSingleFlightLoad(rpc, sessionId, async () => {
+      const raw = await rpc.request(
+        'session/load',
+        { sessionId, cwd, ...deps.mcpParams(access, { nativeId }) },
+        { timeoutMs: 25_000 },
+      );
+      const result = decodeAcp(acpSessionInitResult, raw, 'session/load');
+      if (result.sessionId && result.sessionId !== sessionId)
+        throw new PierError('source_identity_mismatch', '原生会话身份不一致。', 502);
+      return result;
+    });
+    if (!deps.hasInitConfig()) deps.recordConfig(loaded.result);
     const replayedTitle =
-      buildSnapshotFromAcpUpdates(nativeId, replay)
+      buildSnapshotFromAcpUpdates(nativeId, loaded.replay)
         .messages.find((m) => m.role === 'user')
         ?.text.slice(0, 100) ?? '';
-    const title = record.title || replayedTitle;
-    if (title && title !== record.title) {
-      deps.locators.updateMetadata(deps.source, nativeId, { title });
+    const title = loaded.title || record.title || replayedTitle;
+    const updatedAt =
+      loaded.updatedAt && (!record.updatedAt || loaded.updatedAt > record.updatedAt)
+        ? loaded.updatedAt
+        : record.updatedAt;
+    if ((title && title !== record.title) || (updatedAt && updatedAt !== record.updatedAt)) {
+      deps.locators.updateMetadata(deps.source, nativeId, {
+        ...(title && { title }),
+        ...(updatedAt && { updatedAt }),
+      });
     }
-    const probed = coldSummary(nativeId, cwd, title, record.updatedAt ?? new Date(0).toISOString());
+    const probed = coldSummary(nativeId, cwd, title, updatedAt ?? normalizeTimestamp(null));
     deps.store.rememberProbed(rpc, sessionId, probed);
     return probed;
   } catch (error) {
@@ -81,8 +89,6 @@ export async function probeColdAcpRecord<Tier extends string>(
       deps.store.forget(sessionId, nativeId);
     }
     throw error;
-  } finally {
-    stopReplay();
   }
 }
 
@@ -162,7 +168,7 @@ export async function listAcpSessions<Tier extends string>(
           );
         }
       } else if (capabilities?.supportsResumeSession) {
-        found.set(record.rawSessionId, deps.store.summarizeCold(record));
+        found.set(record.rawSessionId, deps.store.summarizeCold(record, capabilities));
       }
     }
   }

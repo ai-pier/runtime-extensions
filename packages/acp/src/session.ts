@@ -103,6 +103,26 @@ export function evictIdleSessions(
   }
 }
 
+export function applyCurrentModeUpdate(
+  config: AcpSessionInitResult,
+  currentModeId: string,
+): AcpSessionInitResult {
+  const hasModeOpt = config.configOptions?.some((o) => o.id === 'mode' || o.category === 'mode');
+  if (hasModeOpt) {
+    return {
+      configOptions: config.configOptions?.map((o) =>
+        o.id === 'mode' || o.category === 'mode' ? { ...o, currentValue: currentModeId } : o,
+      ),
+    };
+  }
+  return {
+    modes: {
+      currentModeId,
+      availableModes: config.modes?.availableModes ?? [],
+    },
+  };
+}
+
 export function coldSummary(
   nativeId: string,
   cwd: string,

@@ -62,7 +62,11 @@ interface PromptContext {
   recordConfig: (config: AcpSessionInitResult, entry?: ManagedSession) => void;
   readPreferredMode: (entry: ManagedSession) => string | undefined;
   rememberPreferredMode: (entry: ManagedSession, mode: string) => void;
-  recordProbeUpdate?: (rawSessionId: string, update: AcpSessionUpdate) => void;
+  routeInFlightLoadUpdate?: (
+    rpc: AcpRpc,
+    rawSessionId: string,
+    update: AcpSessionUpdate,
+  ) => boolean;
 }
 
 export function createPromptHandler({
@@ -76,7 +80,7 @@ export function createPromptHandler({
   recordConfig,
   readPreferredMode,
   rememberPreferredMode,
-  recordProbeUpdate,
+  routeInFlightLoadUpdate,
 }: PromptContext) {
   function admitTurn(entry: ManagedSession, turn: Turn) {
     if (turn.admitted) return;
@@ -121,16 +125,9 @@ export function createPromptHandler({
     const parsed = acpSessionUpdateNotice.safeParse(frame);
     if (!parsed.success) return;
     const { sessionId, update } = parsed.data.params;
+    if (routeInFlightLoadUpdate?.(rpc, sessionId, update)) return;
     const entry = managed.get(sessionId);
-    if (!entry) {
-      if (
-        update.sessionUpdate === 'user_message_chunk' ||
-        update.sessionUpdate === 'agent_message_chunk'
-      ) {
-        recordProbeUpdate?.(sessionId, update);
-      }
-      return;
-    }
+    if (!entry) return;
     if (entry.rpc && entry.rpc !== rpc && !entry.replay) return;
     const { info, turn } = entry;
     const { nativeId } = info;

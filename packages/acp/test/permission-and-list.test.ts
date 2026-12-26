@@ -251,3 +251,178 @@ test('R2/P2-2: cold list preserves native title and updatedAt on first lookup/re
     'unchanged native updatedAt must not trigger a redundant second session/load',
   );
 });
+
+test('R3/P1-1: concurrent cold list() probe and read() share a single session/load without duplicating replayed history', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const caps = JSON.stringify({ loadSession: true });
+  const rt = await mount('single-flight-load', {
+    preset: 'gemini',
+    env: {
+      MOCK_CAPS: caps,
+      MOCK_LOAD_DELAY_MS: '120',
+      MOCK_LOAD_SESSION_INFO: '1',
+    },
+  });
+
+  const targetUpdatedAt = '2026-12-26T15:00:00.500Z';
+  const locators = new AcpLocatorStore(join(dir, 'state'));
+  locators.register(rt.source, 'sf-1', dir, []);
+  locators.close();
+  await writeFile(
+    join(rt.data, 'native.json'),
+    JSON.stringify({
+      sessions: {
+        'sf-1': {
+          cwd: dir,
+          title: 'Single Flight Title',
+          updatedAt: targetUpdatedAt,
+          updates: [
+            { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Q' } },
+            { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'A' } },
+          ],
+        },
+      },
+    }),
+  );
+
+  // Start cold list() probe (takes 120ms), then immediately issue concurrent read() on the same session!
+  const listPromise = rt.adapter.list();
+  await new Promise((r) => setTimeout(r, 15));
+  const readPromise = rt.adapter.read('sf-1');
+
+  const [listed, detail] = await Promise.all([listPromise, readPromise]);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]!.title, 'Single Flight Title');
+  assert.equal(listed[0]!.updatedAt, targetUpdatedAt);
+
+  // MUST have sent ONLY ONE session/load RPC, and history MUST be exact [Q, A] (never [Q, A, Q, A])!
+  assert.equal(rt.frames('session/load').length, 1);
+  assert.deepEqual(
+    detail.messages.map((m) => m.text),
+    ['Q', 'A'],
+  );
+  assert.equal(detail.session.title, 'Single Flight Title');
+  assert.equal(detail.session.updatedAt, targetUpdatedAt);
+});
+
+test('R3/P1-2: dual-instance shared SQLite locator advancing updatedAt invalidates Instance A stale snapshot instead of masking it', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const caps = JSON.stringify({ loadSession: true, sessionCapabilities: { list: {} } });
+
+  const rtA = await mount('shared-ts', { preset: 'gemini', env: { MOCK_CAPS: caps } });
+  const rtB = await mount('shared-ts', { preset: 'gemini', env: { MOCK_CAPS: caps } });
+
+  const t1 = '2026-12-26T12:34:56.789Z';
+  const t2 = '2026-12-26T12:34:56.790Z';
+  const nativeFile = join(rtA.data, 'native.json');
+  await writeFile(
+    nativeFile,
+    JSON.stringify({
+      sessions: {
+        'dual-1': {
+          cwd: dir,
+          title: 'Dual Session',
+          updatedAt: t1,
+          updates: [
+            { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Q' } },
+            { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'A' } },
+          ],
+        },
+      },
+    }),
+  );
+
+  // 1. Instance A lists & caches [Q, A] at .789Z.
+  await rtA.adapter.list();
+  const detailA1 = await rtA.adapter.read('dual-1');
+  assert.deepEqual(
+    detailA1.messages.map((m) => m.text),
+    ['Q', 'A'],
+  );
+  assert.equal(detailA1.session.updatedAt, t1);
+  assert.equal(rtA.frames('session/load').length, 1);
+
+  // 2. Native client appends [Q2, A2] with newer updatedAt .790Z, and Instance B runs list() (writing .790Z to shared SQLite).
+  await writeFile(
+    nativeFile,
+    JSON.stringify({
+      sessions: {
+        'dual-1': {
+          cwd: dir,
+          title: 'Dual Session',
+          updatedAt: t2,
+          updates: [
+            { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Q' } },
+            { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'A' } },
+            { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Q2' } },
+            { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'A2' } },
+          ],
+        },
+      },
+    }),
+  );
+  await rtB.adapter.list();
+
+  // 3. Instance A reads directly -> MUST detect shared SQLite updatedAt (.790Z > .789Z), invalidate stale snapshot, and reload [Q, A, Q2, A2]!
+  const detailA2 = await rtA.adapter.read('dual-1');
+  assert.deepEqual(
+    detailA2.messages.map((m) => m.text),
+    ['Q', 'A', 'Q2', 'A2'],
+  );
+  assert.equal(detailA2.session.updatedAt, t2);
+  assert.equal(rtA.frames('session/load').length, 2);
+
+  // 4. Subsequent list() + read() on Instance A with unchanged .790Z stays cached (no redundant 3rd session/load).
+  await rtA.adapter.list();
+  const detailA3 = await rtA.adapter.read('dual-1');
+  assert.deepEqual(
+    detailA3.messages.map((m) => m.text),
+    ['Q', 'A', 'Q2', 'A2'],
+  );
+  assert.equal(rtA.frames('session/load').length, 2);
+});
+
+test('R3/3: load-only cold probe captures session_info_update title and non-1970 updatedAt and persists to locator', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const caps = JSON.stringify({ loadSession: true });
+  const rt = await mount('cold-probe-info', {
+    preset: 'gemini',
+    env: { MOCK_CAPS: caps, MOCK_LOAD_SESSION_INFO: '1' },
+  });
+
+  const expectedUpdatedAt = '2026-12-26T18:20:30.456Z';
+  const expectedTitle = 'Native Info Update Title';
+  const locators = new AcpLocatorStore(join(dir, 'state'));
+  locators.register(rt.source, 'probe-info-1', dir, []);
+  locators.close();
+  await writeFile(
+    join(rt.data, 'native.json'),
+    JSON.stringify({
+      sessions: {
+        'probe-info-1': {
+          cwd: dir,
+          title: expectedTitle,
+          updatedAt: expectedUpdatedAt,
+          updates: [
+            { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'raw prompt' } },
+            { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'raw reply' } },
+          ],
+        },
+      },
+    }),
+  );
+
+  // Cold list() probe captures session_info_update title + updatedAt (never 1970!).
+  const listed = await rt.adapter.list();
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]!.title, expectedTitle);
+  assert.equal(listed[0]!.updatedAt, expectedUpdatedAt);
+  assert.notEqual(listed[0]!.updatedAt, '1970-01-01T00:00:00.000Z');
+
+  // Persisted to locator SQLite as well.
+  const verifyLocators = new AcpLocatorStore(join(dir, 'state'));
+  const stored = verifyLocators.findByPublicId(rt.source, 'probe-info-1');
+  verifyLocators.close();
+  assert.equal(stored?.title, expectedTitle);
+  assert.equal(stored?.updatedAt, expectedUpdatedAt);
+});

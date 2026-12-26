@@ -147,14 +147,31 @@ for await (const line of createInterface({ input: process.stdin })) {
         send({ id, error: scopedError });
         continue;
       }
-      if (method === 'session/load')
-        sessionsById[targetId].updates.forEach((u) => replay(u, targetId));
-      else if (resumeMeta)
-        replay(
-          { sessionUpdate: 'available_commands_update', availableCommands: [{ name: '/help' }] },
-          targetId,
-        );
-      reply(targetId === sessionId ? settings : (secondSettings ?? settings));
+      const replyLoad = () => {
+        const target = sessionsById[targetId];
+        if (method === 'session/load') {
+          if (env.MOCK_LOAD_SESSION_INFO === '1' || target.emitSessionInfoOnLoad) {
+            replay(
+              {
+                sessionUpdate: 'session_info_update',
+                ...(target.title && { title: target.title }),
+                ...(target.updatedAt && { updatedAt: target.updatedAt }),
+              },
+              targetId,
+            );
+          }
+          target.updates.forEach((u) => replay(u, targetId));
+        } else if (resumeMeta) {
+          replay(
+            { sessionUpdate: 'available_commands_update', availableCommands: [{ name: '/help' }] },
+            targetId,
+          );
+        }
+        reply(targetId === sessionId ? settings : (secondSettings ?? settings));
+      };
+      const loadDelayMs = method === 'session/load' ? Number(env.MOCK_LOAD_DELAY_MS ?? 0) : 0;
+      if (loadDelayMs > 0) setTimeout(replyLoad, loadDelayMs);
+      else replyLoad();
     } else if (method === 'session/prompt') {
       prompt = id;
       activeSessionId = params.sessionId;
