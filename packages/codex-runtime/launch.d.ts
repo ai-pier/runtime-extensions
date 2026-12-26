@@ -14,6 +14,8 @@ export type CodexLaunchSelection =
       requestMaxRetries?: number;
       streamMaxRetries?: number;
       disableFeature?: 'shell_snapshot';
+      /** Disable account-level external Apps/Connectors via `-c features.apps=false` on override launches. */
+      disableApps?: boolean;
       /** Non-secret routing labels. The launcher may expose argv via process inspection. */
       publicHeaders?: Readonly<Record<string, string>>;
     };

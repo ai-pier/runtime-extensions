@@ -107,6 +107,48 @@ test('reject mixed modes, unsupported launcher flags and misplaced credential fi
   assert.ok(custom.clientArgs.includes('model_providers.fixtureGateway.stream_max_retries=0'));
 });
 
+test('disableApps emits -c features.apps=false on override, rejects invalid values, and leaves native untouched', () => {
+  const preset = createCodexLaunchPreset();
+  const bad = (value: unknown) => value as CodexLaunchSelection;
+
+  const disabled = preset.prepare({ ...fixtureGateway, disableApps: true }, { apiKey: 'key' });
+  const flagIndex = disabled.clientArgs.indexOf('features.apps=false');
+  assert.ok(flagIndex > 0, 'expected features.apps=false in clientArgs');
+  assert.equal(disabled.clientArgs[flagIndex - 1], '-c');
+  assert.equal(disabled.clientArgs.includes('apps'), false);
+
+  const explicitFalse = preset.prepare(
+    { ...fixtureGateway, disableApps: false },
+    { apiKey: 'key' },
+  );
+  assert.equal(explicitFalse.clientArgs.includes('features.apps=false'), false);
+
+  const omitted = preset.prepare(fixtureGateway, { apiKey: 'key' });
+  assert.equal(omitted.clientArgs.includes('features.apps=false'), false);
+
+  const nativeLaunch = preset.prepare(native);
+  assert.equal(nativeLaunch.clientArgs.includes('features.apps=false'), false);
+  assert.deepEqual(nativeLaunch.clientArgs, []);
+
+  for (const invalidValue of ['true', 'false', 1, 0, null, {}]) {
+    assert.throws(
+      () =>
+        preset.prepare(bad({ ...fixtureGateway, disableApps: invalidValue }), {
+          apiKey: 'secret-fixture',
+        }),
+      (error) =>
+        error instanceof TypeError &&
+        error.message === 'Invalid Codex launch disableApps' &&
+        !error.message.includes('secret-fixture'),
+    );
+  }
+  assert.throws(
+    () => preset.prepare(bad({ mode: 'native', disableApps: true })),
+    (error) =>
+      error instanceof TypeError && error.message === 'Invalid Codex launch native selection',
+  );
+});
+
 // Only the isolated fixture owns these processes. Read the installed binary's effective config without starting a turn.
 async function effectiveConfig(home: string, material: CodexLaunchMaterial) {
   const child = spawn(
