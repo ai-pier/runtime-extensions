@@ -1,5 +1,6 @@
 'use strict';
 const { validateHeaderName, validateHeaderValue } = require('node:http');
+const { isAbsolute } = require('node:path');
 const { inspect } = require('node:util');
 
 const fields = [
@@ -13,6 +14,9 @@ const fields = [
   'requiresOpenAiAuth',
   'supportsWebSockets',
   'modelCatalogUrl',
+  'modelCatalogJson',
+  'modelContextWindow',
+  'remoteCompaction',
   'requestMaxRetries',
   'streamMaxRetries',
   'disableFeature',
@@ -112,6 +116,20 @@ function compile(selection) {
   setting(provider + 'base_url', endpoint(selection.baseUrl, 'baseUrl'));
   if (selection.modelCatalogUrl !== undefined)
     setting(provider + 'model_catalog_url', endpoint(selection.modelCatalogUrl, 'modelCatalogUrl'));
+  if (selection.modelCatalogJson !== undefined) {
+    const catalogPath = text(selection.modelCatalogJson, 'modelCatalogJson');
+    if (!isAbsolute(catalogPath)) invalid('modelCatalogJson');
+    setting('model_catalog_json', catalogPath);
+  }
+  if (selection.modelContextWindow !== undefined) {
+    if (!Number.isSafeInteger(selection.modelContextWindow) || selection.modelContextWindow <= 0)
+      invalid('modelContextWindow');
+    setting('model_context_window', selection.modelContextWindow);
+  }
+  if (selection.remoteCompaction !== undefined) {
+    if (selection.remoteCompaction !== 'v2') invalid('remoteCompaction');
+    setting(provider + 'capabilities.remote_compaction', selection.remoteCompaction);
+  }
   setting(provider + 'wire_api', selection.wireApi);
   if (apiKeyEnv !== undefined) setting(provider + 'env_key', apiKeyEnv);
   for (const [field, native] of [

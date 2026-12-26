@@ -140,9 +140,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 
     const lines = (await readFile(argvLog, 'utf8')).trim().split('\n');
     const invocations: string[][] = lines.map((line) => JSON.parse(line) as string[]);
-    assert.equal(invocations.length, 2, 'expected one native launch and one proxy launch');
+    const appServerLaunches = invocations.filter((argv) => argv[0] === 'app-server');
+    const bundledProbes = invocations.filter(
+      (argv) => argv[0] === 'debug' && argv[1] === 'models' && argv[2] === '--bundled',
+    );
+    assert.equal(appServerLaunches.length, 2, 'expected one native launch and one proxy launch');
+    assert.equal(bundledProbes.length, 1, 'bundled model probe runs only on proxy launch');
 
-    const [nativeArgs, proxyArgs] = invocations;
+    const [nativeArgs, proxyArgs] = appServerLaunches;
     assert.deepEqual(nativeArgs, ['app-server', '--listen', 'stdio://']);
     assert.equal(hasConfigPair(nativeArgs, 'features.apps=false'), false);
 
@@ -151,6 +156,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     assert.equal(
       hasConfigPair(proxyArgs, 'model_providers.proxy-gw.requires_openai_auth=false'),
       true,
+    );
+    assert.ok(
+      proxyArgs.some(
+        (arg, i) => arg === '-c' && proxyArgs[i + 1]?.startsWith('model_catalog_json='),
+      ),
+      'expected synthesized model_catalog_json override on proxy launch',
     );
     assert.equal(proxyArgs.includes('--disable'), false);
   },

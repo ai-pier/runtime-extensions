@@ -149,6 +149,96 @@ test('disableApps emits -c features.apps=false on override, rejects invalid valu
   );
 });
 
+test('modelCatalogJson, remoteCompaction, and modelContextWindow emit validated overrides and fail closed on invalid input', () => {
+  const preset = createCodexLaunchPreset();
+  const bad = (value: unknown) => value as CodexLaunchSelection;
+  const catalogPath = join(tmpdir(), 'pier-clean-catalog.json');
+
+  const prepared = preset.prepare(
+    {
+      ...fixtureGateway,
+      modelCatalogJson: catalogPath,
+      remoteCompaction: 'v2',
+      modelContextWindow: 500_000,
+    },
+    { apiKey: 'secret-fixture' },
+  );
+
+  const expectConfigPair = (args: readonly string[], entry: string) => {
+    const idx = args.indexOf(entry);
+    assert.ok(idx > 0 && args[idx - 1] === '-c', `expected -c ${entry}`);
+  };
+  expectConfigPair(prepared.clientArgs, `model_catalog_json=${JSON.stringify(catalogPath)}`);
+  expectConfigPair(
+    prepared.clientArgs,
+    'model_providers.fixtureGateway.capabilities.remote_compaction="v2"',
+  );
+  expectConfigPair(prepared.clientArgs, 'model_context_window=500000');
+
+  for (const invalidCatalog of [
+    '',
+    '   ',
+    'relative/catalog.json',
+    './catalog.json',
+    '../catalog.json',
+    '/tmp/bad\nline.json',
+    '/tmp/bad\0null.json',
+    '/tmp/bad\ttab.json',
+    123,
+    null,
+    {},
+  ]) {
+    assert.throws(
+      () =>
+        preset.prepare(bad({ ...fixtureGateway, modelCatalogJson: invalidCatalog }), {
+          apiKey: 'secret-fixture',
+        }),
+      (error) =>
+        error instanceof TypeError &&
+        error.message === 'Invalid Codex launch modelCatalogJson' &&
+        !error.message.includes('secret-fixture'),
+    );
+  }
+
+  for (const invalidCompaction of ['v1', 'v3', 'V2', '', true, 2, null, {}]) {
+    assert.throws(
+      () =>
+        preset.prepare(bad({ ...fixtureGateway, remoteCompaction: invalidCompaction }), {
+          apiKey: 'secret-fixture',
+        }),
+      (error) =>
+        error instanceof TypeError &&
+        error.message === 'Invalid Codex launch remoteCompaction' &&
+        !error.message.includes('secret-fixture'),
+    );
+  }
+
+  for (const invalidWindow of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '500000', null]) {
+    assert.throws(
+      () =>
+        preset.prepare(bad({ ...fixtureGateway, modelContextWindow: invalidWindow }), {
+          apiKey: 'secret-fixture',
+        }),
+      (error) =>
+        error instanceof TypeError &&
+        error.message === 'Invalid Codex launch modelContextWindow' &&
+        !error.message.includes('secret-fixture'),
+    );
+  }
+
+  for (const nativeBad of [
+    { mode: 'native', modelCatalogJson: catalogPath },
+    { mode: 'native', remoteCompaction: 'v2' },
+    { mode: 'native', modelContextWindow: 500_000 },
+  ]) {
+    assert.throws(
+      () => preset.prepare(bad(nativeBad)),
+      (error) =>
+        error instanceof TypeError && error.message === 'Invalid Codex launch native selection',
+    );
+  }
+});
+
 // Only the isolated fixture owns these processes. Read the installed binary's effective config without starting a turn.
 async function effectiveConfig(home: string, material: CodexLaunchMaterial) {
   const child = spawn(

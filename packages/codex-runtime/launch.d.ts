@@ -11,6 +11,12 @@ export type CodexLaunchSelection =
       requiresOpenAiAuth?: boolean;
       supportsWebSockets?: boolean;
       modelCatalogUrl?: string;
+      /** Absolute path to a local model catalog JSON file (`-c model_catalog_json=...`). */
+      modelCatalogJson?: string;
+      /** Positive integer context window override (`-c model_context_window=...`) to neutralize polluted host config. */
+      modelContextWindow?: number;
+      /** Provider remote compaction protocol capability (`-c model_providers.<id>.capabilities.remote_compaction="v2"`). */
+      remoteCompaction?: 'v2';
       requestMaxRetries?: number;
       streamMaxRetries?: number;
       disableFeature?: 'shell_snapshot';

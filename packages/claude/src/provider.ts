@@ -37,8 +37,10 @@ function buildProviderEnv(
     next.ANTHROPIC_DEFAULT_SONNET_MODEL = effectiveModel;
     next.ANTHROPIC_DEFAULT_HAIKU_MODEL = effectiveModel;
     next.CLAUDE_CODE_SUBAGENT_MODEL = effectiveModel;
+    next.CLAUDE_CODE_AUTO_MODE_MODEL = effectiveModel;
   } else {
     delete next.ANTHROPIC_MODEL;
+    delete next.CLAUDE_CODE_AUTO_MODE_MODEL;
   }
   next.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
   next.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = '1';
@@ -75,6 +77,7 @@ async function writeProviderSettingsFile(
     envOverrides.ANTHROPIC_DEFAULT_SONNET_MODEL = effectiveModel;
     envOverrides.ANTHROPIC_DEFAULT_HAIKU_MODEL = effectiveModel;
     envOverrides.CLAUDE_CODE_SUBAGENT_MODEL = effectiveModel;
+    envOverrides.CLAUDE_CODE_AUTO_MODE_MODEL = effectiveModel;
   }
   const payload: Record<string, unknown> = {
     env: envOverrides,
