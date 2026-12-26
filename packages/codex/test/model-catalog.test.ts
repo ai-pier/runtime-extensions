@@ -11,6 +11,7 @@ import {
   clearBundledCodexModelCache,
   collectProxyModelSpecs,
   hasConfigModelContextWindow,
+  hasTopLevelTomlKey,
   loadBundledCodexModels,
   matchBundledCodexModel,
   normalizeModelLookupCandidates,
@@ -225,6 +226,134 @@ test('synthesizeHybridCodexCatalog losslessly clones matched models, intersects 
     const preserved = blueprint.payload.models.find((m) => m.slug === nativeModel.slug);
     assert.deepEqual(preserved, nativeModel);
   }
+});
+
+test('P1-1 & P1-3: empty/undefined efforts preserve bundled reasoning levels, exact bundled override deduplicates slugs, and order is deterministic', () => {
+  const catalogWithEmptyAndUndefined = {
+    controls: { model: true, effort: true },
+    models: [
+      {
+        id: 'org/pool/gpt-6-2-sol-261117',
+        name: 'Sol Empty Efforts',
+        efforts: [],
+        acceptsImages: true,
+      },
+      {
+        id: 'org/pool/gpt-6-3-astra-261201',
+        name: 'Astra Missing Efforts',
+        efforts: undefined as unknown as [],
+        acceptsImages: true,
+      },
+    ],
+  } as ReplyModels;
+  const specs = collectProxyModelSpecs(
+    {
+      profile: {
+        id: 'gw',
+        label: 'GW',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        baseUrl: 'http://127.0.0.1:19999/v1',
+        hasCredentials: true,
+      },
+    },
+    catalogWithEmptyAndUndefined,
+  );
+  const blueprint = synthesizeHybridCodexCatalog(BUNDLED_FIXTURES, specs);
+  const sol = blueprint.payload.models.find((m) => m.slug === 'org/pool/gpt-6-2-sol-261117');
+  const astra = blueprint.payload.models.find((m) => m.slug === 'org/pool/gpt-6-3-astra-261201');
+  assert.deepEqual(sol?.supported_reasoning_levels, BUNDLED_FIXTURES[0].supported_reasoning_levels);
+  assert.equal(sol?.default_reasoning_level, 'low');
+  assert.deepEqual(
+    astra?.supported_reasoning_levels,
+    BUNDLED_FIXTURES[1].supported_reasoning_levels,
+  );
+  assert.equal(astra?.default_reasoning_level, 'low');
+
+  // Exact slug override (gpt-6.2-sol with restricted efforts) must appear exactly once
+  const overridden = synthesizeHybridCodexCatalog(BUNDLED_FIXTURES, [
+    {
+      id: 'gpt-6.2-sol',
+      name: 'Restricted Sol',
+      authoritativeEfforts: true,
+      defaultEffort: 'medium',
+      efforts: [{ id: 'medium', description: '' }],
+    },
+  ]);
+  const solEntries = overridden.payload.models.filter((m) => m.slug === 'gpt-6.2-sol');
+  assert.equal(solEntries.length, 1);
+  assert.deepEqual(solEntries[0].supported_reasoning_levels, [
+    { effort: 'medium', description: 'Medium effort description' },
+  ]);
+  assert.equal(overridden.payload.models.filter((m) => m.slug === 'gpt-6.3-astra').length, 1);
+  assert.equal(
+    overridden.payload.models.filter((m) => m.slug === 'gpt-daybreak-blue-latest').length,
+    1,
+  );
+
+  // Deterministic ordering produces identical fingerprint regardless of input order
+  const orderA = synthesizeHybridCodexCatalog(BUNDLED_FIXTURES, [
+    { id: 'custom/zeta' },
+    { id: 'custom/alpha' },
+  ]);
+  const orderB = synthesizeHybridCodexCatalog(BUNDLED_FIXTURES, [
+    { id: 'custom/alpha' },
+    { id: 'custom/zeta' },
+  ]);
+  assert.equal(orderA.fingerprint, orderB.fingerprint);
+});
+
+test('P1-4: TOML 1.0 top-level key scanner handles BOM, multiline strings/arrays, quoted keys, comments, and table headers', () => {
+  assert.equal(
+    hasTopLevelTomlKey('note = """\nmodel_context_window = 922000\n"""\n', 'model_context_window'),
+    false,
+  );
+  assert.equal(
+    hasTopLevelTomlKey("note = '''\nmodel_context_window = 922000\n'''\n", 'model_context_window'),
+    false,
+  );
+  assert.equal(
+    hasTopLevelTomlKey(
+      'note = """\n[not_a_table]\n"""\nmodel_context_window = 922000\n',
+      'model_context_window',
+    ),
+    true,
+  );
+  assert.equal(
+    hasTopLevelTomlKey(
+      'items = [\n  "a",\n  [\n    "b"\n  ]\n]\nmodel_context_window = 922000\n',
+      'model_context_window',
+    ),
+    true,
+  );
+  assert.equal(
+    hasTopLevelTomlKey('"model_context_window" = 922000\n', 'model_context_window'),
+    true,
+  );
+  assert.equal(
+    hasTopLevelTomlKey("'model_context_window' = 922000\n", 'model_context_window'),
+    true,
+  );
+  assert.equal(
+    hasTopLevelTomlKey('"\\u006dodel_context_window" = 922000\n', 'model_context_window'),
+    true,
+  );
+  assert.equal(
+    hasTopLevelTomlKey('\uFEFFmodel_context_window = 922000\n', 'model_context_window'),
+    true,
+  );
+  assert.equal(
+    hasTopLevelTomlKey('[profiles.dev]\nmodel_context_window = 922000\n', 'model_context_window'),
+    false,
+  );
+  assert.equal(
+    hasTopLevelTomlKey('# model_context_window = 922000\n', 'model_context_window'),
+    false,
+  );
+  assert.equal(
+    hasTopLevelTomlKey('model_context_window.nested = 1\n', 'model_context_window'),
+    false,
+  );
 });
 
 test('loadBundledCodexModels caches by (bin, mtime, size), deduplicates concurrent calls, and degrades safely on unsupported or timed-out CLI', async (t) => {
@@ -478,6 +607,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
             ],
             acceptsImages: true,
           },
+          {
+            id: 'custom/acme-coder-v1',
+            name: 'Acme Coder',
+            efforts: [],
+            acceptsImages: true,
+          },
         ],
       }),
     };
@@ -494,15 +629,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       await rm(home, { recursive: true, force: true });
     });
 
-    // First session uses initial catalog model
+    // First session uses initial catalog GPT model
     await adapter.create!(home, 'turn 1', [], {
       provider: 'proxy-gw',
       model: 'org/pool/gpt-6-2-sol-261117',
     });
-    // Second session reuses same pooled proxy (same catalog fingerprint)
+    // Second session runs a non-GPT model on the SAME pooled proxy (no restart, no process-level window pollution)
     await adapter.create!(home, 'turn 2', [], {
       provider: 'proxy-gw',
-      model: 'org/pool/gpt-6-2-sol-261117',
+      model: 'custom/acme-coder-v1',
     });
     // Third session requests a brand-new dynamic model not in initial provider list -> rebuilds proxy catalog!
     await adapter.create!(home, 'turn 3', [], {
@@ -527,13 +662,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       extractConfigValue(launches[1].args, 'model_catalog_json=')!,
     ) as string;
 
-    // First catalog was cleaned up when proxy pool refreshed for the dynamic model
+    // First catalog was cleaned up when idle proxy pool refreshed for the dynamic model
     await assert.rejects(() => stat(firstCatalogPath));
     assert.ok(launches[0].catalogSlugs.includes('org/pool/gpt-6-2-sol-261117'));
     assert.ok(launches[1].catalogSlugs.includes('org/pool/gpt-6-2-sol-261117'));
     assert.ok(launches[1].catalogSlugs.includes('team-42-gpt-6-3-astra-261201'));
 
-    // remoteCompaction and polluted model_context_window neutralization are emitted
+    // remoteCompaction is emitted, while process-level model_context_window is NOT emitted (P1-2)
     assert.equal(
       extractConfigValue(
         launches[0].args,
@@ -541,14 +676,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       ),
       '"v2"',
     );
-    assert.equal(extractConfigValue(launches[0].args, 'model_context_window='), '500000');
+    assert.equal(extractConfigValue(launches[0].args, 'model_context_window='), undefined);
 
-    // Per-thread config overrides model_context_window for the 272k Astra model on the 500k proxy
+    // Per-thread config restores exact catalog window for GPT models and leaves non-GPT untouched
     const starts = (await readFile(startLog, 'utf8'))
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line) as { model?: string; config?: Record<string, unknown> });
     assert.equal(starts[0].config?.model_context_window, 500_000);
+    assert.equal(starts[1].config?.model_context_window, undefined);
     assert.equal(starts[2].config?.model_context_window, 272_000);
 
     // Closing adapter cleans up the active catalog file

@@ -40,6 +40,7 @@ test('Claude proxy provider sets ENABLE_CLAUDEAI_MCP_SERVERS=false in both env a
     assert.equal(launch.env.ENABLE_CLAUDEAI_MCP_SERVERS, 'false');
     assert.equal(launch.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, '1');
     assert.equal(launch.env.ANTHROPIC_MODEL, 'proxy-model');
+    assert.equal(launch.env.ANTHROPIC_SMALL_FAST_MODEL, 'proxy-model');
     assert.equal(launch.env.CLAUDE_CODE_SUBAGENT_MODEL, 'proxy-model');
     assert.equal(launch.env.CLAUDE_CODE_AUTO_MODE_MODEL, 'proxy-model');
     assert.equal(baseEnv.ENABLE_CLAUDEAI_MCP_SERVERS, 'true');
@@ -53,6 +54,7 @@ test('Claude proxy provider sets ENABLE_CLAUDEAI_MCP_SERVERS=false in both env a
     assert.equal(parsed.env?.ENABLE_CLAUDEAI_MCP_SERVERS, 'false');
     assert.equal(parsed.env?.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, '1');
     assert.equal(parsed.env?.ANTHROPIC_MODEL, 'proxy-model');
+    assert.equal(parsed.env?.ANTHROPIC_SMALL_FAST_MODEL, 'proxy-model');
     assert.equal(parsed.env?.CLAUDE_CODE_SUBAGENT_MODEL, 'proxy-model');
     assert.equal(parsed.env?.CLAUDE_CODE_AUTO_MODE_MODEL, 'proxy-model');
   } finally {
@@ -63,10 +65,16 @@ test('Claude proxy provider sets ENABLE_CLAUDEAI_MCP_SERVERS=false in both env a
   await assert.rejects(() => stat(settingsPath));
 });
 
-test('Claude proxy provider syncs CLAUDE_CODE_AUTO_MODE_MODEL to requestedModel or defaultModel and clears it when unset', async () => {
+test('Claude proxy provider syncs CLAUDE_CODE_AUTO_MODE_MODEL and ANTHROPIC_SMALL_FAST_MODEL, trims defaultModel, and strips stale model envs when unset', async () => {
   const baseEnv: NodeJS.ProcessEnv = {
     PATH: process.env.PATH,
-    CLAUDE_CODE_AUTO_MODE_MODEL: 'stale-model',
+    ANTHROPIC_MODEL: 'stale-main',
+    ANTHROPIC_DEFAULT_OPUS_MODEL: 'stale-opus',
+    ANTHROPIC_DEFAULT_SONNET_MODEL: 'stale-sonnet',
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: 'stale-haiku',
+    ANTHROPIC_SMALL_FAST_MODEL: 'stale-fast',
+    CLAUDE_CODE_SUBAGENT_MODEL: 'stale-subagent',
+    CLAUDE_CODE_AUTO_MODE_MODEL: 'stale-auto',
   };
   const resolveWithDefault = providerResolver(
     baseEnv,
@@ -77,7 +85,7 @@ test('Claude proxy provider syncs CLAUDE_CODE_AUTO_MODE_MODEL to requestedModel 
         mode: 'proxy',
         wireApi: 'anthropic-messages',
         baseUrl: 'http://127.0.0.1:19999',
-        defaultModel: 'default-proxy-model',
+        defaultModel: '  default-proxy-model  ',
         hasCredentials: true,
       },
       apiKey: 'fixture-key',
@@ -88,6 +96,7 @@ test('Claude proxy provider syncs CLAUDE_CODE_AUTO_MODE_MODEL to requestedModel 
   const overridden = await resolveWithDefault('proxy-gw', 'override-proxy-model');
   try {
     assert.equal(overridden.env.CLAUDE_CODE_AUTO_MODE_MODEL, 'override-proxy-model');
+    assert.equal(overridden.env.ANTHROPIC_SMALL_FAST_MODEL, 'override-proxy-model');
     assert.equal(overridden.env.ANTHROPIC_MODEL, 'override-proxy-model');
     assert.equal(overridden.env.CLAUDE_CODE_SUBAGENT_MODEL, 'override-proxy-model');
     const settingsPath = overridden.extraArgs[overridden.extraArgs.indexOf('--settings') + 1];
@@ -95,24 +104,28 @@ test('Claude proxy provider syncs CLAUDE_CODE_AUTO_MODE_MODEL to requestedModel 
       env?: Record<string, string>;
     };
     assert.equal(parsed.env?.CLAUDE_CODE_AUTO_MODE_MODEL, 'override-proxy-model');
+    assert.equal(parsed.env?.ANTHROPIC_SMALL_FAST_MODEL, 'override-proxy-model');
   } finally {
     await overridden.release?.();
   }
 
-  // Omitted requestedModel falls back to profile.defaultModel
+  // Omitted requestedModel falls back to trimmed profile.defaultModel
   const defaulted = await resolveWithDefault('proxy-gw');
   try {
     assert.equal(defaulted.env.CLAUDE_CODE_AUTO_MODE_MODEL, 'default-proxy-model');
+    assert.equal(defaulted.env.ANTHROPIC_SMALL_FAST_MODEL, 'default-proxy-model');
+    assert.equal(defaulted.env.ANTHROPIC_MODEL, 'default-proxy-model');
     const settingsPath = defaulted.extraArgs[defaulted.extraArgs.indexOf('--settings') + 1];
     const parsed = JSON.parse(await readFile(settingsPath, 'utf8')) as {
       env?: Record<string, string>;
     };
     assert.equal(parsed.env?.CLAUDE_CODE_AUTO_MODE_MODEL, 'default-proxy-model');
+    assert.equal(parsed.env?.ANTHROPIC_SMALL_FAST_MODEL, 'default-proxy-model');
   } finally {
     await defaulted.release?.();
   }
 
-  // When neither requestedModel nor defaultModel is set, stale env value is stripped
+  // When neither requestedModel nor defaultModel is set, all stale model env values are stripped
   const resolveWithoutModel = providerResolver(
     baseEnv,
     makeProviders({
@@ -122,6 +135,7 @@ test('Claude proxy provider syncs CLAUDE_CODE_AUTO_MODE_MODEL to requestedModel 
         mode: 'proxy',
         wireApi: 'anthropic-messages',
         baseUrl: 'http://127.0.0.1:19999',
+        defaultModel: '   ',
         hasCredentials: true,
       },
       apiKey: 'fixture-key',
@@ -129,12 +143,23 @@ test('Claude proxy provider syncs CLAUDE_CODE_AUTO_MODE_MODEL to requestedModel 
   );
   const noModel = await resolveWithoutModel('proxy-no-model');
   try {
-    assert.equal('CLAUDE_CODE_AUTO_MODE_MODEL' in noModel.env, false);
+    for (const key of [
+      'ANTHROPIC_MODEL',
+      'ANTHROPIC_DEFAULT_OPUS_MODEL',
+      'ANTHROPIC_DEFAULT_SONNET_MODEL',
+      'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+      'ANTHROPIC_SMALL_FAST_MODEL',
+      'CLAUDE_CODE_SUBAGENT_MODEL',
+      'CLAUDE_CODE_AUTO_MODE_MODEL',
+    ]) {
+      assert.equal(key in noModel.env, false, `expected ${key} stripped from env`);
+    }
     const settingsPath = noModel.extraArgs[noModel.extraArgs.indexOf('--settings') + 1];
     const parsed = JSON.parse(await readFile(settingsPath, 'utf8')) as {
       env?: Record<string, string>;
     };
     assert.equal('CLAUDE_CODE_AUTO_MODE_MODEL' in (parsed.env ?? {}), false);
+    assert.equal('ANTHROPIC_SMALL_FAST_MODEL' in (parsed.env ?? {}), false);
   } finally {
     await noModel.release?.();
   }

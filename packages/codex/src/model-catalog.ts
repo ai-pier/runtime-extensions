@@ -1,21 +1,30 @@
 import { createHash } from 'node:crypto';
-import { chmod, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   normalizeReplyEffortId,
+  PierError,
   type ProviderProfile,
   type ReplyModels,
   type ResolvedProvider,
 } from '@ai-pier/core';
+import { createCodexLaunchPreset } from '@ai-pier/codex-runtime/launch';
 import {
   clearBundledCodexModelCache,
   isPlainRecord,
   loadBundledCodexModels,
   type CodexBundledModel,
 } from './model-catalog-bundled.ts';
+import { hasConfigModelContextWindow, hasTopLevelTomlKey } from './toml-top-level.ts';
 
-export { clearBundledCodexModelCache, loadBundledCodexModels, type CodexBundledModel };
+export {
+  clearBundledCodexModelCache,
+  hasConfigModelContextWindow,
+  hasTopLevelTomlKey,
+  loadBundledCodexModels,
+  type CodexBundledModel,
+};
 
 const DEFAULT_NON_GPT_BASE_INSTRUCTIONS = 'You are a helpful coding assistant.';
 const ROUTING_PREFIX_RE =
@@ -63,39 +72,14 @@ interface BundledModelIndex {
   byNormalized: Map<string, CodexBundledModel>;
 }
 
-/**
- * Strictly read optional `capabilities.remoteCompaction` from a ProviderProfile
- * without depending on a specific Core release version at compile time.
- */
 export function readProviderRemoteCompaction(profile: ProviderProfile): 'v2' | undefined {
   const capabilities = (profile as ProviderProfileWithCapabilities).capabilities;
-  if (!capabilities || typeof capabilities !== 'object') return undefined;
-  return capabilities.remoteCompaction === 'v2' ? 'v2' : undefined;
+  return capabilities && typeof capabilities === 'object' && capabilities.remoteCompaction === 'v2'
+    ? 'v2'
+    : undefined;
 }
 
-/**
- * Detect whether `CODEX_HOME/config.toml` sets a top-level `model_context_window`,
- * which overrides catalog `context_window` unless explicitly neutralized per launch/thread.
- */
-export async function hasConfigModelContextWindow(home: string): Promise<boolean> {
-  let raw: string;
-  try {
-    raw = await readFile(join(home, 'config.toml'), 'utf8');
-  } catch {
-    return false;
-  }
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    if (trimmed.startsWith('[')) break;
-    if (/^model_context_window\s*=/.test(trimmed)) return true;
-  }
-  return false;
-}
-
-function normalizeVersionHyphens(value: string): string {
-  return value.replace(/(?<=\d)-(?=\d)/g, '.');
-}
+const normalizeVersionHyphens = (value: string) => value.replace(/(?<=\d)-(?=\d)/g, '.');
 
 /**
  * Produce ordered, generic open-source lookup candidates for matching a proxy model ID
@@ -204,33 +188,36 @@ function cloneAndAdaptBundledModel(
   cloned.supported_in_api = true;
 
   if (spec.authoritativeEfforts) {
-    const providerEfforts = (spec.efforts ?? [])
+    const rawEfforts = Array.isArray(spec.efforts) ? spec.efforts : [];
+    const providerEfforts = rawEfforts
       .map((entry) => ({
         id: normalizeReplyEffortId(entry.id),
         description: typeof entry.description === 'string' ? entry.description.trim() : '',
       }))
       .filter((entry): entry is { id: string; description: string } => Boolean(entry.id));
 
-    const bundledLevels = readReasoningLevels(cloned.supported_reasoning_levels);
-    const allowed = new Set(providerEfforts.map((entry) => entry.id));
-    const intersected = bundledLevels.filter((level) => allowed.has(level.effort));
-    const nextLevels: CodexReasoningLevel[] =
-      providerEfforts.length === 0
-        ? []
-        : intersected.length > 0
+    // Only intersect when the provider actually advertises concrete reasoning efforts;
+    // empty/undefined effort lists must preserve the bundled model's native reasoning levels.
+    if (providerEfforts.length > 0) {
+      const bundledLevels = readReasoningLevels(cloned.supported_reasoning_levels);
+      const allowed = new Set(providerEfforts.map((entry) => entry.id));
+      const intersected = bundledLevels.filter((level) => allowed.has(level.effort));
+      const nextLevels: CodexReasoningLevel[] =
+        intersected.length > 0
           ? intersected
           : providerEfforts.map((entry) => ({
               effort: entry.id,
               description: entry.description || entry.id,
             }));
-    cloned.supported_reasoning_levels = nextLevels;
-    const nextDefault = reconcileDefaultEffort(
-      nextLevels,
-      spec.defaultEffort,
-      cloned.default_reasoning_level,
-    );
-    if (nextDefault) cloned.default_reasoning_level = nextDefault;
-    else delete cloned.default_reasoning_level;
+      cloned.supported_reasoning_levels = nextLevels;
+      const nextDefault = reconcileDefaultEffort(
+        nextLevels,
+        spec.defaultEffort,
+        cloned.default_reasoning_level,
+      );
+      if (nextDefault) cloned.default_reasoning_level = nextDefault;
+      else delete cloned.default_reasoning_level;
+    }
   }
 
   if (spec.acceptsImages === false) {
@@ -280,7 +267,9 @@ function requiresOverrideForExactBundledMatch(
   matched: CodexBundledModel,
   spec: CodexProxyModelSpec,
 ): boolean {
-  if (spec.authoritativeEfforts || spec.acceptsImages === false) return true;
+  const hasConcreteEfforts =
+    Boolean(spec.authoritativeEfforts) && Array.isArray(spec.efforts) && spec.efforts.length > 0;
+  if (hasConcreteEfforts || spec.acceptsImages === false) return true;
   const trimmedName = spec.name?.trim();
   return Boolean(trimmedName && trimmedName !== matched.display_name);
 }
@@ -309,13 +298,16 @@ export function synthesizeHybridCodexCatalog(
   const index = buildBundledIndex(bundledModels);
   const synthesized: CodexBundledModel[] = [];
   const seenProxySlugs = new Set<string>();
+  const orderedProxyModels = [...proxyModels]
+    .map((spec) => ({ ...spec, id: spec.id.trim() }))
+    .filter((spec) => Boolean(spec.id))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
-  for (let i = 0; i < proxyModels.length; i++) {
-    const spec = proxyModels[i];
-    const id = spec.id.trim();
-    if (!id || seenProxySlugs.has(id)) continue;
+  for (let i = 0; i < orderedProxyModels.length; i++) {
+    const normalizedSpec = orderedProxyModels[i];
+    const id = normalizedSpec.id;
+    if (seenProxySlugs.has(id)) continue;
     seenProxySlugs.add(id);
-    const normalizedSpec: CodexProxyModelSpec = { ...spec, id };
     const matched = lookupBundledModel(id, index);
     if (matched) {
       if (matched.slug === id && !requiresOverrideForExactBundledMatch(matched, normalizedSpec)) {
@@ -327,8 +319,12 @@ export function synthesizeHybridCodexCatalog(
     }
   }
 
-  // Always preserve every bundled native model entry intact in the catalog.
-  const models: CodexBundledModel[] = [...synthesized, ...bundledModels];
+  // Keep every un-overridden bundled native model intact while guaranteeing unique slugs.
+  const overriddenSlugs = new Set(synthesized.map((entry) => entry.slug));
+  const models: CodexBundledModel[] = [
+    ...synthesized,
+    ...bundledModels.filter((entry) => !overriddenSlugs.has(entry.slug)),
+  ];
   const slugs = new Set<string>();
   const contextWindows = new Map<string, number>();
   for (const entry of models) {
@@ -359,12 +355,13 @@ export function collectProxyModelSpecs(
   for (const model of providerCatalog?.models ?? []) {
     const id = model.id.trim();
     if (!id || byId.has(id)) continue;
+    const rawEfforts = Array.isArray(model.efforts) ? model.efforts : [];
     byId.set(id, {
       id,
       name: model.name,
-      efforts: model.efforts,
+      efforts: rawEfforts,
       defaultEffort: model.defaultEffort,
-      authoritativeEfforts: authoritative || model.efforts.length > 0,
+      authoritativeEfforts: authoritative || rawEfforts.length > 0,
       acceptsImages: model.acceptsImages,
     });
   }
@@ -396,15 +393,97 @@ export async function writeCodexModelCatalogFile(
     const finalPath = join(dir, 'catalog.json');
     await writeFile(tmpPath, blueprint.json, { mode: 0o600 });
     await rename(tmpPath, finalPath);
-    return {
-      path: finalPath,
-      fingerprint: blueprint.fingerprint,
-      slugs: blueprint.slugs,
-      contextWindows: blueprint.contextWindows,
-      cleanup,
-    };
+    const { fingerprint, slugs, contextWindows } = blueprint;
+    return { path: finalPath, fingerprint, slugs, contextWindows, cleanup };
   } catch (error) {
     await cleanup();
     throw error;
+  }
+}
+
+export async function buildProxyCatalogContext(params: {
+  executable: string;
+  home: string;
+  resolved: ResolvedProvider;
+  requestedModel?: string;
+  extraModels: readonly string[];
+  fetchModels?: () => Promise<ReplyModels | undefined>;
+  fallbackCatalog?: ReplyModels;
+}): Promise<{
+  blueprint?: CodexHybridCatalogBlueprint;
+  liveCatalog?: ReplyModels;
+  contextWindowPolluted: boolean;
+}> {
+  const [bundledModels, liveCatalog, contextWindowPolluted] = await Promise.all([
+    loadBundledCodexModels(params.executable, params.home),
+    params.fetchModels ? params.fetchModels().catch(() => undefined) : Promise.resolve(undefined),
+    hasConfigModelContextWindow(params.home),
+  ]);
+  const proxySpecs = collectProxyModelSpecs(
+    params.resolved,
+    liveCatalog ?? params.fallbackCatalog,
+    params.extraModels,
+  );
+  const blueprint =
+    bundledModels.length > 0 || shouldEmitFallbackCatalogWithoutBundled(proxySpecs)
+      ? synthesizeHybridCodexCatalog(bundledModels, proxySpecs)
+      : undefined;
+  return { blueprint, liveCatalog, contextWindowPolluted };
+}
+
+const proxyLaunchPreset = createCodexLaunchPreset();
+
+export async function prepareProxyLaunch(params: {
+  resolved: ResolvedProvider;
+  launchModel: string;
+  remoteCompaction?: 'v2';
+  blueprint?: CodexHybridCatalogBlueprint;
+}): Promise<{
+  clientArgs: string[];
+  childOnlyEnv: Readonly<Record<string, string>>;
+  writtenCatalog?: WrittenCodexModelCatalog;
+  releaseAll: () => Promise<void>;
+}> {
+  let writtenCatalog: WrittenCodexModelCatalog | undefined;
+  let released = false;
+  const releaseAll = async () => {
+    if (released) return;
+    released = true;
+    try {
+      await writtenCatalog?.cleanup();
+    } finally {
+      await params.resolved.release?.();
+    }
+  };
+  try {
+    if (params.blueprint) writtenCatalog = await writeCodexModelCatalogFile(params.blueprint);
+    const { profile, apiKey } = params.resolved;
+    const prepared = proxyLaunchPreset.prepare(
+      {
+        mode: 'override',
+        model: params.launchModel,
+        providerId: profile.id,
+        providerName: profile.label,
+        baseUrl: profile.baseUrl!,
+        wireApi: 'responses',
+        ...(apiKey && { apiKeyEnv: 'PIER_CODEX_PROVIDER_KEY' }),
+        requiresOpenAiAuth: false,
+        supportsWebSockets: false,
+        ...(writtenCatalog && { modelCatalogJson: writtenCatalog.path }),
+        ...(params.remoteCompaction && { remoteCompaction: params.remoteCompaction }),
+        streamMaxRetries: 0,
+        disableApps: true,
+        ...(profile.publicHeaders && { publicHeaders: profile.publicHeaders }),
+      },
+      apiKey ? { apiKey } : undefined,
+    );
+    return { ...prepared, writtenCatalog, releaseAll };
+  } catch (error) {
+    await releaseAll();
+    throw new PierError(
+      'invalid_provider',
+      error instanceof Error ? `代理通道配置无效：${error.message}` : '代理通道配置无效。',
+      400,
+    );
   }
 }

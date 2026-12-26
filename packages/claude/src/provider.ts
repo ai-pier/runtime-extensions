@@ -30,16 +30,22 @@ function buildProviderEnv(
       .map(([name, value]) => `${name}: ${value}`)
       .join('\n');
   }
-  const effectiveModel = requestedModel?.trim() || resolved.profile.defaultModel;
+  const effectiveModel = requestedModel?.trim() || resolved.profile.defaultModel?.trim();
   if (effectiveModel) {
     next.ANTHROPIC_MODEL = effectiveModel;
     next.ANTHROPIC_DEFAULT_OPUS_MODEL = effectiveModel;
     next.ANTHROPIC_DEFAULT_SONNET_MODEL = effectiveModel;
     next.ANTHROPIC_DEFAULT_HAIKU_MODEL = effectiveModel;
+    next.ANTHROPIC_SMALL_FAST_MODEL = effectiveModel;
     next.CLAUDE_CODE_SUBAGENT_MODEL = effectiveModel;
     next.CLAUDE_CODE_AUTO_MODE_MODEL = effectiveModel;
   } else {
     delete next.ANTHROPIC_MODEL;
+    delete next.ANTHROPIC_DEFAULT_OPUS_MODEL;
+    delete next.ANTHROPIC_DEFAULT_SONNET_MODEL;
+    delete next.ANTHROPIC_DEFAULT_HAIKU_MODEL;
+    delete next.ANTHROPIC_SMALL_FAST_MODEL;
+    delete next.CLAUDE_CODE_SUBAGENT_MODEL;
     delete next.CLAUDE_CODE_AUTO_MODE_MODEL;
   }
   next.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
@@ -56,7 +62,7 @@ async function writeProviderSettingsFile(
   const dir = await mkdtemp(join(tmpdir(), 'pier-claude-provider-'));
   await chmod(dir, 0o700);
   const settingsPath = join(dir, 'settings.json');
-  const effectiveModel = requestedModel?.trim() || resolved.profile.defaultModel;
+  const effectiveModel = requestedModel?.trim() || resolved.profile.defaultModel?.trim();
   const envOverrides: Record<string, string> = {
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1',
@@ -76,6 +82,7 @@ async function writeProviderSettingsFile(
     envOverrides.ANTHROPIC_DEFAULT_OPUS_MODEL = effectiveModel;
     envOverrides.ANTHROPIC_DEFAULT_SONNET_MODEL = effectiveModel;
     envOverrides.ANTHROPIC_DEFAULT_HAIKU_MODEL = effectiveModel;
+    envOverrides.ANTHROPIC_SMALL_FAST_MODEL = effectiveModel;
     envOverrides.CLAUDE_CODE_SUBAGENT_MODEL = effectiveModel;
     envOverrides.CLAUDE_CODE_AUTO_MODE_MODEL = effectiveModel;
   }
@@ -176,7 +183,7 @@ export function providerResolver(env: NodeJS.ProcessEnv, providers?: SessionProv
     const fingerprint = JSON.stringify([
       resolved.profile.id,
       resolved.profile.baseUrl,
-      requestedModel ?? resolved.profile.defaultModel,
+      requestedModel?.trim() || resolved.profile.defaultModel?.trim(),
       resolved.profile.publicHeaders,
       Boolean(resolved.apiKey),
     ]);

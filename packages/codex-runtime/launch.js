@@ -118,7 +118,12 @@ function compile(selection) {
     setting(provider + 'model_catalog_url', endpoint(selection.modelCatalogUrl, 'modelCatalogUrl'));
   if (selection.modelCatalogJson !== undefined) {
     const catalogPath = text(selection.modelCatalogJson, 'modelCatalogJson');
-    if (!isAbsolute(catalogPath)) invalid('modelCatalogJson');
+    if (
+      catalogPath !== catalogPath.trim() ||
+      !isAbsolute(catalogPath) ||
+      catalogPath.split(/[\\/]/).includes('..')
+    )
+      invalid('modelCatalogJson');
     setting('model_catalog_json', catalogPath);
   }
   if (selection.modelContextWindow !== undefined) {

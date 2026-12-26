@@ -26,7 +26,6 @@ import type {
   TranscriptPage,
   TurnSummary,
 } from '@ai-pier/core';
-import { createCodexLaunchPreset } from '@ai-pier/codex-runtime/launch';
 import {
   changes,
   observeFirstInput,
@@ -54,17 +53,7 @@ import {
   resolveCodexProxyEffort,
   type CodexModelReadOptions,
 } from './model-cache.ts';
-import {
-  collectProxyModelSpecs,
-  hasConfigModelContextWindow,
-  loadBundledCodexModels,
-  readProviderRemoteCompaction,
-  shouldEmitFallbackCatalogWithoutBundled,
-  synthesizeHybridCodexCatalog,
-  writeCodexModelCatalogFile,
-  type CodexHybridCatalogBlueprint,
-  type WrittenCodexModelCatalog,
-} from './model-catalog.ts';
+import { createCodexProxyPool, type ProxyPoolEntry } from './proxy-pool.ts';
 import { decode, fullThread, item, summary, thread, turn } from './protocol.ts';
 import type { FullThread, Thread as CodexThreadHeader } from './protocol.ts';
 import {
@@ -125,6 +114,8 @@ export interface CodexOptions {
   diskReconcileCooldownMs?: number;
   /** Cooldown before probing whether `app-server-control.sock` has recovered while on fallback `stdio://` (default 5000ms). */
   controlSocketProbeCooldownMs?: number;
+  /** Interval for polling whether retired proxy app-servers have drained to idle before closing (default 1000ms). */
+  proxyDrainIntervalMs?: number;
 }
 
 const DEFAULT_DISK_RECONCILE_BUDGET_MS = 8_000;
@@ -415,7 +406,6 @@ function replyRoute(rpc: CodexRpc, t: FullThread, activity: ActivityReader, writ
 export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   const mcp = options.mcp;
   const providers = options.providers;
-  const launchPreset = createCodexLaunchPreset();
   const modelCache = createCodexModelCache();
   const config = {
     home: resolve(options.home ?? process.env.CODEX_HOME ?? join(homedir(), '.codex')),
@@ -538,35 +528,6 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   let stopObserving: (() => void) | undefined;
   let peer: Promise<CodexRpc> | undefined;
   let stopPeer: (() => void) | undefined;
-  const proxyPool = new Map<
-    string,
-    {
-      fingerprint: string;
-      rpc: Promise<CodexRpc>;
-      stopObserving?: () => void;
-      release?: () => void | Promise<void>;
-      catalogSlugs?: ReadonlySet<string>;
-      contextWindows?: ReadonlyMap<string, number>;
-      contextWindowPolluted?: boolean;
-    }
-  >();
-  const proxyRequestedModels = new Map<string, Set<string>>();
-  const MAX_TRACKED_PROXY_MODELS = 64;
-  function rememberProxyRequestedModel(providerId: string, model: string | undefined) {
-    const trimmed = model?.trim();
-    if (!trimmed) return;
-    let known = proxyRequestedModels.get(providerId);
-    if (!known) {
-      known = new Set();
-      proxyRequestedModels.set(providerId, known);
-    }
-    if (known.has(trimmed)) return;
-    if (known.size >= MAX_TRACKED_PROXY_MODELS) {
-      const oldest = known.values().next().value;
-      if (oldest !== undefined) known.delete(oldest);
-    }
-    known.add(trimmed);
-  }
   const controlSubscriptions = new Set<string>();
   const joined = new Map<string, symbol>();
   // Codex acknowledges steers before they enter history. Share that receipt across readers
@@ -666,7 +627,9 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   const canonicalHome = existsSync(config.home) ? realpathSync(config.home) : config.home;
   function nativeRoute(rpc: CodexRpc, t: ThreadHeader): Promise<NativeRoute> {
     const assigned = providers?.assigned(t.id);
-    const pooled = assigned ? proxyPool.get(assigned) : undefined;
+    const pooled = assigned
+      ? (proxyPool.entryForRpc(assigned, rpc) ?? proxyPool.entryForThread(t.id, assigned))
+      : undefined;
     return resolveCodexNativeRoute(rpc, t, {
       canonicalHome,
       providers,
@@ -691,26 +654,6 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     stopPeer = undefined;
     joined.clear();
     return active?.then((link) => link.close?.()).catch(() => {});
-  }
-  async function closeProxyEntry(
-    providerId: string,
-    entry: {
-      rpc: Promise<CodexRpc>;
-      stopObserving?: () => void;
-      release?: () => void | Promise<void>;
-    },
-  ) {
-    if (proxyPool.get(providerId) === entry) proxyPool.delete(providerId);
-    entry.stopObserving?.();
-    entry.stopObserving = undefined;
-    try {
-      const rpc = await entry.rpc;
-      await rpc.close?.();
-    } catch {
-      /* Ignore already-closed proxy connections. */
-    } finally {
-      await entry.release?.();
-    }
   }
   async function isFallbackRpcIdle(rpc: CodexRpc): Promise<boolean> {
     if (
@@ -865,6 +808,22 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     }
   };
   const quota = createCodexQuota(open, options.quotaScope, { peekScope: options.peekQuotaScope });
+  const proxyPool = createCodexProxyPool({
+    home: config.home,
+    executable: config.executable,
+    experimentalApi: config.experimentalApi,
+    providers,
+    injectedRpc: options.rpc,
+    proxyRpc: options.proxyRpc,
+    isRpcIdle: isFallbackRpcIdle,
+    onConnected(rpc) {
+      observeInputs(rpc);
+      observeApprovals(rpc);
+    },
+    hasListeners: () => listeners.size > 0,
+    attachObserver: (rpc) => changes(rpc, publish, planCallbacks),
+    drainCheckIntervalMs: options.proxyDrainIntervalMs,
+  });
   async function openForProvider(
     providerId?: string,
     requestedModel?: string,
@@ -873,6 +832,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     providerId: string;
     isProxy: boolean;
     profile?: ProviderProfile;
+    proxyEntry?: ProxyPoolEntry;
     contextWindows?: ReadonlyMap<string, number>;
     contextWindowPolluted?: boolean;
   }> {
@@ -883,191 +843,30 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     if (requested === nativeProviderId) {
       return { rpc: await open(), providerId: nativeProviderId, isProxy: false };
     }
-    if (!providers) {
-      throw new PierError('provider_unavailable', '当前 Codex 来源未配置模型通道管理器。', 409);
-    }
-    const resolved = await providers.resolve(requested, ['openai-responses']);
-    if (resolved.profile.mode === 'native') {
-      await resolved.release?.();
+    const opened = await proxyPool.open(requested, requestedModel);
+    if (!opened) {
       return { rpc: await open(), providerId: nativeProviderId, isProxy: false };
     }
-    rememberProxyRequestedModel(resolved.profile.id, requestedModel);
-    const remoteCompaction = readProviderRemoteCompaction(resolved.profile);
-    const usesChildProcess = !options.proxyRpc && !options.rpc;
-    const launchModel = resolved.profile.defaultModel ?? requestedModel?.trim() ?? 'gpt-5.4';
-    let blueprint: CodexHybridCatalogBlueprint | undefined;
-    let contextWindowPolluted = false;
-    let launchContextWindow: number | undefined;
-    if (usesChildProcess) {
-      const [bundledModels, providerCatalog, hasPollutedWindow] = await Promise.all([
-        loadBundledCodexModels(config.executable, config.home),
-        providers.models
-          ? providers
-              .models(resolved.profile.id, {
-                currentModel: requestedModel?.trim() || resolved.profile.defaultModel,
-              })
-              .catch(() => undefined)
-          : Promise.resolve(undefined),
-        hasConfigModelContextWindow(config.home),
-      ]);
-      const proxySpecs = collectProxyModelSpecs(resolved, providerCatalog, [
-        ...(proxyRequestedModels.get(resolved.profile.id) ?? []),
-      ]);
-      if (bundledModels.length > 0 || shouldEmitFallbackCatalogWithoutBundled(proxySpecs)) {
-        blueprint = synthesizeHybridCodexCatalog(bundledModels, proxySpecs);
-      }
-      contextWindowPolluted = hasPollutedWindow;
-      launchContextWindow =
-        contextWindowPolluted && blueprint ? blueprint.contextWindows.get(launchModel) : undefined;
-    }
-    const fingerprint = createHash('sha256')
-      .update(
-        JSON.stringify([
-          resolved.profile.id,
-          resolved.profile.baseUrl,
-          resolved.profile.defaultModel,
-          resolved.profile.publicHeaders,
-          resolved.apiKey ?? '',
-          remoteCompaction ?? '',
-          blueprint?.fingerprint ?? '',
-          launchContextWindow ?? '',
-        ]),
-      )
-      .digest('hex');
-    const existing = proxyPool.get(resolved.profile.id);
-    if (existing && existing.fingerprint === fingerprint) {
-      // Reuse pooled proxy server; release duplicate translator handle if created.
-      await resolved.release?.();
-      const rpc = await existing.rpc;
-      if (listeners.size && !existing.stopObserving)
-        existing.stopObserving = changes(rpc, publish, planCallbacks);
-      return {
-        rpc,
-        providerId: resolved.profile.id,
-        isProxy: true,
-        profile: resolved.profile,
-        contextWindows: existing.contextWindows,
-        contextWindowPolluted: existing.contextWindowPolluted,
-      };
-    }
-    if (existing) await closeProxyEntry(resolved.profile.id, existing);
-
-    let writtenCatalog: WrittenCodexModelCatalog | undefined;
-    let released = false;
-    const releaseAll = async () => {
-      if (released) return;
-      released = true;
-      try {
-        await writtenCatalog?.cleanup();
-      } finally {
-        await resolved.release?.();
-      }
+    borrowRpc(opened.rpc);
+    return {
+      rpc: opened.rpc,
+      providerId: opened.providerId,
+      isProxy: true,
+      profile: opened.profile,
+      proxyEntry: opened.entry,
+      contextWindows: opened.contextWindows,
+      contextWindowPolluted: opened.contextWindowPolluted,
     };
-
-    let prepared: { clientArgs: string[]; childOnlyEnv: Readonly<Record<string, string>> };
-    try {
-      if (blueprint) {
-        writtenCatalog = await writeCodexModelCatalogFile(blueprint);
-      }
-      const envKey = resolved.apiKey ? 'PIER_CODEX_PROVIDER_KEY' : undefined;
-      prepared = launchPreset.prepare(
-        {
-          mode: 'override',
-          model: launchModel,
-          providerId: resolved.profile.id,
-          providerName: resolved.profile.label,
-          baseUrl: resolved.profile.baseUrl!,
-          wireApi: 'responses',
-          ...(envKey && { apiKeyEnv: envKey }),
-          requiresOpenAiAuth: false,
-          supportsWebSockets: false,
-          ...(writtenCatalog && { modelCatalogJson: writtenCatalog.path }),
-          ...(launchContextWindow && { modelContextWindow: launchContextWindow }),
-          ...(remoteCompaction && { remoteCompaction }),
-          streamMaxRetries: 0,
-          disableApps: true,
-          ...(resolved.profile.publicHeaders && { publicHeaders: resolved.profile.publicHeaders }),
-        },
-        resolved.apiKey ? { apiKey: resolved.apiKey } : undefined,
-      );
-    } catch (error) {
-      await releaseAll();
-      throw new PierError(
-        'invalid_provider',
-        error instanceof Error ? `代理通道配置无效：${error.message}` : '代理通道配置无效。',
-        400,
-      );
-    }
-
-    if (adapterClosed) {
-      await releaseAll();
-      throw new PierError('codex_disconnected', 'Codex adapter is closed.', 503);
-    }
-    const entry: {
-      fingerprint: string;
-      rpc: Promise<CodexRpc>;
-      stopObserving?: () => void;
-      release?: () => void | Promise<void>;
-      catalogSlugs?: ReadonlySet<string>;
-      contextWindows?: ReadonlyMap<string, number>;
-      contextWindowPolluted?: boolean;
-    } = {
-      fingerprint,
-      release: releaseAll,
-      catalogSlugs: writtenCatalog?.slugs,
-      contextWindows: writtenCatalog?.contextWindows,
-      contextWindowPolluted,
-      rpc: Promise.resolve(undefined as unknown as CodexRpc),
-    };
-    const nextRpc = options.proxyRpc
-      ? Promise.resolve(options.proxyRpc(resolved))
-      : options.rpc
-        ? Promise.resolve(options.rpc)
-        : connectCodex(
-            {
-              ...config,
-              endpoint: undefined,
-              forceStdio: true,
-              extraArgs: prepared.clientArgs,
-              extraEnv: prepared.childOnlyEnv,
-            },
-            () => {
-              if (proxyPool.get(resolved.profile.id) === entry) {
-                proxyPool.delete(resolved.profile.id);
-                entry.stopObserving?.();
-                void entry.release?.();
-              }
-            },
-          );
-    entry.rpc = nextRpc;
-    proxyPool.set(resolved.profile.id, entry);
-    try {
-      const rpc = await nextRpc;
-      observeInputs(rpc);
-      observeApprovals(rpc);
-      if (listeners.size && !entry.stopObserving)
-        entry.stopObserving = changes(rpc, publish, planCallbacks);
-      return {
-        rpc,
-        providerId: resolved.profile.id,
-        isProxy: true,
-        profile: resolved.profile,
-        contextWindows: entry.contextWindows,
-        contextWindowPolluted: entry.contextWindowPolluted,
-      };
-    } catch (error) {
-      if (proxyPool.get(resolved.profile.id) === entry) proxyPool.delete(resolved.profile.id);
-      await releaseAll();
-      throw error;
-    }
   }
   async function readRpcFor(nativeId: string): Promise<CodexRpc> {
     const assigned = providers?.assigned(nativeId);
     if (assigned && assigned !== nativeProviderId) {
-      const pooled = proxyPool.get(assigned);
+      const pooled = proxyPool.entryForThread(nativeId, assigned);
       if (pooled) {
         try {
-          return await pooled.rpc;
+          const rpc = await pooled.rpc;
+          borrowRpc(rpc);
+          return rpc;
         } catch {
           /* Fall back to native read if pooled proxy restarted. */
         }
@@ -1160,7 +959,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   const review = async (id: string, decision?: { key: string; choice: 'accept' | 'decline' }) => {
     const assigned = providers?.assigned(id);
     if (assigned && assigned !== nativeProviderId) {
-      const pooled = proxyPool.get(assigned);
+      const pooled = proxyPool.entryForThread(id, assigned);
       if (!pooled) {
         reportApprovalDiagnostic({
           stage: decision ? 'decide' : 'inspect',
@@ -1173,6 +972,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         return [];
       }
       const rpc = await pooled.rpc;
+      borrowRpc(rpc);
       const t = await readTurns(rpc, id, 'approval');
       await requireContext(rpc, t);
       if (!waitingForApproval(t) || !(await owned(rpc, id))) {
@@ -1206,7 +1006,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     const assigned = providers?.assigned(t.id);
     return (
       t.status.type === 'active' &&
-      (!assigned || assigned === nativeProviderId || (await proxyPool.get(assigned)?.rpc) === rpc)
+      (!assigned || assigned === nativeProviderId || (await proxyPool.ownsRpc(assigned, rpc)))
     );
   }
 
@@ -1293,7 +1093,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       waitingForApproval(t) &&
       assigned &&
       assigned !== nativeProviderId &&
-      !proxyPool.get(assigned)
+      !proxyPool.entryForThread(t.id, assigned)
     ) {
       reportApprovalDiagnostic({
         stage: 'detail',
@@ -1433,8 +1233,8 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           )
         : settings?.effort;
       const effectiveContextWindow =
-        target.isProxy && target.contextWindowPolluted && effectiveModel
-          ? target.contextWindows?.get(effectiveModel)
+        target.isProxy && target.contextWindowPolluted && effectiveModel?.trim()
+          ? target.contextWindows?.get(effectiveModel.trim())
           : undefined;
       const startConfig =
         servers || effectiveEffort || effectiveContextWindow
@@ -1460,6 +1260,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       if ((await originalDirectory(started.thread.cwd)) !== cwd)
         throw new PierError('codex_identity', '新会话的工作目录与请求不一致。', 502);
       const nativeId = started.thread.id;
+      if (target.proxyEntry) proxyPool.rememberThread(nativeId, target.proxyEntry);
       if (access) mcp!.remember(nativeId, access, { requestId: creation?.requestId });
       await providers?.remember(
         nativeId,
@@ -1581,8 +1382,8 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         throw new PierError('pier_mcp_unavailable', '当前 Codex 来源未配置 Pier MCP。', 409);
       const servers = inheritedMcp ? mcp!.servers(inheritedMcp, { requestId }) : undefined;
       const effectiveContextWindow =
-        target.isProxy && target.contextWindowPolluted && effectiveModel
-          ? target.contextWindows?.get(effectiveModel)
+        target.isProxy && target.contextWindowPolluted && effectiveModel?.trim()
+          ? target.contextWindows?.get(effectiveModel.trim())
           : undefined;
       const forkConfig =
         servers || effectiveEffort || effectiveContextWindow
@@ -1618,6 +1419,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         if (forked.thread.id === nativeId)
           throw new PierError('codex_identity', 'Codex Fork 未生成独立的新会话标识。', 502);
         const nextId = forked.thread.id;
+        if (target.proxyEntry) proxyPool.rememberThread(nextId, target.proxyEntry);
         if (inheritedMcp) mcp!.remember(nextId, inheritedMcp, { requestId });
         await providers?.remember(
           nextId,
@@ -1656,16 +1458,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     },
     async observe(listener) {
       listeners.add(listener);
-      for (const entry of proxyPool.values()) {
-        if (!entry.stopObserving) {
-          void entry.rpc
-            .then((rpc) => {
-              if (listeners.size && !entry.stopObserving)
-                entry.stopObserving = changes(rpc, publish, planCallbacks);
-            })
-            .catch(() => {});
-        }
-      }
+      proxyPool.attachObservers();
       try {
         await open();
       } catch (error) {
@@ -1682,10 +1475,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           stopObserving?.();
           stopObserving = undefined;
           observedRpc = undefined;
-          for (const entry of proxyPool.values()) {
-            entry.stopObserving?.();
-            entry.stopObserving = undefined;
-          }
+          proxyPool.detachObservers();
           void closePeer();
         }
       };
@@ -1782,16 +1572,19 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
               ),
               resolveAuthoritative,
             );
-      if (proxyPool.size > 0) {
+      const proxyEntries = proxyPool.allEntries();
+      if (proxyEntries.length > 0) {
         const byId = new Map(uniqueThreads.map((item) => [item.id, item]));
-        for (const [providerId, entry] of [...proxyPool.entries()]) {
-          if (proxyPool.get(providerId) !== entry) continue;
+        for (const entry of proxyEntries) {
+          if (entry.closing) continue;
           const proxyRpc = await entry.rpc;
+          borrowRpc(proxyRpc);
           const loadedIds = await pageAll(proxyRpc, 'thread/loaded/list', {}, z.string());
           for (const loadedId of loadedIds) {
             try {
               const live = await readThread(proxyRpc, loadedId, thread, false);
               if (live.ephemeral) continue;
+              proxyPool.rememberThread(live.id, entry);
               byId.set(live.id, live);
             } catch (error) {
               if (error instanceof PierError && error.code === 'session_not_found') continue;
@@ -1869,7 +1662,14 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     },
     async interrupt(nativeId, turnId) {
       const assigned = providers?.assigned(nativeId) ?? nativeProviderId;
-      const { rpc } = await openForProvider(assigned);
+      const ownedEntry =
+        assigned !== nativeProviderId ? proxyPool.entryForThread(nativeId, assigned) : undefined;
+      const rpc = ownedEntry
+        ? await ownedEntry.rpc.then((connected) => {
+            borrowRpc(connected);
+            return connected;
+          })
+        : (await openForProvider(assigned)).rpc;
       const t = await readTurns(rpc, nativeId, 'control');
       await requireContext(rpc, t);
       const route = await replyRoute(rpc, t, activity);
@@ -1946,16 +1746,34 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           409,
         );
       }
+      const retiredOwner =
+        !delivery && !settings?.model && assigned !== nativeProviderId
+          ? proxyPool.entryForThread(nativeId, assigned)
+          : undefined;
       const target = delivery
         ? {
             rpc: await readRpcFor(nativeId),
             providerId: assigned,
             isProxy: assigned !== nativeProviderId,
             profile: undefined,
+            proxyEntry: undefined,
             contextWindows: undefined,
             contextWindowPolluted: false,
           }
-        : await openForProvider(assigned, settings?.model);
+        : retiredOwner?.retired
+          ? await retiredOwner.rpc.then((connected) => {
+              borrowRpc(connected);
+              return {
+                rpc: connected,
+                providerId: assigned,
+                isProxy: true,
+                profile: providers?.list().find((item) => item.id === assigned),
+                proxyEntry: retiredOwner,
+                contextWindows: retiredOwner.contextWindows,
+                contextWindowPolluted: retiredOwner.contextWindowPolluted,
+              };
+            })
+          : await openForProvider(assigned, settings?.model);
       const rpc = target.rpc;
       const t = await readTurns(rpc, nativeId, 'control');
       await requireContext(rpc, t);
@@ -2040,7 +1858,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       if (route.mode === 'resume') {
         // The native server acquires the original thread's writer lock. Only an explicit send can claim it.
         const access = mcp?.access(nativeId);
-        const resumeModel = effectiveModel ?? t.model ?? undefined;
+        const resumeModel = (effectiveModel ?? t.model ?? undefined)?.trim();
         const resumeContextWindow =
           target.isProxy && target.contextWindowPolluted && resumeModel
             ? target.contextWindows?.get(resumeModel)
@@ -2072,6 +1890,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           resumed.canAcceptDirectInput === false
         )
           throw new PierError('session_read_only', '恢复后的会话当前无法开始下一轮。', 409);
+        if (target.proxyEntry) proxyPool.rememberThread(nativeId, target.proxyEntry);
         if (observedRpc === rpc) controlSubscriptions.add(nativeId);
       }
       const method = 'turn/start';
@@ -2096,11 +1915,10 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       stopObserving?.();
       listeners.clear();
       livePlans.clear();
-      proxyRequestedModels.clear();
       modelCache.clear();
       quota.close();
       await closePeer();
-      await Promise.all([...proxyPool.entries()].map(([id, entry]) => closeProxyEntry(id, entry)));
+      await proxyPool.close();
       const active = connection;
       connection = undefined;
       const rpc = options.rpc ?? (active ? await active.catch(() => undefined) : undefined);
