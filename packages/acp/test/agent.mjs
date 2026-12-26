@@ -310,7 +310,13 @@ for await (const line of createInterface({ input: process.stdin })) {
         'session/close',
       ].includes(method)
     ) {
-      reply({});
+      const delayMs =
+        (method === 'session/set_mode' || method === 'session/set_config_option') &&
+        Number(env.MOCK_SET_MODE_DELAY_MS) > 0
+          ? Number(env.MOCK_SET_MODE_DELAY_MS)
+          : 0;
+      if (delayMs > 0) setTimeout(() => reply({}), delayMs);
+      else reply({});
     } else {
       send({ id, error: { code: -32601, message: 'Unknown method' } });
     }

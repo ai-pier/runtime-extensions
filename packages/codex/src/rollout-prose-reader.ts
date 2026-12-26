@@ -12,7 +12,7 @@ import {
 } from '../../prose-stream.ts';
 import { nativeStatus, rolloutFile } from './activity.ts';
 import { objectValue, recordedTime, validPhase } from './legacy-tools.ts';
-import { summary, type Thread } from './protocol.ts';
+import { mtimeNsToMs, summary, type Thread } from './protocol.ts';
 import { isIgnorableRolloutLine } from './rollout-scan.ts';
 
 export type ReadCodexProseOptions = ProseWindowOptions;
@@ -241,7 +241,7 @@ export async function readCodexRolloutProse(
     return {
       ...prose,
       rolloutUpdatedAtSec: Number(info.mtimeNs / 1_000_000_000n),
-      rolloutUpdatedAtMs: Number(info.mtimeNs / 1_000_000n),
+      rolloutUpdatedAtMs: mtimeNsToMs(info.mtimeNs),
     };
   } finally {
     await handle.close();
@@ -272,15 +272,9 @@ export async function readCodexRolloutProseDetail(input: {
   const activity =
     nativeStatus(input.metadata) ??
     ({ state: input.metadata.status.type === 'idle' ? 'idle' : 'unknown' } as const);
-  const baseSession = summary(input.metadata, prose.rolloutUpdatedAtSec, nativeGroups);
-  const metadataUpdatedAtMs = Math.trunc(input.metadata.updatedAt * 1000);
-  const updatedAtMs = Number.isFinite(prose.rolloutUpdatedAtMs)
-    ? Math.max(metadataUpdatedAtMs, prose.rolloutUpdatedAtMs)
-    : metadataUpdatedAtMs;
   return {
     session: {
-      ...baseSession,
-      updatedAt: new Date(updatedAtMs).toISOString(),
+      ...summary(input.metadata, prose, nativeGroups),
       activity,
     },
     access: context.mode === 'read-only' ? context : { mode: 'reply' },

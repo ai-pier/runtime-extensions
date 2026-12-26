@@ -1145,7 +1145,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         : undefined;
     return {
       session: {
-        ...summary(t, observed.rolloutUpdatedAtSec, nativeGroups),
+        ...summary(t, observed, nativeGroups),
         activity: observed.activity,
       },
       access,

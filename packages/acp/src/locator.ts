@@ -11,6 +11,7 @@ export type AcpLocatorRecord = {
   cwd: string;
   additionalDirectories: string[];
   turnRequests: Record<string, string>;
+  preferredMode?: string;
 };
 
 type AcpLocatorRow = {
@@ -20,10 +21,11 @@ type AcpLocatorRow = {
   cwd: string;
   additionalDirectoriesJson: string;
   turnRequestsJson: string;
+  preferredMode: string;
 };
 
 const columns =
-  'source, public_native_id AS publicNativeId, raw_session_id AS rawSessionId, cwd, additional_directories AS additionalDirectoriesJson, turn_requests AS turnRequestsJson';
+  'source, public_native_id AS publicNativeId, raw_session_id AS rawSessionId, cwd, additional_directories AS additionalDirectoriesJson, turn_requests AS turnRequestsJson, preferred_mode AS preferredMode';
 
 function parseAdditionalDirs(raw: unknown): string[] {
   if (typeof raw !== 'string' || !raw.trim()) return [];
@@ -53,6 +55,7 @@ function parseTurnRequests(raw: unknown): Record<string, string> {
 
 function toRecord(row: AcpLocatorRow | undefined): AcpLocatorRecord | undefined {
   if (!row) return undefined;
+  const preferredMode = row.preferredMode.trim() || undefined;
   return {
     source: row.source,
     publicNativeId: row.publicNativeId,
@@ -60,6 +63,7 @@ function toRecord(row: AcpLocatorRow | undefined): AcpLocatorRecord | undefined 
     cwd: row.cwd,
     additionalDirectories: parseAdditionalDirs(row.additionalDirectoriesJson),
     turnRequests: parseTurnRequests(row.turnRequestsJson),
+    ...(preferredMode && { preferredMode }),
   };
 }
 
@@ -80,6 +84,7 @@ export class AcpLocatorStore {
         cwd TEXT NOT NULL,
         additional_directories TEXT NOT NULL DEFAULT '[]',
         turn_requests TEXT NOT NULL DEFAULT '{}',
+        preferred_mode TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (source, public_native_id),
         UNIQUE (source, raw_session_id)
       );
@@ -94,6 +99,9 @@ export class AcpLocatorStore {
     }
     if (!tableCols.some((c) => c.name === 'turn_requests')) {
       this.db.exec("ALTER TABLE acp_locators ADD COLUMN turn_requests TEXT NOT NULL DEFAULT '{}'");
+    }
+    if (!tableCols.some((c) => c.name === 'preferred_mode')) {
+      this.db.exec("ALTER TABLE acp_locators ADD COLUMN preferred_mode TEXT NOT NULL DEFAULT ''");
     }
   }
 
@@ -161,6 +169,14 @@ export class AcpLocatorStore {
         'UPDATE acp_locators SET turn_requests = ? WHERE source = ? AND public_native_id = ?',
       )
       .run(JSON.stringify(next), source, publicNativeId);
+  }
+
+  recordPreferredMode(source: string, publicNativeId: string, mode: string) {
+    this.db
+      .prepare(
+        'UPDATE acp_locators SET preferred_mode = ? WHERE source = ? AND public_native_id = ?',
+      )
+      .run(mode, source, publicNativeId);
   }
 
   remove(source: string, publicNativeId: string) {

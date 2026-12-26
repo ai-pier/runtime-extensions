@@ -1,7 +1,7 @@
 import { open, realpath, stat } from 'node:fs/promises';
 import { basename, join, relative, sep } from 'node:path';
 import { normalizeWaiting, type Activity, type ActivityWaitItem } from '@ai-pier/core';
-import { summary, type FullThread, type Thread } from './protocol.ts';
+import { mtimeNsToMs, summary, type FullThread, type Thread } from './protocol.ts';
 import { CodexNativeGroupResolver } from './native-groups.ts';
 import { heldCodexWriters } from './writer-locks.ts';
 import {
@@ -27,6 +27,7 @@ export interface CodexActivityObservation {
   writerHeld: boolean;
   activeTurnId?: string;
   rolloutUpdatedAtSec?: number;
+  rolloutUpdatedAtMs?: number;
 }
 const unknown: Activity = { state: 'unknown' };
 
@@ -42,6 +43,7 @@ interface TailScan {
   fact?: TailFact;
   calls: CollabCall[];
   rolloutUpdatedAtSec?: number;
+  rolloutUpdatedAtMs?: number;
 }
 
 function tailScan(raw: string): TailScan {
@@ -108,10 +110,14 @@ function observation(
   const fact = scan?.fact;
   const collabWaits = scanCollabWaits([...turnCalls, ...(scan?.calls ?? [])]);
   const waits = mergeThreadWaits(collabWaits, catalogWaits);
-  const rollout =
-    scan?.rolloutUpdatedAtSec !== undefined
-      ? { rolloutUpdatedAtSec: scan.rolloutUpdatedAtSec }
-      : {};
+  const rollout = {
+    ...(scan?.rolloutUpdatedAtSec !== undefined && {
+      rolloutUpdatedAtSec: scan.rolloutUpdatedAtSec,
+    }),
+    ...(scan?.rolloutUpdatedAtMs !== undefined && {
+      rolloutUpdatedAtMs: scan.rolloutUpdatedAtMs,
+    }),
+  };
   const native = nativeStatus(t);
   if (native) return { activity: withWaits(native, waits), writerHeld, ...rollout };
   if (fact && fact.state !== 'open')
@@ -226,7 +232,7 @@ export class ActivityReader {
         }),
       );
       return {
-        ...summary(thread, scan?.rolloutUpdatedAtSec, groupsById.get(thread.id)),
+        ...summary(thread, scan, groupsById.get(thread.id)),
         activity: observation(
           thread,
           scan,
@@ -254,6 +260,7 @@ export class ActivityReader {
         const scan: TailScan = {
           ...tailScan(buf.subarray(0, bytesRead).toString('utf8')),
           rolloutUpdatedAtSec: Number(st.mtimeNs / 1_000_000_000n),
+          rolloutUpdatedAtMs: mtimeNsToMs(st.mtimeNs),
         };
         this.cache.set(file, { revision, scan });
         return scan;

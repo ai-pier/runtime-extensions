@@ -27,7 +27,22 @@ function seedNativeSessions(count: number, cwd: string) {
   return { sessions };
 }
 
-test('E16: ACP manage() past 512 sessions evicts oldest idle entry, preserves active/new sessions, and routes updates/approvals', async (t) => {
+async function loadRange(
+  read: (id: string) => Promise<unknown>,
+  from: number,
+  to: number,
+  batch = 16,
+) {
+  for (let i = from; i <= to; i += batch) {
+    const chunk: Promise<unknown>[] = [];
+    for (let j = i; j < i + batch && j <= to; j++) {
+      chunk.push(read(`seed-${String(j).padStart(4, '0')}`));
+    }
+    await Promise.all(chunk);
+  }
+}
+
+test('E16: ACP manage() past 512 truly loaded sessions evicts oldest idle entry, preserves active/new sessions, and routes updates/approvals', async (t) => {
   const { dir, mount } = await fixture(t);
   const caps = JSON.stringify({
     loadSession: true,
@@ -39,11 +54,37 @@ test('E16: ACP manage() past 512 sessions evicts oldest idle entry, preserves ac
   });
   await writeFile(join(runtime.data, 'native.json'), JSON.stringify(seedNativeSessions(512, dir)));
 
-  // Populate managed cache with 512 sessions (seed-0001 oldest .. seed-0512 newest).
+  // list() registers all 512 locators WITHOUT polluting managed cache.
   const listed = await runtime.adapter.list();
   assert.equal(listed.length, 512);
+  assert.equal(runtime.frames('session/load').length, 0);
 
-  // Make the oldest session (seed-0001) active via stream-hold (so it has an active turn).
+  // Load seed-0001, seed-0002, seed-0003 first; prove seed-0003 is genuinely cached (0 extra session/load).
+  await runtime.adapter.read('seed-0001');
+  await runtime.adapter.read('seed-0002');
+  await runtime.adapter.read('seed-0003');
+  const loadsAfterSeed3 = runtime.frames('session/load').length;
+  const cachedRead3 = await runtime.adapter.read('seed-0003');
+  assert.deepEqual(
+    cachedRead3.messages.map((m) => m.text),
+    ['prompt-3', 'reply-3'],
+  );
+  assert.equal(
+    runtime.frames('session/load').length,
+    loadsAfterSeed3,
+    'seed-0003 must hit managed cache before eviction',
+  );
+
+  // Load remaining 509 sessions (seed-0004..seed-0512) so managed reaches capacity 512.
+  // LRU order (oldest -> newest): seed-0001, seed-0002, seed-0003, seed-0004..seed-0512.
+  await loadRange((id) => runtime.adapter.read(id), 4, 512);
+
+  // Touch seed-0002 (moves to MRU) and make seed-0001 active via stream-hold.
+  // Now LRU order (oldest -> newest): seed-0001 (ACTIVE), seed-0003 (oldest IDLE), seed-0004..seed-0512, seed-0002 (MRU).
+  const loadsBeforeTouch2 = runtime.frames('session/load').length;
+  await runtime.adapter.read('seed-0002');
+  assert.equal(runtime.frames('session/load').length, loadsBeforeTouch2);
+
   const holdReceipt = await runtime.adapter.send('seed-0001', 'stream-hold');
   assert.ok(holdReceipt.turnId);
   await t.waitFor(() => {
@@ -53,16 +94,9 @@ test('E16: ACP manage() past 512 sessions evicts oldest idle entry, preserves ac
     assert.ok(hasPartial, 'seed-0001 should receive live partial stream');
   });
 
-  // Load seed-0002 so it becomes MRU and has historyComplete=true cached.
-  // Now seed-0003 is the true oldest IDLE session.
-  const detail2 = await runtime.adapter.read('seed-0002');
-  assert.deepEqual(
-    detail2.messages.map((m) => m.text),
-    ['prompt-2', 'reply-2'],
-  );
   const loadsBefore513 = runtime.frames('session/load').length;
 
-  // Create session #513: MUST NOT self-evict, MUST route session/update, and MUST evict seed-0003 (not seed-0001 or seed-0002).
+  // Create session #513: MUST NOT self-evict, MUST route session/update, MUST evict seed-0003 (not seed-0001 or seed-0002).
   const created513 = await runtime.adapter.create!(dir, 'hello-513');
   await runtime.finished(created513);
   const detail513 = await runtime.adapter.read(created513.nativeId);
@@ -70,7 +104,6 @@ test('E16: ACP manage() past 512 sessions evicts oldest idle entry, preserves ac
     detail513.messages.map((m) => m.text),
     ['hello-513', 'reply: hello-513'],
   );
-  // Newly created session has historyComplete=true in memory; reading it must NOT trigger session/load.
   assert.equal(runtime.frames('session/load').length, loadsBefore513);
 
   // Create session #514 with approval flow: session/request_permission MUST NOT be cancelled due to ghost entry.
@@ -90,7 +123,7 @@ test('E16: ACP manage() past 512 sessions evicts oldest idle entry, preserves ac
   assert.equal(detail1.session.activity?.state, 'running');
   assert.ok(detail1.interruptibleTurnId);
 
-  // Recently used idle session seed-0002 MUST still be cached (reading it triggers 0 additional session/load).
+  // Recently touched idle session seed-0002 MUST still be cached (0 additional session/load).
   const loadsBeforeReRead2 = runtime.frames('session/load').length;
   const reRead2 = await runtime.adapter.read('seed-0002');
   assert.deepEqual(
@@ -99,7 +132,7 @@ test('E16: ACP manage() past 512 sessions evicts oldest idle entry, preserves ac
   );
   assert.equal(runtime.frames('session/load').length, loadsBeforeReRead2);
 
-  // True oldest idle session seed-0003 WAS evicted, so reading it reloads via session/load cleanly.
+  // True oldest idle session seed-0003 (proven cached earlier!) WAS evicted -> now triggers +1 session/load.
   const loadsBeforeReRead3 = runtime.frames('session/load').length;
   const reRead3 = await runtime.adapter.read('seed-0003');
   assert.deepEqual(
@@ -109,7 +142,164 @@ test('E16: ACP manage() past 512 sessions evicts oldest idle entry, preserves ac
   assert.equal(runtime.frames('session/load').length, loadsBeforeReRead3 + 1);
 });
 
-test('E16: ACP handles 1024+ sessions without evicting newly created sessions and preserves resume-only historyComplete contract', async (t) => {
+test('E16/P1-1: setPermissionMode survives 513-session list(), real LRU eviction, and stays protected while RPC is in flight', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const caps = JSON.stringify({
+    loadSession: true,
+    sessionCapabilities: { list: {} },
+  });
+  const modeSettings = JSON.stringify({
+    modes: {
+      currentModeId: 'auto',
+      availableModes: [
+        { id: 'auto', name: 'Auto' },
+        { id: 'ask', name: 'Ask' },
+        { id: 'plan', name: 'Plan' },
+      ],
+    },
+  });
+  const runtime = await mount('perm-513', {
+    preset: 'gemini',
+    env: {
+      MOCK_CAPS: caps,
+      MOCK_SETTINGS: modeSettings,
+      MOCK_SET_MODE_DELAY_MS: '250',
+    },
+  });
+  await writeFile(join(runtime.data, 'native.json'), JSON.stringify(seedNativeSessions(514, dir)));
+
+  // 1. Discover 514 sessions, switch seed-0001 to 'ask', then refresh 514-session list().
+  assert.equal((await runtime.adapter.list()).length, 514);
+  assert.deepEqual(await runtime.adapter.setPermissionMode!('seed-0001', 'ask'), {
+    permissionMode: 'ask',
+  });
+  assert.equal((await runtime.adapter.list()).length, 514);
+
+  // Sending on seed-0001 after 514-session list() MUST retain 'ask' (and seed-0001 was NOT evicted by list()).
+  const loadsBeforeSend1 = runtime.frames('session/load').length;
+  const sent1 = await runtime.adapter.send('seed-0001', 'after-list');
+  await runtime.finished(sent1);
+  assert.equal(runtime.frames('session/load').length, loadsBeforeSend1);
+  assert.equal((await runtime.adapter.read('seed-0001')).replySelection?.permissionMode, 'ask');
+
+  // 2. Force genuine LRU eviction of seed-0001 by loading 512 OTHER sessions (seed-0002..seed-0513).
+  await loadRange((id) => runtime.adapter.read(id), 2, 513);
+
+  // Now send on seed-0001: it reloads (native default 'auto'), and MUST re-apply persisted preferredMode 'ask' before prompt!
+  const setModeBefore = runtime.frames('session/set_mode').length;
+  const sentAfterEvict = await runtime.adapter.send('seed-0001', 'after-eviction');
+  await runtime.finished(sentAfterEvict);
+  const newSetModeFrames = runtime.frames('session/set_mode').slice(setModeBefore);
+  assert.ok(
+    newSetModeFrames.some((f) => f.params.sessionId === 'seed-0001' && f.params.modeId === 'ask'),
+    'persisted preferredMode ask must be re-applied after LRU eviction and reload',
+  );
+
+  // 3. In-flight setPermissionMode() protection right at the LRU tail:
+  // Managed currently holds 512 entries: seed-0003..seed-0513 (511) + seed-0001 (1).
+  // Start delayed setPermissionMode('seed-0003', 'plan') (250ms in-flight RPC).
+  const pendingSwitch = runtime.adapter.setPermissionMode!('seed-0003', 'plan');
+  await new Promise((r) => setTimeout(r, 15));
+  // Touch all 511 OTHER cached entries in-memory so seed-0003 is pushed to the exact #1 LRU tail slot!
+  await runtime.adapter.read('seed-0001');
+  await loadRange((id) => runtime.adapter.read(id), 4, 513, 64);
+  // Now load uncached seed-0514 while seed-0003's setPermissionMode RPC is STILL in flight:
+  // eviction MUST skip protected seed-0003 (LRU tail #1) and evict seed-0001 (LRU tail #2) instead!
+  await runtime.adapter.read('seed-0514');
+  assert.deepEqual(await pendingSwitch, { permissionMode: 'plan' });
+
+  // seed-0003 survived at the LRU tail -> 0 extra session/load!
+  const loadsBeforeRead3 = runtime.frames('session/load').length;
+  const detail3 = await runtime.adapter.read('seed-0003');
+  assert.equal(runtime.frames('session/load').length, loadsBeforeRead3);
+  assert.equal(detail3.replySelection?.permissionMode, 'plan');
+
+  // seed-0001 WAS evicted as the oldest unprotected idle entry -> +1 session/load!
+  const loadsBeforeRead1 = runtime.frames('session/load').length;
+  await runtime.adapter.read('seed-0001');
+  assert.equal(runtime.frames('session/load').length, loadsBeforeRead1 + 1);
+});
+
+test('E16/P1-2: non-loadable / non-resumable agent preserves created session across 513-session list() refreshes', async (t) => {
+  const { dir, mount } = await fixture(t);
+
+  // Case A: Agent supports NEITHER session/load NOR session/resume (only list + new).
+  const noResumeRuntime = await mount('no-resume-513', {
+    preset: 'gemini',
+    env: {
+      MOCK_CAPS: JSON.stringify({ sessionCapabilities: { list: {} } }),
+      MOCK_ID: 'fresh-no-resume',
+    },
+  });
+  await writeFile(
+    join(noResumeRuntime.data, 'native.json'),
+    JSON.stringify(seedNativeSessions(512, dir)),
+  );
+  assert.equal((await noResumeRuntime.adapter.list()).length, 512);
+
+  // Create a new session and complete its first turn.
+  const created = await noResumeRuntime.adapter.create!(dir, 'turn-one');
+  await noResumeRuntime.finished(created);
+
+  // Refresh 513-session list(): MUST NOT evict the newly created unrecoverable session!
+  const refreshed = await noResumeRuntime.adapter.list();
+  assert.equal(refreshed.length, 513);
+
+  const detailAfterList = await noResumeRuntime.adapter.read(created.nativeId);
+  assert.deepEqual(
+    detailAfterList.messages.map((m) => m.text),
+    ['turn-one', 'reply: turn-one'],
+  );
+
+  // Subsequent send MUST also succeed without session_resume_unavailable.
+  const followUp = await noResumeRuntime.adapter.send(created.nativeId, 'turn-two');
+  await noResumeRuntime.finished(followUp);
+  const detailAfterTurn2 = await noResumeRuntime.adapter.read(created.nativeId);
+  assert.deepEqual(
+    detailAfterTurn2.messages.map((m) => m.text),
+    ['turn-one', 'reply: turn-one', 'turn-two', 'reply: turn-two'],
+  );
+
+  // Case B: Resume-only agent (no session/load) with 520 listed sessions + newly created session.
+  const resumeRuntime = await mount('resume-only-520', {
+    preset: 'gemini',
+    env: {
+      MOCK_CAPS: JSON.stringify({ sessionCapabilities: { list: {}, resume: {} } }),
+      MOCK_ID: 'fresh-resume-only',
+      MOCK_RESUME_META: '1',
+    },
+  });
+  await writeFile(
+    join(resumeRuntime.data, 'native.json'),
+    JSON.stringify(seedNativeSessions(520, dir)),
+  );
+  assert.equal((await resumeRuntime.adapter.list()).length, 520);
+
+  const createdResume = await resumeRuntime.adapter.create!(dir, 'keep-history');
+  await resumeRuntime.finished(createdResume);
+  assert.equal((await resumeRuntime.adapter.list()).length, 521);
+
+  // Newly created session retains its full authoritative history across list() refreshes.
+  const createdDetail = await resumeRuntime.adapter.read(createdResume.nativeId);
+  assert.deepEqual(
+    createdDetail.messages.map((m) => m.text),
+    ['keep-history', 'reply: keep-history'],
+  );
+
+  // Cold historical session on resume-only agent still refuses authoritative read() (historyComplete stays false).
+  await assert.rejects(
+    resumeRuntime.adapter.read('seed-0520'),
+    (error: unknown) => error instanceof PierError && error.code === 'session_resume_unavailable',
+  );
+  const resumedSend = await resumeRuntime.adapter.send('seed-0520', 'resume-after-520');
+  await resumeRuntime.finished(resumedSend);
+  await assert.rejects(
+    resumeRuntime.adapter.read('seed-0520'),
+    (error: unknown) => error instanceof PierError && error.code === 'session_resume_unavailable',
+  );
+});
+
+test('E16: ACP handles 1024+ listed sessions without evicting newly created sessions', async (t) => {
   const { dir, mount } = await fixture(t);
   const caps = JSON.stringify({
     loadSession: true,
@@ -124,7 +314,6 @@ test('E16: ACP handles 1024+ sessions without evicting newly created sessions an
   const listed = await runtime.adapter.list();
   assert.equal(listed.length, 1024);
 
-  // Session #1025 created after 1024 listed sessions must stay attached and receive all updates.
   const created1025 = await runtime.adapter.create!(dir, 'after-1024');
   await runtime.finished(created1025);
   const detail1025 = await runtime.adapter.read(created1025.nativeId);
@@ -132,66 +321,45 @@ test('E16: ACP handles 1024+ sessions without evicting newly created sessions an
     detail1025.messages.map((m) => m.text),
     ['after-1024', 'reply: after-1024'],
   );
-
-  // Resume-only agent past 512 sessions must NEVER mark historyComplete=true on session/resume.
-  const resumeCaps = JSON.stringify({
-    sessionCapabilities: { list: {}, resume: {} },
-  });
-  const resumeRuntime = await mount('lru-resume-only', {
-    preset: 'gemini',
-    env: { MOCK_CAPS: resumeCaps, MOCK_RESUME_META: '1' },
-  });
-  await writeFile(
-    join(resumeRuntime.data, 'native.json'),
-    JSON.stringify(seedNativeSessions(520, dir)),
-  );
-  const resumeList = await resumeRuntime.adapter.list();
-  assert.equal(resumeList.length, 520);
-
-  await assert.rejects(
-    resumeRuntime.adapter.read('seed-0520'),
-    (error: unknown) => error instanceof PierError && error.code === 'session_resume_unavailable',
-  );
-  const sent = await resumeRuntime.adapter.send('seed-0520', 'resume-after-520');
-  await resumeRuntime.finished(sent);
-  await assert.rejects(
-    resumeRuntime.adapter.read('seed-0520'),
-    (error: unknown) => error instanceof PierError && error.code === 'session_resume_unavailable',
-  );
 });
 
-test('E16: evictIdleSessions retains all active entries under full capacity pressure and never evicts protectedKey', () => {
+test('E16: evictIdleSessions protects active, permissionSwitching, and unrecoverable entries under capacity pressure', () => {
   const managed = new LRUCache<string, ManagedSession>({ max: 100_000 });
-  const makeEntry = (id: string, active: boolean): ManagedSession => ({
+  const makeEntry = (id: string, overrides: Partial<ManagedSession> = {}): ManagedSession => ({
     rawSessionId: id,
     info: { nativeId: id, cwd: '/tmp', title: '', updatedAt: normalizeTimestamp(null) },
     additionalDirectories: [],
     snapshot: buildSnapshotFromAcpUpdates(id, []),
     historyComplete: false,
     config: {},
-    ...(active && { configuring: true }),
+    ...overrides,
   });
 
-  // Fill 512 active entries.
-  for (let i = 1; i <= 512; i++) {
-    managed.set(`active-${i}`, makeEntry(`active-${i}`, true));
+  // 1. All 512 entries active (including permissionSwitching): none evicted.
+  for (let i = 1; i <= 511; i++) {
+    managed.set(`active-${i}`, makeEntry(`active-${i}`, { configuring: true }));
   }
-  evictIdleSessions(managed, 'new-513', 511);
-  assert.equal(managed.size, 512, 'all 512 active entries must be retained');
+  managed.set('perm-512', makeEntry('perm-512', { permissionSwitching: 1 }));
+  evictIdleSessions(managed, 'new-513', 511, { supportsLoadSession: true });
+  assert.equal(managed.size, 512);
 
-  // Insert #513 (idle) and verify evictIdleSessions with protectedKey='new-513' never deletes it.
-  managed.set('new-513', makeEntry('new-513', false));
-  evictIdleSessions(managed, 'new-513', 511);
+  // 2. Insert #513 and verify protectedKey is never evicted.
+  managed.set('new-513', makeEntry('new-513'));
+  evictIdleSessions(managed, 'new-513', 511, { supportsLoadSession: true });
   assert.equal(managed.size, 513);
   assert.ok(managed.peek('new-513'));
-  assert.ok(managed.peek('active-1'));
+  assert.ok(managed.peek('perm-512'));
 
-  // Once active-1 and active-2 become idle, LRU eviction removes active-1 first (not active-2 or new-513).
-  managed.peek('active-1')!.configuring = false;
-  managed.peek('active-2')!.configuring = false;
-  evictIdleSessions(managed, 'new-513', 512);
-  assert.equal(managed.size, 512);
-  assert.equal(managed.peek('active-1'), undefined);
-  assert.ok(managed.peek('active-2'));
-  assert.ok(managed.peek('new-513'));
+  // 3. Without supportsLoadSession, an idle entry with historyComplete=true is protected,
+  // while an idle cold/resumed entry (historyComplete=false) IS evicted first.
+  managed.clear();
+  managed.set('created-unreplayable', makeEntry('created-unreplayable', { historyComplete: true }));
+  managed.set('resumed-evictable', makeEntry('resumed-evictable', { historyComplete: false }));
+  evictIdleSessions(managed, 'incoming', 1, {
+    supportsLoadSession: false,
+    supportsResumeSession: true,
+  });
+  assert.equal(managed.size, 1);
+  assert.ok(managed.peek('created-unreplayable'));
+  assert.equal(managed.peek('resumed-evictable'), undefined);
 });

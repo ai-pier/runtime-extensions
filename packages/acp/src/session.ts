@@ -48,17 +48,40 @@ export interface ManagedSession {
   loading?: Promise<void>;
   replay?: AcpSessionUpdate[];
   configuring?: boolean;
+  permissionSwitching?: number;
   turn?: Turn;
 }
 
 export const cancelled = { outcome: { outcome: 'cancelled' } };
 
-/** True while a session has in-flight work (running/pending-approval turn, loading, replay, or configuring). */
+/** True while a session has in-flight work (running/pending-approval turn, loading, replay, configuring, or permission switching). */
 export function isActiveSession(entry: ManagedSession): boolean {
-  return Boolean(entry.turn || entry.loading || entry.replay || entry.configuring);
+  return Boolean(
+    entry.turn ||
+    entry.loading ||
+    entry.replay ||
+    entry.configuring ||
+    (entry.permissionSwitching ?? 0) > 0,
+  );
 }
 
-/** Evict the oldest idle sessions (LRU tail first) down to `targetSize`, never evicting `protectedKey` or active entries. */
+/**
+ * True when evicting `entry` would disrupt in-flight work or permanently destroy
+ * unrecoverable in-memory history / live RPC bindings.
+ */
+export function isProtectedSession(
+  entry: ManagedSession,
+  capabilities?: { supportsLoadSession?: boolean; supportsResumeSession?: boolean },
+): boolean {
+  if (isActiveSession(entry)) return true;
+  if (!capabilities?.supportsLoadSession) {
+    if (entry.historyComplete) return true;
+    if (!capabilities?.supportsResumeSession && entry.rpc && entry.rpc.closed !== true) return true;
+  }
+  return false;
+}
+
+/** Evict the oldest evictable idle sessions (LRU tail first) down to `targetSize`, never evicting `protectedKey` or protected entries. */
 export function evictIdleSessions(
   managed: {
     readonly size: number;
@@ -68,15 +91,31 @@ export function evictIdleSessions(
   },
   protectedKey: string,
   targetSize: number,
+  capabilities?: { supportsLoadSession?: boolean; supportsResumeSession?: boolean },
 ) {
   if (managed.size <= targetSize) return;
   for (const key of managed.rkeys()) {
     if (key === protectedKey) continue;
     const idle = managed.peek(key);
-    if (!idle || isActiveSession(idle)) continue;
+    if (!idle || isProtectedSession(idle, capabilities)) continue;
     managed.delete(key);
     if (managed.size <= targetSize) break;
   }
+}
+
+export function coldSummary(
+  nativeId: string,
+  cwd: string,
+  title: string,
+  updatedAt: string,
+): NativeSession & { activity: Activity } {
+  return {
+    nativeId,
+    cwd,
+    title,
+    updatedAt,
+    activity: { state: 'idle' },
+  };
 }
 
 export function summary({ info, turn }: ManagedSession): NativeSession & { activity: Activity } {

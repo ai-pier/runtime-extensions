@@ -457,3 +457,94 @@ test('Codex prose reader preserves millisecond mtime precision across two update
     'two writes within the same second must yield distinct millisecond ISO updatedAt values',
   );
 });
+
+test('P2-1: Codex updatedAt millisecond precision is 100% consistent across list(), lookup(), full read(), readObserved(), and proseOnly', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-ms-parity-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await mkdir(join(home, 'sessions'), { recursive: true });
+
+  const id = 'codex-ms-parity-1';
+  const file = join(home, 'sessions', `rollout-${id}.jsonl`);
+  const baseSec = 1_766_700_456;
+  const threadMeta: FullThread = {
+    id,
+    cwd: home,
+    path: file,
+    updatedAt: baseSec,
+    preview: 'ms parity preview',
+    historyMode: 'paginated',
+    status: { type: 'idle' },
+    turns: [
+      {
+        id: 'turn-1',
+        status: 'completed',
+        items: [
+          { id: 'u1', type: 'userMessage', content: [{ type: 'text', text: '毫秒一致性测试' }] },
+          { id: 'a1', type: 'agentMessage', text: '全链路对齐' },
+        ],
+      },
+    ],
+  };
+
+  await writeFile(
+    file,
+    [
+      row('session_meta', { id }),
+      row('event_msg', { type: 'task_started', turn_id: 'turn-1' }),
+      row('event_msg', { type: 'user_message', message: '毫秒一致性测试' }),
+      row('event_msg', { type: 'agent_message', message: '全链路对齐' }),
+      row('event_msg', { type: 'task_complete', turn_id: 'turn-1' }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  const adapter = createCodexAdapter({
+    home,
+    rpc: {
+      async request(method, params) {
+        if (method === 'thread/list') return { data: [threadMeta], nextCursor: null };
+        if (method === 'thread/loaded/list') return { data: [] };
+        if (method === 'thread/read') return { thread: threadMeta };
+        return paginatedFixture(method, params, threadMeta) ?? { thread: threadMeta };
+      },
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  const proseOpts: InternalDetailReadOptions = {
+    recentTurns: 200,
+    toolBodies: 'on-demand',
+    bypassCache: true,
+    proseOnly: true,
+  };
+
+  for (const msOffset of [125, 785]) {
+    const targetSec = baseSec + msOffset / 1000;
+    const expectedIso = new Date(baseSec * 1000 + msOffset).toISOString();
+    await utimes(file, targetSec, targetSec);
+
+    const listed = (await adapter.list()).find((s) => s.nativeId === id);
+    const lookedUp = await adapter.lookup!(id);
+    const fullDetail = await adapter.read(id);
+    const observed = await adapter.readObserved!(id, { changedTurns: [], rewritten: false });
+    const proseDetail = await adapter.read(id, proseOpts);
+
+    assert.equal(listed?.updatedAt, expectedIso, `list() must match ${expectedIso}`);
+    assert.equal(lookedUp.updatedAt, expectedIso, `lookup() must match ${expectedIso}`);
+    assert.equal(
+      fullDetail.session.updatedAt,
+      expectedIso,
+      `full read() must match ${expectedIso}`,
+    );
+    assert.equal(
+      observed.detail.session.updatedAt,
+      expectedIso,
+      `readObserved() must match ${expectedIso}`,
+    );
+    assert.equal(
+      proseDetail.session.updatedAt,
+      expectedIso,
+      `proseOnly read() must match ${expectedIso}`,
+    );
+  }
+});

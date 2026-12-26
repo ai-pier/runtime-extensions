@@ -69,6 +69,15 @@ export function decode<T>(schema: z.ZodType<T>, value: unknown, method: string):
   return result.data;
 }
 
+/** Convert stat `mtimeNs` (bigint nanoseconds) into integer epoch milliseconds (floor). */
+export function mtimeNsToMs(mtimeNs: bigint): number {
+  return Number(mtimeNs / 1_000_000n);
+}
+
+export type RolloutUpdatedAtInput =
+  | number
+  | { rolloutUpdatedAtSec?: number; rolloutUpdatedAtMs?: number };
+
 export function normalizeThreadUpdatedAt(
   data: Pick<Thread, 'updatedAt'>,
   rolloutUpdatedAtSec?: number,
@@ -76,6 +85,36 @@ export function normalizeThreadUpdatedAt(
   return rolloutUpdatedAtSec !== undefined && Number.isFinite(rolloutUpdatedAtSec)
     ? Math.max(data.updatedAt, rolloutUpdatedAtSec)
     : data.updatedAt;
+}
+
+/**
+ * Single source of truth for Codex session `updatedAt` normalization in epoch milliseconds.
+ * Shared by `list()`, `lookup()`, full `read()`/`readObserved()`, and `proseOnly` reads so
+ * sub-second rollout mtimes never diverge between paths.
+ */
+export function normalizeThreadUpdatedAtMs(
+  data: Pick<Thread, 'updatedAt'>,
+  rolloutUpdatedAt?: RolloutUpdatedAtInput,
+): number {
+  const threadMs = Math.trunc(data.updatedAt * 1000);
+  if (typeof rolloutUpdatedAt === 'number') {
+    return Number.isFinite(rolloutUpdatedAt)
+      ? Math.max(threadMs, Math.trunc(rolloutUpdatedAt * 1000))
+      : threadMs;
+  }
+  if (
+    rolloutUpdatedAt?.rolloutUpdatedAtMs !== undefined &&
+    Number.isFinite(rolloutUpdatedAt.rolloutUpdatedAtMs)
+  ) {
+    return Math.max(threadMs, Math.trunc(rolloutUpdatedAt.rolloutUpdatedAtMs));
+  }
+  if (
+    rolloutUpdatedAt?.rolloutUpdatedAtSec !== undefined &&
+    Number.isFinite(rolloutUpdatedAt.rolloutUpdatedAtSec)
+  ) {
+    return Math.max(threadMs, Math.trunc(rolloutUpdatedAt.rolloutUpdatedAtSec * 1000));
+  }
+  return threadMs;
 }
 
 export function normalizeThreadRecencyAt(data: Pick<Thread, 'recencyAt'>): number | undefined {
@@ -86,7 +125,7 @@ export function normalizeThreadRecencyAt(data: Pick<Thread, 'recencyAt'>): numbe
 
 export function summary(
   data: Thread,
-  rolloutUpdatedAtSec?: number,
+  rolloutUpdatedAt?: RolloutUpdatedAtInput,
   nativeGroups?: readonly SessionNativeGroup[],
 ): NativeSession {
   const recencyAtSec = normalizeThreadRecencyAt(data);
@@ -94,7 +133,7 @@ export function summary(
     nativeId: data.id,
     title: data.name || data.preview.slice(0, 180) || `Codex · ${data.id.slice(0, 8)}`,
     cwd: data.cwd,
-    updatedAt: new Date(normalizeThreadUpdatedAt(data, rolloutUpdatedAtSec) * 1000).toISOString(),
+    updatedAt: new Date(normalizeThreadUpdatedAtMs(data, rolloutUpdatedAt)).toISOString(),
     ...(recencyAtSec !== undefined && {
       recencyAt: new Date(recencyAtSec * 1000).toISOString(),
     }),

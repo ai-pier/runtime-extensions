@@ -59,6 +59,7 @@ interface PromptContext {
   publish: (change: NativeChange) => void;
   catalog: (config: AcpSessionInitResult) => ReplyModels;
   recordConfig: (config: AcpSessionInitResult, entry?: ManagedSession) => void;
+  rememberPreferredMode: (entry: ManagedSession, mode: string) => void;
 }
 
 export function createPromptHandler({
@@ -70,6 +71,7 @@ export function createPromptHandler({
   publish,
   catalog,
   recordConfig,
+  rememberPreferredMode,
 }: PromptContext) {
   function admitTurn(entry: ManagedSession, turn: Turn) {
     if (turn.admitted) return;
@@ -267,7 +269,7 @@ export function createPromptHandler({
       }
     }
     const applied = catalog(entry.config).current?.permissionMode ?? mode;
-    entry.preferredMode = applied;
+    rememberPreferredMode(entry, applied);
     return applied;
   }
 
@@ -276,20 +278,25 @@ export function createPromptHandler({
     mode: string,
     fallbackModes: readonly PermissionMode[],
   ): Promise<{ permissionMode: string }> {
-    if (entry.rpc && entry.rpc.closed !== true) {
-      const applied = await applyPermissionMode(entry, mode);
+    entry.permissionSwitching = (entry.permissionSwitching ?? 0) + 1;
+    try {
+      if (entry.rpc && entry.rpc.closed !== true) {
+        const applied = await applyPermissionMode(entry, mode);
+        publish({ nativeId: entry.info.nativeId, scope: 'session' });
+        return { permissionMode: applied };
+      }
+      const sessionModes = parsePermissionModesFromAcp(entry.config);
+      const modes = sessionModes.length ? sessionModes : fallbackModes;
+      if (!modes.some((item) => item.id === mode)) {
+        throw new PierError('permission_mode_unavailable', 'ACP Agent 不支持此权限模式。', 409);
+      }
+      rememberPreferredMode(entry, mode);
+      if (sessionModes.length) setCurrentMode(entry, mode);
       publish({ nativeId: entry.info.nativeId, scope: 'session' });
-      return { permissionMode: applied };
+      return { permissionMode: mode };
+    } finally {
+      entry.permissionSwitching = Math.max(0, (entry.permissionSwitching ?? 1) - 1);
     }
-    const sessionModes = parsePermissionModesFromAcp(entry.config);
-    const modes = sessionModes.length ? sessionModes : fallbackModes;
-    if (!modes.some((item) => item.id === mode)) {
-      throw new PierError('permission_mode_unavailable', 'ACP Agent 不支持此权限模式。', 409);
-    }
-    entry.preferredMode = mode;
-    if (sessionModes.length) setCurrentMode(entry, mode);
-    publish({ nativeId: entry.info.nativeId, scope: 'session' });
-    return { permissionMode: mode };
   }
 
   async function applySessionSettings(
