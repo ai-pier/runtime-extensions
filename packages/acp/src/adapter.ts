@@ -2,13 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { resolve as resolvePath } from 'node:path';
 import {
   PierError,
-  type Activity,
   type Adapter,
   type DetailReadOptions,
   type HistoryObservationRequest,
   type NativeObservation,
   type NativeChange,
-  type NativeSession,
   type PermissionMode,
   type PierMcpAccess,
   type ReplyImage,
@@ -18,13 +16,11 @@ import {
 } from '@ai-pier/core';
 import {
   acpSessionInitResult,
-  acpSessionListResult,
   buildHistoryPage,
   buildSnapshotFromAcpUpdates,
   connectAcp,
   decodeAcp,
   decodeBase64Image,
-  extractAdditionalDirectories,
   parseModelsFromAcp,
   parsePermissionModesFromAcp,
   resolveStoredToolBody,
@@ -35,6 +31,7 @@ import {
   type NegotiatedAcpCapabilities,
 } from './core.ts';
 import { AcpLocatorStore, type AcpLocatorRecord } from './locator.ts';
+import { listAcpSessions } from './list-sessions.ts';
 import { createManagedSessionStore } from './managed-store.ts';
 import {
   type ManagedSession,
@@ -139,7 +136,9 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     publish,
     catalog,
     recordConfig,
+    readPreferredMode: store.readPreferredMode,
     rememberPreferredMode: store.rememberPreferredMode,
+    recordProbeUpdate: store.recordProbeUpdate,
   });
 
   async function openRpc(tier: McpTier = 'none'): Promise<AcpRpc> {
@@ -157,6 +156,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         () => {
           if (connections.get(tier) === pending) connections.delete(tier);
           if (createdRpc && liveRpcs.get(tier) === createdRpc) liveRpcs.delete(tier);
+          if (createdRpc) store.clearProbedForRpc(createdRpc);
           if (liveRpcs.size === 0) capabilities = undefined;
           for (const entry of managed.values()) {
             if (createdRpc && entry.rpc === createdRpc) {
@@ -259,10 +259,14 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         entry.historyComplete = true;
         entry.info.title ||=
           entry.snapshot.messages.find((m) => m.role === 'user')?.text.slice(0, 100) ?? '';
+        if (entry.info.title) {
+          locators.updateMetadata(source, nativeId, { title: entry.info.title });
+        }
       } else {
         entry.historyComplete = false;
       }
       entry.rpc = rpc;
+      store.rememberProbed(rpc, sessionId, summary(entry));
     } catch (error) {
       entry.historyComplete = false;
       if (error instanceof PierError && error.code === 'session_not_found') {
@@ -305,77 +309,24 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     return entry;
   }
 
-  async function list(reportIssue?: (error: PierError) => void) {
-    let rpc: Awaited<ReturnType<typeof openRpc>>;
-    try {
-      rpc = await openRpc('none');
-    } catch (error) {
-      // Optional CLI missing is P2: keep locally registered sessions and report
-      // a gentle warning instead of failing the whole source.
-      if (error instanceof PierError && error.code === 'cli_not_installed') {
-        reportIssue?.(error);
-        return locators.listBySource(source).map((record) => store.summarizeCold(record));
-      }
-      throw error;
-    }
-    const found = new Map<string, NativeSession & { activity: Activity }>();
-    if (capabilities?.supportsListSessions) {
-      const seen = new Set<string>();
-      let cursor: string | undefined;
-      do {
-        const raw = await rpc.request('session/list', cursor ? { cursor } : {}, {
-          timeoutMs: 15_000,
-        });
-        const page = decodeAcp(acpSessionListResult, raw, 'session/list');
-        for (const item of page.sessions) {
-          const cwd = item.cwd || locators.findByRawId(source, item.sessionId)?.cwd || '';
-          const additionalDirs = extractAdditionalDirectories(item);
-          const record = locators.register(source, item.sessionId, cwd, additionalDirs);
-          found.set(item.sessionId, store.summarizeListed(record, item, capabilities));
-        }
-        cursor = page.nextCursor ?? undefined;
-        if (!cursor) break;
-        if (seen.has(cursor)) {
-          const err = new PierError('acp_protocol', `${label} 返回了重复的分页游标。`, 502);
-          if (!reportIssue) throw err;
-          reportIssue(err);
-          break;
-        }
-        seen.add(cursor);
-      } while (cursor);
-      for (const [id, entry] of managed) if (entry.rpc) found.set(id, summary(entry));
-    } else {
-      for (const record of locators.listBySource(source)) {
-        const live = managed.peek(record.rawSessionId);
-        const expectedRpc = liveRpcs.get(tierFor(mcp?.access(record.publicNativeId)));
-        if (live?.rpc && live.rpc === expectedRpc) {
-          found.set(record.rawSessionId, summary(live));
-          continue;
-        }
-        if (capabilities?.supportsLoadSession) {
-          try {
-            found.set(record.rawSessionId, summary(await load(record.publicNativeId)));
-          } catch (error) {
-            if (error instanceof PierError && error.code === 'session_not_found') continue;
-            if (
-              error instanceof PierError &&
-              ['acp_auth_required', 'acp_disconnected', 'acp_unavailable'].includes(error.code)
-            ) {
-              throw error;
-            }
-            if (!reportIssue) throw error;
-            reportIssue(
-              error instanceof PierError
-                ? error
-                : new PierError('acp_protocol', `${label} 恢复部分会话失败。`, 502),
-            );
-          }
-        } else if (capabilities?.supportsResumeSession) {
-          found.set(record.rawSessionId, store.summarizeCold(record));
-        }
-      }
-    }
-    return Array.from(found.values());
+  function list(reportIssue?: (error: PierError) => void) {
+    return listAcpSessions(
+      {
+        label,
+        source,
+        locators,
+        store,
+        liveRpcs,
+        openRpc,
+        tierFor,
+        accessFor: (nativeId) => mcp?.access(nativeId),
+        mcpParams,
+        getCapabilities: () => capabilities,
+        hasInitConfig: () => Boolean(initModes.length || models),
+        recordConfig,
+      },
+      reportIssue,
+    );
   }
 
   function checkImages(images: readonly ReplyImage[]) {
@@ -405,14 +356,23 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     );
     const result = decodeAcp(acpSessionInitResult, raw, 'session/new');
     if (!result.sessionId) throw new PierError('acp_protocol', 'ACP Agent 未返回会话 ID。', 502);
-    const entry = manage(locators.register(source, result.sessionId, cwd, []));
+    const title = text.trim().slice(0, 100);
+    const createdAt = new Date().toISOString();
+    const record = locators.register(source, result.sessionId, cwd, [], {
+      title,
+      updatedAt: createdAt,
+      resetSessionState: true,
+    });
+    const entry = store.createFresh(record, capabilities);
     entry.rpc = rpc;
     entry.historyComplete = true;
-    entry.info.title = text.trim().slice(0, 100);
+    entry.info.title = title;
+    entry.info.updatedAt = createdAt;
     const { nativeId } = entry.info;
     if (access) mcp!.remember(nativeId, access, createScope);
     entry.config = rpc.initializeResult ?? {};
     recordConfig(result, entry);
+    store.rememberProbed(rpc, entry.rawSessionId, summary(entry));
     publish({ nativeId, scope: 'session' });
     const stream = creation?.onStream;
     return prompt(

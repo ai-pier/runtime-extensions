@@ -3,6 +3,8 @@ import type { Activity, NativeSession } from '@ai-pier/core';
 import {
   buildSnapshotFromAcpUpdates,
   normalizeTimestamp,
+  type AcpRpc,
+  type AcpSessionUpdate,
   type NegotiatedAcpCapabilities,
 } from './core.ts';
 import type { AcpLocatorRecord, AcpLocatorStore } from './locator.ts';
@@ -15,6 +17,8 @@ export interface AcpManagedStore {
   readonly cache: LRUCache<string, ManagedSession>;
   readonly asReadonlyMap: ReadonlyMap<string, ManagedSession>;
   manage(record: AcpLocatorRecord, capabilities?: NegotiatedAcpCapabilities): ManagedSession;
+  createFresh(record: AcpLocatorRecord, capabilities?: NegotiatedAcpCapabilities): ManagedSession;
+  readPreferredMode(entry: ManagedSession): string | undefined;
   rememberPreferredMode(entry: ManagedSession, mode: string): void;
   forget(rawSessionId: string, publicNativeId: string): void;
   summarizeListed(
@@ -23,6 +27,18 @@ export interface AcpManagedStore {
     capabilities?: NegotiatedAcpCapabilities,
   ): NativeSession & { activity: Activity };
   summarizeCold(record: AcpLocatorRecord): NativeSession & { activity: Activity };
+  getProbed(
+    rpc: AcpRpc,
+    rawSessionId: string,
+  ): (NativeSession & { activity: Activity }) | undefined;
+  rememberProbed(
+    rpc: AcpRpc,
+    rawSessionId: string,
+    item: NativeSession & { activity: Activity },
+  ): void;
+  clearProbedForRpc(rpc: AcpRpc): void;
+  beginProbeReplay(rawSessionId: string, replay: AcpSessionUpdate[]): () => void;
+  recordProbeUpdate(rawSessionId: string, update: AcpSessionUpdate): void;
   isAttached(entry: ManagedSession): boolean;
   clear(): void;
 }
@@ -32,34 +48,42 @@ export function createManagedSessionStore(
   source: string,
 ): AcpManagedStore {
   const cache = new LRUCache<string, ManagedSession>({ max: 100_000 });
-  const preferredModes = new Map<string, string>();
+  const probedByRpc = new WeakMap<AcpRpc, Map<string, NativeSession & { activity: Activity }>>();
+  const probeReplays = new Map<string, AcpSessionUpdate[]>();
+
+  function buildEntry(record: AcpLocatorRecord): ManagedSession {
+    return {
+      rawSessionId: record.rawSessionId,
+      info: {
+        nativeId: record.publicNativeId,
+        cwd: record.cwd,
+        title: record.title,
+        updatedAt: record.updatedAt ?? normalizeTimestamp(null),
+      },
+      additionalDirectories: [...record.additionalDirectories],
+      snapshot: buildSnapshotFromAcpUpdates(record.publicNativeId, []),
+      historyComplete: false,
+      config: {},
+      ...(record.preferredMode && { preferredMode: record.preferredMode }),
+    };
+  }
 
   function manage(
-    {
-      publicNativeId: nativeId,
-      rawSessionId,
-      cwd,
-      additionalDirectories,
-      preferredMode,
-    }: AcpLocatorRecord,
+    record: AcpLocatorRecord,
     capabilities?: NegotiatedAcpCapabilities,
   ): ManagedSession {
+    const { rawSessionId, cwd, additionalDirectories } = record;
     let entry = cache.get(rawSessionId);
-    const savedMode = preferredModes.get(rawSessionId) ?? preferredMode;
     if (!entry) {
       evictIdleSessions(cache, rawSessionId, MANAGED_SESSION_LIMIT - 1, capabilities);
-      entry = {
-        rawSessionId,
-        info: { nativeId, cwd, title: '', updatedAt: normalizeTimestamp(null) },
-        additionalDirectories: [...additionalDirectories],
-        snapshot: buildSnapshotFromAcpUpdates(nativeId, []),
-        historyComplete: false,
-        config: {},
-        ...(savedMode && { preferredMode: savedMode }),
-      };
+      entry = buildEntry(record);
       cache.set(rawSessionId, entry);
     } else {
-      if (savedMode && !entry.preferredMode) entry.preferredMode = savedMode;
+      entry.preferredMode = record.preferredMode;
+      if (record.title && !entry.info.title) entry.info.title = record.title;
+      if (record.updatedAt && record.updatedAt > entry.info.updatedAt) {
+        entry.info.updatedAt = record.updatedAt;
+      }
       if (cache.size > MANAGED_SESSION_LIMIT) {
         evictIdleSessions(cache, rawSessionId, MANAGED_SESSION_LIMIT, capabilities);
       }
@@ -69,20 +93,32 @@ export function createManagedSessionStore(
     return entry;
   }
 
+  function createFresh(
+    record: AcpLocatorRecord,
+    capabilities?: NegotiatedAcpCapabilities,
+  ): ManagedSession {
+    cache.delete(record.rawSessionId);
+    evictIdleSessions(cache, record.rawSessionId, MANAGED_SESSION_LIMIT - 1, capabilities);
+    const entry = buildEntry(record);
+    cache.set(record.rawSessionId, entry);
+    return entry;
+  }
+
+  function readPreferredMode(entry: ManagedSession): string | undefined {
+    const persisted = locators.findByPublicId(source, entry.info.nativeId)?.preferredMode;
+    entry.preferredMode = persisted;
+    return persisted;
+  }
+
   function rememberPreferredMode(entry: ManagedSession, mode: string) {
+    // Persistent locator DB is the single source of truth; write errors MUST propagate.
+    locators.recordPreferredMode(source, entry.info.nativeId, mode);
     entry.preferredMode = mode;
-    preferredModes.set(entry.rawSessionId, mode);
-    try {
-      locators.recordPreferredMode(source, entry.info.nativeId, mode);
-    } catch {
-      // Best-effort durable sync: in-memory preferredModes map still guards eviction within this process.
-    }
   }
 
   function forget(rawSessionId: string, publicNativeId: string) {
     locators.remove(source, publicNativeId);
     cache.delete(rawSessionId);
-    preferredModes.delete(rawSessionId);
   }
 
   function summarizeListed(
@@ -90,10 +126,15 @@ export function createManagedSessionStore(
     meta: { title?: string | null; updatedAt?: string | null },
     capabilities?: NegotiatedAcpCapabilities,
   ): NativeSession & { activity: Activity } {
-    const updated = normalizeTimestamp(meta.updatedAt);
+    const updated = record.updatedAt ?? normalizeTimestamp(meta.updatedAt);
     const existing = cache.peek(record.rawSessionId);
     if (!existing) {
-      return coldSummary(record.publicNativeId, record.cwd, meta.title ?? '', updated);
+      return coldSummary(
+        record.publicNativeId,
+        record.cwd,
+        record.title || meta.title || '',
+        updated,
+      );
     }
     existing.info.cwd = record.cwd;
     existing.additionalDirectories = [...record.additionalDirectories];
@@ -119,23 +160,57 @@ export function createManagedSessionStore(
     if (existing) {
       existing.info.cwd = record.cwd;
       existing.additionalDirectories = [...record.additionalDirectories];
+      if (record.title && !existing.info.title) existing.info.title = record.title;
+      if (record.updatedAt && record.updatedAt > existing.info.updatedAt) {
+        existing.info.updatedAt = record.updatedAt;
+      }
       return summary(existing);
     }
-    return coldSummary(record.publicNativeId, record.cwd, '', normalizeTimestamp(null));
+    return coldSummary(
+      record.publicNativeId,
+      record.cwd,
+      record.title,
+      record.updatedAt ?? normalizeTimestamp(null),
+    );
   }
 
   return {
     cache,
     asReadonlyMap: cache as unknown as ReadonlyMap<string, ManagedSession>,
     manage,
+    createFresh,
+    readPreferredMode,
     rememberPreferredMode,
     forget,
     summarizeListed,
     summarizeCold,
+    getProbed(rpc, rawSessionId) {
+      return probedByRpc.get(rpc)?.get(rawSessionId);
+    },
+    rememberProbed(rpc, rawSessionId, item) {
+      let byId = probedByRpc.get(rpc);
+      if (!byId) {
+        byId = new Map();
+        probedByRpc.set(rpc, byId);
+      }
+      byId.set(rawSessionId, item);
+    },
+    clearProbedForRpc(rpc) {
+      probedByRpc.delete(rpc);
+    },
+    beginProbeReplay(rawSessionId, replay) {
+      probeReplays.set(rawSessionId, replay);
+      return () => {
+        if (probeReplays.get(rawSessionId) === replay) probeReplays.delete(rawSessionId);
+      };
+    },
+    recordProbeUpdate(rawSessionId, update) {
+      probeReplays.get(rawSessionId)?.push(update);
+    },
     isAttached: (entry) => cache.peek(entry.rawSessionId) === entry,
     clear() {
       cache.clear();
-      preferredModes.clear();
+      probeReplays.clear();
     },
   };
 }

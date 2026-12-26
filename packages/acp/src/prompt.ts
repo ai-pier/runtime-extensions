@@ -22,6 +22,7 @@ import {
   resolveAcpSelection,
   type AcpRpc,
   type AcpSessionInitResult,
+  type AcpSessionUpdate,
 } from './core.ts';
 import type { AcpLocatorStore } from './locator.ts';
 
@@ -59,7 +60,9 @@ interface PromptContext {
   publish: (change: NativeChange) => void;
   catalog: (config: AcpSessionInitResult) => ReplyModels;
   recordConfig: (config: AcpSessionInitResult, entry?: ManagedSession) => void;
+  readPreferredMode: (entry: ManagedSession) => string | undefined;
   rememberPreferredMode: (entry: ManagedSession, mode: string) => void;
+  recordProbeUpdate?: (rawSessionId: string, update: AcpSessionUpdate) => void;
 }
 
 export function createPromptHandler({
@@ -71,7 +74,9 @@ export function createPromptHandler({
   publish,
   catalog,
   recordConfig,
+  readPreferredMode,
   rememberPreferredMode,
+  recordProbeUpdate,
 }: PromptContext) {
   function admitTurn(entry: ManagedSession, turn: Turn) {
     if (turn.admitted) return;
@@ -117,15 +122,31 @@ export function createPromptHandler({
     if (!parsed.success) return;
     const { sessionId, update } = parsed.data.params;
     const entry = managed.get(sessionId);
-    if (!entry) return;
+    if (!entry) {
+      if (
+        update.sessionUpdate === 'user_message_chunk' ||
+        update.sessionUpdate === 'agent_message_chunk'
+      ) {
+        recordProbeUpdate?.(sessionId, update);
+      }
+      return;
+    }
     if (entry.rpc && entry.rpc !== rpc && !entry.replay) return;
     const { info, turn } = entry;
     const { nativeId } = info;
     const kind = update.sessionUpdate;
     if (kind === 'session_info_update') {
-      if (typeof update.title === 'string') info.title = update.title;
-      if (typeof update.updatedAt === 'string')
-        info.updatedAt = normalizeTimestamp(update.updatedAt);
+      const nextTitle = typeof update.title === 'string' ? update.title : undefined;
+      const nextUpdatedAt =
+        typeof update.updatedAt === 'string' ? normalizeTimestamp(update.updatedAt) : undefined;
+      if (nextTitle !== undefined) info.title = nextTitle;
+      if (nextUpdatedAt !== undefined) info.updatedAt = nextUpdatedAt;
+      if (nextTitle || nextUpdatedAt) {
+        locators.updateMetadata(source, nativeId, {
+          ...(nextTitle && { title: nextTitle }),
+          ...(nextUpdatedAt && { updatedAt: nextUpdatedAt }),
+        });
+      }
     } else if (kind === 'config_option_update') {
       const result = decodeAcp(acpSessionInitResult, update, kind);
       recordConfig(result, entry);
@@ -248,7 +269,11 @@ export function createPromptHandler({
     );
   }
 
-  async function applyPermissionMode(entry: ManagedSession, mode: string): Promise<string> {
+  async function applyPermissionMode(
+    entry: ManagedSession,
+    mode: string,
+    persist: boolean,
+  ): Promise<string> {
     if (!parsePermissionModesFromAcp(entry.config).some((item) => item.id === mode)) {
       throw new PierError('permission_mode_unavailable', 'ACP Agent 不支持此权限模式。', 409);
     }
@@ -269,7 +294,11 @@ export function createPromptHandler({
       }
     }
     const applied = catalog(entry.config).current?.permissionMode ?? mode;
-    rememberPreferredMode(entry, applied);
+    if (persist) {
+      rememberPreferredMode(entry, applied);
+    } else {
+      entry.preferredMode = applied;
+    }
     return applied;
   }
 
@@ -281,7 +310,7 @@ export function createPromptHandler({
     entry.permissionSwitching = (entry.permissionSwitching ?? 0) + 1;
     try {
       if (entry.rpc && entry.rpc.closed !== true) {
-        const applied = await applyPermissionMode(entry, mode);
+        const applied = await applyPermissionMode(entry, mode, true);
         publish({ nativeId: entry.info.nativeId, scope: 'session' });
         return { permissionMode: applied };
       }
@@ -303,6 +332,7 @@ export function createPromptHandler({
     entry: ManagedSession,
     settings: ReplySettings,
     hasImages: boolean,
+    persistPermissionMode: boolean,
   ) {
     const { rawSessionId: sessionId, config } = entry;
     const current = catalog(config);
@@ -314,7 +344,7 @@ export function createPromptHandler({
     const request = (method: string, params: Record<string, unknown>) =>
       entry.rpc!.request(method, { sessionId, ...params }, { timeoutMs: 10_000 });
     if (permissionMode) {
-      await applyPermissionMode(entry, permissionMode);
+      await applyPermissionMode(entry, permissionMode, persistPermissionMode);
     }
     const modelOption = option('model');
     if (modelOption) {
@@ -352,14 +382,19 @@ export function createPromptHandler({
   ): Promise<Receipt> {
     if (entry.turn || entry.configuring)
       throw new PierError('send_in_progress', '这段会话已有轮次正在执行。', 409);
+    const explicitMode = settings?.permissionMode;
+    const persistedMode = explicitMode ? undefined : readPreferredMode(entry);
     const effectiveSettings =
-      !settings?.permissionMode && entry.preferredMode
-        ? { ...settings, permissionMode: entry.preferredMode }
-        : settings;
+      !explicitMode && persistedMode ? { ...settings, permissionMode: persistedMode } : settings;
     if (effectiveSettings) {
       entry.configuring = true;
       try {
-        await applySessionSettings(entry, effectiveSettings, images.length > 0);
+        await applySessionSettings(
+          entry,
+          effectiveSettings,
+          images.length > 0,
+          Boolean(explicitMode),
+        );
       } finally {
         entry.configuring = false;
       }
