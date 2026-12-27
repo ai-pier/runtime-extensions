@@ -46,7 +46,33 @@ const notice = z.object({
   }),
 });
 
-const firstText = z.tuple([z.object({ type: z.literal('text'), text: z.string() })]);
+export interface ExpectedFirstInput {
+  text?: string;
+  imageUrls?: readonly string[];
+}
+
+const firstTextPart = z.object({ type: z.literal('text'), text: z.string() });
+const firstImagePart = z.object({ type: z.literal('image'), url: z.string() });
+const syntheticLegacyItemId = /^item-\d+$/;
+
+function matchesFirstInput(rawContent: unknown, expected: ExpectedFirstInput): boolean {
+  if (!Array.isArray(rawContent)) return false;
+  const expectedParts: ({ kind: 'text'; text: string } | { kind: 'image'; url: string })[] = [];
+  if (expected.text) expectedParts.push({ kind: 'text', text: expected.text });
+  for (const url of expected.imageUrls ?? []) expectedParts.push({ kind: 'image', url });
+  if (expectedParts.length === 0 || rawContent.length !== expectedParts.length) return false;
+  for (let i = 0; i < expectedParts.length; i++) {
+    const want = expectedParts[i];
+    if (want.kind === 'text') {
+      const parsed = firstTextPart.safeParse(rawContent[i]);
+      if (!parsed.success || parsed.data.text !== want.text) return false;
+    } else {
+      const parsed = firstImagePart.safeParse(rawContent[i]);
+      if (!parsed.success || parsed.data.url !== want.url) return false;
+    }
+  }
+  return true;
+}
 
 /** Install before turn/start so that an early native input event cannot be lost. */
 export function observeFirstInput(rpc: CodexRpc, nativeId: string) {
@@ -76,34 +102,36 @@ export function observeFirstInput(rpc: CodexRpc, nativeId: string) {
     if (turnId === waitingFor) events.emit('ready');
   });
   return {
-    async confirm(
-      turnId: string,
-      expectedText: string | undefined,
-      read: () => Promise<FullThread>,
-    ) {
+    async confirm(turnId: string, expected: ExpectedFirstInput, read: () => Promise<FullThread>) {
       waitingFor = turnId;
       if (!disconnected && !inputs.has(turnId))
         await once(events, 'ready', { signal: AbortSignal.timeout(15_000) });
 
-      // A complete native text item proves the input on this admitted turn. History
+      // A complete native user item proves the input on this admitted turn. History
       // publication is asynchronous. Never replace conflicting evidence with a read.
       const observed = inputs.get(turnId);
       let input = observed;
-      if (expectedText === undefined || observed?.content === undefined) {
+      if (observed?.content === undefined) {
         if (disconnected)
           throw new PierError('codex_disconnected', 'Codex 在确认历史前断开。', 503);
         const stored = await read();
         input = stored.turns
           .find((t) => t.id === turnId)
           ?.items.find((i) => i.type === 'userMessage');
-        if (!input || (observed && observed.id !== input.id))
+        // Codex legacy thread/read synthesizes sequential item-N IDs (e.g. "item-1")
+        // whereas live item/completed notifications emit native UUID item IDs.
+        const legacySyntheticIdMatch =
+          observed !== undefined &&
+          observed.id.trim().length > 0 &&
+          input !== undefined &&
+          stored.historyMode !== 'paginated' &&
+          syntheticLegacyItemId.test(input.id) &&
+          !syntheticLegacyItemId.test(observed.id);
+        if (!input || (observed && observed.id !== input.id && !legacySyntheticIdMatch))
           throw new PierError('codex_creation_history', '新会话尚未确认首条输入。', 502);
       }
-      if (expectedText !== undefined) {
-        const content = firstText.safeParse(input?.content);
-        if (!input?.id.trim() || !content.success || content.data[0].text !== expectedText)
-          throw new PierError('codex_creation_input', '新会话的首条输入与请求不一致。', 502);
-      }
+      if (!input?.id.trim() || !matchesFirstInput(input.content, expected))
+        throw new PierError('codex_creation_input', '新会话的首条输入与请求不一致。', 502);
     },
     close: stop,
   };

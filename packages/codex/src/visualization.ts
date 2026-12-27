@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
-import { extname, isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import { PierError } from '@ai-pier/core';
 import { z } from 'zod';
 import { readRegularFile } from './local-file.ts';
@@ -73,6 +73,50 @@ function unavailable(): never {
 function tooLarge(): never {
   throw new PierError('visualization_too_large', '该可视化超过 1 MiB。', 413);
 }
+function isHtmlFile(name: string): boolean {
+  return !!name && ['.html', '.htm'].includes(extname(name).toLowerCase());
+}
+
+function isPermittedCodexHomeViz(homeRoot: string, t: FullThread, path: string): boolean {
+  const rel = relative(join(homeRoot, 'visualizations'), path);
+  if (!rel || rel.startsWith('..' + sep) || rel === '..' || isAbsolute(rel)) return false;
+  const [year, month, day, owner, name, ...more] = rel.split(sep);
+  const scoped = owner === t.id || (!!t.parentThreadId && owner === t.sessionId);
+  return (
+    !more.length &&
+    /^\d{4}$/.test(year) &&
+    /^(0[1-9]|1[012])$/.test(month) &&
+    /^(0[1-9]|[12]\d|3[01])$/.test(day) &&
+    scoped &&
+    isHtmlFile(name)
+  );
+}
+
+const ALLOWED_WORKSPACE_VIZ_ROOTS = new Set(['visualizations', 'work']);
+
+function isInsideRoot(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return !!rel && !rel.startsWith('..' + sep) && rel !== '..' && !isAbsolute(rel);
+}
+
+function isPermittedWorkspaceViz(
+  cwdRoot: string,
+  homeRoot: string | undefined,
+  path: string,
+): boolean {
+  // Never permit filesystem root as a visualization boundary.
+  if (cwdRoot === dirname(cwdRoot)) return false;
+  // Paths under codexHome must satisfy strict thread-scoped isPermittedCodexHomeViz only.
+  if (homeRoot !== undefined && isInsideRoot(homeRoot, path)) return false;
+  if (!isInsideRoot(cwdRoot, path)) return false;
+  const segments = relative(cwdRoot, path).split(sep);
+  // Require a dedicated visualization/work output directory under cwd (never stray top-level HTML)
+  // and block hidden dot-directories/files (.codex, .git, .ssh, .env, etc.).
+  if (segments.length < 2 || !ALLOWED_WORKSPACE_VIZ_ROOTS.has(segments[0])) return false;
+  if (segments.some((segment) => !segment || segment.startsWith('.'))) return false;
+  return isHtmlFile(segments[segments.length - 1]);
+}
+
 export async function readVisualization(home: string, t: FullThread, key: string): Promise<string> {
   for (const turn of t.turns)
     for (const item of turn.items) {
@@ -81,28 +125,17 @@ export async function readVisualization(home: string, t: FullThread, key: string
         (p) => 'ref' in p && p.ref.key === key,
       );
       if (!match || !('ref' in match)) continue;
-      const root = await realpath(home);
+      const homeRoot = await realpath(home).catch(() => undefined);
+      const cwdRoot = t.cwd ? await realpath(t.cwd).catch(() => undefined) : undefined;
+      if (!homeRoot && !cwdRoot) return unavailable();
       const bytes = await readRegularFile(
         match.ref.path,
         1 << 20,
         unavailable,
         tooLarge,
-        (path) => {
-          const [year, month, day, owner, name, ...more] = relative(
-            join(root, 'visualizations'),
-            path,
-          ).split(sep);
-          const scoped = owner === t.id || (!!t.parentThreadId && owner === t.sessionId);
-          return (
-            !more.length &&
-            /^\d{4}$/.test(year) &&
-            /^(0[1-9]|1[012])$/.test(month) &&
-            /^(0[1-9]|[12]\d|3[01])$/.test(day) &&
-            scoped &&
-            !!name &&
-            ['.html', '.htm'].includes(extname(name).toLowerCase())
-          );
-        },
+        (path) =>
+          (homeRoot !== undefined && isPermittedCodexHomeViz(homeRoot, t, path)) ||
+          (cwdRoot !== undefined && isPermittedWorkspaceViz(cwdRoot, homeRoot, path)),
       );
       try {
         return new TextDecoder('utf-8', { fatal: true }).decode(bytes);

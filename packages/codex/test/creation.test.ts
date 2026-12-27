@@ -24,7 +24,12 @@ const admission = { turn: { id: turn.id } };
 const receipt = { nativeId: thread.id, turnId: turn.id };
 const unconfirmed = { code: 'delivery_unknown', status: 502 };
 
-function create(frames: unknown[], result: unknown = admission, history?: unknown) {
+function create(
+  frames: unknown[],
+  result: unknown = admission,
+  history?: unknown,
+  options?: { text?: string; images?: { mediaType: 'image/png' | 'image/jpeg'; data: string }[] },
+) {
   const calls: { method: string; params: Record<string, unknown> }[] = [];
   const observers = new Set<(frame: unknown) => void>();
   const rpc: CodexRpc = {
@@ -46,7 +51,13 @@ function create(frames: unknown[], result: unknown = admission, history?: unknow
     },
   };
   const adapter = createCodexAdapter({ rpc });
-  const creating = adapter.create!(thread.cwd, content[0].text);
+  const text = options?.text ?? content[0].text;
+  const images = options?.images ?? [];
+  const expectedInput = [
+    ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
+    ...images.map((img) => ({ type: 'image', url: `data:${img.mediaType};base64,${img.data}` })),
+  ];
+  const creating = adapter.create!(thread.cwd, text, images);
   return {
     creating,
     check(read: boolean) {
@@ -55,7 +66,7 @@ function create(frames: unknown[], result: unknown = admission, history?: unknow
         ['thread/start', 'turn/start', ...(read ? ['thread/read'] : [])],
       );
       assert.equal(calls[1].params.threadId, thread.id);
-      assert.deepEqual(calls[1].params.input, content);
+      assert.deepEqual(calls[1].params.input, expectedInput);
       if (read) assert.deepEqual(calls[2].params, { threadId: thread.id, includeTurns: true });
       assert.equal(observers.size, 0);
     },
@@ -139,4 +150,142 @@ test('turn-end and sparse item notices require the matching first native user it
     await assert.rejects(creating, unconfirmed);
     check(true);
   }
+});
+
+test('first input with images confirms directly from item/completed without redundant thread/read', async () => {
+  const png =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=';
+  const jpg = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a';
+  const textAndImagesContent = [
+    { type: 'text', text: 'check this racing line', text_elements: [] },
+    { type: 'image', url: `data:image/jpeg;base64,${jpg}`, detail: null },
+    { type: 'image', url: `data:image/png;base64,${png}`, detail: null },
+  ];
+  const liveItem = {
+    id: '01a2b6b7-636a-78d3-a5bf-9647a9c00cd5',
+    type: 'userMessage',
+    content: textAndImagesContent,
+  };
+  const liveNotice = {
+    method: 'item/completed',
+    params: { threadId: thread.id, turnId: turn.id, item: liveItem },
+  };
+  const withText = create([liveNotice], admission, undefined, {
+    text: 'check this racing line',
+    images: [
+      { mediaType: 'image/jpeg', data: jpg },
+      { mediaType: 'image/png', data: png },
+    ],
+  });
+  assert.deepEqual(await withText.creating, receipt);
+  withText.check(false);
+
+  const imageOnlyNotice = {
+    method: 'item/completed',
+    params: {
+      threadId: thread.id,
+      turnId: turn.id,
+      item: {
+        id: '01a2b6b7-636a-78d3-a5bf-9647a9c00cd6',
+        type: 'userMessage',
+        content: [{ type: 'image', url: `data:image/png;base64,${png}`, detail: null }],
+      },
+    },
+  };
+  const imageOnly = create([imageOnlyNotice], admission, undefined, {
+    text: '',
+    images: [{ mediaType: 'image/png', data: png }],
+  });
+  assert.deepEqual(await imageOnly.creating, receipt);
+  imageOnly.check(false);
+
+  // Mismatched image URL on item/completed is rejected immediately without falling back to thread/read.
+  const wrongImage = create(
+    [
+      {
+        ...imageOnlyNotice,
+        params: {
+          ...imageOnlyNotice.params,
+          item: {
+            ...imageOnlyNotice.params.item,
+            content: [{ type: 'image', url: 'data:image/png;base64,DIFFERENT', detail: null }],
+          },
+        },
+      },
+    ],
+    admission,
+    {
+      ...thread,
+      historyMode: 'legacy',
+      turns: [{ ...turn, items: [imageOnlyNotice.params.item] }],
+    },
+    { text: '', images: [{ mediaType: 'image/png', data: png }] },
+  );
+  await assert.rejects(wrongImage.creating, unconfirmed);
+  wrongImage.check(false);
+});
+
+test('sparse item/completed with native UUID confirms legacy thread/read synthetic item-1 but still rejects spoofed or paginated IDs', async () => {
+  const png =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=';
+  const nativeUuid = '01a2b6b7-636a-78d3-a5bf-9647a9c00cd5';
+  const sparseUuid = {
+    method: 'item/completed',
+    params: { threadId: thread.id, turnId: turn.id, item: { id: nativeUuid, type: 'userMessage' } },
+  };
+  const storedContent = [
+    { type: 'text', text: 'first input', text_elements: [] },
+    { type: 'image', url: `data:image/png;base64,${png}`, detail: null },
+  ];
+  const syntheticItem = { id: 'item-1', type: 'userMessage', content: storedContent };
+
+  // Legacy historyMode (and older app-servers omitting historyMode) synthesize item-1 on thread/read.
+  for (const historyMode of ['legacy', undefined] as const) {
+    const ok = create(
+      [sparseUuid],
+      admission,
+      {
+        ...thread,
+        ...(historyMode ? { historyMode } : {}),
+        turns: [{ ...turn, items: [syntheticItem] }],
+      },
+      { text: 'first input', images: [{ mediaType: 'image/png', data: png }] },
+    );
+    assert.deepEqual(await ok.creating, receipt);
+    ok.check(true);
+  }
+
+  // Paginated historyMode must NOT accept synthetic item-1 mismatch.
+  const paginatedMismatch = create(
+    [sparseUuid],
+    admission,
+    { ...thread, historyMode: 'paginated', turns: [{ ...turn, items: [syntheticItem] }] },
+    { text: 'first input', images: [{ mediaType: 'image/png', data: png }] },
+  );
+  await assert.rejects(paginatedMismatch.creating, unconfirmed);
+  paginatedMismatch.check(true);
+
+  // Empty observed.id cannot bypass validation via synthetic item-1.
+  const emptyObservedId = create(
+    [{ ...sparseUuid, params: { ...sparseUuid.params, item: { id: '   ', type: 'userMessage' } } }],
+    admission,
+    { ...thread, historyMode: 'legacy', turns: [{ ...turn, items: [syntheticItem] }] },
+    { text: 'first input', images: [{ mediaType: 'image/png', data: png }] },
+  );
+  await assert.rejects(emptyObservedId.creating, unconfirmed);
+  emptyObservedId.check(true);
+
+  // Mismatched content still rejects even when legacy synthetic item-1 ID matches.
+  const wrongStoredContent = create(
+    [sparseUuid],
+    admission,
+    {
+      ...thread,
+      historyMode: 'legacy',
+      turns: [{ ...turn, items: [{ ...syntheticItem, content }] }],
+    },
+    { text: 'first input', images: [{ mediaType: 'image/png', data: png }] },
+  );
+  await assert.rejects(wrongStoredContent.creating, unconfirmed);
+  wrongStoredContent.check(true);
 });

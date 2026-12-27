@@ -1276,6 +1276,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       );
       if (observedRpc === rpc) controlSubscriptions.add(nativeId);
       const firstInput = observeFirstInput(rpc, nativeId);
+      const imageUrls = images.map((i) => 'data:' + i.mediaType + ';base64,' + i.data);
       let acceptedTurn: string | undefined;
       try {
         const result = decode(
@@ -1293,17 +1294,16 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
             ...(effectiveEffort && { effort: effectiveEffort }),
             input: [
               ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
-              ...images.map((i) => ({
-                type: 'image',
-                url: 'data:' + i.mediaType + ';base64,' + i.data,
-              })),
+              ...imageUrls.map((url) => ({ type: 'image', url })),
             ],
           }),
           'turn/start',
         );
         acceptedTurn = result.turn.id;
-        await firstInput.confirm(acceptedTurn, images.length ? undefined : text, () =>
-          readThread(rpc, nativeId, fullThread, true),
+        await firstInput.confirm(
+          acceptedTurn,
+          { ...(text && { text }), ...(imageUrls.length && { imageUrls }) },
+          () => readThread(rpc, nativeId, fullThread, true),
         );
         if (settings?.permissionMode) rememberedPermissions.set(nativeId, settings.permissionMode);
         return { nativeId, turnId: acceptedTurn };
