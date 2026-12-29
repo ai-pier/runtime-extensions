@@ -9,6 +9,7 @@ import {
   type ReplySettings,
   type StdioMcpServer,
 } from '@ai-pier/core';
+import { isValidDshNativeId } from './config.ts';
 
 const configValueSchema = z.object({
   value: z.string(),
@@ -64,7 +65,7 @@ export const dshInitializeResultSchema = z.looseObject({
 });
 
 export const dshSessionNewResultSchema = z.looseObject({
-  sessionId: z.string().min(1),
+  sessionId: z.string().refine(isValidDshNativeId, 'invalid nativeId format'),
   configOptions: z.array(dshConfigOptionSchema).optional(),
 });
 
@@ -284,6 +285,17 @@ export function parseDshConfigOptions(
   };
 }
 
+/** Return a session-independent copy of advertised config options with `currentValue` stripped. */
+export function stripConfigCurrentValues(
+  configOptions: readonly DshConfigOption[] | undefined,
+): DshConfigOption[] | undefined {
+  if (!configOptions || configOptions.length === 0) return undefined;
+  return configOptions.map((opt) => ({
+    ...opt,
+    currentValue: undefined,
+  }));
+}
+
 export function mapJsonRpcError(method: string, error: unknown): PierError {
   if (error instanceof PierError) return error;
   const errObj =
@@ -313,6 +325,9 @@ export function mapJsonRpcError(method: string, error: unknown): PierError {
   }
   if (/timeout|timed out/i.test(message)) {
     return new PierError('request_timeout', `DeepSeek Harness ${method} 请求超时。`, 504);
+  }
+  if (/ACP disconnected|ACP client closing|ACP 连接已关闭/i.test(message)) {
+    return new PierError('dsh_disconnected', 'DeepSeek Harness ACP 连接已断开。', 503);
   }
   return new PierError('dsh_protocol', `DeepSeek Harness ${method} 失败：${message}`, 502);
 }

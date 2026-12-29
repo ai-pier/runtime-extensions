@@ -23,6 +23,7 @@ import { cliNotInstalledError } from './config.ts';
 
 export {
   parseDshConfigOptions,
+  stripConfigCurrentValues,
   toDshAcpMcpServers,
   type DshAcpStdioMcpServer,
   type DshConfigOption,
@@ -36,7 +37,6 @@ export {
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const PROMPT_TIMEOUT_MS = 10 * 60 * 1000;
 const CLOSE_GRACE_MS = 1_500;
-const STDERR_TAIL_LIMIT = 2_048;
 
 export interface DshAcpClientHandlers {
   onUpdate(params: DshSessionUpdateParams): void;
@@ -55,11 +55,12 @@ export interface DshAcpClientOptions {
 
 export class DshAcpClient {
   private readonly child: ChildProcessWithoutNullStreams;
+  private readonly rpcClient: JSONRPCClient;
   private readonly rpc: JSONRPCServerAndClient;
   private readonly handlers: DshAcpClientHandlers;
   private readonly requestTimeoutMs: number;
   private readonly activeTimers = new Set<NodeJS.Timeout>();
-  private stderrTail = '';
+  private readonly pendingIds = new Set<JSONRPCID>();
   private nextRequestId = 1;
   private closed = false;
   private disconnectedNotified = false;
@@ -95,7 +96,7 @@ export class DshAcpClient {
       return this.handlers.onPermissionRequest(parsed.data);
     });
 
-    const client = new JSONRPCClient(
+    this.rpcClient = new JSONRPCClient(
       (payload) => {
         if (this.closed || !this.child.stdin.writable) {
           return Promise.reject(
@@ -104,7 +105,7 @@ export class DshAcpClient {
         }
         return new Promise<void>((resolveWrite, rejectWrite) => {
           this.child.stdin.write(`${JSON.stringify(payload)}\n`, 'utf8', (err) => {
-            if (err) rejectWrite(new PierError('dsh_disconnected', err.message, 503));
+            if (err) rejectWrite(new PierError('dsh_disconnected', 'ACP stdin closed.', 503));
             else resolveWrite();
           });
         });
@@ -112,12 +113,10 @@ export class DshAcpClient {
       () => this.nextRequestId++,
     );
 
-    this.rpc = new JSONRPCServerAndClient(server, client);
+    this.rpc = new JSONRPCServerAndClient(server, this.rpcClient);
 
-    this.child.stderr.on('data', (chunk: Buffer | string) => {
-      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-      this.stderrTail = (this.stderrTail + text).slice(-STDERR_TAIL_LIMIT);
-    });
+    // Drain stderr without leaking raw subprocess stderr into caller-facing error messages.
+    this.child.stderr.resume();
 
     const lineStream = this.child.stdout.pipe(split2());
     lineStream.on('data', (line: string) => {
@@ -131,6 +130,13 @@ export class DshAcpClient {
         throw error;
       }
       if (frame && typeof frame === 'object') {
+        const rec = frame as { id?: unknown; result?: unknown; error?: unknown };
+        if (
+          (rec.result !== undefined || rec.error !== undefined) &&
+          (typeof rec.id === 'number' || typeof rec.id === 'string')
+        ) {
+          this.pendingIds.delete(rec.id);
+        }
         void this.rpc
           .receiveAndSend(frame as Parameters<JSONRPCServerAndClient['receiveAndSend']>[0])
           .catch((error: unknown) => {
@@ -143,19 +149,18 @@ export class DshAcpClient {
       }
     });
     lineStream.on('error', () => {
-      this.handleDisconnect('stdout stream error');
+      this.handleDisconnect('stdout_stream_error');
     });
 
-    this.child.stdin.on('error', (error) => {
-      this.handleDisconnect(`stdin error: ${error.message}`);
+    this.child.stdin.on('error', () => {
+      this.handleDisconnect('stdin_stream_error');
     });
-    this.child.once('error', (error) => {
-      this.handleDisconnect(`process error: ${error.message}`);
+    this.child.once('error', (error: NodeJS.ErrnoException) => {
+      this.handleDisconnect(`process_error:${error.code ?? 'unknown'}`);
     });
     this.child.once('exit', (code, signal) => {
-      this.handleDisconnect(
-        `process exited (${code !== null ? `code ${code}` : `signal ${signal ?? 'unknown'}`})`,
-      );
+      const summary = code !== null ? `exit_code:${code}` : `signal:${signal ?? 'unknown'}`;
+      this.handleDisconnect(summary);
     });
   }
 
@@ -171,6 +176,14 @@ export class DshAcpClient {
     return this.child.pid;
   }
 
+  get pendingRequestCount(): number {
+    return this.pendingIds.size;
+  }
+
+  get activeTimerCount(): number {
+    return this.activeTimers.size;
+  }
+
   static async connect(options: DshAcpClientOptions): Promise<DshAcpClient> {
     let child: ChildProcessWithoutNullStreams;
     try {
@@ -183,11 +196,7 @@ export class DshAcpClient {
     } catch (error) {
       const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
       if (code === 'ENOENT') throw cliNotInstalledError();
-      throw new PierError(
-        'dsh_unavailable',
-        `无法启动 DeepSeek Harness ACP 服务：${error instanceof Error ? error.message : String(error)}`,
-        503,
-      );
+      throw new PierError('dsh_unavailable', '无法启动 DeepSeek Harness ACP 服务。', 503);
     }
 
     await new Promise<void>((resolveSpawn, rejectSpawn) => {
@@ -206,7 +215,7 @@ export class DshAcpClient {
       };
       const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
         cleanup();
-        rejectSpawn(new Error(`dsh exited during startup (${code ?? signal ?? 'unknown'})`));
+        rejectSpawn(new Error(`startup_exit:${code ?? signal ?? 'unknown'}`));
       };
       child.once('spawn', onSpawn);
       child.once('error', onError);
@@ -214,11 +223,7 @@ export class DshAcpClient {
     }).catch((error: unknown) => {
       const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
       if (code === 'ENOENT') throw cliNotInstalledError();
-      throw new PierError(
-        'dsh_unavailable',
-        `无法启动 DeepSeek Harness ACP 服务：${error instanceof Error ? error.message : String(error)}`,
-        503,
-      );
+      throw new PierError('dsh_unavailable', '无法启动 DeepSeek Harness ACP 服务。', 503);
     });
 
     const instance = new DshAcpClient(
@@ -241,9 +246,9 @@ export class DshAcpClient {
     this.closed = true;
     for (const timer of this.activeTimers) clearTimeout(timer);
     this.activeTimers.clear();
-    const detail = this.stderrTail.trim() ? `${reason}: ${this.stderrTail.trim()}` : reason;
-    this.rpc.rejectAllPendingRequests(`DeepSeek Harness ACP disconnected (${detail})`);
-    this.handlers.onDisconnect(detail);
+    this.pendingIds.clear();
+    this.rpc.rejectAllPendingRequests(`DeepSeek Harness ACP disconnected (${reason})`);
+    this.handlers.onDisconnect(reason);
   }
 
   async request<T>(
@@ -257,11 +262,20 @@ export class DshAcpClient {
     }
     const timeoutMs = options?.timeoutMs ?? this.requestTimeoutMs;
     const assignedId = this.nextRequestId;
+    this.pendingIds.add(assignedId);
     options?.onAssignedId?.(assignedId);
+
     let timer: NodeJS.Timeout | undefined;
     try {
       const raw = await new Promise<unknown>((resolveReq, rejectReq) => {
         timer = setTimeout(() => {
+          this.pendingIds.delete(assignedId);
+          // Evict the timed-out request from json-rpc-2.0's internal idToResolveMap as well.
+          this.rpcClient.receive({
+            jsonrpc: '2.0',
+            id: assignedId,
+            error: { code: -32001, message: 'request_timeout' },
+          });
           rejectReq(new PierError('request_timeout', `DeepSeek Harness ${method} 请求超时。`, 504));
         }, timeoutMs);
         timer.unref();
@@ -270,6 +284,10 @@ export class DshAcpClient {
       });
       const parsed = schema.safeParse(raw);
       if (!parsed.success) {
+        const invalidId = parsed.error.issues.some((i) => i.message === 'invalid nativeId format');
+        if (invalidId) {
+          throw new PierError('invalid_native_id', 'DeepSeek Harness 返回了非法会话标识。', 502);
+        }
         throw new PierError(
           'dsh_protocol',
           `DeepSeek Harness 返回了无法识别的 ${method} 响应。`,
@@ -280,6 +298,7 @@ export class DshAcpClient {
     } catch (error) {
       throw mapJsonRpcError(method, error);
     } finally {
+      this.pendingIds.delete(assignedId);
       if (timer) {
         clearTimeout(timer);
         this.activeTimers.delete(timer);
@@ -373,6 +392,7 @@ export class DshAcpClient {
       this.closed = true;
       for (const timer of this.activeTimers) clearTimeout(timer);
       this.activeTimers.clear();
+      this.pendingIds.clear();
       this.rpc.rejectAllPendingRequests('DeepSeek Harness ACP client closing');
       if (wasOpen && this.child.stdin.writable) this.child.stdin.end();
       if (this.child.exitCode === null && this.child.signalCode === null) {
@@ -402,7 +422,7 @@ export class DshAcpClient {
           killTimer.unref();
         });
       }
-      this.handleDisconnect('client closed');
+      this.handleDisconnect('client_closed');
     })();
     return this.closePromise;
   }

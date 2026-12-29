@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import {
-  classifyTurnFailure,
   PierError,
   type Approval,
   type Decision,
@@ -18,16 +17,20 @@ import {
 import {
   DshAcpClient,
   parseDshConfigOptions,
+  stripConfigCurrentValues,
   toDshAcpMcpServers,
   type DshAcpStdioMcpServer,
   type DshConfigOption,
 } from './acp-client.ts';
-import type { DshConfig } from './config.ts';
+import { assertValidDshNativeId, type DshConfig } from './config.ts';
 import {
   applyLiveSettings,
   disconnectAllLiveSessions,
   enqueuePermissionRequest,
   formatPromptBlocks,
+  probeDshModelsIsolated,
+  settlePromptError,
+  settlePromptSuccess,
 } from './live-controls.ts';
 import {
   applyLiveSessionUpdate,
@@ -37,15 +40,19 @@ import {
 } from './live-projection.ts';
 import type { DshTranscriptSnapshot } from './transcript.ts';
 
+const DEFAULT_INTERRUPT_TIMEOUT_MS = 5_000;
+
 export class DshSessionManager {
   private readonly config: DshConfig;
   private readonly mcp?: SessionMcpProvider;
   private readonly publish: (change: NativeChange) => void;
   private readonly observerId = randomUUID();
   private readonly sessions = new Map<string, LiveSessionState>();
+  private readonly activatingBySession = new Map<string, Promise<void>>();
   private client?: DshAcpClient;
   private connecting?: Promise<DshAcpClient>;
-  private cachedConfigOptions?: DshConfigOption[];
+  /** Session-agnostic model/effort catalog with `currentValue` stripped to prevent cross-session leakage. */
+  private cachedCatalogOptions?: DshConfigOption[];
   private closed = false;
 
   constructor(options: {
@@ -66,6 +73,14 @@ export class DshSessionManager {
     return Boolean(this.mcp);
   }
 
+  get pendingRequestCount(): number {
+    return this.client?.pendingRequestCount ?? 0;
+  }
+
+  get activeTimerCount(): number {
+    return this.client?.activeTimerCount ?? 0;
+  }
+
   getSession(nativeId: string): LiveSessionState | undefined {
     return this.sessions.get(nativeId);
   }
@@ -80,6 +95,11 @@ export class DshSessionManager {
     }
   }
 
+  private recordCatalogTemplate(options: readonly DshConfigOption[] | undefined): void {
+    const stripped = stripConfigCurrentValues(options);
+    if (stripped) this.cachedCatalogOptions = stripped;
+  }
+
   private async ensureClient(cwd?: string): Promise<DshAcpClient> {
     this.assertOpen();
     if (this.client && !this.client.isClosed) return this.client;
@@ -89,18 +109,20 @@ export class DshSessionManager {
         args: this.config.args,
         env: this.config.childEnv,
         cwd,
+        requestTimeoutMs: this.config.requestTimeoutMs,
         handlers: {
           onUpdate: (params) => {
             const session = this.sessions.get(params.sessionId);
             if (!session) return;
             applyLiveSessionUpdate(session, params, this.observerId, this.publish, (opts) => {
-              this.cachedConfigOptions = opts;
+              this.recordCatalogTemplate(opts);
             });
           },
           onPermissionRequest: (params) =>
             enqueuePermissionRequest(this.sessions.get(params.sessionId), params, this.publish),
           onDisconnect: () => {
             this.client = undefined;
+            this.activatingBySession.clear();
             disconnectAllLiveSessions(this.sessions.values(), this.publish);
           },
         },
@@ -150,19 +172,59 @@ export class DshSessionManager {
 
   async createModels(cwd: string): Promise<ReplyModels> {
     this.assertOpen();
-    if (this.cachedConfigOptions) {
-      const parsed = parseDshConfigOptions(this.cachedConfigOptions, this.supportsImageInput);
+    if (this.cachedCatalogOptions) {
+      const parsed = parseDshConfigOptions(this.cachedCatalogOptions, this.supportsImageInput);
       if (parsed.replyModels.models.length > 0) return parsed.replyModels;
     }
     await this.validateCwd(cwd);
-    const client = await this.ensureClient(cwd);
-    const created = await client.newSession(cwd, []);
-    this.cachedConfigOptions = created.configOptions;
-    await client.closeSession(created.sessionId).catch((error: unknown) => {
-      process.emitWarning(`DSH probe session/close failed: ${String(error)}`, { code: 'DSH_ACP' });
-    });
+    return probeDshModelsIsolated(this.config, cwd, (opts) => this.recordCatalogTemplate(opts));
+  }
+
+  private async ensureSessionActivated(
+    client: DshAcpClient,
+    session: LiveSessionState,
+  ): Promise<void> {
+    if (session.activatedOnClient) return;
+    const inflight = this.activatingBySession.get(session.nativeId);
+    if (inflight) {
+      await inflight;
+      return;
+    }
+    const promise = (async () => {
+      if (!session.cwd) {
+        throw new PierError('session_resume_unavailable', '会话缺少工作目录，无法恢复。', 409);
+      }
+      const mcpServers = this.mcpServersFor(this.mcp?.access(session.nativeId), {
+        nativeId: session.nativeId,
+      });
+      const resumed = await client.resumeSession(session.nativeId, session.cwd, mcpServers);
+      session.activatedOnClient = true;
+      session.configOptions = resumed.configOptions;
+      this.recordCatalogTemplate(resumed.configOptions);
+    })();
+    this.activatingBySession.set(session.nativeId, promise);
+    try {
+      await promise;
+    } finally {
+      if (this.activatingBySession.get(session.nativeId) === promise) {
+        this.activatingBySession.delete(session.nativeId);
+      }
+    }
+  }
+
+  async replyModels(nativeId: string, cwd: string, title = ''): Promise<ReplyModels> {
+    this.assertOpen();
+    assertValidDshNativeId(nativeId);
+    const live = this.sessions.get(nativeId);
+    if (live?.configOptions) {
+      const parsed = parseDshConfigOptions(live.configOptions, this.supportsImageInput);
+      if (parsed.replyModels.models.length > 0) return parsed.replyModels;
+    }
+    const client = await this.ensureClient(cwd || undefined);
+    const entry = this.upsertLiveSession(nativeId, cwd, title);
+    await this.ensureSessionActivated(client, entry);
     const parsed = parseDshConfigOptions(
-      created.configOptions,
+      entry.configOptions,
       client.capabilities.supportsImageInput,
     );
     if (parsed.replyModels.models.length === 0) {
@@ -173,34 +235,6 @@ export class DshSessionManager {
       );
     }
     return parsed.replyModels;
-  }
-
-  async replyModels(nativeId: string, cwd: string): Promise<ReplyModels> {
-    this.assertOpen();
-    const live = this.sessions.get(nativeId);
-    if (live?.configOptions) {
-      const parsed = parseDshConfigOptions(live.configOptions, this.supportsImageInput);
-      if (parsed.replyModels.models.length > 0) return parsed.replyModels;
-    }
-    if (this.cachedConfigOptions) {
-      const parsed = parseDshConfigOptions(this.cachedConfigOptions, this.supportsImageInput);
-      if (parsed.replyModels.models.length > 0) return parsed.replyModels;
-    }
-    const client = await this.ensureClient(cwd || undefined);
-    if (!live?.activatedOnClient && cwd) {
-      const mcpServers = this.mcpServersFor(this.mcp?.access(nativeId), { nativeId });
-      const resumed = await client.resumeSession(nativeId, cwd, mcpServers);
-      const entry = this.upsertLiveSession(nativeId, cwd, '');
-      entry.activatedOnClient = true;
-      entry.configOptions = resumed.configOptions;
-      this.cachedConfigOptions = resumed.configOptions;
-      const parsed = parseDshConfigOptions(
-        resumed.configOptions,
-        client.capabilities.supportsImageInput,
-      );
-      if (parsed.replyModels.models.length > 0) return parsed.replyModels;
-    }
-    throw new PierError('reply_settings_unavailable', 'DeepSeek Harness 未返回可用模型列表。', 409);
   }
 
   private upsertLiveSession(nativeId: string, cwd: string, title: string): LiveSessionState {
@@ -237,7 +271,7 @@ export class DshSessionManager {
   ): Promise<Receipt> {
     const blocks = formatPromptBlocks(text, images, client.capabilities.supportsImageInput);
     await applyLiveSettings(client, session, settings, (opts) => {
-      this.cachedConfigOptions = opts;
+      this.recordCatalogTemplate(opts);
     });
 
     const turnId = `live-turn-${randomUUID().slice(0, 8)}`;
@@ -266,6 +300,12 @@ export class DshSessionManager {
     session.updatedAt = startedAt;
     session.recencyAt = startedAt;
     session.staleApproval = undefined;
+
+    // Issue session/prompt BEFORE emitting turn.started so a synchronous interrupt()
+    // inside a turn.started observer sees an already-dispatched promptRequestId.
+    const promptPromise = client.prompt(session.nativeId, blocks, (id) => {
+      turn.promptRequestId = id;
+    });
     this.publish({
       nativeId: session.nativeId,
       scope: 'messages',
@@ -274,83 +314,15 @@ export class DshSessionManager {
     });
 
     try {
-      const result = await client.prompt(session.nativeId, blocks, (id) => {
-        turn.promptRequestId = id;
-      });
-      const completedAt = new Date().toISOString();
-      const wasCancelled = turn.cancelling || result.stopReason === 'cancelled';
-      turn.status = wasCancelled ? 'interrupted' : 'completed';
-      turn.completedAt = completedAt;
-      session.updatedAt = completedAt;
-      if (!wasCancelled) {
-        session.lastFailure = undefined;
-        const lastEntry = turn.entries.at(-1);
-        if (lastEntry?.kind === 'assistant' && lastEntry.item.kind === 'text') {
-          lastEntry.item.phase = 'final_answer';
-        }
-        if (turn.activeStreamMessageId) {
-          turn.onStream?.({
-            type: 'complete',
-            messageId: turn.activeStreamMessageId,
-            sourceMessageId: turn.activeStreamMessageId,
-          });
-        }
-      } else {
-        turn.onStream?.({ type: 'interrupted' });
-      }
-      for (const pending of turn.approvals.values()) {
-        pending.resolve({ outcome: { outcome: 'cancelled' } });
-      }
-      turn.approvals.clear();
-      if (session.activeTurn === turn) {
-        session.completedTurns.push(turn);
-        session.activeTurn = undefined;
-      }
-      turn.resolveCompletion();
-      this.publish({
-        nativeId: session.nativeId,
-        scope: 'messages',
-        changedTurn: turnId,
-        transition: { type: wasCancelled ? 'turn.interrupted' : 'turn.completed', turnId },
-      });
+      const result = await promptPromise;
+      const settledTurnId = settlePromptSuccess(session, turn, result.stopReason, this.publish);
       return {
         nativeId: session.nativeId,
-        turnId,
+        turnId: settledTurnId,
         ...(requestId && { clientMessageId: requestId }),
       };
     } catch (error) {
-      const completedAt = new Date().toISOString();
-      if (session.activeTurn === turn) {
-        const message = error instanceof Error ? error.message : String(error);
-        const code = error instanceof PierError ? error.code : 'turn_failed';
-        turn.status = turn.cancelling ? 'interrupted' : 'failed';
-        turn.completedAt = completedAt;
-        if (!turn.cancelling) {
-          turn.failure = classifyTurnFailure({
-            code,
-            text: message,
-            observedAt: completedAt,
-            agent: 'dsh',
-          });
-          session.lastFailure = turn.failure;
-          turn.onStream?.({ type: 'turnFailed', turnId });
-        } else {
-          turn.onStream?.({ type: 'interrupted' });
-        }
-        for (const pending of turn.approvals.values()) {
-          pending.resolve({ outcome: { outcome: 'cancelled' } });
-        }
-        turn.approvals.clear();
-        session.completedTurns.push(turn);
-        session.activeTurn = undefined;
-        turn.resolveCompletion();
-        this.publish({
-          nativeId: session.nativeId,
-          scope: 'messages',
-          changedTurn: turnId,
-          transition: { type: turn.cancelling ? 'turn.interrupted' : 'turn.failed', turnId },
-        });
-      }
+      settlePromptError(session, turn, error, this.publish);
       throw error;
     }
   }
@@ -372,14 +344,14 @@ export class DshSessionManager {
     const createScope = options?.requestId ? { requestId: options.requestId } : undefined;
     const mcpServers = this.mcpServersFor(options?.pierMcp, createScope);
     const created = await client.newSession(cwd, mcpServers);
-    const nativeId = created.sessionId;
+    const nativeId = assertValidDshNativeId(created.sessionId, 502);
     if (options?.pierMcp && this.mcp) {
       this.mcp.remember(nativeId, options.pierMcp, createScope);
     }
     const session = this.upsertLiveSession(nativeId, cwd, text.trim().slice(0, 160));
     session.activatedOnClient = true;
     session.configOptions = created.configOptions;
-    this.cachedConfigOptions = created.configOptions;
+    this.recordCatalogTemplate(created.configOptions);
     session.busy = true;
     this.publish({ nativeId, scope: 'session' });
     try {
@@ -414,6 +386,7 @@ export class DshSessionManager {
     coldTurnCountBeforeStart = 0,
   ): Promise<Receipt> {
     this.assertOpen();
+    assertValidDshNativeId(nativeId);
     if (context?.delivery) {
       throw new PierError(
         'turn_delivery_unavailable',
@@ -428,16 +401,7 @@ export class DshSessionManager {
     session.busy = true;
     try {
       const client = await this.ensureClient(session.cwd || undefined);
-      if (!session.activatedOnClient) {
-        if (!session.cwd) {
-          throw new PierError('session_resume_unavailable', '会话缺少工作目录，无法恢复。', 409);
-        }
-        const mcpServers = this.mcpServersFor(this.mcp?.access(nativeId), { nativeId });
-        const resumed = await client.resumeSession(nativeId, session.cwd, mcpServers);
-        session.activatedOnClient = true;
-        session.configOptions = resumed.configOptions;
-        this.cachedConfigOptions = resumed.configOptions;
-      }
+      await this.ensureSessionActivated(client, session);
       return await this.runPrompt(
         client,
         session,
@@ -455,9 +419,14 @@ export class DshSessionManager {
 
   async interrupt(nativeId: string, turnId: string): Promise<void> {
     this.assertOpen();
+    assertValidDshNativeId(nativeId);
     const session = this.sessions.get(nativeId);
     const turn = session?.activeTurn;
-    if (!session || !turn || turn.turnId !== turnId || turn.status !== 'running') {
+    const matchesTurn =
+      Boolean(turn) &&
+      turn!.status === 'running' &&
+      (turn!.turnId === turnId || turn!.effectiveTurnId === turnId);
+    if (!session || !turn || !matchesTurn) {
       throw new PierError('turn_not_active', '指定轮次未在运行或已结束。', 409);
     }
     const client = this.client;
@@ -470,16 +439,40 @@ export class DshSessionManager {
     }
     turn.approvals.clear();
     client.cancelSession(nativeId, turn.promptRequestId);
-    await Promise.race([
-      turn.completion,
-      new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 5_000);
-        timer.unref();
-      }),
-    ]);
+
+    const timeoutMs = this.config.interruptTimeoutMs ?? DEFAULT_INTERRUPT_TIMEOUT_MS;
+    let timer: NodeJS.Timeout | undefined;
+    let timedOut = false;
+    try {
+      await Promise.race([
+        turn.completion,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, timeoutMs);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    if (timedOut && session.activeTurn === turn && turn.status === 'running') {
+      const settledTurnId = settlePromptSuccess(session, turn, 'cancelled', this.publish);
+      session.busy = false;
+      this.publish({ nativeId: session.nativeId, scope: 'session', changedTurn: settledTurnId });
+      await client.close();
+      throw new PierError(
+        'interrupt_timeout',
+        '等待 DeepSeek Harness 中断确认超时，已终止无响应子进程。',
+        504,
+      );
+    }
   }
 
   inspectApprovals(nativeId: string): Approval[] {
+    assertValidDshNativeId(nativeId);
     const turn = this.sessions.get(nativeId)?.activeTurn;
     if (!turn) return [];
     return [...turn.approvals.values()].map((entry) => entry.card);
@@ -487,6 +480,14 @@ export class DshSessionManager {
 
   decideApproval(nativeId: string, key: string, decision: Decision): void {
     this.assertOpen();
+    assertValidDshNativeId(nativeId);
+    if (decision === 'always') {
+      throw new PierError(
+        'approval_choice_unsupported',
+        'DeepSeek Harness ACP 仅支持一次性审批决策，不支持“始终允许”。',
+        409,
+      );
+    }
     const session = this.sessions.get(nativeId);
     const turn = session?.activeTurn;
     const pending = turn?.approvals.get(key);
@@ -516,6 +517,7 @@ export class DshSessionManager {
     const activeClient = this.client ?? (await this.connecting?.catch(() => undefined));
     this.client = undefined;
     this.connecting = undefined;
+    this.activatingBySession.clear();
 
     for (const session of this.sessions.values()) {
       const turn = session.activeTurn;

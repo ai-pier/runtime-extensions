@@ -182,7 +182,7 @@ export function buildDshTranscript(
   const toolObservedAfterIndexByTurn = new Map<string, number>();
 
   let currentTurnId = 'turn-0';
-  let cwd = meta.header.cwd ?? '';
+  const cwd = meta.header.cwd ?? '';
   let explicitTitle: string | undefined;
   let fallbackTitle: string | undefined;
   let lastReplyModel: string | undefined;
@@ -211,7 +211,7 @@ export function buildDshTranscript(
         break;
       }
       case 'working-directory/change': {
-        if (typeof rec?.cwd === 'string' && rec.cwd.trim()) cwd = rec.cwd.trim();
+        // Deprecated in upstream working-directory service: readers ignore it and keep header.cwd.
         break;
       }
       case 'model/selection':

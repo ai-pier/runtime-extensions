@@ -443,7 +443,7 @@ test('unexpected ACP disconnect marks staleApproval and settles hanging prompt c
         requestId: 'req-crash',
       },
     );
-    await assert.rejects(() => crashPromise, { code: 'dsh_protocol' });
+    await assert.rejects(() => crashPromise, { code: 'dsh_disconnected', status: 503 });
 
     const afterCrash = await adapter.read(first.nativeId);
     assert.ok(afterCrash.staleApproval?.at);

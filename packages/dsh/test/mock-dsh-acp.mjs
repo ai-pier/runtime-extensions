@@ -170,6 +170,9 @@ async function handlePrompt(id, params) {
         sessionId: session.id,
         toolCall: { toolCallId: callId },
         options: [
+          ...(text.includes('[ALLOW_ALWAYS]')
+            ? [{ optionId: 'allow-always', name: 'Always allow', kind: 'allow_always' }]
+            : []),
           { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
           { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
         ],
@@ -224,6 +227,24 @@ async function handlePrompt(id, params) {
       setTimeout(() => {
         process.exit(1);
       }, 120);
+      return;
+    }
+
+    if (text.includes('[EMIT_STDERR_CRASH]')) {
+      process.stderr.write('SECRET_STDERR_MARKER_999 internal stack trace\n');
+      setTimeout(() => {
+        process.exit(2);
+      }, 40);
+      return;
+    }
+
+    if (text.includes('[IGNORE_CANCEL]')) {
+      emit({
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-hung',
+        content: { type: 'text', text: 'Hung turn ignoring cancel...' },
+      });
+      await new Promise(() => {});
       return;
     }
 
@@ -348,7 +369,8 @@ rl.on('line', (line) => {
       respondError(id, -32602, err);
       return;
     }
-    const sessionId = `dsh-live-${randomUUID().slice(0, 12)}`;
+    const sessionId =
+      process.env.MOCK_DSH_BAD_SESSION_ID || `dsh-live-${randomUUID().slice(0, 12)}`;
     const state = {
       id: sessionId,
       cwd: params.cwd,
@@ -357,9 +379,19 @@ rl.on('line', (line) => {
       inflight: undefined,
     };
     sessions.set(sessionId, state);
+    if (dshHome && process.env.MOCK_DSH_PERSIST_NEW === '1') {
+      const segDir = join(dshHome, 'sessions', '.segments');
+      mkdirSync(segDir, { recursive: true });
+      writeFileSync(join(segDir, `${sessionId}.marker`), sessionId, 'utf8');
+    }
     recorded.newSessions.push({ sessionId, cwd: params.cwd, mcpServers: params.mcpServers ?? [] });
     flushRecord();
     respond(id, { sessionId, configOptions: makeConfigOptions(state) });
+    return;
+  }
+
+  if (method === 'mock/hang') {
+    // Deliberately never respond so client RPC timeout cleanup can be verified.
     return;
   }
 

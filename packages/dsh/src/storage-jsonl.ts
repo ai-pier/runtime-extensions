@@ -1,11 +1,21 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  statSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { z } from 'zod';
-import { nativeIdPattern, PierError } from '@ai-pier/core';
+import { PierError } from '@ai-pier/core';
+import { isValidDshNativeId } from './config.ts';
+import { decompressMultiFrameZstd } from './zstd-frames.ts';
 
-export const MAX_SESSIONS = 5_000;
 export const MAX_EVENTS_PER_SESSION = 50_000;
 export const MAX_READ_BYTES = 64 * 1024 * 1024;
 export const MAX_COLD_ARCHIVE_BYTES = 256 * 1024 * 1024;
@@ -64,6 +74,11 @@ const headerSchema = z
   })
   .loose();
 
+const seqRangeItemSchema = z.union([
+  z.number().int().nonnegative(),
+  z.tuple([z.number().int().nonnegative(), z.number().int().nonnegative()]),
+]);
+
 const jsonlEventSchema = z
   .object({
     seq: z.number().int().nonnegative(),
@@ -71,7 +86,7 @@ const jsonlEventSchema = z
     time: z.number().int(),
     data: z.unknown(),
     surfaceOp: z.unknown().optional(),
-    sourceEventSeqs: z.array(z.number().int().nonnegative()).optional(),
+    sourceEventSeqs: z.array(seqRangeItemSchema).optional(),
     ignorable: z.boolean().optional(),
   })
   .loose();
@@ -82,6 +97,26 @@ export const coldArchiveRowSchema = z.object({
   sha256: z.string().regex(/^[0-9a-f]{64}$/i),
   bytes: z.number().int().positive().max(MAX_COLD_ARCHIVE_BYTES),
 });
+
+export function expandSourceEventSeqs(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const parsed = z.array(seqRangeItemSchema).safeParse(raw);
+  if (!parsed.success) return undefined;
+  const out: number[] = [];
+  for (const item of parsed.data) {
+    if (typeof item === 'number') {
+      out.push(item);
+    } else {
+      const [start, end] = item;
+      if (end < start || end - start > MAX_EVENTS_PER_SESSION) return undefined;
+      for (let seq = start; seq <= end; seq++) {
+        out.push(seq);
+        if (out.length > MAX_EVENTS_PER_SESSION) return out;
+      }
+    }
+  }
+  return out;
+}
 
 export function verifyRegularFile(filePath: string) {
   const info = lstatSync(filePath);
@@ -96,7 +131,7 @@ export function verifyRegularFile(filePath: string) {
 }
 
 export function isListableHeader(header: DshSessionHeader): boolean {
-  return header.origin !== 'subagent' && nativeIdPattern.test(header.id);
+  return header.origin !== 'subagent' && isValidDshNativeId(header.id);
 }
 
 export function parseHeaderJson(raw: string, expectedId?: string): DshSessionHeader | undefined {
@@ -110,7 +145,7 @@ export function parseHeaderJson(raw: string, expectedId?: string): DshSessionHea
   const result = headerSchema.safeParse(parsed);
   if (!result.success) return undefined;
   if (expectedId && result.data.id !== expectedId) return undefined;
-  if (!nativeIdPattern.test(result.data.id)) return undefined;
+  if (!isValidDshNativeId(result.data.id)) return undefined;
   return result.data;
 }
 
@@ -175,13 +210,17 @@ export function parseJsonlEvents(text: string): {
     }
     const parsed = jsonlEventSchema.safeParse(decoded);
     if (!parsed.success) continue;
+    const expandedSeqs =
+      parsed.data.sourceEventSeqs !== undefined
+        ? expandSourceEventSeqs(parsed.data.sourceEventSeqs)
+        : undefined;
     const ev: DshStoredEvent = {
       seq: parsed.data.seq,
       type: parsed.data.type,
       time: parsed.data.time,
       data: parsed.data.data,
       ...(parsed.data.surfaceOp !== undefined && { surfaceOp: parsed.data.surfaceOp }),
-      ...(parsed.data.sourceEventSeqs && { sourceEventSeqs: parsed.data.sourceEventSeqs }),
+      ...(expandedSeqs !== undefined && { sourceEventSeqs: expandedSeqs }),
       ...(parsed.data.ignorable && { ignorable: true }),
     };
     events.push(ev);
@@ -193,26 +232,73 @@ export function parseJsonlEvents(text: string): {
   return { header, events, lastEventTime, title: explicitTitle ?? fallbackTitle };
 }
 
-export function readColdArchive(
+/**
+ * Strictly validate and decode a cold SQLite segment archive matching upstream `cold.ts`:
+ * 1) exact byte length === locator.bytes,
+ * 2) SHA-256 === locator.sha256,
+ * 3) decompressed JSONL ends with `\n` (non-truncated),
+ * 4) archive header `id` matches `expectedSessionId`.
+ * Any violation throws `PierError('storage_corrupt', ...)` instead of returning empty history.
+ */
+export function readVerifiedColdArchive(
   coldArchiveDir: string,
   row: z.infer<typeof coldArchiveRowSchema>,
-): DshStoredEvent[] | undefined {
+  expectedSessionId: string,
+): DshStoredEvent[] {
   const archivePath = join(coldArchiveDir, `${row.archive}.jsonl.zst`);
-  if (!existsSync(archivePath)) return undefined;
-  try {
-    const info = verifyRegularFile(archivePath);
-    if (info.size > MAX_COLD_ARCHIVE_BYTES) return undefined;
-    const compressed = readFileSync(archivePath);
-    const digest = createHash('sha256').update(compressed).digest('hex');
-    if (digest !== row.sha256.toLowerCase()) return undefined;
-    const plaintext = zstdDecompressSync(compressed).toString('utf8');
-    return parseJsonlEvents(plaintext).events;
-  } catch (error) {
-    process.emitWarning(`Failed to read DSH cold archive ${row.archive}: ${String(error)}`, {
-      code: 'DSH_STORAGE',
-    });
-    return undefined;
+  if (!existsSync(archivePath)) {
+    throw new PierError('storage_corrupt', `DeepSeek Harness 冷归档文件缺失：${row.archive}`, 503);
   }
+  verifyRegularFile(archivePath);
+  const fd = openSync(archivePath, 'r');
+  const buf = Buffer.alloc(row.bytes + 1);
+  let totalRead = 0;
+  try {
+    while (totalRead < buf.length) {
+      const n = readSync(fd, buf, totalRead, buf.length - totalRead, totalRead);
+      if (n === 0) break;
+      totalRead += n;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  if (totalRead !== row.bytes) {
+    throw new PierError(
+      'storage_corrupt',
+      `DeepSeek Harness 冷归档长度不匹配（预期 ${row.bytes} 字节，实际 ${totalRead} 字节）。`,
+      503,
+    );
+  }
+  const compressed = buf.subarray(0, totalRead);
+  const digest = createHash('sha256').update(compressed).digest('hex');
+  if (digest !== row.sha256.toLowerCase()) {
+    throw new PierError('storage_corrupt', 'DeepSeek Harness 冷归档 SHA-256 校验失败。', 503);
+  }
+  let text: string;
+  try {
+    text = zstdDecompressSync(compressed, { maxOutputLength: MAX_COLD_ARCHIVE_BYTES }).toString(
+      'utf8',
+    );
+  } catch (error) {
+    throw new PierError(
+      'storage_corrupt',
+      `DeepSeek Harness 冷归档解压失败：${error instanceof Error ? error.message : String(error)}`,
+      503,
+    );
+  }
+  if (text.length === 0 || !text.endsWith('\n')) {
+    throw new PierError('storage_corrupt', 'DeepSeek Harness 冷归档缺少完整结尾换行。', 503);
+  }
+  const firstNewline = text.indexOf('\n');
+  const header = parseHeaderJson(text.slice(0, firstNewline), expectedSessionId);
+  if (!header) {
+    throw new PierError(
+      'storage_corrupt',
+      `DeepSeek Harness 冷归档头部会话标识与目标会话 ${expectedSessionId} 不匹配。`,
+      503,
+    );
+  }
+  return parseJsonlEvents(text).events;
 }
 
 export interface DiscoveredJsonlFile {
@@ -228,7 +314,7 @@ export function readJsonlFile(filePath: string, compressed: boolean): string | u
     const info = verifyRegularFile(filePath);
     if (info.size > MAX_READ_BYTES) return undefined;
     const raw = readFileSync(filePath);
-    return compressed ? zstdDecompressSync(raw).toString('utf8') : raw.toString('utf8');
+    return compressed ? decompressMultiFrameZstd(raw, MAX_READ_BYTES) : raw.toString('utf8');
   } catch (error) {
     process.emitWarning(`Skipping unreadable DSH JSONL file ${filePath}: ${String(error)}`, {
       code: 'DSH_STORAGE',
@@ -305,8 +391,8 @@ export function scanJsonlFiles(sessionsRoot: string): DiscoveredJsonlFile[] {
         }
       }
       if (best) discovered.push(best);
-      if (discovered.length >= MAX_SESSIONS) return discovered;
     }
   }
+  discovered.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return discovered;
 }

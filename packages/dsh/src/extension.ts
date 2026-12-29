@@ -11,6 +11,7 @@ export { findDshExecutable, resolveDshConfig, resolveDshHome } from './config.ts
 
 export default {
   protocolVersion: runtimeProtocolVersion,
+  hosting: 'broker' as const,
   id: 'dsh',
   label: 'DeepSeek Harness',
   create({ env, options, sessionMcp }: RuntimeContext) {

@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { zstdCompressSync } from 'node:zlib';
+import { constants, zstdCompressSync } from 'node:zlib';
 import { PierError } from '@ai-pier/core';
 import { createDshAdapter } from '../src/index.ts';
+import { readStoredSession } from '../src/storage.ts';
+import { resolveDshConfig } from '../src/config.ts';
 
 const V3_SCHEMA_SQL = `
 CREATE TABLE segments (
@@ -511,5 +514,411 @@ test('missing DSH home and missing CLI returns empty list with warning issue wit
   } finally {
     await adapter.close?.();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('P1-02: concatenated multi-frame Zstd JSONL, torn trailing frame recovery, and sourceEventSeqs range decoding', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-dsh-multiframe-'));
+  const workDir = join(root, 'repo');
+  const dshHome = join(root, 'dsh-home');
+  await mkdir(workDir, { recursive: true });
+  const zstdOpts = { params: { [constants.ZSTD_c_checksumFlag]: 1 } };
+  const t0 = Date.UTC(2026, 11, 29, 10, 0, 0);
+
+  // Session A: 3 concatenated Zstd frames + sourceEventSeqs [[0, 2], 5].
+  const dirA = join(dshHome, 'sessions', '--repo--', 'dsh-multiframe-a');
+  await mkdir(dirA, { recursive: true });
+  const frameHeader = zstdCompressSync(
+    Buffer.from(
+      JSON.stringify({
+        type: 'session',
+        version: 4,
+        id: 'dsh-multiframe-a',
+        createdAt: t0,
+        cwd: workDir,
+        isSeeded: false,
+        delegationDepth: 0,
+      }) + '\n',
+      'utf8',
+    ),
+    zstdOpts,
+  );
+  const frameBatch1 = zstdCompressSync(
+    Buffer.from(
+      [
+        JSON.stringify({ type: 'turn/start', seq: 0, time: t0 + 10, data: { turn: 1 } }),
+        JSON.stringify({
+          type: 'user/message',
+          seq: 1,
+          time: t0 + 20,
+          surfaceOp: 'append',
+          sourceEventSeqs: [[0, 2], 5],
+          data: {
+            id: 'mf-u1',
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'First frame prompt' }],
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    ),
+    zstdOpts,
+  );
+  const frameBatch2 = zstdCompressSync(
+    Buffer.from(
+      [
+        JSON.stringify({
+          type: 'assistant/message',
+          seq: 2,
+          time: t0 + 30,
+          surfaceOp: 'append',
+          data: {
+            turn: 1,
+            step: 1,
+            message: {
+              id: 'mf-a1',
+              role: 'assistant',
+              source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+              content: [{ type: 'text', text: 'Second frame answer' }],
+            },
+            stream: [],
+          },
+        }),
+        JSON.stringify({
+          type: 'turn/end',
+          seq: 3,
+          time: t0 + 40,
+          data: { turn: 1, reason: { kind: 'completed' } },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    ),
+    zstdOpts,
+  );
+  await writeFile(
+    join(dirA, 'session.v4.jsonl.zstd'),
+    Buffer.concat([frameHeader, frameBatch1, frameBatch2]),
+  );
+
+  // Session B: valid multi-frame prefix followed by a truncated (torn) trailing Zstd frame.
+  const dirB = join(dshHome, 'sessions', '--repo--', 'dsh-multiframe-torn');
+  await mkdir(dirB, { recursive: true });
+  const tornHeader = zstdCompressSync(
+    Buffer.from(
+      JSON.stringify({
+        type: 'session',
+        version: 4,
+        id: 'dsh-multiframe-torn',
+        createdAt: t0 + 100,
+        cwd: workDir,
+        isSeeded: false,
+        delegationDepth: 0,
+      }) + '\n',
+      'utf8',
+    ),
+    zstdOpts,
+  );
+  const tornGoodBatch = zstdCompressSync(
+    Buffer.from(
+      [
+        JSON.stringify({ type: 'turn/start', seq: 0, time: t0 + 110, data: { turn: 1 } }),
+        JSON.stringify({
+          type: 'user/message',
+          seq: 1,
+          time: t0 + 120,
+          data: {
+            id: 'tb-u1',
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'Survived torn tail' }],
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant/message',
+          seq: 2,
+          time: t0 + 130,
+          data: {
+            turn: 1,
+            step: 1,
+            message: {
+              id: 'tb-a1',
+              role: 'assistant',
+              source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+              content: [{ type: 'text', text: 'Complete answer before crash' }],
+            },
+            stream: [],
+          },
+        }),
+        JSON.stringify({
+          type: 'turn/end',
+          seq: 3,
+          time: t0 + 140,
+          data: { turn: 1, reason: { kind: 'completed' } },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    ),
+    zstdOpts,
+  );
+  const tornTailFrame = zstdCompressSync(
+    Buffer.from(
+      JSON.stringify({ type: 'turn/start', seq: 4, time: t0 + 200, data: { turn: 2 } }) + '\n',
+      'utf8',
+    ),
+    zstdOpts,
+  );
+  // Truncate the last frame in half to simulate a crash mid-append.
+  const truncatedTail = tornTailFrame.subarray(0, Math.floor(tornTailFrame.length / 2));
+  await writeFile(
+    join(dirB, 'session.v4.jsonl.zstd'),
+    Buffer.concat([tornHeader, tornGoodBatch, truncatedTail]),
+  );
+
+  const adapter = createDshAdapter({
+    profile: dshHome,
+    executable: join(root, 'missing-dsh'),
+    env: { PATH: '' },
+  });
+  try {
+    const detailA = await adapter.read('dsh-multiframe-a');
+    assert.ok(detailA.messages.some((m) => m.role === 'user' && m.text === 'First frame prompt'));
+    assert.ok(
+      detailA.messages.some((m) => m.role === 'assistant' && m.text === 'Second frame answer'),
+    );
+
+    const storedA = readStoredSession(
+      resolveDshConfig({ profile: dshHome }, {}),
+      'dsh-multiframe-a',
+    );
+    assert.deepEqual(storedA?.events[1]?.sourceEventSeqs, [0, 1, 2, 5]);
+
+    const detailB = await adapter.read('dsh-multiframe-torn');
+    assert.ok(detailB.messages.some((m) => m.role === 'user' && m.text === 'Survived torn tail'));
+    assert.ok(
+      detailB.messages.some(
+        (m) => m.role === 'assistant' && m.text === 'Complete answer before crash',
+      ),
+    );
+  } finally {
+    await adapter.close?.();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('P1-05 & P1-09: zero-write WAL read, no stale JSONL fallback or subagent resurrection, and ignore deprecated working-directory/change', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-dsh-zerowrite-'));
+  const workDir = join(root, 'repo');
+  const dshHome = join(root, 'dsh-home');
+  const segmentsDir = join(dshHome, 'sessions', '.segments');
+  const sqlitePath = join(segmentsDir, 'sessions.sqlite');
+  await mkdir(workDir, { recursive: true });
+  await mkdir(segmentsDir, { recursive: true });
+
+  const t0 = Date.UTC(2026, 11, 29, 11, 0, 0);
+  const db = new DatabaseSync(sqlitePath);
+  try {
+    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec(V3_SCHEMA_SQL);
+    // Main session with deprecated working-directory/change that must be ignored.
+    db.prepare(
+      'INSERT INTO segments (segment_id, segment_uuid, parent_id, base_seq) VALUES (1, ?, NULL, 0)',
+    ).run(randomUUID());
+    db.prepare(
+      'INSERT INTO sessions (session_id, header, head_segment_id, inherited_count) VALUES (?, ?, 1, 0)',
+    ).run(
+      'dsh-wal-main',
+      JSON.stringify({
+        version: 4,
+        id: 'dsh-wal-main',
+        createdAt: t0,
+        cwd: workDir,
+        isSeeded: false,
+      }),
+    );
+    insertEvent(db, 1, 0, 'working-directory/change', t0 + 5, { cwd: '/nonexistent/legacy/dir' });
+    insertEvent(db, 1, 1, 'turn/start', t0 + 10, { turn: 1 });
+    insertEvent(db, 1, 2, 'user/message', t0 + 20, {
+      id: 'w-u1',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'SQLite authoritative prompt' }],
+    });
+    insertEvent(db, 1, 3, 'turn/end', t0 + 30, { turn: 1, reason: { kind: 'completed' } });
+
+    // Subagent session in SQLite; also plant a legacy JSONL with the exact same ID to test resurrection blocking.
+    db.prepare(
+      'INSERT INTO segments (segment_id, segment_uuid, parent_id, base_seq) VALUES (2, ?, NULL, 0)',
+    ).run(randomUUID());
+    db.prepare(
+      'INSERT INTO sessions (session_id, header, head_segment_id, inherited_count) VALUES (?, ?, 2, 0)',
+    ).run(
+      'dsh-subagent-masked',
+      JSON.stringify({
+        version: 4,
+        id: 'dsh-subagent-masked',
+        createdAt: t0 + 50,
+        cwd: workDir,
+        origin: 'subagent',
+        isSeeded: false,
+      }),
+    );
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } finally {
+    db.close();
+  }
+
+  // Ensure closed WAL DB has no -wal or -shm files before reading.
+  const filesBefore = (await readdir(segmentsDir)).sort();
+  assert.deepEqual(filesBefore, ['sessions.sqlite']);
+
+  // Plant legacy JSONL with the same ID as the SQLite subagent (must NEVER resurrect).
+  const legacySubDir = join(dshHome, 'sessions', '--repo--', 'dsh-subagent-masked');
+  await mkdir(legacySubDir, { recursive: true });
+  await writeFile(
+    join(legacySubDir, 'session.v4.jsonl'),
+    [
+      JSON.stringify({
+        type: 'session',
+        version: 4,
+        id: 'dsh-subagent-masked',
+        createdAt: t0 + 50,
+        cwd: workDir,
+        isSeeded: false,
+        delegationDepth: 0,
+      }),
+      JSON.stringify({ type: 'turn/start', seq: 0, time: t0 + 60, data: { turn: 1 } }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  const adapter = createDshAdapter({
+    profile: dshHome,
+    executable: join(root, 'missing-dsh'),
+    env: { PATH: '' },
+  });
+  try {
+    const listed = await adapter.list(() => {});
+    assert.deepEqual(
+      listed.map((s) => s.nativeId),
+      ['dsh-wal-main'],
+    );
+    // Closed WAL DB read MUST create zero -wal/-shm files in $DSH_HOME.
+    assert.deepEqual((await readdir(segmentsDir)).sort(), ['sessions.sqlite']);
+
+    const located = await adapter.locate!('dsh-wal-main');
+    const detail = await adapter.read('dsh-wal-main');
+    assert.equal(located.cwd, workDir);
+    assert.equal(detail.session.cwd, workDir);
+    assert.deepEqual((await readdir(segmentsDir)).sort(), ['sessions.sqlite']);
+
+    // Subagent session cannot be resurrected via read().
+    await assert.rejects(() => adapter.read('dsh-subagent-masked'), {
+      code: 'session_not_found',
+      status: 404,
+    });
+
+    // Active WAL + exclusive writer lock must still read cleanly via isolated temp snapshot without touching $DSH_HOME.
+    const writer = new DatabaseSync(sqlitePath);
+    try {
+      writer.exec('BEGIN EXCLUSIVE;');
+      insertEvent(writer, 1, 4, 'session/title', t0 + 40, {
+        title: 'Committed later',
+        messageSeqs: [],
+        source: { kind: 'user' },
+      });
+      // While writer holds an active exclusive lock, read() must not fail or fall back to stale JSONL.
+      const duringLock = await adapter.read('dsh-wal-main');
+      assert.ok(duringLock.messages.some((m) => m.text === 'SQLite authoritative prompt'));
+      writer.exec('COMMIT;');
+    } finally {
+      writer.close();
+    }
+
+    // Corrupt SQLite MUST report storage error and NEVER fall back to stale legacy JSONL.
+    await writeFile(sqlitePath, 'corrupt-sqlite-bytes', 'utf8');
+    if (existsSync(`${sqlitePath}-wal`)) await rm(`${sqlitePath}-wal`, { force: true });
+    if (existsSync(`${sqlitePath}-shm`)) await rm(`${sqlitePath}-shm`, { force: true });
+    const reported: PierError[] = [];
+    const afterCorrupt = await adapter.list((err) => reported.push(err));
+    assert.deepEqual(afterCorrupt, []);
+    assert.ok(
+      reported.some((e) => e.code === 'storage_unreadable' || e.code === 'storage_corrupt'),
+    );
+    await assert.rejects(() => adapter.list(), { status: 503 });
+  } finally {
+    await adapter.close?.();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('P1-06: cold archive strict integrity checks fail explicitly on bytes, sha256, cross-session header, and missing trailing newline', async () => {
+  const cases = ['bad-bytes', 'bad-sha256', 'wrong-session', 'missing-newline'] as const;
+  for (const mode of cases) {
+    const root = await mkdtemp(join(tmpdir(), `pier-dsh-cold-${mode}-`));
+    const workDir = join(root, 'repo');
+    const dshHome = join(root, 'dsh-home');
+    const segmentsDir = join(dshHome, 'sessions', '.segments');
+    const sqlitePath = join(segmentsDir, 'sessions.sqlite');
+    const coldDir = `${sqlitePath}.cold`;
+    await mkdir(workDir, { recursive: true });
+    await mkdir(coldDir, { recursive: true });
+
+    const t0 = Date.UTC(2026, 11, 29, 12, 0, 0);
+    const sessionId = `dsh-cold-${mode}`;
+    const headerId = mode === 'wrong-session' ? 'dsh-other-session' : sessionId;
+    const rawJsonl =
+      [
+        JSON.stringify({
+          type: 'session',
+          version: 4,
+          id: headerId,
+          createdAt: t0,
+          cwd: workDir,
+          isSeeded: false,
+        }),
+        JSON.stringify({ type: 'turn/start', seq: 0, time: t0 + 10, data: { turn: 1 } }),
+      ].join('\n') + (mode === 'missing-newline' ? '' : '\n');
+    const compressed = zstdCompressSync(Buffer.from(rawJsonl, 'utf8'));
+    const actualSha = createHash('sha256').update(compressed).digest('hex');
+    const recordedSha = mode === 'bad-sha256' ? '0'.repeat(64) : actualSha;
+    const recordedBytes = mode === 'bad-bytes' ? compressed.length + 7 : compressed.length;
+    const archiveUuid = randomUUID();
+    await writeFile(join(coldDir, `${archiveUuid}.jsonl.zst`), compressed);
+
+    const db = new DatabaseSync(sqlitePath);
+    try {
+      db.exec(V3_SCHEMA_SQL);
+      db.prepare(
+        'INSERT INTO segments (segment_id, segment_uuid, parent_id, base_seq) VALUES (1, ?, NULL, 0)',
+      ).run(randomUUID());
+      db.prepare(
+        'INSERT INTO sessions (session_id, header, head_segment_id, inherited_count) VALUES (?, ?, 1, 0)',
+      ).run(
+        sessionId,
+        JSON.stringify({ version: 4, id: sessionId, createdAt: t0, cwd: workDir, isSeeded: false }),
+      );
+      insertEvent(db, 1, 0, 'turn/start', t0 + 10, { turn: 1 }, { codec: 254 });
+      db.prepare(
+        'INSERT INTO cold_segments (segment_id, archive, sha256, bytes) VALUES (1, ?, ?, ?)',
+      ).run(archiveUuid, recordedSha, recordedBytes);
+    } finally {
+      db.close();
+    }
+
+    const adapter = createDshAdapter({
+      profile: dshHome,
+      executable: join(root, 'missing-dsh'),
+      env: { PATH: '' },
+    });
+    try {
+      await assert.rejects(() => adapter.read(sessionId), {
+        code: 'storage_corrupt',
+        status: 503,
+      });
+    } finally {
+      await adapter.close?.();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });

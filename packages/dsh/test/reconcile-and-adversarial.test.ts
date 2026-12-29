@@ -1,0 +1,582 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
+import { DshAcpClient } from '../src/acp-client.ts';
+import { createDshAdapter } from '../src/index.ts';
+
+const mockScript = fileURLToPath(new URL('./mock-dsh-acp.mjs', import.meta.url));
+
+function createSqliteWithSessions(
+  sqlitePath: string,
+  entries: Array<{
+    sessionId: string;
+    cwd: string;
+    events: Array<{ seq: number; type: string; time: number; data: unknown; surfaceOp?: string }>;
+  }>,
+): void {
+  const db = new DatabaseSync(sqlitePath);
+  try {
+    db.exec(`
+      CREATE TABLE segments (
+        segment_id INTEGER PRIMARY KEY,
+        segment_uuid TEXT NOT NULL UNIQUE,
+        parent_id INTEGER REFERENCES segments(segment_id),
+        base_seq INTEGER NOT NULL CHECK(base_seq >= 0)
+      ) STRICT;
+      CREATE TABLE segment_paths (
+        segment_id INTEGER NOT NULL REFERENCES segments(segment_id),
+        member_id INTEGER NOT NULL REFERENCES segments(segment_id),
+        end_seq INTEGER NOT NULL CHECK(end_seq >= 0),
+        PRIMARY KEY(segment_id, member_id)
+      ) STRICT, WITHOUT ROWID;
+      CREATE TRIGGER segments_index_paths AFTER INSERT ON segments BEGIN
+        INSERT INTO segment_paths VALUES (NEW.segment_id, NEW.segment_id, 9007199254740991);
+        INSERT INTO segment_paths SELECT NEW.segment_id, NEW.parent_id, NEW.base_seq WHERE NEW.parent_id IS NOT NULL;
+        INSERT INTO segment_paths SELECT NEW.segment_id, member_id, end_seq
+          FROM segment_paths WHERE segment_id = NEW.parent_id AND member_id != NEW.parent_id;
+      END;
+      CREATE TABLE sessions (
+        session_key INTEGER PRIMARY KEY,
+        session_id TEXT NOT NULL UNIQUE,
+        header TEXT NOT NULL,
+        head_segment_id INTEGER NOT NULL UNIQUE REFERENCES segments(segment_id),
+        inherited_count INTEGER NOT NULL CHECK(inherited_count >= 0),
+        last_opened_at INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
+      CREATE TABLE cold_segments (
+        segment_id INTEGER PRIMARY KEY REFERENCES segments(segment_id),
+        archive TEXT NOT NULL UNIQUE,
+        sha256 TEXT NOT NULL,
+        bytes INTEGER NOT NULL CHECK(bytes > 0)
+      ) STRICT;
+      CREATE TABLE events (
+        event_no INTEGER PRIMARY KEY,
+        segment_id INTEGER NOT NULL REFERENCES segments(segment_id),
+        seq INTEGER NOT NULL CHECK(seq >= 0),
+        type TEXT NOT NULL,
+        time INTEGER NOT NULL,
+        surface_op TEXT,
+        source_seqs TEXT,
+        ignorable INTEGER CHECK(ignorable IS NULL OR ignorable = 1),
+        codec INTEGER NOT NULL CHECK(codec >= 0),
+        data ANY NOT NULL,
+        UNIQUE(segment_id, seq)
+      ) STRICT;
+    `);
+    const insSeg = db.prepare(
+      'INSERT INTO segments (segment_id, segment_uuid, parent_id, base_seq) VALUES (?, ?, NULL, 0)',
+    );
+    const insSess = db.prepare(
+      'INSERT INTO sessions (session_id, header, head_segment_id, inherited_count) VALUES (?, ?, ?, 0)',
+    );
+    const insEv = db.prepare(
+      'INSERT INTO events (segment_id, seq, type, time, surface_op, source_seqs, ignorable, codec, data) VALUES (?, ?, ?, ?, ?, NULL, NULL, 0, ?)',
+    );
+    entries.forEach((entry, index) => {
+      const segId = index + 1;
+      insSeg.run(segId, randomUUID());
+      insSess.run(
+        entry.sessionId,
+        JSON.stringify({
+          version: 4,
+          id: entry.sessionId,
+          createdAt: entry.events[0]?.time ?? Date.now(),
+          cwd: entry.cwd,
+          isSeeded: false,
+        }),
+        segId,
+      );
+      for (const ev of entry.events) {
+        insEv.run(segId, ev.seq, ev.type, ev.time, ev.surfaceOp ?? null, JSON.stringify(ev.data));
+      }
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function waitFor<T>(
+  fn: () => Promise<T> | T,
+  predicate: (v: T) => boolean,
+  timeoutMs = 3_000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await fn();
+    if (predicate(value)) return value;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error('Timed out waiting for condition');
+}
+
+test('P1-03 & P2-2: cold/live reconciliation avoids duplicate running user message, preserves unpersisted second turn, and retains interrupted terminal state', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-dsh-reconcile-'));
+  const workDir = join(root, 'repo');
+  const dshHome = join(root, 'dsh-home');
+  const segDir = join(dshHome, 'sessions', '.segments');
+  const sqlitePath = join(segDir, 'sessions.sqlite');
+  await mkdir(workDir, { recursive: true });
+  await mkdir(segDir, { recursive: true });
+
+  const sessionId = 'dsh-reconcile-1';
+  const t0 = Date.UTC(2026, 11, 29, 13, 0, 0);
+  createSqliteWithSessions(sqlitePath, [
+    {
+      sessionId,
+      cwd: workDir,
+      events: [
+        { seq: 0, type: 'turn/start', time: t0, data: { turn: 1 } },
+        {
+          seq: 1,
+          type: 'user/message',
+          time: t0 + 10,
+          surfaceOp: 'append',
+          data: {
+            id: 'u1',
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'Turn 1 cold' }],
+          },
+        },
+        {
+          seq: 2,
+          type: 'assistant/message',
+          time: t0 + 20,
+          surfaceOp: 'append',
+          data: {
+            turn: 1,
+            step: 1,
+            message: {
+              id: 'a1',
+              role: 'assistant',
+              source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+              content: [{ type: 'text', text: 'Answer 1 cold' }],
+            },
+            stream: [],
+          },
+        },
+        {
+          seq: 3,
+          type: 'turn/end',
+          time: t0 + 30,
+          data: { turn: 1, reason: { kind: 'completed' } },
+        },
+      ],
+    },
+  ]);
+
+  const adapter = createDshAdapter({
+    executable: process.execPath,
+    args: [mockScript],
+    profile: dshHome,
+  });
+
+  try {
+    // Case 1: Running live turn whose user/message is ALREADY written to SQLite (no turn/end yet).
+    const slowPrompt = adapter.send(sessionId, 'Running persisted user [SLOW]', [], undefined, {
+      requestId: 'req-running-persisted',
+    });
+    await waitFor(
+      () => adapter.read(sessionId),
+      (d) => Boolean(d.interruptibleTurnId),
+    );
+    // Simulate DSH persisting turn 2 start + user/message mid-turn before turn/end.
+    const db1 = new DatabaseSync(sqlitePath);
+    try {
+      const ins = db1.prepare(
+        'INSERT INTO events (segment_id, seq, type, time, surface_op, source_seqs, ignorable, codec, data) VALUES (1, ?, ?, ?, ?, NULL, NULL, 0, ?)',
+      );
+      ins.run(4, 'turn/start', t0 + 100, null, JSON.stringify({ turn: 2 }));
+      ins.run(
+        5,
+        'user/message',
+        t0 + 110,
+        'append',
+        JSON.stringify({
+          id: 'u2',
+          role: 'user',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'Running persisted user [SLOW]' }],
+        }),
+      );
+    } finally {
+      db1.close();
+    }
+
+    const midDetail = await adapter.read(sessionId);
+    const matchingUsers = midDetail.messages.filter(
+      (m) => m.role === 'user' && m.text === 'Running persisted user [SLOW]',
+    );
+    assert.equal(
+      matchingUsers.length,
+      1,
+      'running user prompt persisted in SQLite must not duplicate',
+    );
+    assert.equal(
+      midDetail.interruptibleTurnId,
+      'turn-2',
+      'active turn anchors stably to cold turnId',
+    );
+
+    // Case 3: Cancel turn while cold storage still lacks turn/end -> must keep interrupted terminal state!
+    await adapter.interrupt!(sessionId, midDetail.interruptibleTurnId!);
+    await slowPrompt;
+
+    const afterInterrupt = await adapter.read(sessionId);
+    assert.equal(afterInterrupt.session.activity?.state, 'interrupted');
+    const turn2Summary = afterInterrupt.turns?.find((t) => t.id === 'turn-2');
+    assert.equal(turn2Summary?.status, 'interrupted');
+
+    // Persist turn 2 end in SQLite so turn 2 is now fully durable.
+    const db2 = new DatabaseSync(sqlitePath);
+    try {
+      db2
+        .prepare(
+          'INSERT INTO events (segment_id, seq, type, time, surface_op, source_seqs, ignorable, codec, data) VALUES (1, 6, ?, ?, NULL, NULL, NULL, 0, ?)',
+        )
+        .run('turn/end', t0 + 150, JSON.stringify({ turn: 2, reason: { kind: 'interrupted' } }));
+    } finally {
+      db2.close();
+    }
+
+    // Case 2: Two consecutive live turns where ONLY the first is persisted to SQLite -> second MUST NOT be dropped!
+    await adapter.send(sessionId, 'Consecutive turn A', [], undefined, { requestId: 'req-a' });
+    await adapter.send(sessionId, 'Consecutive turn B', [], undefined, { requestId: 'req-b' });
+
+    const db3 = new DatabaseSync(sqlitePath);
+    try {
+      const ins = db3.prepare(
+        'INSERT INTO events (segment_id, seq, type, time, surface_op, source_seqs, ignorable, codec, data) VALUES (1, ?, ?, ?, ?, NULL, NULL, 0, ?)',
+      );
+      ins.run(7, 'turn/start', t0 + 200, null, JSON.stringify({ turn: 3 }));
+      ins.run(
+        8,
+        'user/message',
+        t0 + 210,
+        'append',
+        JSON.stringify({
+          id: 'u3',
+          role: 'user',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'Consecutive turn A' }],
+        }),
+      );
+      ins.run(
+        9,
+        'assistant/message',
+        t0 + 220,
+        'append',
+        JSON.stringify({
+          turn: 3,
+          step: 1,
+          message: {
+            id: 'a3',
+            role: 'assistant',
+            source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+            content: [{ type: 'text', text: 'Persisted answer A' }],
+          },
+          stream: [],
+        }),
+      );
+      ins.run(
+        10,
+        'turn/end',
+        t0 + 230,
+        null,
+        JSON.stringify({ turn: 3, reason: { kind: 'completed' } }),
+      );
+    } finally {
+      db3.close();
+    }
+
+    const bothTurns = await adapter.read(sessionId);
+    assert.ok(bothTurns.messages.some((m) => m.role === 'user' && m.text === 'Consecutive turn A'));
+    assert.ok(
+      bothTurns.messages.some((m) => m.role === 'assistant' && m.text === 'Persisted answer A'),
+    );
+    assert.ok(bothTurns.messages.some((m) => m.role === 'user' && m.text === 'Consecutive turn B'));
+    assert.ok(
+      bothTurns.messages.some(
+        (m) => m.role === 'assistant' && m.text.includes('Consecutive turn B'),
+      ),
+    );
+  } finally {
+    await adapter.close?.();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('P1-04: synchronous interrupt inside turn.started, interrupt timeout rejects cleanly without locking session, and RPC timeout leaves zero pending/timers', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-dsh-cancel-'));
+  const workDir = join(root, 'repo');
+  const dshHome = join(root, 'dsh-home');
+  await mkdir(workDir, { recursive: true });
+  await mkdir(dshHome, { recursive: true });
+
+  // Part A: Interrupt fired synchronously inside turn.started observer.
+  const adapter1 = createDshAdapter({
+    executable: process.execPath,
+    args: [mockScript],
+    profile: dshHome,
+  });
+  let earlyInterruptPromise: Promise<void> | undefined;
+  const stopObserve = await adapter1.observe!((hint) => {
+    if (hint.transition?.type === 'turn.started' && !earlyInterruptPromise) {
+      earlyInterruptPromise = adapter1.interrupt!(hint.nativeId, hint.transition.turnId);
+    }
+  });
+  try {
+    const created = await adapter1.create!(workDir, 'Immediate cancel [SLOW]');
+    assert.ok(earlyInterruptPromise, 'turn.started observer must trigger interrupt');
+    await earlyInterruptPromise;
+    const detail = await adapter1.read(created.nativeId);
+    assert.equal(detail.turns?.[0]?.status, 'interrupted');
+  } finally {
+    stopObserve();
+    await adapter1.close?.();
+  }
+
+  // Part B: Hung subprocess ignoring session/cancel -> interrupt() rejects 504 interrupt_timeout and frees session lock.
+  const adapter2 = createDshAdapter({
+    executable: process.execPath,
+    args: [mockScript],
+    profile: dshHome,
+    interruptTimeoutMs: 180,
+  });
+  try {
+    const first = await adapter2.create!(workDir, 'Warmup ok');
+    const hungSettled = adapter2
+      .send(first.nativeId, 'Hang forever [IGNORE_CANCEL]', [], undefined, {
+        requestId: 'req-hang',
+      })
+      .then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+    const running = await waitFor(
+      () => adapter2.read(first.nativeId),
+      (d) => Boolean(d.interruptibleTurnId),
+    );
+    await assert.rejects(() => adapter2.interrupt!(first.nativeId, running.interruptibleTurnId!), {
+      code: 'interrupt_timeout',
+      status: 504,
+    });
+    const hungError = await hungSettled;
+    assert.ok(hungError instanceof Error);
+
+    // Session must NOT be permanently wedged on 409 session_in_use; next send reconnects cleanly!
+    const recovered = await adapter2.send(
+      first.nativeId,
+      'Recovered after timeout',
+      [],
+      undefined,
+      {
+        requestId: 'req-recovered',
+      },
+    );
+    assert.equal(recovered.nativeId, first.nativeId);
+  } finally {
+    await adapter2.close?.();
+  }
+
+  // Part C: Direct RPC timeout cleans both pending map and active timers to zero.
+  const client = await DshAcpClient.connect({
+    command: process.execPath,
+    args: [mockScript],
+    env: { ...process.env, DSH_HOME: dshHome },
+    cwd: workDir,
+    requestTimeoutMs: 100,
+    handlers: {
+      onUpdate: () => {},
+      onPermissionRequest: () => Promise.resolve({ outcome: { outcome: 'cancelled' } }),
+      onDisconnect: () => {},
+    },
+  });
+  try {
+    await assert.rejects(() => client.request('mock/hang', {}, z.unknown()), {
+      code: 'request_timeout',
+      status: 504,
+    });
+    assert.equal(client.pendingRequestCount, 0);
+    assert.equal(client.activeTimerCount, 0);
+  } finally {
+    await client.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('P1-07, P2-3 & P1-09: model catalog isolation across sessions, concurrent replyModels+send single-flight resume, zero probe pollution, and resume with legacy working-directory/change', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-dsh-isolation-'));
+  const workDir = join(root, 'repo');
+  const dshHome = join(root, 'dsh-home');
+  const segDir = join(dshHome, 'sessions', '.segments');
+  const recordFile = join(root, 'record.json');
+  await mkdir(workDir, { recursive: true });
+  await mkdir(segDir, { recursive: true });
+
+  const t0 = Date.UTC(2026, 11, 29, 14, 0, 0);
+  createSqliteWithSessions(join(segDir, 'sessions.sqlite'), [
+    {
+      sessionId: 'dsh-cold-b',
+      cwd: workDir,
+      events: [
+        {
+          seq: 0,
+          type: 'working-directory/change',
+          time: t0,
+          data: { cwd: '/nonexistent/legacy' },
+        },
+        { seq: 1, type: 'turn/start', time: t0 + 10, data: { turn: 1 } },
+        {
+          seq: 2,
+          type: 'user/message',
+          time: t0 + 20,
+          surfaceOp: 'append',
+          data: {
+            id: 'cb-u1',
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'Cold session B' }],
+          },
+        },
+        {
+          seq: 3,
+          type: 'turn/end',
+          time: t0 + 30,
+          data: { turn: 1, reason: { kind: 'completed' } },
+        },
+      ],
+    },
+  ]);
+
+  // P2-3: createModels uses an isolated temporary DSH_HOME so MOCK_DSH_PERSIST_NEW never writes to real dshHome.
+  const adapter = createDshAdapter({
+    executable: process.execPath,
+    args: [mockScript],
+    profile: dshHome,
+    extraEnv: { MOCK_DSH_RECORD_FILE: recordFile, MOCK_DSH_PERSIST_NEW: '1' },
+  });
+  try {
+    const probed = await adapter.createModels!(workDir);
+    assert.ok(probed.models.length >= 2);
+    // Verify MOCK_DSH_PERSIST_NEW wrote only inside the isolated probe temp home, NEVER into user's real $DSH_HOME!
+    assert.deepEqual((await readdir(segDir)).sort(), ['sessions.sqlite']);
+    assert.equal(existsSync(recordFile), true);
+
+    // Session A switches to deepseek-reasoner + high.
+    const sessA = await adapter.create!(
+      workDir,
+      'Session A prompt',
+      [],
+      { model: 'deepseek-official/deepseek-reasoner', effort: 'high' },
+      { requestId: 'req-a' },
+    );
+    const modelsA = await adapter.replyModels!(sessA.nativeId);
+    assert.deepEqual(modelsA.current, {
+      model: 'deepseek-official/deepseek-reasoner',
+      effort: 'high',
+    });
+
+    // Concurrently call replyModels(B) + send(B): single-flight resume must happen exactly once (no session_in_use),
+    // and B's current model must remain its own default (NOT leaked from Session A), while ignoring legacy working-directory/change!
+    const [modelsB, receiptB] = await Promise.all([
+      adapter.replyModels!('dsh-cold-b'),
+      adapter.send('dsh-cold-b', 'Concurrent send on B', [], undefined, { requestId: 'req-b' }),
+    ]);
+    assert.equal(receiptB.nativeId, 'dsh-cold-b');
+    assert.deepEqual(modelsB.current, {
+      model: 'deepseek-official/deepseek-v4-flash',
+      effort: 'medium',
+    });
+
+    const record = JSON.parse(await readFile(recordFile, 'utf8')) as {
+      resumedSessions: Array<{ sessionId: string }>;
+    };
+    const bResumes = record.resumedSessions.filter((r) => r.sessionId === 'dsh-cold-b');
+    assert.equal(
+      bResumes.length,
+      1,
+      'concurrent replyModels + send must single-flight session/resume',
+    );
+  } finally {
+    await adapter.close?.();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('P1-08 & P1-10: allow_always never projected, raw stderr never leaked on disconnect, and invalid nativeId rejected on session/new', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-dsh-security-'));
+  const workDir = join(root, 'repo');
+  const dshHome = join(root, 'dsh-home');
+  await mkdir(workDir, { recursive: true });
+  await mkdir(dshHome, { recursive: true });
+
+  // P1-08a: Even if server advertises allow_always, only accept/decline are projected and 'always' fails closed.
+  const adapter1 = createDshAdapter({
+    executable: process.execPath,
+    args: [mockScript],
+    profile: dshHome,
+  });
+  try {
+    const created = await adapter1.create!(workDir, 'Warmup');
+    const approvalTurn = adapter1.send(
+      created.nativeId,
+      'Check [APPROVE] [ALLOW_ALWAYS]',
+      [],
+      undefined,
+      { requestId: 'req-always' },
+    );
+    const cards = await waitFor(
+      () => adapter1.inspectApprovals!(created.nativeId),
+      (list) => list.length === 1,
+    );
+    assert.deepEqual(cards[0]!.choices, ['accept', 'decline']);
+    await assert.rejects(
+      () => adapter1.decideApproval!(created.nativeId, cards[0]!.key, 'always'),
+      {
+        code: 'approval_choice_unsupported',
+        status: 409,
+      },
+    );
+    await adapter1.decideApproval!(created.nativeId, cards[0]!.key, 'accept');
+    await approvalTurn;
+
+    // P1-08b: Subprocess crash after writing sensitive stderr must NOT leak stderr into caller error message.
+    let caughtError: unknown;
+    try {
+      await adapter1.send(created.nativeId, 'Trigger [EMIT_STDERR_CRASH]', [], undefined, {
+        requestId: 'req-stderr',
+      });
+    } catch (error) {
+      caughtError = error;
+    }
+    assert.ok(caughtError instanceof Error);
+    assert.equal(caughtError.message.includes('SECRET_STDERR_MARKER_999'), false);
+  } finally {
+    await adapter1.close?.();
+  }
+
+  // P1-10: Invalid nativeId returned by session/new fails closed immediately at create() boundary.
+  const adapter2 = createDshAdapter({
+    executable: process.execPath,
+    args: [mockScript],
+    profile: dshHome,
+    extraEnv: { MOCK_DSH_BAD_SESSION_ID: 'foo.bar' },
+  });
+  try {
+    await assert.rejects(() => adapter2.create!(workDir, 'Bad id test'), {
+      code: 'invalid_native_id',
+      status: 502,
+    });
+  } finally {
+    await adapter2.close?.();
+    await rm(root, { recursive: true, force: true });
+  }
+});

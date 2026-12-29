@@ -1,5 +1,4 @@
 import {
-  nativeIdPattern,
   PierError,
   type Adapter,
   type AdapterDetailReadOptions,
@@ -14,6 +13,7 @@ import {
   type ToolBodyRef,
 } from '@ai-pier/core';
 import {
+  assertValidDshNativeId,
   cliNotInstalledError,
   findDshExecutable,
   resolveDshConfig,
@@ -48,9 +48,22 @@ export interface CreateDshAdapterOptions extends DshAdapterOptions {
 }
 
 export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdapter {
-  const { env = process.env, extraEnv, mcp, source: explicitSource, ...rawOptions } = options;
+  const {
+    env = process.env,
+    extraEnv,
+    mcp,
+    source: explicitSource,
+    requestTimeoutMs,
+    interruptTimeoutMs,
+    ...rawOptions
+  } = options;
   const resolved = resolveDshConfig({ ...rawOptions, ...(extraEnv ? { env: extraEnv } : {}) }, env);
-  const config = explicitSource ? { ...resolved, source: explicitSource } : resolved;
+  const config = {
+    ...resolved,
+    ...(explicitSource && { source: explicitSource }),
+    ...(requestTimeoutMs !== undefined && { requestTimeoutMs }),
+    ...(interruptTimeoutMs !== undefined && { interruptTimeoutMs }),
+  };
   const listeners = new Set<(hint: NativeChange) => void>();
   const stopWatchers = new Set<() => Promise<void>>();
   let closed = false;
@@ -82,9 +95,7 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
   };
 
   const resolveCombined = (nativeId: string, readOptions?: AdapterDetailReadOptions) => {
-    if (!nativeIdPattern.test(nativeId)) {
-      throw new PierError('invalid_native_id', '无效的 DeepSeek Harness 会话标识。', 400);
-    }
+    assertValidDshNativeId(nativeId);
     const stored = readStoredSession(config, nativeId);
     const cold = stored
       ? buildDshTranscript(stored, { proseOnly: readOptions?.proseOnly })
@@ -107,9 +118,7 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
     pierMcpAccess: (nativeId) => mcp?.access(nativeId),
 
     nativeSessionRef(nativeId: string): DshNativeSessionRef {
-      if (!nativeIdPattern.test(nativeId)) {
-        throw new PierError('invalid_native_id', '无效的 DeepSeek Harness 会话标识。', 400);
-      }
+      assertValidDshNativeId(nativeId);
       return {
         family: 'dsh',
         storage: config.canonicalStorageRoot,
@@ -124,7 +133,7 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
       assertOpen();
       const [installed, storedList] = await Promise.all([
         checkCliInstalled(),
-        Promise.resolve().then(() => listStoredSessions(config)),
+        Promise.resolve().then(() => listStoredSessions(config, reportIssue)),
       ]);
       if (!installed) {
         reportIssue?.(cliNotInstalledError());
@@ -161,9 +170,7 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
 
     async locate(nativeId: string): Promise<Pick<NativeSession, 'nativeId' | 'cwd'>> {
       assertOpen();
-      if (!nativeIdPattern.test(nativeId)) {
-        throw new PierError('invalid_native_id', '无效的 DeepSeek Harness 会话标识。', 400);
-      }
+      assertValidDshNativeId(nativeId);
       const stored = readStoredSession(config, nativeId);
       if (stored) {
         return { nativeId: stored.meta.id, cwd: stored.meta.header.cwd ?? '' };
@@ -244,7 +251,11 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
     async replyModels(nativeId: string) {
       assertOpen();
       const merged = resolveCombined(nativeId);
-      return manager.replyModels(nativeId, merged.snapshot.session.cwd);
+      return manager.replyModels(
+        nativeId,
+        merged.snapshot.session.cwd,
+        merged.snapshot.session.title,
+      );
     },
 
     async create(cwd, text, images = [], settings, creationOptions) {
@@ -255,9 +266,8 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
     async send(nativeId, text, images = [], settings, context) {
       assertOpen();
       const merged = resolveCombined(nativeId);
-      const coldTurnCount = readStoredSession(config, nativeId)
-        ? buildDshTranscript(readStoredSession(config, nativeId)!).ranges.length
-        : 0;
+      const stored = readStoredSession(config, nativeId);
+      const coldTurnCount = stored ? buildDshTranscript(stored).ranges.length : 0;
       return manager.send(
         nativeId,
         merged.snapshot.session.cwd,

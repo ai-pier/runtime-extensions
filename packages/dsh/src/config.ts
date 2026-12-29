@@ -3,7 +3,7 @@ import { access, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { PierError } from '@ai-pier/core';
+import { nativeIdPattern, PierError } from '@ai-pier/core';
 
 const nonEmptyString = z.string().trim().min(1);
 
@@ -23,6 +23,9 @@ export interface DshAdapterOptions extends Omit<DshRawOptions, 'env'> {
   env?: Readonly<NodeJS.ProcessEnv>;
   extraEnv?: Readonly<Record<string, string>>;
   source?: string;
+  /** Optional internal timeout overrides (primarily for deterministic tests). */
+  requestTimeoutMs?: number;
+  interruptTimeoutMs?: number;
 }
 
 export interface DshConfig {
@@ -36,6 +39,19 @@ export interface DshConfig {
   source: string;
   env: Readonly<NodeJS.ProcessEnv>;
   childEnv: NodeJS.ProcessEnv;
+  requestTimeoutMs?: number;
+  interruptTimeoutMs?: number;
+}
+
+export function isValidDshNativeId(nativeId: unknown): nativeId is string {
+  return typeof nativeId === 'string' && nativeIdPattern.test(nativeId);
+}
+
+export function assertValidDshNativeId(nativeId: unknown, status = 400): string {
+  if (!isValidDshNativeId(nativeId)) {
+    throw new PierError('invalid_native_id', '无效的 DeepSeek Harness 会话标识。', status);
+  }
+  return nativeId;
 }
 
 export function expandDshPath(input: string, home: string): string {

@@ -1,8 +1,12 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   classifyTurnFailure,
   PierError,
   type NativeChange,
   type ReplyImage,
+  type ReplyModels,
   type ReplySettings,
 } from '@ai-pier/core';
 import {
@@ -12,9 +16,11 @@ import {
   type DshPermissionRequestParams,
   type DshPermissionResponse,
 } from './acp-client.ts';
+import type { DshConfig } from './config.ts';
 import {
   buildApprovalCard,
   type LiveSessionState,
+  type LiveTurnState,
   type PendingApprovalEntry,
 } from './live-projection.ts';
 
@@ -60,6 +66,7 @@ export function disconnectAllLiveSessions(
     if (turn.status === 'running') {
       turn.status = turn.cancelling ? 'interrupted' : 'failed';
       turn.completedAt = now;
+      const settledTurnId = turn.effectiveTurnId ?? turn.turnId;
       if (!turn.cancelling) {
         turn.failure = classifyTurnFailure({
           code: 'dsh_disconnected',
@@ -68,22 +75,22 @@ export function disconnectAllLiveSessions(
           agent: 'dsh',
         });
         session.lastFailure = turn.failure;
-        turn.onStream?.({ type: 'turnFailed', turnId: turn.turnId });
+        turn.onStream?.({ type: 'turnFailed', turnId: settledTurnId });
       } else {
         turn.onStream?.({ type: 'interrupted' });
       }
       session.completedTurns.push(turn);
       session.activeTurn = undefined;
       turn.resolveCompletion();
+      publish({
+        nativeId: session.nativeId,
+        scope: 'session',
+        transition: {
+          type: turn.status === 'interrupted' ? 'turn.interrupted' : 'turn.failed',
+          turnId: settledTurnId,
+        },
+      });
     }
-    publish({
-      nativeId: session.nativeId,
-      scope: 'session',
-      transition: {
-        type: turn.status === 'interrupted' ? 'turn.interrupted' : 'turn.failed',
-        turnId: turn.turnId,
-      },
-    });
   }
 }
 
@@ -123,13 +130,27 @@ export async function applyLiveSettings(
   client: DshAcpClient,
   session: LiveSessionState,
   settings: ReplySettings | undefined,
-  onConfigUpdate: (options: DshConfigOption[]) => void,
+  onCatalogUpdate: (options: DshConfigOption[]) => void,
 ): Promise<void> {
   if (!settings) return;
   if (settings.permissionMode) {
     throw new PierError(
       'reply_settings_unavailable',
       'DeepSeek Harness ACP 不支持通过会话参数切换权限模式。',
+      409,
+    );
+  }
+  if (settings.provider && settings.provider !== 'native') {
+    throw new PierError(
+      'reply_settings_unavailable',
+      'DeepSeek Harness ACP 不支持自定义代理 Provider 覆盖。',
+      409,
+    );
+  }
+  if (settings.disallowedTools && settings.disallowedTools.length > 0) {
+    throw new PierError(
+      'reply_settings_unavailable',
+      'DeepSeek Harness ACP 不支持按会话禁用指定工具。',
       409,
     );
   }
@@ -149,7 +170,7 @@ export async function applyLiveSettings(
     }
     const updated = await client.setConfigOption(session.nativeId, 'model', wireValue);
     session.configOptions = updated.configOptions;
-    onConfigUpdate(updated.configOptions);
+    onCatalogUpdate(updated.configOptions);
   }
   if (settings.effort) {
     const catalog = parseDshConfigOptions(
@@ -168,6 +189,146 @@ export async function applyLiveSettings(
     }
     const updated = await client.setConfigOption(session.nativeId, 'reasoning_effort', wireValue);
     session.configOptions = updated.configOptions;
-    onConfigUpdate(updated.configOptions);
+    onCatalogUpdate(updated.configOptions);
   }
+}
+
+/**
+ * Probe available models using an isolated temporary `DSH_HOME` so no empty probe sessions
+ * pollute the user's real `$DSH_HOME/sessions`.
+ */
+export async function probeDshModelsIsolated(
+  config: DshConfig,
+  cwd: string,
+  onCatalogUpdate: (options: readonly DshConfigOption[] | undefined) => void,
+): Promise<ReplyModels> {
+  const probeHome = await mkdtemp(join(tmpdir(), 'pier-dsh-probe-'));
+  let probeClient: DshAcpClient | undefined;
+  try {
+    probeClient = await DshAcpClient.connect({
+      command: config.command,
+      args: config.args,
+      env: { ...config.childEnv, DSH_HOME: probeHome },
+      cwd,
+      requestTimeoutMs: config.requestTimeoutMs,
+      handlers: {
+        onUpdate: () => {},
+        onPermissionRequest: () => Promise.resolve({ outcome: { outcome: 'cancelled' } }),
+        onDisconnect: () => {},
+      },
+    });
+    const created = await probeClient.newSession(cwd, []);
+    onCatalogUpdate(created.configOptions);
+    await probeClient.closeSession(created.sessionId).catch((error: unknown) => {
+      process.emitWarning(`DSH probe session/close failed: ${String(error)}`, {
+        code: 'DSH_ACP',
+      });
+    });
+    const parsed = parseDshConfigOptions(
+      created.configOptions,
+      probeClient.capabilities.supportsImageInput,
+    );
+    if (parsed.replyModels.models.length === 0) {
+      throw new PierError(
+        'reply_settings_unavailable',
+        'DeepSeek Harness 未返回可用模型列表。',
+        409,
+      );
+    }
+    return parsed.replyModels;
+  } finally {
+    await probeClient?.close();
+    await rm(probeHome, { recursive: true, force: true });
+  }
+}
+
+export function settlePromptSuccess(
+  session: LiveSessionState,
+  turn: LiveTurnState,
+  stopReason: string,
+  publish: (change: NativeChange) => void,
+): string {
+  const completedAt = new Date().toISOString();
+  const wasCancelled = turn.cancelling || stopReason === 'cancelled';
+  const settledTurnId = turn.effectiveTurnId ?? turn.turnId;
+  if (session.activeTurn !== turn) return settledTurnId;
+  turn.status = wasCancelled ? 'interrupted' : 'completed';
+  turn.completedAt = completedAt;
+  session.updatedAt = completedAt;
+  if (!wasCancelled) {
+    session.lastFailure = undefined;
+    const lastEntry = turn.entries.at(-1);
+    if (lastEntry?.kind === 'assistant' && lastEntry.item.kind === 'text') {
+      lastEntry.item.phase = 'final_answer';
+    }
+    if (turn.activeStreamMessageId) {
+      turn.onStream?.({
+        type: 'complete',
+        messageId: turn.activeStreamMessageId,
+        sourceMessageId: turn.activeStreamMessageId,
+      });
+    }
+  } else {
+    turn.onStream?.({ type: 'interrupted' });
+  }
+  for (const pending of turn.approvals.values()) {
+    pending.resolve({ outcome: { outcome: 'cancelled' } });
+  }
+  turn.approvals.clear();
+  session.completedTurns.push(turn);
+  session.activeTurn = undefined;
+  turn.resolveCompletion();
+  publish({
+    nativeId: session.nativeId,
+    scope: 'messages',
+    changedTurn: settledTurnId,
+    transition: {
+      type: wasCancelled ? 'turn.interrupted' : 'turn.completed',
+      turnId: settledTurnId,
+    },
+  });
+  return settledTurnId;
+}
+
+export function settlePromptError(
+  session: LiveSessionState,
+  turn: LiveTurnState,
+  error: unknown,
+  publish: (change: NativeChange) => void,
+): void {
+  if (session.activeTurn !== turn) return;
+  const completedAt = new Date().toISOString();
+  const settledTurnId = turn.effectiveTurnId ?? turn.turnId;
+  const message = error instanceof Error ? error.message : String(error);
+  const code = error instanceof PierError ? error.code : 'turn_failed';
+  turn.status = turn.cancelling ? 'interrupted' : 'failed';
+  turn.completedAt = completedAt;
+  if (!turn.cancelling) {
+    turn.failure = classifyTurnFailure({
+      code,
+      text: message,
+      observedAt: completedAt,
+      agent: 'dsh',
+    });
+    session.lastFailure = turn.failure;
+    turn.onStream?.({ type: 'turnFailed', turnId: settledTurnId });
+  } else {
+    turn.onStream?.({ type: 'interrupted' });
+  }
+  for (const pending of turn.approvals.values()) {
+    pending.resolve({ outcome: { outcome: 'cancelled' } });
+  }
+  turn.approvals.clear();
+  session.completedTurns.push(turn);
+  session.activeTurn = undefined;
+  turn.resolveCompletion();
+  publish({
+    nativeId: session.nativeId,
+    scope: 'messages',
+    changedTurn: settledTurnId,
+    transition: {
+      type: turn.cancelling ? 'turn.interrupted' : 'turn.failed',
+      turnId: settledTurnId,
+    },
+  });
 }

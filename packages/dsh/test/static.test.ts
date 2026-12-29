@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { runtimeProtocolVersion } from '@ai-pier/core/runtime';
 import dshExtension from '../src/extension.ts';
 import { resolveDshConfig } from '../src/config.ts';
@@ -40,10 +42,31 @@ test('production sources respect line budget, strict typing, read-only SQLite, a
   }
 });
 
-test('runtime extension metadata and Zod options validation behave strictly', () => {
+test('runtime extension metadata, broker hosting, release workflow, and Zod options validation behave strictly', async () => {
   assert.equal(dshExtension.protocolVersion, runtimeProtocolVersion);
+  assert.equal(dshExtension.hosting, 'broker');
   assert.equal(dshExtension.id, 'dsh');
   assert.equal(dshExtension.label, 'DeepSeek Harness');
+
+  const builtBundle = new URL('../../../dist/dsh/index.js', import.meta.url);
+  if (existsSync(builtBundle)) {
+    const loaded = (await import(pathToFileURL(builtBundle.pathname).href)) as {
+      default: { id: string; hosting?: string; protocolVersion: number };
+    };
+    assert.equal(loaded.default.id, 'dsh');
+    assert.equal(loaded.default.hosting, 'broker');
+    assert.equal(loaded.default.protocolVersion, runtimeProtocolVersion);
+  }
+
+  const releaseWorkflow = await readFile(
+    new URL('../../../.github/workflows/release.yml', import.meta.url),
+    'utf8',
+  );
+  assert.match(releaseWorkflow, /'dsh-v\*'/);
+  assert.match(releaseWorkflow, /^\s*- dsh$/m);
+  assert.match(releaseWorkflow, /dsh-v\*\)/);
+  assert.match(releaseWorkflow, /TARGETS="[^"]*,dsh"/);
+  assert.match(releaseWorkflow, /packages\/dsh\/test\/\*\.test\.ts/);
 
   const cfg = resolveDshConfig(
     { executable: '/usr/local/bin/dsh', args: ['--profile', 'acp'], profile: '/tmp/custom-dsh' },
