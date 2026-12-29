@@ -51,7 +51,7 @@ import { connectCodex, controlSocketEndpoint } from './transport.ts';
 import type { CodexRpc } from './transport.ts';
 import {
   attachProxyCurrent,
-  buildCodexReplySelection,
+  buildCodexProxyFallbackCatalog,
   createCodexModelCache,
   projectCodexDetailSelection,
   resolveCodexProxyEffort,
@@ -1788,28 +1788,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         }
         const profile = providers?.list().find((item) => item.id === assigned);
         if (profile && profile.mode === 'proxy') {
-          const names = [
-            ...new Set([
-              ...(t.model ? [t.model] : []),
-              ...(profile.defaultModel ? [profile.defaultModel] : []),
-              ...(profile.models ?? []),
-            ]),
-          ];
-          const current = buildCodexReplySelection({
-            model: t.model ?? profile.defaultModel,
-            permissionMode: selectionSource.permissionMode,
-          });
-          return {
-            controls: { model: true, effort: false },
-            ...(current && { current }),
-            models: names.map((id, index) => ({
-              id,
-              name: id,
-              isDefault: index === 0,
-              efforts: [],
-              acceptsImages: true,
-            })),
-          };
+          return buildCodexProxyFallbackCatalog(profile, selectionSource);
         }
       }
       return modelCache.readForThread(rpc, selectionSource, {

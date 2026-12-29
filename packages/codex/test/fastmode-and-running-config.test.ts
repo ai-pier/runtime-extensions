@@ -1162,3 +1162,221 @@ test('Codex read().replySelection and replyModels().current stay deeply equal (i
   });
   assert.deepEqual(coldNativeDetail.replySelection, coldNativeCatalog.current);
 });
+
+test('Codex proxy read().replySelection and replyModels().current stay deeply equal across catalog-less effort/defaultModel and empty-thread catalog default cases (R4 P1-01)', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-proxy-parity-r4-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const rolloutDir = join(home, 'sessions', '2026', '12', '29');
+  await mkdir(rolloutDir, { recursive: true });
+
+  const writeRollout = async (id: string, lines: unknown[]) => {
+    const file = join(rolloutDir, `rollout-${id}.jsonl`);
+    await writeFile(file, lines.map((line) => JSON.stringify(line)).join('\n') + '\n');
+    return file;
+  };
+
+  // Case 1: catalog-less proxy thread with historical effort='high' and stale service_tier='priority'
+  const effortRollout = await writeRollout('proxy-nocat-effort-1', [
+    {
+      type: 'session_meta',
+      payload: { id: 'proxy-nocat-effort-1', cwd: home, model_provider: 'proxy-nocat' },
+    },
+    { type: 'turn_context', payload: { approval_policy: 'on-request' } },
+    {
+      type: 'event_msg',
+      payload: { type: 'thread_settings_applied', thread_settings: { service_tier: 'priority' } },
+    },
+  ]);
+
+  // Case 2: catalog-less proxy thread missing model
+  const missingModelRollout = await writeRollout('proxy-nocat-nomodel-1', [
+    {
+      type: 'session_meta',
+      payload: { id: 'proxy-nocat-nomodel-1', cwd: home, model_provider: 'proxy-nocat' },
+    },
+    { type: 'turn_context', payload: { sandbox_policy: { type: 'read-only' } } },
+  ]);
+
+  // Case 3: catalog-backed proxy thread with model, effort, and serviceTier all empty
+  const emptyCatalogRollout = await writeRollout('proxy-cat-empty-1', [
+    {
+      type: 'session_meta',
+      payload: { id: 'proxy-cat-empty-1', cwd: home, model_provider: 'proxy-cat' },
+    },
+    { type: 'turn_context', payload: { approval_policy: 'on-request' } },
+  ]);
+
+  const threads: Record<
+    string,
+    { path: string; provider: string; model?: string; reasoningEffort?: string }
+  > = {
+    'proxy-nocat-effort-1': {
+      path: effortRollout,
+      provider: 'proxy-nocat',
+      model: 'proxy-custom',
+      reasoningEffort: 'high',
+    },
+    'proxy-nocat-nomodel-1': {
+      path: missingModelRollout,
+      provider: 'proxy-nocat',
+    },
+    'proxy-cat-empty-1': {
+      path: emptyCatalogRollout,
+      provider: 'proxy-cat',
+    },
+  };
+
+  const rpc: CodexRpc = {
+    async request(method, params) {
+      const p = (params ?? {}) as Params;
+      if (method === 'config/read') return { config: { model_provider: 'openai' } };
+      if (method === 'thread/loaded/list') return { data: Object.keys(threads) };
+      if (method === 'thread/turns/list') return { data: [], nextCursor: null };
+      if (method === 'thread/read') {
+        const id = String(p.threadId);
+        const entry = threads[id];
+        assert.ok(entry, `unexpected threadId ${id}`);
+        return {
+          thread: {
+            id,
+            cwd: home,
+            path: entry.path,
+            preview: id,
+            updatedAt: 100,
+            status: { type: 'idle' },
+            historyMode: 'legacy',
+            modelProvider: entry.provider,
+            ...(entry.model && { model: entry.model }),
+            ...(entry.reasoningEffort && { reasoningEffort: entry.reasoningEffort }),
+            turns: [],
+          },
+        };
+      }
+      throw new Error(`Unexpected method: ${method}`);
+    },
+  };
+
+  const assigned = new Map<string, string>([
+    ['proxy-nocat-effort-1', 'proxy-nocat'],
+    ['proxy-nocat-nomodel-1', 'proxy-nocat'],
+    ['proxy-cat-empty-1', 'proxy-cat'],
+  ]);
+
+  const noCatProfile = {
+    id: 'proxy-nocat',
+    label: 'Proxy No Catalog',
+    mode: 'proxy' as const,
+    wireApi: 'openai-responses' as const,
+    baseUrl: 'https://proxy-nocat.example.com/v1',
+    defaultModel: 'proxy-fallback-default',
+    models: ['proxy-fallback-default', 'proxy-custom'],
+    hasCredentials: true,
+  };
+  const catProfile = {
+    id: 'proxy-cat',
+    label: 'Proxy With Catalog',
+    mode: 'proxy' as const,
+    wireApi: 'openai-responses' as const,
+    baseUrl: 'https://proxy-cat.example.com/v1',
+    defaultModel: 'proxy-catalog-default',
+    models: ['proxy-catalog-default'],
+    hasCredentials: true,
+  };
+
+  // --- Cases 1 & 2: catalog-less proxy (providers.models intentionally omitted) ---
+  const noCatProviders: SessionProviderResolver = {
+    assigned: (id) => assigned.get(id),
+    list: () => [noCatProfile],
+    resolve: async () => ({ profile: noCatProfile, apiKey: 'secret' }),
+    remember: async (id, providerId) => {
+      assigned.set(id, providerId);
+    },
+  };
+
+  const noCatCold = createCodexAdapter({ home, providers: noCatProviders, rpc });
+  t.after(() => noCatCold.close?.());
+
+  // Case 1 (cold): strips unverified effort='high' and stale serviceTier='priority' on BOTH APIs
+  const c1ColdDetail = await noCatCold.read('proxy-nocat-effort-1');
+  const c1ColdCatalog = await noCatCold.replyModels!('proxy-nocat-effort-1');
+  assert.deepEqual(c1ColdDetail.replySelection, {
+    model: 'proxy-custom',
+    permissionMode: 'ask-user',
+  });
+  assert.deepEqual(c1ColdDetail.replySelection, c1ColdCatalog.current);
+
+  // Case 1 (hot): after setPermissionMode('read-only'), both APIs still match without effort
+  await noCatCold.setPermissionMode!('proxy-nocat-effort-1', 'read-only');
+  const c1HotDetail = await noCatCold.read('proxy-nocat-effort-1');
+  const c1HotCatalog = await noCatCold.replyModels!('proxy-nocat-effort-1');
+  assert.deepEqual(c1HotDetail.replySelection, {
+    model: 'proxy-custom',
+    permissionMode: 'read-only',
+  });
+  assert.deepEqual(c1HotDetail.replySelection, c1HotCatalog.current);
+
+  // Case 2 (cold): projects profile.defaultModel when thread model is missing on BOTH APIs
+  const c2ColdDetail = await noCatCold.read('proxy-nocat-nomodel-1');
+  const c2ColdCatalog = await noCatCold.replyModels!('proxy-nocat-nomodel-1');
+  assert.deepEqual(c2ColdDetail.replySelection, {
+    model: 'proxy-fallback-default',
+    permissionMode: 'read-only',
+  });
+  assert.deepEqual(c2ColdDetail.replySelection, c2ColdCatalog.current);
+
+  // Case 2 (hot): after setPermissionMode('full-access'), both APIs match
+  await noCatCold.setPermissionMode!('proxy-nocat-nomodel-1', 'full-access');
+  const c2HotDetail = await noCatCold.read('proxy-nocat-nomodel-1');
+  const c2HotCatalog = await noCatCold.replyModels!('proxy-nocat-nomodel-1');
+  assert.deepEqual(c2HotDetail.replySelection, {
+    model: 'proxy-fallback-default',
+    permissionMode: 'full-access',
+  });
+  assert.deepEqual(c2HotDetail.replySelection, c2HotCatalog.current);
+
+  // --- Case 3: catalog-backed proxy with empty model/effort/serviceTier ---
+  const catProviders: SessionProviderResolver = {
+    assigned: (id) => assigned.get(id),
+    list: () => [catProfile],
+    resolve: async () => ({ profile: catProfile, apiKey: 'secret' }),
+    remember: async (id, providerId) => {
+      assigned.set(id, providerId);
+    },
+    models: async (_providerId, options): Promise<ReplyModels> => ({
+      controls: { model: true, effort: true },
+      current: { model: options?.currentModel ?? 'proxy-catalog-default' },
+      models: [
+        {
+          id: 'proxy-catalog-default',
+          name: 'Proxy Catalog Default',
+          isDefault: true,
+          efforts: [{ id: 'high', description: 'High' }],
+          acceptsImages: true,
+        },
+      ],
+    }),
+  };
+
+  const catCold = createCodexAdapter({ home, providers: catProviders, rpc });
+  t.after(() => catCold.close?.());
+
+  // Case 3 (cold): projects catalog default model even when thread model/effort/serviceTier are all empty
+  const c3ColdDetail = await catCold.read('proxy-cat-empty-1');
+  const c3ColdCatalog = await catCold.replyModels!('proxy-cat-empty-1');
+  assert.deepEqual(c3ColdDetail.replySelection, {
+    model: 'proxy-catalog-default',
+    permissionMode: 'ask-user',
+  });
+  assert.deepEqual(c3ColdDetail.replySelection, c3ColdCatalog.current);
+
+  // Case 3 (hot): after setPermissionMode('full-access'), both APIs still match
+  await catCold.setPermissionMode!('proxy-cat-empty-1', 'full-access');
+  const c3HotDetail = await catCold.read('proxy-cat-empty-1');
+  const c3HotCatalog = await catCold.replyModels!('proxy-cat-empty-1');
+  assert.deepEqual(c3HotDetail.replySelection, {
+    model: 'proxy-catalog-default',
+    permissionMode: 'full-access',
+  });
+  assert.deepEqual(c3HotDetail.replySelection, c3HotCatalog.current);
+});
