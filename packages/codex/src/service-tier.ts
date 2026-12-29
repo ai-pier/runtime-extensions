@@ -25,8 +25,8 @@ const SERVICE_TIER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 
 export interface CodexServiceTierOption {
   id: string;
-  name: string;
-  description: string;
+  name?: string;
+  description?: string;
 }
 
 export type ReplySettingsWithServiceTier = ReplySettings & {
@@ -34,7 +34,7 @@ export type ReplySettingsWithServiceTier = ReplySettings & {
 };
 
 export type ReplyModelWithServiceTiers = ReplyModel & {
-  serviceTiers?: CodexServiceTierOption[];
+  serviceTiers?: readonly CodexServiceTierOption[];
   defaultServiceTier?: string;
 };
 
