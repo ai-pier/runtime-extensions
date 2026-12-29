@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { subscribe, unsubscribe } from 'node:diagnostics_channel';
+import { appendFile, chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1468,4 +1469,343 @@ test('R2 P1-C: desktop turn-2 completed after observe() is never swallowed when 
     { type: 'turn.completed', turnId: 'turn-4' },
   ]);
   for (const tr of transitions) assertValidNativeTransition(tr);
+});
+
+test('R3 P1-1: cold-start RUNNING+notFullyIdle tail with intermediate DONE reply emits S2->C2 on progress while unchanged coldBusy tail stays 0 replay', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-r3-p1-1-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  const activeTailId = randomUUID();
+  const coldBusyId = randomUUID();
+  for (const id of [activeTailId, coldBusyId]) {
+    await mkdir(join(profile, 'brain', id, '.system_generated', 'logs'), { recursive: true });
+  }
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const activePath = join(
+    profile,
+    'brain',
+    activeTailId,
+    '.system_generated',
+    'logs',
+    'transcript_full.jsonl',
+  );
+  const busyPath = join(
+    profile,
+    'brain',
+    coldBusyId,
+    '.system_generated',
+    'logs',
+    'transcript_full.jsonl',
+  );
+
+  // activeTailId: turn-0 done, turn-2 already has an intermediate DONE reply while still RUNNING + notFullyIdle=1.
+  await writeFile(
+    activePath,
+    [
+      userRow(0, 'Done turn-0', '2026-12-29T16:00:00Z'),
+      modelRow(1, 'Reply turn-0', '2026-12-29T16:00:02Z'),
+      userRow(2, 'Multi-step turn-2', '2026-12-29T16:01:00Z'),
+      modelRow(3, 'Intermediate commentary...', '2026-12-29T16:01:01Z', 'DONE'),
+    ].join('\n') + '\n',
+  );
+  // coldBusyId: turn-0 already completed before restart, only summary DB still says RUNNING.
+  await writeFile(
+    busyPath,
+    [
+      userRow(0, 'Old turn-0', '2026-12-29T16:00:00Z'),
+      modelRow(1, 'Old reply-0', '2026-12-29T16:00:02Z'),
+    ].join('\n') + '\n',
+  );
+
+  const writeDb = (status: string, notFullyIdle: number) =>
+    seedAppDb(profile, [
+      {
+        id: activeTailId,
+        cwd: work,
+        title: 'Active Intermediate Tail',
+        updatedAt: '2026-12-29 16:01:01+00:00',
+        status,
+        notFullyIdle,
+        appDataDir: basename(profile),
+      },
+      {
+        id: coldBusyId,
+        cwd: work,
+        title: 'Cold Busy Tail',
+        updatedAt: '2026-12-29 16:00:02+00:00',
+        status,
+        notFullyIdle,
+        appDataDir: basename(profile),
+      },
+    ]);
+  writeDb('CASCADE_RUN_STATUS_RUNNING', 1);
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set([activeTailId, coldBusyId]),
+  });
+  t.after(() => adapter.close?.());
+
+  const bySession = new Map<string, NativeTransition[]>();
+  const stop = await adapter.observe!((change) => {
+    if (!change.transition) return;
+    const list = bySession.get(change.nativeId) ?? [];
+    list.push(change.transition);
+    bySession.set(change.nativeId, list);
+  });
+  t.after(stop);
+
+  // While still RUNNING with zero new progress on either session -> 0 emissions.
+  await adapter.readObserved!(activeTailId, { changedTurns: [], rewritten: false });
+  await adapter.readObserved!(coldBusyId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(bySession.get(activeTailId) ?? [], []);
+  assert.deepEqual(bySession.get(coldBusyId) ?? [], []);
+
+  // activeTailId appends final reply on turn-2; coldBusyId has NO new steps. Both flip to IDLE.
+  await appendFile(
+    activePath,
+    modelRow(4, 'Final answer for turn-2', '2026-12-29T16:01:05Z', 'DONE') + '\n',
+  );
+  writeDb('CASCADE_RUN_STATUS_IDLE', 0);
+
+  await adapter.readObserved!(activeTailId, { changedTurns: [], rewritten: false });
+  await adapter.readObserved!(coldBusyId, { changedTurns: [], rewritten: false });
+
+  assert.deepEqual(bySession.get(activeTailId), [
+    { type: 'turn.started', turnId: 'turn-2' },
+    { type: 'turn.completed', turnId: 'turn-2' },
+  ]);
+  assert.deepEqual(
+    bySession.get(coldBusyId) ?? [],
+    [],
+    'unchanged coldBusy tail must absorb silently with 0 replay',
+  );
+
+  // Subsequent new turn on coldBusyId still emits normally.
+  await appendFile(
+    busyPath,
+    [
+      userRow(2, 'Fresh prompt', '2026-12-29T16:02:00Z'),
+      modelRow(3, 'Fresh reply', '2026-12-29T16:02:01Z'),
+    ].join('\n') + '\n',
+  );
+  await adapter.readObserved!(coldBusyId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(bySession.get(coldBusyId), [
+    { type: 'turn.started', turnId: 'turn-2' },
+    { type: 'turn.completed', turnId: 'turn-2' },
+  ]);
+});
+
+test('R3 P1-2: 2049 existing cold-start sessions never evict early session watermarks or replay turn-0', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-r3-p1-2-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  await mkdir(profile, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const targetId = 'sess-0000-earliest';
+  const targetLogsDir = join(profile, 'brain', targetId, '.system_generated', 'logs');
+  const targetPath = join(targetLogsDir, 'transcript_full.jsonl');
+  await mkdir(targetLogsDir, { recursive: true });
+  await writeFile(
+    targetPath,
+    [
+      userRow(0, 'Historical turn-0', '2026-12-29T15:00:00Z'),
+      modelRow(1, 'Historical reply-0', '2026-12-29T15:00:02Z'),
+    ].join('\n') + '\n',
+  );
+
+  // Seed 2049 existing sessions (targetId is seeded first so an LRU cap of 2048 would evict it).
+  const rows = [
+    {
+      id: targetId,
+      cwd: work,
+      title: 'Earliest Session',
+      updatedAt: '2026-12-29 15:00:02+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      appDataDir: basename(profile),
+    },
+  ];
+  for (let i = 1; i < 2049; i++) {
+    rows.push({
+      id: `sess-${String(i).padStart(4, '0')}`,
+      cwd: work,
+      title: `Session ${i}`,
+      updatedAt: '2026-12-29 14:00:00+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      appDataDir: basename(profile),
+    });
+  }
+  seedAppDb(profile, rows);
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set([targetId]),
+  });
+  t.after(() => adapter.close?.());
+
+  const transitions: NativeTransition[] = [];
+  const stop = await adapter.observe!((change) => {
+    if (change.nativeId === targetId && change.transition) transitions.push(change.transition);
+  });
+  t.after(stop);
+
+  // Append turn-2 to targetId -> must emit ONLY S2 -> C2, never replaying turn-0!
+  await appendFile(
+    targetPath,
+    [
+      userRow(2, 'New prompt-2', '2026-12-29T16:10:00Z'),
+      modelRow(3, 'New reply-2', '2026-12-29T16:10:01Z'),
+    ].join('\n') + '\n',
+  );
+  await adapter.readObserved!(targetId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(transitions, [
+    { type: 'turn.started', turnId: 'turn-2' },
+    { type: 'turn.completed', turnId: 'turn-2' },
+  ]);
+});
+
+test('R3 P1-3: cold-start EACCES and corrupt JSONL (including unterminated bad line) defer baseline, publish diagnostics, and never replay turn-0 on recovery', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-r3-p1-3-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  const eaccesId = randomUUID();
+  const corruptId = randomUUID();
+  for (const id of [eaccesId, corruptId]) {
+    await mkdir(join(profile, 'brain', id, '.system_generated', 'logs'), { recursive: true });
+  }
+  await mkdir(work, { recursive: true });
+  const eaccesPath = join(
+    profile,
+    'brain',
+    eaccesId,
+    '.system_generated',
+    'logs',
+    'transcript_full.jsonl',
+  );
+  const corruptPath = join(
+    profile,
+    'brain',
+    corruptId,
+    '.system_generated',
+    'logs',
+    'transcript_full.jsonl',
+  );
+  t.after(async () => {
+    await chmod(eaccesPath, 0o600).catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await writeFile(
+    eaccesPath,
+    [
+      userRow(0, 'Protected historical turn-0', '2026-12-29T15:30:00Z'),
+      modelRow(1, 'Protected historical reply-0', '2026-12-29T15:30:02Z'),
+    ].join('\n') + '\n',
+  );
+  await chmod(eaccesPath, 0o000);
+  // Corrupt JSONL with NO trailing newline at cold start.
+  await writeFile(corruptPath, '{corrupt_unterminated_jsonl_without_newline');
+
+  seedAppDb(profile, [
+    {
+      id: eaccesId,
+      cwd: work,
+      title: 'EACCES Chat',
+      updatedAt: '2026-12-29 15:30:02+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      appDataDir: basename(profile),
+    },
+    {
+      id: corruptId,
+      cwd: work,
+      title: 'Corrupt Chat',
+      updatedAt: '2026-12-29 15:30:02+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      appDataDir: basename(profile),
+    },
+  ]);
+
+  const diagEvents: Array<{ stage?: string; code?: string }> = [];
+  const onDiag = (message: unknown) => {
+    if (message && typeof message === 'object') {
+      diagEvents.push(message as { stage?: string; code?: string });
+    }
+  };
+  subscribe('ai-pier.agy-app.observation', onDiag);
+  t.after(() => unsubscribe('ai-pier.agy-app.observation', onDiag));
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set([eaccesId, corruptId]),
+  });
+  t.after(() => adapter.close?.());
+
+  const bySession = new Map<string, NativeTransition[]>();
+  const stop = await adapter.observe!((change) => {
+    if (!change.transition) return;
+    const list = bySession.get(change.nativeId) ?? [];
+    list.push(change.transition);
+    bySession.set(change.nativeId, list);
+  });
+  t.after(stop);
+
+  // Structured diagnostics must have been published for the corrupt unterminated line (and EACCES if non-root).
+  assert.ok(
+    diagEvents.some((e) => e.stage === 'turn-lifecycle-baseline-parse'),
+    `expected turn-lifecycle-baseline-parse diagnostic, got: ${JSON.stringify(diagEvents)}`,
+  );
+
+  // Reading while still corrupt must keep the baseline deferred (0 emissions).
+  await adapter.readObserved!(corruptId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(bySession.get(corruptId) ?? [], []);
+
+  // Recover EACCES and corrupt files back to healthy historical turn-0.
+  await chmod(eaccesPath, 0o600);
+  await writeFile(
+    corruptPath,
+    [
+      userRow(0, 'Recovered historical turn-0', '2026-12-29T15:30:00Z'),
+      modelRow(1, 'Recovered historical reply-0', '2026-12-29T15:30:02Z'),
+    ].join('\n') + '\n',
+  );
+
+  // First healthy observation conservatively absorbs turn-0 -> 0 historical replay!
+  await adapter.readObserved!(eaccesId, { changedTurns: [], rewritten: false });
+  await adapter.readObserved!(corruptId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(bySession.get(eaccesId) ?? [], [], 'EACCES recovery must not replay turn-0');
+  assert.deepEqual(
+    bySession.get(corruptId) ?? [],
+    [],
+    'corrupt JSONL recovery must not replay turn-0',
+  );
+
+  // Appending turn-2 after recovery emits ONLY S2 -> C2 for both sessions.
+  for (const [id, filePath] of [
+    [eaccesId, eaccesPath],
+    [corruptId, corruptPath],
+  ] as const) {
+    await appendFile(
+      filePath,
+      [
+        userRow(2, 'Post-recovery turn-2', '2026-12-29T16:20:00Z'),
+        modelRow(3, 'Post-recovery reply-2', '2026-12-29T16:20:01Z'),
+      ].join('\n') + '\n',
+    );
+    await adapter.readObserved!(id, { changedTurns: [], rewritten: false });
+    assert.deepEqual(bySession.get(id), [
+      { type: 'turn.started', turnId: 'turn-2' },
+      { type: 'turn.completed', turnId: 'turn-2' },
+    ]);
+  }
 });

@@ -10,6 +10,19 @@ const TURN_NUMBER_PATTERN = /^turn-(\d+)$/;
 
 export type TerminalTurnTransitionType = 'turn.completed' | 'turn.failed' | 'turn.interrupted';
 
+/**
+ * Snapshot of the trailing turn when a session was active (RUNNING / WAITING /
+ * notFullyIdle) at cold start while already showing a terminal-looking disk row.
+ * Until that turn advances (new steps/content/status), it stays withheld from the
+ * finalized watermark: no progress before IDLE absorbs it silently (0 replay);
+ * any new progress emits its real `turn.started` -> terminal transition.
+ */
+export interface PendingColdTail {
+  turnId: string;
+  revision: string;
+  messageCount: number;
+}
+
 export interface SessionWatermarkSeed {
   /** Highest finalized `turn-<N>` number at baseline; -1 when none finalized. */
   watermarkTurnNumber: number;
@@ -19,6 +32,8 @@ export interface SessionWatermarkSeed {
   watermarkTailId?: string;
   /** Latest finalized trailing turn, enabling late native ERROR_MESSAGE upgrade. */
   lastTerminalTurn?: { turnId: string; type: TerminalTurnTransitionType };
+  /** Trailing turn observed on an initially-active cold-start session. */
+  pendingColdTail?: PendingColdTail;
 }
 
 interface SessionLifecycleState {
@@ -35,6 +50,8 @@ interface SessionLifecycleState {
   terminalAfterWatermark: Set<string>;
   /** Most recently finalized trailing turn, enabling late native ERROR_MESSAGE upgrade. */
   lastTerminalTurn?: { turnId: string; type: TerminalTurnTransitionType };
+  /** Trailing turn withheld on cold-start active session until progress or idle. */
+  pendingColdTail?: PendingColdTail;
 }
 
 export interface ReconcileTurnInput {
@@ -127,19 +144,23 @@ export function hasRangeTerminalEvidence(
 
 /**
  * Derive an authoritative historical watermark seed from parsed native ranges.
- * When `isFullTranscript` is true, `watermarkRangeCount` is also exact; when
- * parsed from a tail window, `watermarkRangeCount` is omitted so the first full
- * reconcile anchors it from `watermarkTurnNumber` / `watermarkTailId`.
+ * When `initiallyActive` is true and the trailing turn already looks terminal on
+ * disk (e.g., an intermediate DONE reply while the session is still RUNNING /
+ * notFullyIdle), keep the finalized watermark at the preceding turn and record
+ * `pendingColdTail` so real subsequent progress emits S->C while unchanged
+ * coldBusy tails absorb silently at IDLE.
  */
 export function extractWatermarkSeedFromSnapshot(
   snapshot: Pick<TranscriptSnapshot, 'messages' | 'ranges'>,
   isFullTranscript = true,
+  initiallyActive = false,
 ): SessionWatermarkSeed {
   const diskRanges = snapshot.ranges.filter((range) => !isPendingTurnId(range.id));
   let contiguous = 0;
   let highestNum = -1;
   let tailId: string | undefined;
   let lastTerminal: SessionWatermarkSeed['lastTerminalTurn'];
+  let pendingColdTail: PendingColdTail | undefined;
   for (let i = 0; i < diskRanges.length; i++) {
     const range = diskRanges[i];
     const isTrailingOverall = i === diskRanges.length - 1;
@@ -147,9 +168,15 @@ export function extractWatermarkSeedFromSnapshot(
     const isTerminal =
       terminalType !== undefined &&
       hasRangeTerminalEvidence(range, snapshot.messages, terminalType);
-    // Keep a still-running or unanswered trailing turn outside the finalized
-    // watermark so it emits once finished; all superseded earlier turns count as history.
     if (isTrailingOverall && !isTerminal) {
+      break;
+    }
+    if (isTrailingOverall && initiallyActive && isTerminal) {
+      pendingColdTail = {
+        turnId: range.id,
+        revision: range.revision,
+        messageCount: range.end - range.start,
+      };
       break;
     }
     contiguous = i + 1;
@@ -163,6 +190,7 @@ export function extractWatermarkSeedFromSnapshot(
     ...(isFullTranscript && { watermarkRangeCount: contiguous }),
     ...(tailId !== undefined && { watermarkTailId: tailId }),
     ...(lastTerminal && { lastTerminalTurn: lastTerminal }),
+    ...(pendingColdTail && { pendingColdTail }),
   };
 }
 
@@ -184,8 +212,6 @@ function anchorAndAdvanceWatermark(
   prefixIntact: boolean,
 ): void {
   if (!prefixIntact) {
-    // Re-anchor contiguous prefix after a tail-seeded start, transcript rewrite,
-    // or history compaction (e.g., older turns pruned while newer turns remain).
     let count = 0;
     if (state.watermarkTailId) {
       const tailIdx = diskRanges.findIndex((range) => range.id === state.watermarkTailId);
@@ -234,10 +260,46 @@ function anchorAndAdvanceWatermark(
   }
 }
 
+function toWatermarkSeed(state: SessionLifecycleState): SessionWatermarkSeed {
+  return {
+    watermarkTurnNumber: state.watermarkTurnNumber,
+    ...(state.watermarkRangeCount > 0 && { watermarkRangeCount: state.watermarkRangeCount }),
+    ...(state.watermarkTailId !== undefined && { watermarkTailId: state.watermarkTailId }),
+    ...(state.lastTerminalTurn && { lastTerminalTurn: state.lastTerminalTurn }),
+    ...(state.pendingColdTail && { pendingColdTail: state.pendingColdTail }),
+  };
+}
+
 export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
   const maxSessions = options.maxSessions ?? MAX_TRACKED_LIFECYCLE_SESSIONS;
+  /** Bounded hot LRU of active lifecycle states. */
   const states = new Map<string, SessionLifecycleState>();
+  /**
+   * Unbounded-by-LRU lightweight watermark catalog for existing cold-start sessions.
+   * Never evicted by `maxSessions` so sessions beyond 2048 never degrade into empty
+   * new sessions and replay history; pruned only when removed from disk or on clear().
+   */
+  const coldWatermarks = new Map<string, SessionWatermarkSeed>();
+  /** Existing sessions whose cold-start transcript was unreadable/corrupt (deferred). */
+  const deferredBaselines = new Set<string>();
   let coldStartReady = false;
+
+  function applySeed(state: SessionLifecycleState, seed: SessionWatermarkSeed): void {
+    state.watermarkTurnNumber = seed.watermarkTurnNumber;
+    state.watermarkRangeCount = seed.watermarkRangeCount ?? 0;
+    state.watermarkTailId = seed.watermarkTailId;
+    state.activeStartedTurns.clear();
+    state.terminalAfterWatermark.clear();
+    state.lastTerminalTurn = seed.lastTerminalTurn;
+    state.pendingColdTail = seed.pendingColdTail;
+    state.seeded = true;
+  }
+
+  function syncColdWatermark(nativeId: string, state: SessionLifecycleState): void {
+    if (coldWatermarks.has(nativeId)) {
+      coldWatermarks.set(nativeId, toWatermarkSeed(state));
+    }
+  }
 
   function touchState(nativeId: string): SessionLifecycleState {
     let state = states.get(nativeId);
@@ -253,19 +315,13 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
       activeStartedTurns: new Set(),
       terminalAfterWatermark: new Set(),
     };
+    const durableSeed = coldWatermarks.get(nativeId);
+    if (durableSeed) {
+      applySeed(state, durableSeed);
+    }
     states.set(nativeId, state);
     trimBoundedMap(states, maxSessions);
     return state;
-  }
-
-  function applySeed(state: SessionLifecycleState, seed: SessionWatermarkSeed): void {
-    state.watermarkTurnNumber = seed.watermarkTurnNumber;
-    state.watermarkRangeCount = seed.watermarkRangeCount ?? 0;
-    state.watermarkTailId = seed.watermarkTailId;
-    state.activeStartedTurns.clear();
-    state.terminalAfterWatermark.clear();
-    state.lastTerminalTurn = seed.lastTerminalTurn;
-    state.seeded = true;
   }
 
   function recordTerminalAt(
@@ -292,11 +348,25 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     state.lastTerminalTurn = { turnId: range.id, type: terminalType };
   }
 
-  function seedColdStartWatermarks(entries: ReadonlyMap<string, SessionWatermarkSeed>): void {
+  function seedColdStartWatermarks(
+    entries: ReadonlyMap<string, SessionWatermarkSeed>,
+    deferredIds?: ReadonlySet<string>,
+  ): void {
     for (const [nativeId, seed] of entries) {
-      const state = touchState(nativeId);
-      if (!state.seeded) {
-        applySeed(state, seed);
+      deferredBaselines.delete(nativeId);
+      if (!coldWatermarks.has(nativeId)) {
+        coldWatermarks.set(nativeId, seed);
+      }
+      const existing = states.get(nativeId);
+      if (existing && !existing.seeded) {
+        applySeed(existing, seed);
+      }
+    }
+    if (deferredIds) {
+      for (const nativeId of deferredIds) {
+        if (!coldWatermarks.has(nativeId) && !states.get(nativeId)?.seeded) {
+          deferredBaselines.add(nativeId);
+        }
       }
     }
     coldStartReady = true;
@@ -308,13 +378,28 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
   ): void {
     const state = touchState(nativeId);
     if (state.seeded) return;
-    applySeed(state, extractWatermarkSeedFromSnapshot(baseSnapshot, true));
+    const wasDeferred = deferredBaselines.delete(nativeId);
+    const seed = extractWatermarkSeedFromSnapshot(baseSnapshot, true);
+    applySeed(state, seed);
+    if (wasDeferred || coldWatermarks.has(nativeId)) {
+      coldWatermarks.set(nativeId, toWatermarkSeed(state));
+    }
   }
 
   function seedEmptyBaseline(nativeId: string): void {
     const state = touchState(nativeId);
     if (state.seeded) return;
+    deferredBaselines.delete(nativeId);
     applySeed(state, { watermarkTurnNumber: -1, watermarkRangeCount: 0 });
+  }
+
+  function pruneRemovedSessions(liveNativeIds: ReadonlySet<string>): void {
+    for (const id of [...coldWatermarks.keys()]) {
+      if (!liveNativeIds.has(id)) coldWatermarks.delete(id);
+    }
+    for (const id of [...deferredBaselines]) {
+      if (!liveNativeIds.has(id)) deferredBaselines.delete(id);
+    }
   }
 
   function reconcile(input: ReconcileTurnInput): NativeTransition[] {
@@ -323,14 +408,23 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     const diskRanges = input.snapshot.ranges.filter((range) => !isPendingTurnId(range.id));
 
     if (!state.seeded) {
+      if (deferredBaselines.has(input.nativeId)) {
+        // Keep deferred if a non-empty file still yields 0 parsed turns (e.g. corrupt JSONL).
+        if (input.snapshot.bytes > 0 && diskRanges.length === 0) {
+          return [];
+        }
+        deferredBaselines.delete(input.nativeId);
+        // Transcript was unreadable/corrupt at cold start: conservatively absorb all
+        // existing history on the first healthy read (0 replay) and persist durably.
+        const seed = extractWatermarkSeedFromSnapshot(input.snapshot, true, blocking);
+        applySeed(state, seed);
+        coldWatermarks.set(input.nativeId, toWatermarkSeed(state));
+        return [];
+      }
       if (coldStartReady) {
-        // Session did not exist at cold start: it is a brand-new post-observe session,
-        // so start from an empty watermark and emit every newly created turn in order.
         applySeed(state, { watermarkTurnNumber: -1, watermarkRangeCount: 0 });
       } else {
-        // Cold-start catalog has not succeeded yet: conservatively seed existing history
-        // so historical turns are never replayed after a transient startup DB failure.
-        applySeed(state, extractWatermarkSeedFromSnapshot(input.snapshot, true));
+        applySeed(state, extractWatermarkSeedFromSnapshot(input.snapshot, true, blocking));
       }
     }
 
@@ -351,8 +445,7 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     const transitions: NativeTransition[] = [];
     const { messages } = input.snapshot;
 
-    // If a late native ERROR_MESSAGE step turned the most recently finalized trailing
-    // turn into `failed`, emit one authoritative `turn.failed` correction once idle.
+    // Late native ERROR_MESSAGE upgrade for the latest finalized trailing turn.
     const trailing = diskRanges.at(-1);
     if (
       !blocking &&
@@ -372,6 +465,22 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
       if (isRangeAlreadyTerminal(state, range, i, anchoredPrefixIntact)) continue;
       const isLast = i === diskRanges.length - 1;
 
+      if (state.pendingColdTail && range.id === state.pendingColdTail.turnId) {
+        const progressed =
+          range.revision !== state.pendingColdTail.revision ||
+          range.end - range.start !== state.pendingColdTail.messageCount;
+        if (!progressed) {
+          if (isLast && blocking) continue;
+          // Session became idle (or started a newer turn) with zero progress on the
+          // cold-start tail -> absorb silently as historical (0 replay).
+          const terminalType = mapTerminalRangeStatus(range.status) ?? 'turn.completed';
+          state.pendingColdTail = undefined;
+          recordTerminalAt(state, range, terminalType, diskRanges, anchoredPrefixIntact);
+          continue;
+        }
+        state.pendingColdTail = undefined;
+      }
+
       if (!state.activeStartedTurns.has(range.id)) {
         state.activeStartedTurns.add(range.id);
         transitions.push({ type: 'turn.started', turnId: range.id });
@@ -389,20 +498,34 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
       transitions.push({ type: terminalType, turnId: range.id });
     }
 
+    // If a pendingColdTail turn disappeared (e.g., compacted away), clear the stale guard.
+    if (
+      state.pendingColdTail &&
+      !diskRanges.some((range) => range.id === state.pendingColdTail?.turnId)
+    ) {
+      state.pendingColdTail = undefined;
+    }
+
+    syncColdWatermark(input.nativeId, state);
     return transitions;
   }
 
   function clear(): void {
     states.clear();
+    coldWatermarks.clear();
+    deferredBaselines.clear();
     coldStartReady = false;
   }
 
   return {
     isColdStartReady: () => coldStartReady,
-    isSeeded: (nativeId: string) => states.get(nativeId)?.seeded === true,
+    isSeeded: (nativeId: string) =>
+      states.get(nativeId)?.seeded === true || coldWatermarks.has(nativeId),
+    isBaselineDeferred: (nativeId: string) => deferredBaselines.has(nativeId),
     seedColdStartWatermarks,
     seedSessionBaseline,
     seedEmptyBaseline,
+    pruneRemovedSessions,
     reconcile,
     clear,
     trackedSessionCount: () => states.size,
