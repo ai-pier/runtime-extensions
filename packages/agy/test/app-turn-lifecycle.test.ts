@@ -1246,3 +1246,226 @@ test('multi-second approval/notFullyIdle wait and live conversations/<id>.db ERR
     { type: 'turn.failed', turnId: 'turn-0' },
   ]);
 });
+
+test('R2 P1-A: rewriting/expanding historical turn-0 and appending turn-2 after observe() never replays turn-0', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-r2-p1a-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  const nativeId = randomUUID();
+  const logsDir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
+  const transcriptPath = join(logsDir, 'transcript_full.jsonl');
+  await mkdir(logsDir, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  seedAppDb(profile, [
+    {
+      id: nativeId,
+      cwd: work,
+      title: 'Rewrite Expand Chat',
+      updatedAt: '2026-12-29 15:00:00+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      appDataDir: basename(profile),
+    },
+  ]);
+  await writeFile(
+    transcriptPath,
+    [
+      userRow(0, 'Original question', '2026-12-29T14:55:00Z'),
+      modelRow(1, 'Short reply', '2026-12-29T14:55:02Z'),
+    ].join('\n') + '\n',
+  );
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set([nativeId]),
+  });
+  t.after(() => adapter.close?.());
+
+  const transitions: NativeTransition[] = [];
+  const stop = await adapter.observe!((change) => {
+    if (change.transition) transitions.push(change.transition);
+  });
+  t.after(stop);
+
+  // Rewrite turn-0 with much longer text (shifting byte offsets past original file size)
+  // AND append new turn-2 before the first reconcile runs.
+  await writeFile(
+    transcriptPath,
+    [
+      userRow(0, 'Original question', '2026-12-29T14:55:00Z'),
+      modelRow(1, 'Expanded historical reply: ' + 'x'.repeat(2048), '2026-12-29T14:55:02Z'),
+      userRow(2, 'New prompt after rewrite', '2026-12-29T15:01:00Z'),
+      modelRow(3, 'New answer', '2026-12-29T15:01:02Z'),
+    ].join('\n') + '\n',
+  );
+
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(transitions, [
+    { type: 'turn.started', turnId: 'turn-2' },
+    { type: 'turn.completed', turnId: 'turn-2' },
+  ]);
+});
+
+test('R2 P1-B: compacting transcript to shorter byte size (drop turn-0/2, keep turn-4, append turn-6 then turn-8) never drops turn-6', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-r2-p1b-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  const nativeId = randomUUID();
+  const logsDir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
+  const transcriptPath = join(logsDir, 'transcript_full.jsonl');
+  await mkdir(logsDir, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  seedAppDb(profile, [
+    {
+      id: nativeId,
+      cwd: work,
+      title: 'Compacted Transcript Chat',
+      updatedAt: '2026-12-29 15:10:00+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      appDataDir: basename(profile),
+    },
+  ]);
+  await writeFile(
+    transcriptPath,
+    [
+      userRow(0, 'Turn 0 ' + 'a'.repeat(1500), '2026-12-29T15:00:00Z'),
+      modelRow(1, 'Reply 0 ' + 'b'.repeat(1500), '2026-12-29T15:00:05Z'),
+      userRow(2, 'Turn 2 ' + 'c'.repeat(1500), '2026-12-29T15:02:00Z'),
+      modelRow(3, 'Reply 2 ' + 'd'.repeat(1500), '2026-12-29T15:02:05Z'),
+      userRow(4, 'Turn 4', '2026-12-29T15:04:00Z'),
+      modelRow(5, 'Reply 4', '2026-12-29T15:04:05Z'),
+    ].join('\n') + '\n',
+  );
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set([nativeId]),
+  });
+  t.after(() => adapter.close?.());
+
+  const transitions: NativeTransition[] = [];
+  const stop = await adapter.observe!((change) => {
+    if (change.transition) transitions.push(change.transition);
+  });
+  t.after(stop);
+
+  // Compact transcript (drop turn-0 and turn-2 -> total file size shrinks dramatically) and append turn-6.
+  await writeFile(
+    transcriptPath,
+    [
+      userRow(4, 'Turn 4', '2026-12-29T15:04:00Z'),
+      modelRow(5, 'Reply 4', '2026-12-29T15:04:05Z'),
+      userRow(6, 'Turn 6', '2026-12-29T15:11:00Z'),
+      modelRow(7, 'Reply 6', '2026-12-29T15:11:02Z'),
+    ].join('\n') + '\n',
+  );
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(transitions, [
+    { type: 'turn.started', turnId: 'turn-6' },
+    { type: 'turn.completed', turnId: 'turn-6' },
+  ]);
+
+  // Append turn-8 -> emits S8 -> C8 cleanly without replaying turn-4 or turn-6.
+  await appendFile(
+    transcriptPath,
+    [
+      userRow(8, 'Turn 8', '2026-12-29T15:12:00Z'),
+      modelRow(9, 'Reply 8', '2026-12-29T15:12:02Z'),
+    ].join('\n') + '\n',
+  );
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(transitions, [
+    { type: 'turn.started', turnId: 'turn-6' },
+    { type: 'turn.completed', turnId: 'turn-6' },
+    { type: 'turn.started', turnId: 'turn-8' },
+    { type: 'turn.completed', turnId: 'turn-8' },
+  ]);
+});
+
+test('R2 P1-C: desktop turn-2 completed after observe() is never swallowed when first adapter.send() writes turn-4', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-r2-p1c-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  const nativeId = randomUUID();
+  const logsDir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
+  const transcriptPath = join(logsDir, 'transcript_full.jsonl');
+  await mkdir(logsDir, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  seedAppDb(profile, [
+    {
+      id: nativeId,
+      cwd: work,
+      title: 'Desktop Then Send Chat',
+      updatedAt: '2026-12-29 15:20:00+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      appDataDir: basename(profile),
+    },
+  ]);
+  await writeFile(
+    transcriptPath,
+    [
+      userRow(0, 'Historical turn-0', '2026-12-29T15:15:00Z'),
+      modelRow(1, 'Historical reply-0', '2026-12-29T15:15:02Z'),
+    ].join('\n') + '\n',
+  );
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set([nativeId]),
+    bridge: createBridge(nativeId, async ({ text }) => {
+      await appendFile(
+        transcriptPath,
+        [
+          userRow(4, text, '2026-12-29T15:22:00Z'),
+          modelRow(5, 'Send reply-4', '2026-12-29T15:22:01Z'),
+        ].join('\n') + '\n',
+      );
+    }),
+  });
+  t.after(() => adapter.close?.());
+
+  const transitions: NativeTransition[] = [];
+  const stop = await adapter.observe!((change) => {
+    if (change.transition) transitions.push(change.transition);
+  });
+  t.after(stop);
+
+  // Desktop writes completed turn-2 before any watcher or readObserved consumes it.
+  await appendFile(
+    transcriptPath,
+    [
+      userRow(2, 'Desktop prompt-2', '2026-12-29T15:21:00Z'),
+      modelRow(3, 'Desktop reply-2', '2026-12-29T15:21:01Z'),
+    ].join('\n') + '\n',
+  );
+
+  // Immediately invoke adapter.send() to write turn-4 -> must emit S2 -> C2 -> S4 -> C4!
+  await adapter.send(nativeId, 'Send prompt-4', undefined, undefined, { requestId: 'req-p1c' });
+  assert.equal(
+    await waitForCondition(() =>
+      transitions.some((tr) => tr.type === 'turn.completed' && tr.turnId === 'turn-4'),
+    ),
+    true,
+  );
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+
+  assert.deepEqual(transitions, [
+    { type: 'turn.started', turnId: 'turn-2' },
+    { type: 'turn.completed', turnId: 'turn-2' },
+    { type: 'turn.started', turnId: 'turn-4' },
+    { type: 'turn.completed', turnId: 'turn-4' },
+  ]);
+  for (const tr of transitions) assertValidNativeTransition(tr);
+});

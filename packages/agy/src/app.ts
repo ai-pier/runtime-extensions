@@ -463,11 +463,14 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         text,
         saved.map((item) => item.path),
       );
-      // Lock pre-send transcript watermark BEFORE calling bridge.send() so even
-      // if the runtime flushes the full reply to disk before bridge.send() returns,
-      // observers emit turn.started(realTurnId) -> turn.completed(realTurnId) in order.
+      // Preserve any authoritative cold-start watermark and flush unconsumed prior
+      // desktop turns BEFORE calling bridge.send() so S2 -> C2 -> S4 -> C4 stays
+      // strictly ordered even if bridge.send() flushes slowly or quickly.
       if (!isSteer) {
         turnObserver.prepareSendBaseline(nativeId, snapshot);
+        if (listeners.size > 0) {
+          await turnObserver.reconcileNow(nativeId);
+        }
       }
       let receipt: { conversationId: string };
       try {

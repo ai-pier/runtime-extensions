@@ -1,14 +1,17 @@
-import { open, stat } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Activity, ActivityWaitItem, NativeChange, NativeTransition } from '@ai-pier/core';
 import { emptySnapshot, isNativeSessionRunning } from './app-overlay.ts';
 import {
   createAppTurnLifecycle,
+  extractWatermarkSeedFromSnapshot,
+  hasRangeTerminalEvidence,
   isNativeStatusActive,
   isSessionBlockingTerminal,
-  parseTimestampMs,
-  type ColdStartSessionBaseline,
+  mapTerminalRangeStatus,
+  type SessionWatermarkSeed,
 } from './app-turn-lifecycle.ts';
+import { readNativeErrorSteps } from './native-errors.ts';
 import {
   buildSnapshotFromRows,
   mapWithConcurrency,
@@ -19,42 +22,65 @@ import {
 } from './store.ts';
 import type { RawTranscriptRow } from './transcript.ts';
 
-const STAT_CONCURRENCY = 16;
-const BASELINE_READ_CHUNK_BYTES = 256 * 1024;
+const BASELINE_CONCURRENCY = 16;
+const INITIAL_TAIL_WINDOW_BYTES = 64 * 1024;
+const TAIL_WINDOW_GROWTH_FACTOR = 4;
 
 function transcriptFilePath(profile: string, nativeId: string): string {
   return join(profile, 'brain', nativeId, '.system_generated', 'logs', 'transcript_full.jsonl');
 }
 
-async function statTranscriptBytes(
-  profile: string,
-  nativeId: string,
+function isUserInputRow(row: RawTranscriptRow): boolean {
+  return row.type === 'USER_INPUT' || row.source === 'USER_EXPLICIT';
+}
+
+function parseJsonlWindow(
+  buffer: Buffer,
+  discardLeadingPartialLine: boolean,
   onError?: (stage: string, error: unknown) => void,
-): Promise<number> {
-  try {
-    const info = await stat(transcriptFilePath(profile, nativeId));
-    return info.isFile() ? info.size : 0;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-      onError?.('turn-lifecycle-stat', error);
-    }
-    return 0;
+): RawTranscriptRow[] {
+  const rows: RawTranscriptRow[] = [];
+  let start = 0;
+  if (discardLeadingPartialLine) {
+    const firstNl = buffer.indexOf(0x0a, 0);
+    if (firstNl === -1) return rows;
+    start = firstNl + 1;
   }
+  while (start < buffer.length) {
+    const nl = buffer.indexOf(0x0a, start);
+    const end = nl === -1 ? buffer.length : nl;
+    const trimmedEnd = end > start && buffer[end - 1] === 0x0d ? end - 1 : end;
+    const line = buffer.subarray(start, trimmedEnd).toString('utf8').trim();
+    if (line) {
+      try {
+        const parsed: unknown = JSON.parse(line);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          rows.push(parsed as RawTranscriptRow);
+        }
+      } catch (error) {
+        // Ignore a torn trailing flush on the final line; report malformed earlier lines.
+        if (nl !== -1) {
+          onError?.('turn-lifecycle-baseline-parse', error);
+        }
+      }
+    }
+    if (nl === -1) break;
+    start = nl + 1;
+  }
+  return rows;
 }
 
 /**
- * Parse only the first `byteLimit` bytes of an append-only transcript file to
- * establish the exact historical turn watermark present at cold start, without
- * relying on wall-clock timestamps or replaying newly appended turns.
+ * Sample the authoritative cold-start historical turn watermark directly from
+ * the tail of `transcript_full.jsonl` (expanding backward only when needed so
+ * large histories cost a single 64 KiB pread). Never infers history from byte size.
  */
-async function readTranscriptPrefixBaseline(
+async function readColdStartTurnWatermark(
   profile: string,
   nativeId: string,
-  byteLimit: number,
   onError?: (stage: string, error: unknown) => void,
-): Promise<Pick<TranscriptSnapshot, 'messages' | 'ranges'> | undefined> {
-  if (byteLimit <= 0) return emptySnapshot();
+): Promise<SessionWatermarkSeed> {
+  const emptySeed: SessionWatermarkSeed = { watermarkTurnNumber: -1, watermarkRangeCount: 0 };
   const filePath = transcriptFilePath(profile, nativeId);
   let handle;
   try {
@@ -64,56 +90,80 @@ async function readTranscriptPrefixBaseline(
     if (code !== 'ENOENT' && code !== 'ENOTDIR') {
       onError?.('turn-lifecycle-baseline', error);
     }
-    return undefined;
+    return emptySeed;
   }
+
   try {
-    const rows: RawTranscriptRow[] = [];
-    const chunkSize = Math.min(BASELINE_READ_CHUNK_BYTES, byteLimit);
-    const buffer = Buffer.allocUnsafe(chunkSize);
-    let offset = 0;
-    let pending = Buffer.alloc(0);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size === 0) return emptySeed;
+    const errors = await readNativeErrorSteps(profile, nativeId).catch((error: unknown) => {
+      onError?.('turn-lifecycle-baseline-errors', error);
+      return { revision: 'unavailable', steps: [] as const };
+    });
 
-    const pushLine = (raw: Buffer) => {
-      const len = raw.length > 0 && raw[raw.length - 1] === 0x0d ? raw.length - 1 : raw.length;
-      const line = raw.subarray(0, len).toString('utf8').trim();
-      if (!line) return;
-      try {
-        const parsed: unknown = JSON.parse(line);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          rows.push(parsed as RawTranscriptRow);
+    let windowBytes = Math.min(INITIAL_TAIL_WINDOW_BYTES, info.size);
+    while (true) {
+      const offset = Math.max(0, info.size - windowBytes);
+      const length = info.size - offset;
+      const buffer = Buffer.allocUnsafe(length);
+      let readTotal = 0;
+      while (readTotal < length) {
+        const { bytesRead } = await handle.read(
+          buffer,
+          readTotal,
+          length - readTotal,
+          offset + readTotal,
+        );
+        if (bytesRead === 0) break;
+        readTotal += bytesRead;
+      }
+      const rows = parseJsonlWindow(buffer.subarray(0, readTotal), offset > 0, onError);
+
+      if (offset === 0) {
+        const snapshot = buildSnapshotFromRows(
+          nativeId,
+          rows,
+          `cold-start:${info.size}`,
+          readTotal,
+          undefined,
+          errors.steps,
+        );
+        return extractWatermarkSeedFromSnapshot(snapshot, true);
+      }
+
+      const userIndices: number[] = [];
+      for (let i = 0; i < rows.length; i++) {
+        if (isUserInputRow(rows[i])) userIndices.push(i);
+      }
+      if (userIndices.length > 0) {
+        const sliceStart = userIndices[0];
+        const tailSnapshot = buildSnapshotFromRows(
+          nativeId,
+          rows.slice(sliceStart),
+          `cold-start-tail:${offset}:${info.size}`,
+          readTotal,
+          undefined,
+          errors.steps,
+        );
+        const lastRange = tailSnapshot.ranges.at(-1);
+        const lastTerminalType = lastRange ? mapTerminalRangeStatus(lastRange.status) : undefined;
+        const lastIsTerminal =
+          lastRange !== undefined &&
+          lastTerminalType !== undefined &&
+          hasRangeTerminalEvidence(lastRange, tailSnapshot.messages, lastTerminalType);
+        // A single complete trailing turn proves the exact highest finalized turn;
+        // if the trailing turn is still active, require at least one preceding turn
+        // in the window so its finalized watermark is captured without replaying it.
+        if (lastIsTerminal || userIndices.length >= 2) {
+          return extractWatermarkSeedFromSnapshot(tailSnapshot, false);
         }
-      } catch (error) {
-        onError?.('turn-lifecycle-baseline-parse', error);
       }
-    };
 
-    while (offset < byteLimit) {
-      const toRead = Math.min(chunkSize, byteLimit - offset);
-      const { bytesRead } = await handle.read(buffer, 0, toRead, offset);
-      if (bytesRead === 0) break;
-      offset += bytesRead;
-      const chunk = buffer.subarray(0, bytesRead);
-      let start = 0;
-      let nl = chunk.indexOf(0x0a, start);
-      while (nl !== -1) {
-        const lineBuf =
-          pending.length > 0
-            ? Buffer.concat([pending, chunk.subarray(start, nl)])
-            : chunk.subarray(start, nl);
-        pending = Buffer.alloc(0);
-        pushLine(lineBuf);
-        start = nl + 1;
-        nl = chunk.indexOf(0x0a, start);
-      }
-      if (start < chunk.length) {
-        pending =
-          pending.length > 0
-            ? Buffer.concat([pending, chunk.subarray(start)])
-            : Buffer.from(chunk.subarray(start));
-      }
+      windowBytes = Math.min(info.size, windowBytes * TAIL_WINDOW_GROWTH_FACTOR);
     }
-    if (pending.length > 0) pushLine(pending);
-    return buildSnapshotFromRows(nativeId, rows, `baseline:${byteLimit}`, offset);
+  } catch (error) {
+    onError?.('turn-lifecycle-baseline', error);
+    return emptySeed;
   } finally {
     await handle.close();
   }
@@ -147,7 +197,7 @@ export interface AppTurnObserverDeps {
 }
 
 export function createAppTurnObserver(deps: AppTurnObserverDeps) {
-  const lifecycle = createAppTurnLifecycle({ now: deps.now });
+  const lifecycle = createAppTurnLifecycle();
   const inFlight = new Map<string, Promise<void>>();
   const pendingAgain = new Set<string>();
   const generations = new Map<string, number>();
@@ -197,17 +247,6 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
           const rawSnapshot =
             (await readTranscriptSnapshot(deps.profile, nativeId)) ?? emptySnapshot();
           if (deps.isClosed() || !deps.hasListeners()) return;
-
-          const prefixBytes = lifecycle.needsColdStartPrefixBaseline(nativeId, rawSnapshot.bytes);
-          if (prefixBytes !== undefined) {
-            const baseline = await readTranscriptPrefixBaseline(
-              deps.profile,
-              nativeId,
-              prefixBytes,
-              deps.onError,
-            );
-            if (baseline) lifecycle.seedSessionBaseline(nativeId, baseline);
-          }
 
           const session = await deps.lookupSession(nativeId);
           if (!session || deps.isClosed() || !deps.hasListeners()) continue;
@@ -297,23 +336,14 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
   }
 
   async function seedColdStart(sessions: readonly StoredSession[]): Promise<void> {
-    const startedAtMs = (deps.now ?? Date.now)();
-    const entries = new Map<string, ColdStartSessionBaseline>();
-    const sizes = await mapWithConcurrency(sessions, STAT_CONCURRENCY, (session) =>
-      statTranscriptBytes(deps.profile, session.nativeId, deps.onError),
+    const seeds = await mapWithConcurrency(sessions, BASELINE_CONCURRENCY, (session) =>
+      readColdStartTurnWatermark(deps.profile, session.nativeId, deps.onError),
     );
+    const entries = new Map<string, SessionWatermarkSeed>();
     for (let i = 0; i < sessions.length; i++) {
-      const session = sessions[i];
-      entries.set(session.nativeId, {
-        updatedAtMs: parseTimestampMs(session.updatedAt),
-        initiallyActive:
-          session.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING' ||
-          session.notFullyIdle === true ||
-          isNativeStatusActive(session.nativeStatus),
-        initialBytes: sizes[i] ?? 0,
-      });
+      entries.set(sessions[i].nativeId, seeds[i]);
     }
-    lifecycle.seedColdStartBaselines(entries, startedAtMs);
+    lifecycle.seedColdStartWatermarks(entries);
     baselineSeeded = true;
   }
 
@@ -322,12 +352,19 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
     baseSnapshot: Pick<TranscriptSnapshot, 'messages' | 'ranges'>,
   ): void {
     bumpGeneration(nativeId);
+    // Preserve any authoritative cold-start watermark so desktop turns completed
+    // after observe() started are never swallowed by a later adapter.send().
+    if (lifecycle.isSeeded(nativeId)) return;
+    if (baselineSeeded) {
+      lifecycle.seedEmptyBaseline(nativeId);
+      return;
+    }
     lifecycle.seedSessionBaseline(nativeId, baseSnapshot);
   }
 
   function prepareCreateBaseline(nativeId: string): void {
     bumpGeneration(nativeId);
-    lifecycle.seedSessionBaseline(nativeId, emptySnapshot());
+    lifecycle.seedEmptyBaseline(nativeId);
   }
 
   function notifySubmitted(nativeId: string): void {
