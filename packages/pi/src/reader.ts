@@ -9,6 +9,7 @@ import {
   type NativeHistoryPage,
   type NativeObservation,
   type NativeToolBody,
+  type ReplySettings,
   type ToolBodyRef,
   type TranscriptPage,
 } from '@ai-pier/core';
@@ -28,6 +29,7 @@ import type { PiRpc } from './rpc.ts';
 export interface PiReadableOwner {
   rpc: PiRpc;
   events: PiEvents;
+  selection?: ReplySettings;
   busy?: boolean;
 }
 
@@ -40,7 +42,24 @@ export interface PiReaderOptions {
 
 const inventorySchema = z.object({ leafId: z.string().nullable() }).passthrough();
 const assistantSchema = z
-  .object({ role: z.literal('assistant'), model: z.string().optional() })
+  .object({
+    role: z.literal('assistant'),
+    model: z.string().optional(),
+    provider: z.string().optional(),
+  })
+  .passthrough();
+const modelChangeSchema = z
+  .object({
+    type: z.literal('model_change'),
+    provider: z.string().min(1),
+    modelId: z.string().min(1),
+  })
+  .passthrough();
+const thinkingChangeSchema = z
+  .object({
+    type: z.literal('thinking_level_change'),
+    thinkingLevel: z.string().min(1),
+  })
   .passthrough();
 
 /** Native disk snapshots are the history source; only an exact live owner can prove a leaf. */
@@ -105,11 +124,37 @@ export function createPiReader(options: PiReaderOptions) {
         ? ('idle' as const)
         : (status ?? 'unknown');
     let lastReplyModel: string | undefined;
+    let persistedModel: string | undefined;
+    let persistedEffort: string | undefined;
     for (const entry of activePiEntries(snapshot, leafId)) {
+      if (entry.type === 'model_change') {
+        const parsed = modelChangeSchema.safeParse(entry);
+        if (parsed.success) persistedModel = `${parsed.data.provider}/${parsed.data.modelId}`;
+        continue;
+      }
+      if (entry.type === 'thinking_level_change') {
+        const parsed = thinkingChangeSchema.safeParse(entry);
+        if (parsed.success) persistedEffort = parsed.data.thinkingLevel;
+        continue;
+      }
       if (entry.type !== 'message') continue;
       const parsed = assistantSchema.safeParse(entry.message);
-      if (parsed.success && parsed.data.model) lastReplyModel = parsed.data.model;
+      if (parsed.success && parsed.data.model) {
+        lastReplyModel = parsed.data.model;
+        if (parsed.data.provider) {
+          persistedModel = `${parsed.data.provider}/${parsed.data.model}`;
+        }
+      }
     }
+    const selectionModel = owned?.selection?.model ?? persistedModel;
+    const selectionEffort = owned?.selection?.effort ?? persistedEffort;
+    const replySelection: ReplySettings | undefined =
+      selectionModel || selectionEffort
+        ? {
+            ...(selectionModel && { model: selectionModel }),
+            ...(selectionEffort && { effort: selectionEffort }),
+          }
+        : undefined;
     return {
       ...withOwnedStatus(projectPiHistory(snapshot, source, readOptions, leafId), owned),
       session: {
@@ -129,6 +174,8 @@ export function createPiReader(options: PiReaderOptions) {
       provider: 'native',
       pendingQuestions: questions,
       canFork: available && !active,
+      ...(available && { canConfigureReply: true }),
+      ...(replySelection && { replySelection }),
       ...(active && turn.id && { interruptibleTurnId: turn.id }),
       ...(lastReplyModel && { lastReplyModel }),
     };

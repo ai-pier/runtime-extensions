@@ -29,15 +29,25 @@ export interface ZCodeNativeSessionRef {
 export interface ZCodeAdapter extends Adapter {
   nativeSessionRef(nativeId: string): ZCodeNativeSessionRef;
 }
+const unsupportedZCodeSettingKeys = [
+  'model',
+  'effort',
+  'serviceTier',
+  'permissionMode',
+  'disallowedTools',
+] as const;
+
 function validateInput(images?: readonly ReplyImage[], settings?: ReplySettings): void {
   if (images?.length)
     throw new PierError('image_input_unavailable', 'ZCode image upload is not supported yet.', 400);
-  if (
-    settings?.model ||
-    settings?.effort ||
-    settings?.permissionMode ||
-    (settings?.provider && settings.provider !== 'native')
-  )
+  if (!settings) return;
+  const raw = settings as Record<string, unknown>;
+  const hasUnsupportedField = unsupportedZCodeSettingKeys.some(
+    (key) => Object.hasOwn(settings, key) && raw[key] !== undefined,
+  );
+  const hasUnsupportedProvider =
+    Object.hasOwn(settings, 'provider') && raw.provider !== undefined && raw.provider !== 'native';
+  if (hasUnsupportedField || hasUnsupportedProvider)
     throw new PierError('reply_settings_unavailable', 'Manage native settings in ZCode.', 409);
 }
 function stateActivity(state?: ConversationSnapshot): Activity | undefined {

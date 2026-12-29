@@ -14,6 +14,7 @@ import {
   type HistoryObservationRequest,
   type NativeObservation,
   type NativeSession,
+  type ReplySettings,
   type SessionMcpProvider,
   type SessionProviderResolver,
 } from '@ai-pier/core';
@@ -139,6 +140,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   const rememberedPermissions = new LRUCache<string, string>({
     max: REMEMBERED_PERMISSION_LIMIT,
   });
+  const rememberedSettings = new LRUCache<string, { model?: string; effort?: string }>({
+    max: REMEMBERED_PERMISSION_LIMIT,
+  });
   let adapterClosed = false;
   function assertOpen() {
     if (adapterClosed) {
@@ -158,6 +162,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     modelsFor,
     permissionModes,
     rememberedPermissions,
+    rememberedSettings,
     resolveProviderLaunch,
     assertOpen,
     isClosed: () => adapterClosed,
@@ -188,6 +193,22 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
     const [session, inventory] = await Promise.all([history.lookup(nativeId), readInventory()]);
     return { session, inventory };
   }
+  function currentReplySelection(nativeId: string): ReplySettings | undefined {
+    const retainedSelection = writers.activeSettings(nativeId);
+    const rememberedSelection = rememberedSettings.get(nativeId);
+    const model = retainedSelection?.model ?? rememberedSelection?.model;
+    const effort = retainedSelection?.effort ?? rememberedSelection?.effort;
+    const permissionMode =
+      retainedSelection?.permissionMode ??
+      rememberedPermissions.get(nativeId) ??
+      defaultPermissionMode;
+    if (!model && !effort && !permissionMode) return undefined;
+    return {
+      ...(model && { model }),
+      ...(effort && { effort }),
+      ...(permissionMode && { permissionMode }),
+    };
+  }
   async function readNative(
     nativeId: string,
     selection?: number | HistoryObservationRequest,
@@ -203,7 +224,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       withActivity(session, inventory, async () => openTurn, waiting),
     ]);
     const idle = observed.activity?.state === 'idle';
-    const currentPermissionMode = rememberedPermissions.get(nativeId) ?? defaultPermissionMode;
+    const replySelection = currentReplySelection(nativeId);
     const canFork = await sessionForkable(session, messages.length > 0 || turns.length > 0);
     const active = access.mode === 'reply' && writers.activeTurn(nativeId);
     return {
@@ -221,12 +242,9 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
         ),
         ...(transcript.history && { history: transcript.history }),
         ...(lastReplyModel && { lastReplyModel }),
-        ...(currentPermissionMode && {
-          replySelection: { permissionMode: currentPermissionMode },
-        }),
-        ...(active
-          ? { steerableTurnId: active, interruptibleTurnId: active }
-          : access.mode === 'reply' && { canConfigureReply: true }),
+        ...(replySelection && { replySelection }),
+        ...(active && { steerableTurnId: active, interruptibleTurnId: active }),
+        ...(access.mode === 'reply' && { canConfigureReply: true }),
       },
     };
   }
@@ -318,22 +336,53 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       const { session, inventory } = await lookupOriginal(nativeId);
       const access = await accessFor(inventory, session);
       if (access.mode === 'read-only') throw new PierError('read_only', access.reason, 409);
+      const selection = currentReplySelection(nativeId);
+      const selectedModel = selection?.model;
+      const selectedEffort = selection?.effort;
+      const selectedPermissionMode = selection?.permissionMode;
+      const attachSelection = (catalog: Awaited<ReturnType<typeof modelsFor>>) => {
+        if (!selectedModel && !selectedEffort && !selectedPermissionMode) return catalog;
+        const currentModel = selectedModel ?? catalog.current?.model;
+        return {
+          ...catalog,
+          current: {
+            ...catalog.current,
+            ...(currentModel && { model: currentModel }),
+            ...(selectedEffort && { effort: selectedEffort }),
+            ...(selectedPermissionMode && { permissionMode: selectedPermissionMode }),
+          },
+        };
+      };
       const assigned = providers?.assigned(nativeId);
       if (assigned && assigned !== nativeProviderId) {
         if (providers?.models) {
-          return providers.models(assigned, { refresh: readOptions?.refresh });
+          const catalog = await providers.models(assigned, {
+            refresh: readOptions?.refresh,
+            ...(selectedModel && { currentModel: selectedModel }),
+            ...(selectedEffort && { currentEffort: selectedEffort }),
+          });
+          return attachSelection(catalog);
         }
         const profile = providers?.list().find((item) => item.id === assigned);
         if (profile && profile.mode === 'proxy') {
           const names = [
             ...new Set([
+              ...(selectedModel ? [selectedModel] : []),
               ...(profile.defaultModel ? [profile.defaultModel] : []),
               ...(profile.models ?? []),
             ]),
           ];
+          const fallbackModel = selectedModel ?? profile.defaultModel;
           return {
             controls: { model: true, effort: false },
-            ...(profile.defaultModel && { current: { model: profile.defaultModel } }),
+            ...(fallbackModel || selectedPermissionMode
+              ? {
+                  current: {
+                    ...(fallbackModel && { model: fallbackModel }),
+                    ...(selectedPermissionMode && { permissionMode: selectedPermissionMode }),
+                  },
+                }
+              : {}),
             models: names.map((id, index) => ({
               id,
               name: id,
@@ -344,7 +393,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
           };
         }
       }
-      return modelsFor(session.cwd, readOptions);
+      return attachSelection(await modelsFor(session.cwd, readOptions));
     },
     supportsTurnDelivery: true,
     send: writers.send,

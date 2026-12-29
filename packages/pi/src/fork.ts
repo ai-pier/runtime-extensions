@@ -8,7 +8,7 @@ import {
 } from '@ai-pier/core';
 import { z } from 'zod';
 import { readPiSnapshot } from './jsonl.ts';
-import { configurePi } from './models.ts';
+import { assertSupportedPiSettings, configurePi } from './models.ts';
 import type { PiSessionRecord } from './catalog.ts';
 import type { Owned } from './session.ts';
 import type { PiOwnership } from './ownership.ts';
@@ -42,6 +42,7 @@ export function createPiFork(context: ForkContext) {
     entryId: string | undefined,
     forkOptions: ForkAdapterOptions,
   ): Promise<Receipt> {
+    assertSupportedPiSettings(forkOptions.settings);
     if (entryId !== undefined && (!entryId || entryId.length > 512))
       throw new PierError('invalid_request', 'fork requires an exact native entry ID.', 400);
     if (admissions.has(nativeId))

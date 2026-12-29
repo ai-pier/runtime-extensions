@@ -8,7 +8,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { PierError, nativeProviderId, validateReplySettings } from '@ai-pier/core';
+import { PierError, nativeProviderId } from '@ai-pier/core';
 import type {
   Access,
   Adapter,
@@ -51,10 +51,21 @@ import { connectCodex, controlSocketEndpoint } from './transport.ts';
 import type { CodexRpc } from './transport.ts';
 import {
   attachProxyCurrent,
+  buildCodexProxyFallbackCatalog,
   createCodexModelCache,
+  projectCodexDetailSelection,
   resolveCodexProxyEffort,
+  type CodexCurrentSelectionSource,
   type CodexModelReadOptions,
 } from './model-cache.ts';
+import {
+  hasRawServiceTier,
+  normalizeCodexServiceTierId,
+  resolveAuthoritativeCodexServiceTier,
+  resolveCodexReplySettings,
+  shouldClearStaleCodexServiceTier,
+  type PendingServiceTierRecord,
+} from './service-tier.ts';
 import { createCodexProxyPool, type ProxyPoolEntry } from './proxy-pool.ts';
 import { decode, fullThread, item, summary, thread, turn } from './protocol.ts';
 import type { FullThread, Thread as CodexThreadHeader } from './protocol.ts';
@@ -418,6 +429,17 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   const activity = new ActivityReader(config.home);
   const legacy = new LegacyHistory(config.home);
   const rememberedPermissions = new Map<string, string>();
+  const rememberedServiceTiers = new Map<string, PendingServiceTierRecord>();
+  const rememberThreadServiceTier = (
+    nativeId: string,
+    requested: string | undefined,
+    responseTier: string | null | undefined,
+    rolloutRevision?: string,
+  ) => {
+    const effective = requested ?? normalizeCodexServiceTierId(responseTier);
+    if (effective) rememberedServiceTiers.set(nativeId, { tier: effective, rolloutRevision });
+    else if (responseTier === null) rememberedServiceTiers.delete(nativeId);
+  };
   const listeners = new Set<(hint: NativeChange) => void>();
   let adapterClosed = false;
   const diskReconcileBudgetMs = options.diskReconcileBudgetMs ?? DEFAULT_DISK_RECONCILE_BUDGET_MS;
@@ -1070,6 +1092,30 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     if (submission) throw new PierError('question_stale', '该问题已失效或会话已变更。', 409);
     return [];
   }
+  function resolveSelectionSource(
+    thread: Pick<FullThread, 'id' | 'model' | 'reasoningEffort' | 'serviceTier'>,
+    turnContext: {
+      permissionMode?: string;
+      serviceTierSeen?: boolean;
+      serviceTier?: string;
+      revision?: string;
+    },
+  ): CodexCurrentSelectionSource {
+    const permissionMode = rememberedPermissions.get(thread.id) ?? turnContext.permissionMode;
+    const serviceTier = resolveAuthoritativeCodexServiceTier({
+      threadServiceTier: thread.serviceTier,
+      rollout: turnContext,
+      remembered: rememberedServiceTiers.get(thread.id),
+      onStaleRemembered: () => rememberedServiceTiers.delete(thread.id),
+    });
+    return {
+      model: thread.model,
+      reasoningEffort: thread.reasoningEffort,
+      serviceTier,
+      permissionMode,
+    };
+  }
+
   async function detail(
     rpc: CodexRpc,
     source: ThreadHistory,
@@ -1080,14 +1126,15 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     const projectTarget = read
       ? { ...source, turns: source.turns.filter(({ id }) => read.has(id)) }
       : source;
-    const [observed, legacyProjected, context, permissionMode, nativeGroups] = await Promise.all([
+    const [observed, legacyProjected, context, turnContext, nativeGroups] = await Promise.all([
       activity.observe(source),
       legacy.project(projectTarget, bypassCache),
       nativeRoute(rpc, source),
-      rememberedPermissions.get(source.id) ?? legacy.readPermissionMode(source, bypassCache),
+      legacy.readTurnContext(source, bypassCache),
       activity.resolveNativeGroups(source),
     ]);
     const t = projectObservedTurn(source, observed.activeTurnId);
+    const selectionSource = resolveSelectionSource(t, turnContext);
     const projected = mergeLivePlans(projectObservedTurn(legacyProjected, observed.activeTurnId));
     const messages = history(projected, toolBodies);
     const route =
@@ -1096,6 +1143,13 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         : await replyRoute(rpc, t, activity, observed.writerHeld);
     const access: Access = route.mode === 'read-only' ? route : { mode: 'reply' };
     const assigned = providers?.assigned(t.id);
+    const replySelection = await projectCodexDetailSelection({
+      source: selectionSource,
+      assignedProviderId: assigned,
+      providers,
+      loadNativeCatalog: () =>
+        modelCache.readForThread(rpc, undefined, { providerId: nativeProviderId }),
+    });
     if (
       waitingForApproval(t) &&
       assigned &&
@@ -1133,16 +1187,6 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       })(),
     ]);
     const canReview = approvals.length > 0;
-    const replySelection: ReplySettings | undefined =
-      t.model || permissionMode
-        ? {
-            ...(t.model && {
-              model: t.model,
-              ...(t.reasoningEffort && { effort: t.reasoningEffort }),
-            }),
-            ...(permissionMode && { permissionMode }),
-          }
-        : undefined;
     return {
       session: {
         ...summary(t, observed, nativeGroups),
@@ -1159,7 +1203,9 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       ...(queuedMessages && { queueableTurnId: steerableTurnId, queuedMessages }),
       ...(pendingQuestions.length && { pendingQuestions }),
       ...(replySelection && { replySelection }),
-      ...((route.mode === 'start' || route.mode === 'resume') && { canConfigureReply: true }),
+      ...((route.mode === 'start' || route.mode === 'resume' || route.mode === 'steer') && {
+        canConfigureReply: true,
+      }),
       ...(route.mode === 'resume' && { resumesOnSend: true }),
       ...(interruptibleTurnId && { interruptibleTurnId }),
     };
@@ -1223,43 +1269,42 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const permission = codexPermissionSettings(settings?.permissionMode);
       const threadPermission = codexThreadPermissionSettings(settings?.permissionMode);
       const target = await openForProvider(settings?.provider, settings?.model);
-      if (!target.isProxy && (settings?.model || settings?.effort))
-        validateReplySettings(
-          await modelCache.readForThread(target.rpc, undefined, { providerId: target.providerId }),
-          settings,
-          images.length > 0,
-        );
       const effectiveModel =
         settings?.model ?? (target.isProxy ? target.profile?.defaultModel : undefined);
-      const effectiveEffort = target.isProxy
-        ? await resolveCodexProxyEffort(
-            providers,
-            target.providerId,
-            effectiveModel,
-            settings?.effort,
-          )
-        : settings?.effort;
+      const { effectiveEffort, effectiveServiceTier } = await resolveCodexReplySettings({
+        isProxy: target.isProxy,
+        providerId: target.providerId,
+        settings,
+        hasImages: images.length > 0,
+        effectiveModel,
+        providers,
+        loadNativeCatalog: () =>
+          modelCache.readForThread(target.rpc, undefined, { providerId: target.providerId }),
+        resolveProxyEffort: resolveCodexProxyEffort,
+      });
       const effectiveContextWindow =
         target.isProxy && target.contextWindowPolluted && effectiveModel?.trim()
           ? target.contextWindows?.get(effectiveModel.trim())
           : undefined;
       const startConfig =
-        servers || effectiveEffort || effectiveContextWindow
+        servers || effectiveEffort || effectiveServiceTier || effectiveContextWindow
           ? {
               ...(servers && { mcp_servers: servers }),
               ...(effectiveEffort && { model_reasoning_effort: effectiveEffort }),
+              ...(effectiveServiceTier && { service_tier: effectiveServiceTier }),
               ...(effectiveContextWindow && { model_context_window: effectiveContextWindow }),
             }
           : undefined;
       const rpc = target.rpc;
       const started = decode(
-        z.object({ thread }),
+        z.object({ thread, serviceTier: z.string().nullish() }),
         await rpc.request('thread/start', {
           cwd,
           historyMode: 'legacy',
           ...threadPermission,
           ...(target.isProxy && { modelProvider: target.providerId }),
           ...(effectiveModel && { model: effectiveModel }),
+          ...(effectiveServiceTier && { serviceTier: effectiveServiceTier }),
           ...(startConfig && { config: startConfig }),
         }),
         'thread/start',
@@ -1267,6 +1312,12 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       if ((await originalDirectory(started.thread.cwd)) !== cwd)
         throw new PierError('codex_identity', '新会话的工作目录与请求不一致。', 502);
       const nativeId = started.thread.id;
+      rememberThreadServiceTier(
+        nativeId,
+        effectiveServiceTier,
+        started.serviceTier,
+        (await legacy.readTurnContext(started.thread)).revision,
+      );
       if (target.proxyEntry) proxyPool.rememberThread(nativeId, target.proxyEntry);
       if (access) mcp!.remember(nativeId, access, { requestId: creation?.requestId });
       await providers?.remember(
@@ -1292,6 +1343,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
             ...permission,
             ...(effectiveModel && { model: effectiveModel }),
             ...(effectiveEffort && { effort: effectiveEffort }),
+            ...(effectiveServiceTier && { serviceTier: effectiveServiceTier }),
             input: [
               ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
               ...imageUrls.map((url) => ({ type: 'image', url })),
@@ -1363,12 +1415,6 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const requestedForkModel =
         settings?.model ?? (sameProvider ? (sourceThread.model ?? undefined) : undefined);
       const target = await openForProvider(targetProviderId, requestedForkModel);
-      if (!target.isProxy && (settings?.model || settings?.effort))
-        validateReplySettings(
-          await modelCache.readForThread(target.rpc, undefined, { providerId: target.providerId }),
-          settings,
-          images.length > 0,
-        );
       const effectiveModel =
         settings?.model ??
         (target.isProxy
@@ -1376,14 +1422,17 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
             ? (sourceThread.model ?? target.profile?.defaultModel)
             : target.profile?.defaultModel
           : undefined);
-      const effectiveEffort = target.isProxy
-        ? await resolveCodexProxyEffort(
-            providers,
-            target.providerId,
-            effectiveModel,
-            settings?.effort,
-          )
-        : settings?.effort;
+      const { effectiveEffort, effectiveServiceTier } = await resolveCodexReplySettings({
+        isProxy: target.isProxy,
+        providerId: target.providerId,
+        settings,
+        hasImages: images.length > 0,
+        effectiveModel,
+        providers,
+        loadNativeCatalog: () =>
+          modelCache.readForThread(target.rpc, undefined, { providerId: target.providerId }),
+        resolveProxyEffort: resolveCodexProxyEffort,
+      });
       const inheritedMcp = pierMcp ?? mcp?.access(nativeId);
       if (inheritedMcp && !mcp)
         throw new PierError('pier_mcp_unavailable', '当前 Codex 来源未配置 Pier MCP。', 409);
@@ -1393,10 +1442,11 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           ? target.contextWindows?.get(effectiveModel.trim())
           : undefined;
       const forkConfig =
-        servers || effectiveEffort || effectiveContextWindow
+        servers || effectiveEffort || effectiveServiceTier || effectiveContextWindow
           ? {
               ...(servers && { mcp_servers: servers }),
               ...(effectiveEffort && { model_reasoning_effort: effectiveEffort }),
+              ...(effectiveServiceTier && { service_tier: effectiveServiceTier }),
               ...(effectiveContextWindow && { model_context_window: effectiveContextWindow }),
             }
           : undefined;
@@ -1410,7 +1460,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       });
       const forkedId = await runWithForkRolloutCleanup(preparedRollout, nativeId, async () => {
         const forked = decode(
-          z.object({ thread }),
+          z.object({ thread, serviceTier: z.string().nullish() }),
           await target.rpc.request('thread/fork', {
             threadId: nativeId,
             ...(preparedRollout.path && { path: preparedRollout.path }),
@@ -1419,6 +1469,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
             ...threadPermission,
             ...(target.isProxy && { modelProvider: target.providerId }),
             ...(effectiveModel && { model: effectiveModel }),
+            ...(effectiveServiceTier && { serviceTier: effectiveServiceTier }),
             ...(forkConfig && { config: forkConfig }),
           }),
           'thread/fork',
@@ -1426,6 +1477,12 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         if (forked.thread.id === nativeId)
           throw new PierError('codex_identity', 'Codex Fork 未生成独立的新会话标识。', 502);
         const nextId = forked.thread.id;
+        rememberThreadServiceTier(
+          nextId,
+          effectiveServiceTier,
+          forked.serviceTier,
+          (await legacy.readTurnContext(forked.thread)).revision,
+        );
         if (target.proxyEntry) proxyPool.rememberThread(nextId, target.proxyEntry);
         if (inheritedMcp) mcp!.remember(nextId, inheritedMcp, { requestId });
         await providers?.remember(
@@ -1449,6 +1506,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           ...permission,
           ...(effectiveModel && { model: effectiveModel }),
           ...(effectiveEffort && { effort: effectiveEffort }),
+          ...(effectiveServiceTier && { serviceTier: effectiveServiceTier }),
           ...(requestId && { clientUserMessageId: requestId }),
           input: [
             ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
@@ -1710,13 +1768,15 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       const t = await readTurns(rpc, nativeId, 'control');
       await requireContext(rpc, t);
       const route = await replyRoute(rpc, t, activity);
-      if (route.mode !== 'start' && route.mode !== 'resume') {
+      if (route.mode !== 'start' && route.mode !== 'resume' && route.mode !== 'steer') {
         throw new PierError(
           'reply_settings_unavailable',
           '模型和思考深度可在开始新一轮时设置。',
           409,
         );
       }
+      const turnContext = await legacy.readTurnContext(t);
+      const selectionSource = resolveSelectionSource(t, turnContext);
       if (assigned !== nativeProviderId) {
         if (providers?.models) {
           const catalog = await providers.models(assigned, {
@@ -1724,33 +1784,17 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
             currentModel: t.model ?? undefined,
             currentEffort: t.reasoningEffort ?? undefined,
           });
-          return attachProxyCurrent(catalog, t);
+          return attachProxyCurrent(catalog, selectionSource);
         }
         const profile = providers?.list().find((item) => item.id === assigned);
         if (profile && profile.mode === 'proxy') {
-          const names = [
-            ...new Set([
-              ...(t.model ? [t.model] : []),
-              ...(profile.defaultModel ? [profile.defaultModel] : []),
-              ...(profile.models ?? []),
-            ]),
-          ];
-          return {
-            controls: { model: true, effort: false },
-            ...(t.model || profile.defaultModel
-              ? { current: { model: t.model ?? profile.defaultModel } }
-              : {}),
-            models: names.map((id, index) => ({
-              id,
-              name: id,
-              isDefault: index === 0,
-              efforts: [],
-              acceptsImages: true,
-            })),
-          };
+          return buildCodexProxyFallbackCatalog(profile, selectionSource);
         }
       }
-      return modelCache.readForThread(rpc, t, { ...readOptions, providerId: assigned });
+      return modelCache.readForThread(rpc, selectionSource, {
+        ...readOptions,
+        providerId: assigned,
+      });
     },
     async send(nativeId, text, images = [], settings, context) {
       const assigned = providers?.assigned(nativeId) ?? nativeProviderId;
@@ -1838,6 +1882,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           settings &&
           (settings.model ||
             settings.effort ||
+            hasRawServiceTier(settings) ||
             settings.provider ||
             (settings.permissionMode && settings.permissionMode !== currentPermission)),
         );
@@ -1859,20 +1904,43 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         settings?.permissionMode ?? rememberedPermissions.get(nativeId);
       const permission = codexPermissionSettings(effectivePermissionMode);
       const threadPermission = codexThreadPermissionSettings(effectivePermissionMode);
-      if (!target.isProxy && (settings?.model || settings?.effort)) {
-        const catalog = await modelCache.readForThread(rpc, t, { providerId: target.providerId });
-        validateReplySettings(catalog, settings, images.length > 0);
-      }
       const effectiveModel =
         settings?.model ?? (target.isProxy ? target.profile?.defaultModel : undefined);
-      const effectiveEffort = target.isProxy
-        ? await resolveCodexProxyEffort(
-            providers,
-            target.providerId,
-            effectiveModel ?? t.model ?? undefined,
-            settings?.effort,
-          )
-        : settings?.effort;
+      const { effectiveEffort, effectiveServiceTier } = await resolveCodexReplySettings({
+        isProxy: target.isProxy,
+        providerId: target.providerId,
+        settings,
+        hasImages: images.length > 0,
+        effectiveModel,
+        fallbackModel: t.model ?? undefined,
+        providers,
+        loadNativeCatalog: () =>
+          modelCache.readForThread(rpc, t, { providerId: target.providerId }),
+        resolveProxyEffort: resolveCodexProxyEffort,
+      });
+      const preTurnContext = await legacy.readTurnContext(t);
+      const preTurnRolloutRevision = preTurnContext.revision;
+      const priorServiceTier = resolveAuthoritativeCodexServiceTier({
+        threadServiceTier: t.serviceTier,
+        rollout: preTurnContext,
+        remembered: rememberedServiceTiers.get(nativeId),
+      });
+      const clearStaleServiceTier =
+        !effectiveServiceTier &&
+        (await shouldClearStaleCodexServiceTier({
+          isProxy: target.isProxy,
+          providerId: target.providerId,
+          targetModel: effectiveModel ?? t.model ?? undefined,
+          priorServiceTier,
+          providers,
+          loadNativeCatalog: () =>
+            modelCache.readForThread(rpc, t, { providerId: target.providerId }),
+        }));
+      const serviceTierParam = effectiveServiceTier
+        ? { serviceTier: effectiveServiceTier }
+        : clearStaleServiceTier
+          ? { serviceTier: null }
+          : {};
       if (route.mode === 'resume') {
         // The native server acquires the original thread's writer lock. Only an explicit send can claim it.
         const access = mcp?.access(nativeId);
@@ -1882,24 +1950,28 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
             ? target.contextWindows?.get(resumeModel)
             : undefined;
         const resumeConfig =
-          access || resumeContextWindow
+          access || effectiveServiceTier || clearStaleServiceTier || resumeContextWindow
             ? {
                 ...(access && { mcp_servers: mcp!.servers(access, { nativeId }) }),
+                ...(effectiveServiceTier && { service_tier: effectiveServiceTier }),
+                ...(clearStaleServiceTier && { service_tier: null }),
                 ...(resumeContextWindow && { model_context_window: resumeContextWindow }),
               }
             : undefined;
-        const { thread: resumed } = decode(
-          z.object({ thread }),
+        const resumedPayload = decode(
+          z.object({ thread, serviceTier: z.string().nullish() }),
           await rpc.request('thread/resume', {
             threadId: nativeId,
             excludeTurns: true,
             ...threadPermission,
             ...(target.isProxy && { modelProvider: target.providerId }),
             ...(effectiveModel && { model: effectiveModel }),
+            ...serviceTierParam,
             ...(resumeConfig && { config: resumeConfig }),
           }),
           'thread/resume',
         );
+        const { thread: resumed } = resumedPayload;
         if (resumed.id !== nativeId || (await originalDirectory(resumed.cwd)) !== route.cwd)
           throw new PierError('codex_identity', '恢复结果与原会话的身份或目录不一致。', 502);
         if (
@@ -1908,6 +1980,12 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           resumed.canAcceptDirectInput === false
         )
           throw new PierError('session_read_only', '恢复后的会话当前无法开始下一轮。', 409);
+        rememberThreadServiceTier(
+          nativeId,
+          effectiveServiceTier,
+          clearStaleServiceTier ? null : resumedPayload.serviceTier,
+          preTurnRolloutRevision,
+        );
         if (target.proxyEntry) proxyPool.rememberThread(nativeId, target.proxyEntry);
         if (observedRpc === rpc) controlSubscriptions.add(nativeId);
       }
@@ -1919,9 +1997,23 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           ...permission,
           ...(effectiveModel && { model: effectiveModel }),
           ...(effectiveEffort && { effort: effectiveEffort }),
+          ...serviceTierParam,
         }),
         method,
       );
+      if (effectiveServiceTier) {
+        rememberedServiceTiers.set(nativeId, {
+          tier: effectiveServiceTier,
+          rolloutRevision: preTurnRolloutRevision,
+        });
+      } else if (clearStaleServiceTier) {
+        rememberedServiceTiers.set(nativeId, {
+          tier: undefined,
+          rolloutRevision: preTurnRolloutRevision,
+        });
+      } else if (settings?.model && settings.model !== t.model) {
+        rememberedServiceTiers.delete(nativeId);
+      }
       if (settings?.permissionMode) rememberedPermissions.set(nativeId, settings.permissionMode);
       return { nativeId, turnId: result.turn.id, ...identity };
     },

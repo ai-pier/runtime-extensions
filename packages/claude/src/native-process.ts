@@ -7,12 +7,14 @@ import { nativeTextStream } from './stream.ts';
 import {
   PierError,
   agentName,
+  findReplyModel,
   normalizeReplyEffortId,
   type Agent,
   type NativeSession,
   type Receipt,
   type TurnSummary,
   type ReplyImage,
+  type ReplyModels,
   type ReplySettings,
   type StdioMcpServer,
   type NativeStreamUpdate,
@@ -41,8 +43,87 @@ export interface Result extends Omit<z.infer<typeof nativeResultSchema>, 'type' 
   subtype?: string;
   uuid?: string;
 }
+export interface NativeInitSelection {
+  sessionId: string;
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
+}
+
+export function extractNativeInitSelection(
+  row: Record<string, unknown>,
+  sessionId: string,
+): NativeInitSelection {
+  const model = typeof row.model === 'string' && row.model.trim() ? row.model.trim() : undefined;
+  const effort =
+    typeof row.effort === 'string' && row.effort.trim() ? row.effort.trim() : undefined;
+  const rawPerm =
+    typeof row.permissionMode === 'string'
+      ? row.permissionMode
+      : typeof row.permission_mode === 'string'
+        ? row.permission_mode
+        : undefined;
+  const permissionMode = rawPerm?.trim() || undefined;
+  return {
+    sessionId,
+    ...(model && { model }),
+    ...(effort && { effort }),
+    ...(permissionMode && { permissionMode }),
+  };
+}
+
+export function resolveConfirmedClaudeSelection(
+  launchFields: Pick<ReplySettings, 'model' | 'effort' | 'permissionMode'> | undefined,
+  init: NativeInitSelection | undefined,
+  catalog?: ReplyModels,
+): ReplySettings | undefined {
+  const rawModel = init?.model ?? launchFields?.model;
+  const matched = rawModel && catalog ? findReplyModel(catalog.models, rawModel) : undefined;
+  const model = matched?.id ?? rawModel;
+  const rawEffort = init?.effort ?? launchFields?.effort;
+  const effort =
+    rawEffort && (!matched || matched.efforts.some((entry) => entry.id === rawEffort))
+      ? rawEffort
+      : undefined;
+  const permissionMode = init?.permissionMode ?? launchFields?.permissionMode;
+  if (!model && !effort && !permissionMode) return undefined;
+  return {
+    ...(model && { model }),
+    ...(effort && { effort }),
+    ...(permissionMode && { permissionMode }),
+  };
+}
+
+export function assertSupportedClaudeSettings(settings: ReplySettings | undefined): void {
+  if (
+    settings &&
+    Object.hasOwn(settings, 'serviceTier') &&
+    (settings as Record<string, unknown>).serviceTier !== undefined
+  ) {
+    throw new PierError(
+      'reply_settings_unavailable',
+      'Claude Code 不支持速度档位（serviceTier）设置。',
+      409,
+    );
+  }
+}
+
+export function catalogWithFallbackCurrentModel(
+  catalog: ReplyModels,
+  requestedModel: string | undefined,
+  priorModel: string | undefined,
+): ReplyModels {
+  if (catalog.current?.model) return catalog;
+  const fallbackModel =
+    requestedModel ?? priorModel ?? catalog.models.find((entry) => entry.isDefault)?.id;
+  return fallbackModel
+    ? { ...catalog, current: { ...catalog.current, model: fallbackModel } }
+    : catalog;
+}
+
 export interface NativeLaunch {
   onQuotaEvent?: (raw: unknown, nativeId: string) => void;
+  onNativeInit?: (init: NativeInitSelection) => void;
   agent: Agent;
   permissionMode: string;
   extraArgs?: readonly string[];

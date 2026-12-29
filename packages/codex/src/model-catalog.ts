@@ -16,6 +16,13 @@ import {
   loadBundledCodexModels,
   type CodexBundledModel,
 } from './model-catalog-bundled.ts';
+import {
+  normalizeCodexServiceTierId,
+  readModelDefaultServiceTier,
+  readModelServiceTiers,
+  STANDARD_CODEX_SERVICE_TIER,
+  type CodexServiceTierOption,
+} from './service-tier.ts';
 import { hasConfigModelContextWindow } from './toml-top-level.ts';
 
 export { clearBundledCodexModelCache, loadBundledCodexModels, type CodexBundledModel };
@@ -46,6 +53,8 @@ export interface CodexProxyModelSpec {
   defaultEffort?: string;
   /** True when the provider authoritatively declares reasoning efforts for this model. */
   authoritativeEfforts?: boolean;
+  serviceTiers?: readonly CodexServiceTierOption[];
+  defaultServiceTier?: string;
   acceptsImages?: boolean;
 }
 
@@ -174,6 +183,40 @@ function reconcileDefaultEffort(
   return levels[0].effort;
 }
 
+function projectCatalogServiceTiers(spec: CodexProxyModelSpec): {
+  service_tiers?: Array<{ id: string; name: string; description: string }>;
+  default_service_tier?: string;
+} {
+  if (!Array.isArray(spec.serviceTiers) || spec.serviceTiers.length === 0) return {};
+  const tiers = spec.serviceTiers.map((tier) => ({
+    id: tier.id,
+    name: tier.name,
+    description: tier.description,
+  }));
+  const normalizedDefault = normalizeCodexServiceTierId(spec.defaultServiceTier);
+  const defaultTier =
+    normalizedDefault &&
+    (normalizedDefault === STANDARD_CODEX_SERVICE_TIER ||
+      tiers.some((tier) => tier.id === normalizedDefault))
+      ? normalizedDefault
+      : undefined;
+  return {
+    service_tiers: tiers,
+    ...(defaultTier && { default_service_tier: defaultTier }),
+  };
+}
+
+function hasBundledServiceTiers(model: CodexBundledModel): boolean {
+  const tiers = model.service_tiers;
+  const legacyTiers = model.additional_speed_tiers;
+  const defaultTier = model.default_service_tier;
+  return (
+    (Array.isArray(tiers) && tiers.length > 0) ||
+    (Array.isArray(legacyTiers) && legacyTiers.length > 0) ||
+    typeof defaultTier === 'string'
+  );
+}
+
 function cloneAndAdaptBundledModel(
   matched: CodexBundledModel,
   spec: CodexProxyModelSpec,
@@ -222,6 +265,17 @@ function cloneAndAdaptBundledModel(
     }
   }
 
+  delete cloned.service_tiers;
+  delete cloned.default_service_tier;
+  delete cloned.additional_speed_tiers;
+  const projectedTiers = projectCatalogServiceTiers(spec);
+  if (projectedTiers.service_tiers) {
+    cloned.service_tiers = projectedTiers.service_tiers;
+    if (projectedTiers.default_service_tier) {
+      cloned.default_service_tier = projectedTiers.default_service_tier;
+    }
+  }
+
   if (spec.acceptsImages === false) {
     const currentModalities = Array.isArray(cloned.input_modalities)
       ? cloned.input_modalities.filter((item): item is string => typeof item === 'string')
@@ -242,6 +296,7 @@ function buildGenericNonGptModel(spec: CodexProxyModelSpec, priority: number): C
     levels.push({ effort, description: entry.description?.trim() || effort });
   }
   const defaultEffort = reconcileDefaultEffort(levels, spec.defaultEffort, undefined);
+  const projectedTiers = projectCatalogServiceTiers(spec);
   const displayName = spec.name?.trim() || spec.id;
   return {
     slug: spec.id,
@@ -249,6 +304,7 @@ function buildGenericNonGptModel(spec: CodexProxyModelSpec, priority: number): C
     description: `Proxy model ${displayName}`,
     ...(defaultEffort && { default_reasoning_level: defaultEffort }),
     supported_reasoning_levels: levels,
+    ...projectedTiers,
     shell_type: 'shell_command',
     visibility: 'list',
     supported_in_api: true,
@@ -271,7 +327,15 @@ function requiresOverrideForExactBundledMatch(
 ): boolean {
   const hasConcreteEfforts =
     Boolean(spec.authoritativeEfforts) && Array.isArray(spec.efforts) && spec.efforts.length > 0;
-  if (hasConcreteEfforts || spec.acceptsImages === false) return true;
+  const hasConcreteServiceTiers = Array.isArray(spec.serviceTiers) && spec.serviceTiers.length > 0;
+  if (
+    hasConcreteEfforts ||
+    hasConcreteServiceTiers ||
+    hasBundledServiceTiers(matched) ||
+    spec.acceptsImages === false
+  ) {
+    return true;
+  }
   const trimmedName = spec.name?.trim();
   return Boolean(trimmedName && trimmedName !== matched.display_name);
 }
@@ -358,12 +422,16 @@ export function collectProxyModelSpecs(
     const id = model.id.trim();
     if (!id || byId.has(id)) continue;
     const rawEfforts = Array.isArray(model.efforts) ? model.efforts : [];
+    const serviceTiers = readModelServiceTiers(model);
+    const defaultServiceTier = readModelDefaultServiceTier(model);
     byId.set(id, {
       id,
       name: model.name,
       efforts: rawEfforts,
       defaultEffort: model.defaultEffort,
       authoritativeEfforts: authoritative || rawEfforts.length > 0,
+      ...(serviceTiers.length > 0 && { serviceTiers }),
+      ...(defaultServiceTier && { defaultServiceTier }),
       acceptsImages: model.acceptsImages,
     });
   }

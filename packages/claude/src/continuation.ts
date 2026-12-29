@@ -22,10 +22,12 @@ import {
 import { jsonLines } from './json-lines.ts';
 import { object } from './tool-step.ts';
 import {
+  extractNativeInitSelection,
   nativeResultSchema,
   spawnClaudeProcess,
   textProgress,
   userFrame,
+  type NativeInitSelection,
   type NativeLaunch,
   type NativeStartMode,
   type Result,
@@ -46,6 +48,7 @@ export interface ContinuationOptions {
   mode?: NativeStartMode;
   startWatcher?: StartWatcherHandle;
   onSessionId?(actualNativeId: string): void;
+  onNativeInit?(init: NativeInitSelection): void;
 }
 
 /** One stdin writer shared across create, fork, and resume turns. Replays or
@@ -344,6 +347,9 @@ export function openNativeContinuation(
         throw new Error('Wrong native session');
       }
       launch.onQuotaEvent?.(row, currentNativeId);
+      const initSelection = extractNativeInitSelection(row, currentNativeId);
+      options?.onNativeInit?.(initSelection);
+      launch.onNativeInit?.(initSelection);
       clearTimeout(nextInit);
       clearInitTimer();
       current.initialized = initialized = true;

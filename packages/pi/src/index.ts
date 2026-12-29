@@ -23,7 +23,12 @@ import type { Owned } from './session.ts';
 import { PiEvents } from './events.ts';
 import { PiOwnership } from './ownership.ts';
 import { piImages } from './images.ts';
-import { configurePi, piModels } from './models.ts';
+import {
+  assertSupportedPiSettings,
+  configurePi,
+  piModels,
+  piSelectionFromState,
+} from './models.ts';
 import { findPiExecutable } from './cli.ts';
 export { probePiCli, validatePiVersion, resolvePiLaunch, findPiExecutable } from './cli.ts';
 export { resolvePiPaths } from './config.ts';
@@ -119,6 +124,8 @@ export function createPiAdapter(options: PiOptions): PiAdapter {
     const parsed = stateSchema.safeParse(await owned.rpc.request('get_state'));
     if (!parsed.success)
       throw new PierError('pi_protocol', 'Invalid get_state session identity.', 502);
+    const selection = piSelectionFromState(parsed.data);
+    if (selection) owned.selection = selection;
     return parsed.data;
   }
   async function confirm(owned: Owned, expected?: { rawId: string; file: string; cwd: string }) {
@@ -189,13 +196,40 @@ export function createPiAdapter(options: PiOptions): PiAdapter {
       throw error;
     }
   }
+  async function reopenOwned(
+    current: Owned,
+  ): Promise<{ owned: Owned; priorCleanlyClosed: boolean }> {
+    const record = current.record;
+    if (!record)
+      throw new PierError('pi_disconnected', 'Cannot restart an unbound Pi session.', 409);
+    await dispose(current, false);
+    const priorCleanlyClosed = current.rpc.cleanlyClosed === true;
+    const fresh = await open(record.cwd, record.file);
+    try {
+      await confirm(fresh, record);
+      fresh.registered = true;
+      managed.set(record.nativeId, fresh);
+      return { owned: fresh, priorCleanlyClosed };
+    } catch (error) {
+      await dispose(fresh, priorCleanlyClosed);
+      throw error;
+    }
+  }
+  const NON_RESTARTABLE_PI_CODES = new Set([
+    'invalid_request',
+    'reply_settings_invalid',
+    'reply_settings_unavailable',
+    'reply_settings_mismatch',
+    'image_input_unavailable',
+  ]);
   async function prompt(
-    owned: Owned,
+    initialOwned: Owned,
     text: string,
     images: readonly ReplyImage[] | undefined,
     settings: ReplySettings | undefined,
     onStream?: Parameters<PiEvents['begin']>[1],
   ): Promise<Receipt> {
+    let owned = initialOwned;
     const input = inputSchema.safeParse(text);
     if (!input.success || (!text.trim() && !images?.length))
       throw new PierError('invalid_request', 'Pi requires bounded text or images.', 400);
@@ -203,14 +237,35 @@ export function createPiAdapter(options: PiOptions): PiAdapter {
     if (owned.busy || owned.events.turn)
       throw new PierError('session_in_use', 'Owned Pi operation is active.', 409);
     owned.busy = true;
+    let promptDispatched = false;
+    let priorProcessesCleanlyClosed = true;
     try {
-      await configurePi(owned.rpc, settings, nativeImages.length > 0);
+      let appliedSelection: ReplySettings | undefined;
+      try {
+        appliedSelection = await configurePi(owned.rpc, settings, nativeImages.length > 0);
+      } catch (error) {
+        if (error instanceof PierError && NON_RESTARTABLE_PI_CODES.has(error.code)) {
+          throw error;
+        }
+        if (owned.record && (settings?.model || settings?.effort)) {
+          owned.busy = false;
+          const reopened = await reopenOwned(owned);
+          priorProcessesCleanlyClosed &&= reopened.priorCleanlyClosed;
+          owned = reopened.owned;
+          owned.busy = true;
+          appliedSelection = await configurePi(owned.rpc, settings, nativeImages.length > 0);
+        } else {
+          throw error;
+        }
+      }
+      if (appliedSelection) owned.selection = appliedSelection;
       const current = await state(owned);
       if (current.isStreaming || current.isCompacting || current.pendingMessageCount)
         throw new PierError('session_in_use', 'Native Pi state is not idle and empty.', 409);
       const turn = await owned.events.begin(timeout, onStream);
       if (turn.terminal)
         throw turn.terminal.error ?? new PierError('pi_timeout', 'Turn admission expired.', 504);
+      promptDispatched = true;
       const ack = await owned.rpc.request('prompt', {
         message: text,
         ...(nativeImages.length && { images: nativeImages }),
@@ -256,7 +311,13 @@ export function createPiAdapter(options: PiOptions): PiAdapter {
         ...(settled.status === 'failed' && { turnStatus: 'failed' }),
       };
     } catch (error) {
-      await dispose(owned, false);
+      if (
+        promptDispatched ||
+        !(error instanceof PierError && NON_RESTARTABLE_PI_CODES.has(error.code))
+      ) {
+        const canReleaseOnCleanExit = !promptDispatched && priorProcessesCleanlyClosed;
+        await dispose(owned, canReleaseOnCleanExit);
+      }
       throw error;
     } finally {
       owned.busy = false;
@@ -328,11 +389,15 @@ export function createPiAdapter(options: PiOptions): PiAdapter {
           'Native models require an owned RPC connection.',
           409,
         );
-      return (await piModels(owned.rpc)).catalog;
+      const current = await owned.rpc.request('get_state');
+      const selection = piSelectionFromState(current);
+      if (selection) owned.selection = selection;
+      return (await piModels(owned.rpc, current)).catalog;
     },
     sessionProvider: () => 'native',
     permissionModes: async () => [],
     async create(cwd, text, images, settings, context) {
+      assertSupportedPiSettings(settings);
       if (!isAbsolute(cwd)) throw new PierError('invalid_request', 'Pi cwd must be absolute.', 400);
       cwd = await realpath(cwd);
       const owned = await open(cwd);
@@ -389,6 +454,7 @@ export function createPiAdapter(options: PiOptions): PiAdapter {
       }
     },
     async send(nativeId, text, images, settings, context) {
+      assertSupportedPiSettings(settings);
       if (context?.delivery)
         throw new PierError(
           'pi_delivery_unsupported',

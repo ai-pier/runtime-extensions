@@ -379,7 +379,7 @@ export function createHistory({
       ...(entry?.activeTurn?.questions.size && {
         pendingQuestions: [...entry.activeTurn.questions.values()].map((q) => q.card),
       }),
-      ...(access.mode === 'reply' && !entry?.activeTurn && { canConfigureReply: true }),
+      ...(access.mode === 'reply' && { canConfigureReply: true }),
       ...(access.mode === 'reply' && !entry?.loaded && { resumesOnSend: true }),
       ...(entry?.activeTurn && { interruptibleTurnId: entry.activeTurn.turnId }),
       ...(steer && { steerableTurnId: steer.turnId }),
@@ -412,13 +412,6 @@ export function createHistory({
         throw new PierError('session_read_only', access.reason, 409);
       }
       const entry = managed.get(nativeId);
-      if (entry?.activeTurn) {
-        throw new PierError(
-          'reply_settings_unavailable',
-          '模型和思考深度可在开始新一轮时设置。',
-          409,
-        );
-      }
       const local = await readTranscriptSnapshot(profile, nativeId).catch(() => undefined);
       const catalog = await discoverModels(
         entry?.currentSettings?.model ?? local?.lastReplyModel,

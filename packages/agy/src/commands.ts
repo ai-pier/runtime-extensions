@@ -17,9 +17,12 @@ import {
 } from './protocol.ts';
 import {
   applySessionSettings,
+  applySessionSettingsWithReconnect,
+  assertSupportedAgySettings,
   bindManagedSession,
   createActiveTurn,
   promptTransition,
+  resumeManagedAgySession,
   trackSubmission,
 } from './command-helpers.ts';
 import { readTranscriptSnapshot } from './store.ts';
@@ -76,6 +79,7 @@ export function createCommands({
 }: CommandContext): Pick<Adapter, 'create' | 'fork' | 'send'> {
   const { mcp } = options;
   const { managed, getOrCreateManaged, scheduleIdleClose, unloadSession } = registry;
+  const pendingSends = new Map<string, symbol>();
   const { resolveStoredOrRpcSession, accessFor, steerTarget } = history;
 
   function watchPrompt(
@@ -260,6 +264,7 @@ export function createCommands({
 
   return {
     async create(cwd, text, images = [], settings, creation) {
+      assertSupportedAgySettings(settings);
       validateModeId(settings?.permissionMode);
       let catalog: ReplyModels | undefined;
       if (settings?.model || settings?.effort) {
@@ -334,6 +339,7 @@ export function createCommands({
           409,
         );
       }
+      assertSupportedAgySettings(settings);
       validateModeId(settings?.permissionMode);
       let catalog: ReplyModels | undefined;
       if (settings?.model || settings?.effort) {
@@ -426,6 +432,7 @@ export function createCommands({
         if (!entry || !turn || turn.turnId !== context.delivery.turnId) {
           throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
         }
+        assertSupportedAgySettings(settings);
         validateModeId(settings?.permissionMode);
         if (settings) {
           throw new PierError('reply_settings_unavailable', '引导当前轮次时不能修改设置。', 409);
@@ -440,148 +447,132 @@ export function createCommands({
         );
         return sent;
       }
-
-      const session = await resolveStoredOrRpcSession(nativeId);
+      assertSupportedAgySettings(settings);
       validateModeId(settings?.permissionMode);
-      const writers = await checkWriters(profile, [nativeId]);
-      const access = await accessFor(session, writers);
-      if (access.mode === 'read-only') throw new PierError('session_read_only', access.reason, 409);
-      const entry = getOrCreateManaged(session);
-      if (entry.activeTurn) {
+      if (pendingSends.has(nativeId)) {
         throw new PierError(
           'send_in_progress',
           '原 Agy CLI 会话当前正在执行，请等待本轮结束或中断后再发送。',
           409,
         );
       }
-
-      let catalog: ReplyModels | undefined;
-      if (settings?.model || settings?.effort) {
-        const sessionModel =
-          entry.currentSettings?.model ??
-          (await readTranscriptSnapshot(profile, nativeId).catch(() => undefined))?.lastReplyModel;
-        catalog = await discoverModels(sessionModel);
-        validateReplySettings(catalog, settings, images.length > 0);
-      }
-
-      // Re-verify writer lock immediately before resuming to avoid racing an interactive terminal.
-      const freshAccess = await accessFor(session, await checkWriters(profile, [nativeId]));
-      if (freshAccess.mode === 'read-only') {
-        throw new PierError('session_read_only', freshAccess.reason, 409);
-      }
-
-      const localBefore = await readTranscriptSnapshot(profile, nativeId).catch(() => undefined);
-      const localBaseAnchored = Boolean(localBefore);
-      const nextSubmittedTurnIdx = entry.submittedTurns.size
-        ? Math.max(
-            ...[...entry.submittedTurns.values()].map((t) => t.baseTurnCount + 1 + t.steers.length),
-          )
-        : 0;
-      const baseTurnCount = localBefore ? localBefore.ranges.length : nextSubmittedTurnIdx;
-
-      const effectiveMode =
-        settings?.permissionMode ?? entry.preferredMode ?? entry.currentSettings?.permissionMode;
-      const wantBypass = effectiveMode === agyFullAccessModeId;
-      const slot = transportPool.slotFor(wantBypass);
-      let acquired = await slot.acquire();
+      const sendToken = Symbol('agy-send');
+      pendingSends.set(nativeId, sendToken);
       try {
-        let rpc = acquired.rpc;
-        const mcpAccess = mcp?.access(nativeId);
-        if (
-          !entry.loaded ||
-          entry.mcpAccess !== mcpAccess ||
-          entry.rpc !== rpc ||
-          Boolean(entry.rpcBypass) !== wantBypass
-        ) {
-          if (entry.loaded) await unloadSession(entry);
-          const prevSkip = entry.skipPermissions;
-          const prevRpcBypass = entry.rpcBypass;
-          // Set skipPermissions BEFORE session/resume so mid-resume current_mode_update /
-          // permission notifications cannot downgrade a full-access session back to 'default'.
-          entry.skipPermissions = wantBypass;
-          const mcpServers = toAcpMcpServers(mcpAccess ? mcp!.servers(mcpAccess) : undefined);
-          const resumeOn = async (targetRpc: AgyRpc) => {
-            const rawResume = await targetRpc.request(
-              'session/resume',
-              { sessionId: nativeId, cwd: session.cwd, mcpServers },
-              { timeoutMs: 25_000 },
-            );
-            transportPool.recordSessionOpen(targetRpc);
-            return decodeAcp(acpSessionInitResult, rawResume, 'session/resume');
-          };
-          let resumed: AcpSessionInitResult;
-          try {
-            try {
-              resumed = await resumeOn(rpc);
-            } catch (error) {
-              if (
-                acquired.reused &&
-                !options.rpc &&
-                !isClosed() &&
-                error instanceof PierError &&
-                (error.code === 'agy_disconnected' ||
-                  (error.code === 'agy_auth_required' && slot.isStale(rpc)))
-              ) {
-                const staleRpc = rpc;
-                // Release our own lease first so retiring an otherwise-idle transport does not misreport draining: true.
-                acquired.release();
-                if (error.code === 'agy_disconnected') slot.invalidate(staleRpc);
-                else slot.retire(staleRpc);
-                acquired = await slot.acquire();
-                rpc = acquired.rpc;
-                resumed = await resumeOn(rpc);
-              } else {
-                throw error;
-              }
-            }
-          } catch (error) {
-            entry.skipPermissions = prevSkip;
-            entry.rpcBypass = prevRpcBypass;
-            throw error;
-          }
-          entry.loaded = true;
-          entry.rpc = rpc;
-          entry.rpcBypass = wantBypass;
-          entry.unloadAfterTurn = false;
-          entry.mcpAccess = mcpAccess;
-          const acpCatalog = recordAcpModels(resumed, entry);
-          if (acpCatalog.models.length) catalog = acpCatalog;
-          if (
-            !acpCatalog.current?.permissionMode &&
-            !entry.skipPermissions &&
-            entry.currentSettings
-          ) {
-            const { permissionMode: _stale, ...rest } = entry.currentSettings;
-            entry.currentSettings = rest;
-          }
-        } else {
-          entry.skipPermissions = wantBypass;
-          entry.unloadAfterTurn = false;
+        const session = await resolveStoredOrRpcSession(nativeId);
+        const writers = await checkWriters(profile, [nativeId]);
+        const access = await accessFor(session, writers);
+        if (access.mode === 'read-only')
+          throw new PierError('session_read_only', access.reason, 409);
+        const entry = getOrCreateManaged(session);
+        if (entry.activeTurn) {
+          throw new PierError(
+            'send_in_progress',
+            '原 Agy CLI 会话当前正在执行，请等待本轮结束或中断后再发送。',
+            409,
+          );
         }
-        if (effectiveMode) entry.preferredMode = effectiveMode;
 
-        const effectiveSettings =
-          effectiveMode && !settings?.permissionMode
-            ? { ...settings, permissionMode: effectiveMode }
-            : settings;
-        await applySessionSettings(rpc, entry, catalog, recordAcpModels, effectiveSettings);
+        let catalog: ReplyModels | undefined;
+        if (settings?.model || settings?.effort) {
+          const sessionModel =
+            entry.currentSettings?.model ??
+            (await readTranscriptSnapshot(profile, nativeId).catch(() => undefined))
+              ?.lastReplyModel;
+          catalog = await discoverModels(sessionModel);
+          validateReplySettings(catalog, settings, images.length > 0);
+        }
 
-        return await launchPromptTurn(
-          rpc,
-          entry,
-          text,
-          images,
-          baseTurnCount,
-          localBaseAnchored,
-          context?.requestId,
-          context?.onStream,
-        );
-      } catch (error) {
-        acquired.release();
-        transportPool.reconcileAuth();
-        throw error;
+        // Re-verify writer lock immediately before resuming to avoid racing an interactive terminal.
+        const freshAccess = await accessFor(session, await checkWriters(profile, [nativeId]));
+        if (freshAccess.mode === 'read-only') {
+          throw new PierError('session_read_only', freshAccess.reason, 409);
+        }
+
+        const localBefore = await readTranscriptSnapshot(profile, nativeId).catch(() => undefined);
+        const localBaseAnchored = Boolean(localBefore);
+        const nextSubmittedTurnIdx = entry.submittedTurns.size
+          ? Math.max(
+              ...[...entry.submittedTurns.values()].map(
+                (t) => t.baseTurnCount + 1 + t.steers.length,
+              ),
+            )
+          : 0;
+        const baseTurnCount = localBefore ? localBefore.ranges.length : nextSubmittedTurnIdx;
+
+        const effectiveMode =
+          settings?.permissionMode ?? entry.preferredMode ?? entry.currentSettings?.permissionMode;
+        const wantBypass = effectiveMode === agyFullAccessModeId;
+        const slot = transportPool.slotFor(wantBypass);
+        let acquired = await slot.acquire();
+        try {
+          let rpc = acquired.rpc;
+          const mcpAccess = mcp?.access(nativeId);
+          const needInitialResume =
+            !entry.loaded ||
+            entry.mcpAccess !== mcpAccess ||
+            entry.rpc !== rpc ||
+            Boolean(entry.rpcBypass) !== wantBypass;
+          const resumeSession = async () => {
+            const next = await resumeManagedAgySession({
+              entry,
+              nativeId,
+              cwd: session.cwd,
+              wantBypass,
+              mcpAccess,
+              mcp,
+              slot,
+              acquired,
+              hasFixedRpc: Boolean(options.rpc),
+              isClosed,
+              transportPool,
+              unloadSession,
+              recordAcpModels,
+            });
+            acquired = next.acquired;
+            rpc = next.rpc;
+            if (next.catalog) catalog = next.catalog;
+            return { rpc, catalog };
+          };
+          if (needInitialResume) await resumeSession();
+          else {
+            entry.skipPermissions = wantBypass;
+            entry.unloadAfterTurn = false;
+          }
+          if (effectiveMode) entry.preferredMode = effectiveMode;
+          const effectiveSettings =
+            effectiveMode && !settings?.permissionMode
+              ? { ...settings, permissionMode: effectiveMode }
+              : settings;
+          rpc = await applySessionSettingsWithReconnect({
+            rpc,
+            entry,
+            catalog,
+            recordAcpModels,
+            settings: effectiveSettings,
+            wasAlreadyLoaded: !needInitialResume,
+            reconnect: resumeSession,
+          });
+
+          return await launchPromptTurn(
+            rpc,
+            entry,
+            text,
+            images,
+            baseTurnCount,
+            localBaseAnchored,
+            context?.requestId,
+            context?.onStream,
+          );
+        } catch (error) {
+          acquired.release();
+          transportPool.reconcileAuth();
+          throw error;
+        } finally {
+          acquired.release();
+        }
       } finally {
-        acquired.release();
+        if (pendingSends.get(nativeId) === sendToken) pendingSends.delete(nativeId);
       }
     },
   };

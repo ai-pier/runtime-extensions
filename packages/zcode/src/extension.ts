@@ -7,6 +7,7 @@ export { detectZCodeExecutable, parseZCodeVersion, validateZCodeIdentity } from 
 
 export default {
   protocolVersion: 1,
+  hosting: 'broker' as const,
   id: 'zcode',
   label: 'ZCode',
   create({ env, options }) {
