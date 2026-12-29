@@ -52,8 +52,8 @@ export interface LiveAssistantEntry {
 
 export interface LiveTurnState {
   readonly turnId: string;
-  /** Unified turnId when a running/completed live turn anchors onto an already-persisted cold turn. */
-  effectiveTurnId?: string;
+  /** Cold turn ID already anchored to this live turn for stable 1:1 matching across reads. */
+  matchedColdTurnId?: string;
   readonly startedAt: string;
   readonly userText: string;
   readonly clientMessageId?: string;
@@ -84,6 +84,8 @@ export interface LiveSessionState {
   recencyAt: string;
   activatedOnClient: boolean;
   busy: boolean;
+  /** Monotonic lower-bound index of cold turns already consumed by pruned completed live turns. */
+  consumedColdTurnCount: number;
   configOptions?: DshConfigOption[];
   staleApproval?: { at: string };
   lastFailure?: SessionTurnFailure;
@@ -212,14 +214,15 @@ export function mergeColdAndLive(
   const matchedColdIndexByTurn = new Map<LiveTurnState, number>();
   const fullyPersistedCompleted = new Set<LiveTurnState>();
 
-  let searchStart = 0;
+  let searchStart = live?.consumedColdTurnCount ?? 0;
+  let nextConsumedColdTurnCount = searchStart;
   for (const turn of liveTurns) {
     let matchedIdx = -1;
     const minIndex = Math.max(searchStart, turn.coldTurnIndexBeforeStart);
-    if (turn.effectiveTurnId) {
+    if (turn.matchedColdTurnId) {
       const byId = coldRanges.findIndex(
         (r, idx) =>
-          idx >= minIndex && !consumedColdIndices.has(idx) && r.id === turn.effectiveTurnId,
+          idx >= minIndex && !consumedColdIndices.has(idx) && r.id === turn.matchedColdTurnId,
       );
       if (byId >= 0) matchedIdx = byId;
     }
@@ -237,14 +240,16 @@ export function mergeColdAndLive(
       matchedColdIndexByTurn.set(turn, matchedIdx);
       searchStart = matchedIdx + 1;
       const coldRange = coldRanges[matchedIdx]!;
-      turn.effectiveTurnId = coldRange.id;
+      turn.matchedColdTurnId = coldRange.id;
       if (turn.status !== 'running' && coldRange.status !== 'running') {
         fullyPersistedCompleted.add(turn);
+        nextConsumedColdTurnCount = Math.max(nextConsumedColdTurnCount, matchedIdx + 1);
       }
     }
   }
 
   if (live && fullyPersistedCompleted.size > 0) {
+    live.consumedColdTurnCount = Math.max(live.consumedColdTurnCount, nextConsumedColdTurnCount);
     live.completedTurns = live.completedTurns.filter((t) => !fullyPersistedCompleted.has(t));
   }
 
@@ -266,23 +271,44 @@ export function mergeColdAndLive(
       messages.push(...slice);
       continue;
     }
+    // Keep the live turnId stable while the turn is running so interruptibleTurnId never drifts
+    // when the user prompt lands in SQLite mid-turn.
+    const mergedTurnId = liveOverlay.status === 'running' ? liveOverlay.turnId : range.id;
+    const rewrittenSlice: Message[] = [];
     for (const msg of slice) {
-      if (msg.role === 'user' && liveOverlay.clientMessageId && !msg.sourceMessageId) {
-        messages.push({ ...msg, sourceMessageId: liveOverlay.clientMessageId });
-      } else {
-        messages.push(msg);
+      const nextMsg: Message = {
+        ...msg,
+        turnId: mergedTurnId,
+        ...(msg.role === 'user' &&
+          liveOverlay.clientMessageId &&
+          !msg.sourceMessageId && { sourceMessageId: liveOverlay.clientMessageId }),
+      };
+      if (
+        mergedTurnId !== range.id &&
+        msg.presentation?.kind === 'tool' &&
+        msg.presentation.callId
+      ) {
+        const storedBody = toolBodies.get(`${range.id}/${msg.presentation.callId}`);
+        if (storedBody) {
+          toolBodies.set(`${mergedTurnId}/${msg.presentation.callId}`, {
+            ...storedBody,
+            turnId: mergedTurnId,
+          });
+        }
       }
+      rewrittenSlice.push(nextMsg);
+      messages.push(nextMsg);
     }
-    turnMeta.set(range.id, {
+    turnMeta.set(mergedTurnId, {
       status: liveOverlay.status,
       startedAt: range.startedAt ?? liveOverlay.startedAt,
       ...(liveOverlay.completedAt && { completedAt: liveOverlay.completedAt }),
     });
-    appendLiveEntries(range.id, liveOverlay, slice, messages, toolBodies);
+    appendLiveEntries(mergedTurnId, liveOverlay, rewrittenSlice, messages, toolBodies);
   }
 
   for (const turn of unpersistedTurns) {
-    const turnId = turn.effectiveTurnId ?? turn.turnId;
+    const turnId = turn.turnId;
     turnMeta.set(turnId, {
       status: turn.status,
       startedAt: turn.startedAt,
@@ -356,7 +382,7 @@ export function mergeColdAndLive(
     ...(live?.staleApproval && { staleApproval: live.staleApproval }),
     ...(activeTurn &&
       activeTurn.status === 'running' && {
-        interruptibleTurnId: activeTurn.effectiveTurnId ?? activeTurn.turnId,
+        interruptibleTurnId: activeTurn.turnId,
       }),
     ...(replySelection && { replySelection }),
     ...(lastFailure && { lastFailure }),

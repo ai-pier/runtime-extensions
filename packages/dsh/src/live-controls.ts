@@ -66,7 +66,7 @@ export function disconnectAllLiveSessions(
     if (turn.status === 'running') {
       turn.status = turn.cancelling ? 'interrupted' : 'failed';
       turn.completedAt = now;
-      const settledTurnId = turn.effectiveTurnId ?? turn.turnId;
+      const settledTurnId = turn.turnId;
       if (!turn.cancelling) {
         turn.failure = classifyTurnFailure({
           code: 'dsh_disconnected',
@@ -133,6 +133,13 @@ export async function applyLiveSettings(
   onCatalogUpdate: (options: DshConfigOption[]) => void,
 ): Promise<void> {
   if (!settings) return;
+  if ('serviceTier' in settings && settings.serviceTier !== undefined) {
+    throw new PierError(
+      'reply_settings_unavailable',
+      'DeepSeek Harness ACP 不支持自定义服务等级（serviceTier）。',
+      409,
+    );
+  }
   if (settings.permissionMode) {
     throw new PierError(
       'reply_settings_unavailable',
@@ -250,7 +257,7 @@ export function settlePromptSuccess(
 ): string {
   const completedAt = new Date().toISOString();
   const wasCancelled = turn.cancelling || stopReason === 'cancelled';
-  const settledTurnId = turn.effectiveTurnId ?? turn.turnId;
+  const settledTurnId = turn.turnId;
   if (session.activeTurn !== turn) return settledTurnId;
   turn.status = wasCancelled ? 'interrupted' : 'completed';
   turn.completedAt = completedAt;
@@ -298,7 +305,7 @@ export function settlePromptError(
 ): void {
   if (session.activeTurn !== turn) return;
   const completedAt = new Date().toISOString();
-  const settledTurnId = turn.effectiveTurnId ?? turn.turnId;
+  const settledTurnId = turn.turnId;
   const message = error instanceof Error ? error.message : String(error);
   const code = error instanceof PierError ? error.code : 'turn_failed';
   turn.status = turn.cancelling ? 'interrupted' : 'failed';

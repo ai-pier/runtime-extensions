@@ -258,6 +258,7 @@ export function listStoredSessions(
   // and must never be resurrected from stale legacy JSONL files.
   const sqliteOwnedIds = new Set<string>();
 
+  const corruptRowIds: string[] = [];
   const sqliteOutcome = readZeroWriteSqlite(config.sqlitePath, (db) => {
     const rows = queryRows(
       db,
@@ -271,10 +272,15 @@ export function listStoredSessions(
         typeof row.header !== 'string' ||
         typeof row.head_segment_id !== 'number'
       ) {
+        corruptRowIds.push(typeof row.session_id === 'string' ? row.session_id : '<invalid-row>');
         continue;
       }
       const header = parseHeaderJson(row.header, row.session_id);
-      if (!header || !isListableHeader(header)) continue;
+      if (!header) {
+        corruptRowIds.push(row.session_id);
+        continue;
+      }
+      if (!isListableHeader(header)) continue;
       const summary = readSqliteSessionSummary(
         db,
         header.id,
@@ -301,6 +307,19 @@ export function listStoredSessions(
       return [];
     }
     throw sqliteOutcome.error;
+  }
+
+  if (corruptRowIds.length > 0) {
+    const corruptError = new PierError(
+      'storage_corrupt',
+      `DeepSeek Harness SQLite 存在 ${corruptRowIds.length} 条损坏的会话元数据记录。`,
+      503,
+    );
+    if (reportIssue) {
+      reportIssue(corruptError);
+    } else {
+      throw corruptError;
+    }
   }
 
   if (sqliteOutcome.state === 'ok') {
@@ -348,10 +367,21 @@ export function readStoredSession(
       typeof row.header !== 'string' ||
       typeof row.head_segment_id !== 'number'
     ) {
-      return undefined;
+      throw new PierError(
+        'storage_corrupt',
+        `DeepSeek Harness 会话 ${nativeId} 的 SQLite 行结构损坏。`,
+        503,
+      );
     }
     const header = parseHeaderJson(row.header, row.session_id);
-    if (!header || !isListableHeader(header)) return undefined;
+    if (!header) {
+      throw new PierError(
+        'storage_corrupt',
+        `DeepSeek Harness 会话 ${nativeId} 的 header JSON 损坏或非法。`,
+        503,
+      );
+    }
+    if (!isListableHeader(header)) return undefined;
     const events = readSqliteEventsForSession(
       db,
       config.coldArchiveDir,

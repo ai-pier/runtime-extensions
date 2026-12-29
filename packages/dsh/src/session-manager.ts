@@ -249,6 +249,7 @@ export class DshSessionManager {
         recencyAt: now,
         activatedOnClient: false,
         busy: false,
+        consumedColdTurnCount: 0,
         completedTurns: [],
       };
       this.sessions.set(nativeId, existing);
@@ -422,10 +423,7 @@ export class DshSessionManager {
     assertValidDshNativeId(nativeId);
     const session = this.sessions.get(nativeId);
     const turn = session?.activeTurn;
-    const matchesTurn =
-      Boolean(turn) &&
-      turn!.status === 'running' &&
-      (turn!.turnId === turnId || turn!.effectiveTurnId === turnId);
+    const matchesTurn = Boolean(turn) && turn!.status === 'running' && turn!.turnId === turnId;
     if (!session || !turn || !matchesTurn) {
       throw new PierError('turn_not_active', '指定轮次未在运行或已结束。', 409);
     }

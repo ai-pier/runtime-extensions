@@ -183,10 +183,11 @@ test('P1-03 & P2-2: cold/live reconciliation avoids duplicate running user messa
     const slowPrompt = adapter.send(sessionId, 'Running persisted user [SLOW]', [], undefined, {
       requestId: 'req-running-persisted',
     });
-    await waitFor(
+    const beforePersist = await waitFor(
       () => adapter.read(sessionId),
       (d) => Boolean(d.interruptibleTurnId),
     );
+    const stableInterruptId = beforePersist.interruptibleTurnId!;
     // Simulate DSH persisting turn 2 start + user/message mid-turn before turn/end.
     const db1 = new DatabaseSync(sqlitePath);
     try {
@@ -221,12 +222,12 @@ test('P1-03 & P2-2: cold/live reconciliation avoids duplicate running user messa
     );
     assert.equal(
       midDetail.interruptibleTurnId,
-      'turn-2',
-      'active turn anchors stably to cold turnId',
+      stableInterruptId,
+      'interruptibleTurnId must stay stable before and after mid-turn SQLite persistence',
     );
 
-    // Case 3: Cancel turn while cold storage still lacks turn/end -> must keep interrupted terminal state!
-    await adapter.interrupt!(sessionId, midDetail.interruptibleTurnId!);
+    // Case 3: Cancel turn using the pre-persistence interruptibleTurnId while cold storage still lacks turn/end.
+    await adapter.interrupt!(sessionId, stableInterruptId);
     await slowPrompt;
 
     const afterInterrupt = await adapter.read(sessionId);
@@ -246,9 +247,10 @@ test('P1-03 & P2-2: cold/live reconciliation avoids duplicate running user messa
       db2.close();
     }
 
-    // Case 2: Two consecutive live turns where ONLY the first is persisted to SQLite -> second MUST NOT be dropped!
-    await adapter.send(sessionId, 'Consecutive turn A', [], undefined, { requestId: 'req-a' });
-    await adapter.send(sessionId, 'Consecutive turn B', [], undefined, { requestId: 'req-b' });
+    // Case 2: Two consecutive live turns with IDENTICAL user text (different requestIds) where ONLY the first
+    // is persisted to SQLite -> repeated reads (3x) must NEVER re-consume turn 1 and drop turn 2!
+    await adapter.send(sessionId, 'continue', [], undefined, { requestId: 'req-same-1' });
+    await adapter.send(sessionId, 'continue', [], undefined, { requestId: 'req-same-2' });
 
     const db3 = new DatabaseSync(sqlitePath);
     try {
@@ -265,7 +267,7 @@ test('P1-03 & P2-2: cold/live reconciliation avoids duplicate running user messa
           id: 'u3',
           role: 'user',
           source: { kind: 'user' },
-          content: [{ type: 'text', text: 'Consecutive turn A' }],
+          content: [{ type: 'text', text: 'continue' }],
         }),
       );
       ins.run(
@@ -280,7 +282,7 @@ test('P1-03 & P2-2: cold/live reconciliation avoids duplicate running user messa
             id: 'a3',
             role: 'assistant',
             source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-v4-flash' },
-            content: [{ type: 'text', text: 'Persisted answer A' }],
+            content: [{ type: 'text', text: 'Persisted continue answer 1' }],
           },
           stream: [],
         }),
@@ -296,17 +298,25 @@ test('P1-03 & P2-2: cold/live reconciliation avoids duplicate running user messa
       db3.close();
     }
 
-    const bothTurns = await adapter.read(sessionId);
-    assert.ok(bothTurns.messages.some((m) => m.role === 'user' && m.text === 'Consecutive turn A'));
-    assert.ok(
-      bothTurns.messages.some((m) => m.role === 'assistant' && m.text === 'Persisted answer A'),
-    );
-    assert.ok(bothTurns.messages.some((m) => m.role === 'user' && m.text === 'Consecutive turn B'));
-    assert.ok(
-      bothTurns.messages.some(
-        (m) => m.role === 'assistant' && m.text.includes('Consecutive turn B'),
-      ),
-    );
+    for (let readPass = 1; readPass <= 3; readPass++) {
+      const repeated = await adapter.read(sessionId);
+      const continueUsers = repeated.messages.filter(
+        (m) => m.role === 'user' && m.text === 'continue',
+      );
+      assert.equal(
+        continueUsers.length,
+        2,
+        `read #${readPass}: both identical-text turns must be preserved after pruning turn 1`,
+      );
+      assert.ok(
+        repeated.messages.some(
+          (m) => m.role === 'assistant' && m.text === 'Persisted continue answer 1',
+        ),
+      );
+      assert.ok(
+        repeated.messages.some((m) => m.role === 'assistant' && m.text.includes('continue')),
+      );
+    }
   } finally {
     await adapter.close?.();
     await rm(root, { recursive: true, force: true });
@@ -563,20 +573,82 @@ test('P1-08 & P1-10: allow_always never projected, raw stderr never leaked on di
     await adapter1.close?.();
   }
 
-  // P1-10: Invalid nativeId returned by session/new fails closed immediately at create() boundary.
+  // P1-10: Invalid nativeId returned by session/new fails closed immediately at create() boundary,
+  // and pierMcpAccess() rejects invalid nativeIds before reaching the injected MCP provider.
+  let mcpAccessCalls = 0;
   const adapter2 = createDshAdapter({
     executable: process.execPath,
     args: [mockScript],
     profile: dshHome,
     extraEnv: { MOCK_DSH_BAD_SESSION_ID: 'foo.bar' },
+    mcp: {
+      servers: () => ({}),
+      remember: () => {},
+      access: () => {
+        mcpAccessCalls++;
+        return 'read';
+      },
+    },
   });
   try {
+    assert.throws(() => adapter2.pierMcpAccess!('foo.bar'), {
+      code: 'invalid_native_id',
+      status: 400,
+    });
+    assert.throws(() => adapter2.pierMcpAccess!('../escape'), {
+      code: 'invalid_native_id',
+      status: 400,
+    });
+    assert.equal(mcpAccessCalls, 0, 'invalid nativeId must never reach mcp.access');
+    assert.equal(adapter2.pierMcpAccess!('valid-session-1'), 'read');
+    assert.equal(mcpAccessCalls, 1);
+
     await assert.rejects(() => adapter2.create!(workDir, 'Bad id test'), {
       code: 'invalid_native_id',
       status: 502,
     });
   } finally {
     await adapter2.close?.();
+  }
+
+  // P1-07: Explicit serviceTier values ('fast', '', null, false) fail closed with 409 on both create() and send(),
+  // while undefined serviceTier passes cleanly.
+  const adapter3 = createDshAdapter({
+    executable: process.execPath,
+    args: [mockScript],
+    profile: dshHome,
+  });
+  try {
+    const unsupportedTiers: unknown[] = ['fast', '', null, false];
+    for (const tier of unsupportedTiers) {
+      await assert.rejects(
+        () =>
+          adapter3.create!(workDir, 'Tier test', [], {
+            serviceTier: tier,
+          } as Parameters<NonNullable<typeof adapter3.create>>[3]),
+        { code: 'reply_settings_unavailable', status: 409 },
+      );
+    }
+
+    const okCreated = await adapter3.create!(workDir, 'Allowed undefined tier', [], {
+      serviceTier: undefined,
+    } as Parameters<NonNullable<typeof adapter3.create>>[3]);
+
+    for (const tier of unsupportedTiers) {
+      await assert.rejects(
+        () =>
+          adapter3.send(
+            okCreated.nativeId,
+            'Send tier test',
+            [],
+            { serviceTier: tier } as Parameters<typeof adapter3.send>[3],
+            { requestId: `req-tier-${String(tier)}` },
+          ),
+        { code: 'reply_settings_unavailable', status: 409 },
+      );
+    }
+  } finally {
+    await adapter3.close?.();
     await rm(root, { recursive: true, force: true });
   }
 });

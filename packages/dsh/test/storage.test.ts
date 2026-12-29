@@ -922,3 +922,74 @@ test('P1-06: cold archive strict integrity checks fail explicitly on bytes, sha2
     }
   }
 });
+
+test('P1-05 row-level corruption: corrupt SQLite header JSON reports storage_corrupt in list() and throws 503 in read() instead of 404', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-dsh-row-corrupt-'));
+  const workDir = join(root, 'repo');
+  const dshHome = join(root, 'dsh-home');
+  const segmentsDir = join(dshHome, 'sessions', '.segments');
+  const sqlitePath = join(segmentsDir, 'sessions.sqlite');
+  await mkdir(workDir, { recursive: true });
+  await mkdir(segmentsDir, { recursive: true });
+
+  const t0 = Date.UTC(2026, 11, 29, 15, 0, 0);
+  const db = new DatabaseSync(sqlitePath);
+  try {
+    db.exec(V3_SCHEMA_SQL);
+    db.prepare(
+      'INSERT INTO segments (segment_id, segment_uuid, parent_id, base_seq) VALUES (1, ?, NULL, 0)',
+    ).run(randomUUID());
+    db.prepare(
+      'INSERT INTO sessions (session_id, header, head_segment_id, inherited_count) VALUES (?, ?, 1, 0)',
+    ).run(
+      'dsh-row-healthy',
+      JSON.stringify({
+        version: 4,
+        id: 'dsh-row-healthy',
+        createdAt: t0,
+        cwd: workDir,
+        isSeeded: false,
+      }),
+    );
+    insertEvent(db, 1, 0, 'turn/start', t0 + 10, { turn: 1 });
+
+    db.prepare(
+      'INSERT INTO segments (segment_id, segment_uuid, parent_id, base_seq) VALUES (2, ?, NULL, 0)',
+    ).run(randomUUID());
+    db.prepare(
+      'INSERT INTO sessions (session_id, header, head_segment_id, inherited_count) VALUES (?, ?, 2, 0)',
+    ).run('dsh-row-corrupt', '{not-valid-json');
+  } finally {
+    db.close();
+  }
+
+  const adapter = createDshAdapter({
+    profile: dshHome,
+    executable: join(root, 'missing-dsh'),
+    env: { PATH: '' },
+  });
+  try {
+    const issues: PierError[] = [];
+    const listed = await adapter.list((err) => issues.push(err));
+    assert.deepEqual(
+      listed.map((s) => s.nativeId),
+      ['dsh-row-healthy'],
+    );
+    assert.ok(
+      issues.some((e) => e.code === 'storage_corrupt' && e.status === 503),
+      'list(reportIssue) must report storage_corrupt for corrupt SQLite row header',
+    );
+
+    await assert.rejects(() => adapter.list(), {
+      code: 'storage_corrupt',
+      status: 503,
+    });
+    await assert.rejects(() => adapter.read('dsh-row-corrupt'), {
+      code: 'storage_corrupt',
+      status: 503,
+    });
+  } finally {
+    await adapter.close?.();
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -115,7 +115,10 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
     get supportsPierMcp() {
       return manager.supportsPierMcp;
     },
-    pierMcpAccess: (nativeId) => mcp?.access(nativeId),
+    pierMcpAccess: (nativeId) => {
+      assertValidDshNativeId(nativeId);
+      return mcp?.access(nativeId);
+    },
 
     nativeSessionRef(nativeId: string): DshNativeSessionRef {
       assertValidDshNativeId(nativeId);

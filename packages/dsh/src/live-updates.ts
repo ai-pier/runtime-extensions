@@ -113,7 +113,7 @@ export function applyLiveSessionUpdate(
 
   const turn = session.activeTurn;
   if (!turn) return;
-  const activeTurnId = turn.effectiveTurnId ?? turn.turnId;
+  const activeTurnId = turn.turnId;
 
   if (kind === 'agent_thought_chunk') {
     const content = asRecord(update.content);
