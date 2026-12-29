@@ -123,15 +123,23 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     resolveModels: async () => {
       if (options.listModels) return (await options.listModels()).models;
       const cached = modelCache.peek();
-      void modelCache.read({ refresh: false }).catch(() => undefined);
+      void modelCache.read({ refresh: false }).catch((error: unknown) => {
+        diagnostics.publish({ stage: 'quota-models', code: diagnosticCode(error) });
+      });
       return cached?.models;
     },
   });
   const listeners = new Set<(hint: NativeChange) => void>();
   const fileWatchers = new Set<() => void>();
   let closed = false;
-  const { enqueuePendingTurn, hasActivePendingTurn, activityFor, snapshotFor, clear } =
-    createAppOverlay(profile, { now: options.now });
+  const {
+    enqueuePendingTurn,
+    hasActivePendingTurn,
+    applyOverlay,
+    activityFor,
+    snapshotFor,
+    clear,
+  } = createAppOverlay(profile, { now: options.now });
   const createdSessions = new Map<string, StoredSession>();
   const summaryTracker = createSummaryChangeTracker();
   let reconcilingSummary = false;
@@ -172,7 +180,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     checkWriters,
     waitingForSession,
     hasActivePendingTurn,
-    snapshotFor,
+    applyOverlay,
     activityFor,
     onError: (stage, error) => diagnostics.publish({ stage, code: diagnosticCode(error) }),
   });
@@ -213,6 +221,9 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         summaryPending = false;
         const stored = await listStoredSessions(profile);
         if (!stored) continue;
+        if (!turnObserver.hasColdStartBaseline()) {
+          await turnObserver.seedColdStart(stored);
+        }
         const children = await loadActiveChildren();
         const waitByParent = new Map(
           [...children].map(([parentId, rows]) => [parentId, waitSignatureFor(rows)]),
@@ -268,14 +279,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     ]);
     const activity = activityFor(session, writers, waiting);
     if (selection && 'observe' in selection && listeners.size > 0) {
-      turnObserver.reconcileObservedSnapshot({
-        nativeId,
-        session,
-        writers,
-        activity,
-        snapshot,
-        hasPendingTurn: hasActivePendingTurn(nativeId, isRunning),
-      });
+      await turnObserver.reconcileNow(nativeId);
     }
     const access: Access = health?.canSend ? { mode: 'reply' } : readOnlyAccess;
     const {
@@ -320,10 +324,6 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       ]);
       const stored = rawStored ?? [];
       const childrenByParent = await loadActiveChildren();
-      const waitByParent = new Map(
-        [...childrenByParent].map(([parentId, rows]) => [parentId, waitSignatureFor(rows)]),
-      );
-      summaryTracker.record(stored, waitByParent);
       const seen = new Set(stored.map((s) => s.nativeId));
       const merged = [...stored];
       for (const [id, created] of createdSessions) {
@@ -463,6 +463,12 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         text,
         saved.map((item) => item.path),
       );
+      // Lock pre-send transcript watermark BEFORE calling bridge.send() so even
+      // if the runtime flushes the full reply to disk before bridge.send() returns,
+      // observers emit turn.started(realTurnId) -> turn.completed(realTurnId) in order.
+      if (!isSteer) {
+        turnObserver.prepareSendBaseline(nativeId, snapshot);
+      }
       let receipt: { conversationId: string };
       try {
         receipt = await bridge.send({
@@ -475,7 +481,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         throw error;
       }
       const now = new Date((options.now ?? Date.now)()).toISOString();
-      const pending = enqueuePendingTurn(nativeId, {
+      enqueuePendingTurn(nativeId, {
         baseTurnCount: snapshot.ranges.length,
         baseMessageCount: snapshot.messages.length,
         turnId: `pending-${randomUUID().slice(0, 8)}`,
@@ -484,7 +490,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         uploadedImages: saved,
         startedAt: now,
       });
-      turnObserver.emitPendingStarted(nativeId, pending?.turnId, snapshot, { isSteer });
+      turnObserver.notifySubmitted(nativeId);
       return {
         nativeId: receipt.conversationId,
         ...(context?.requestId && { clientMessageId: context.requestId }),
@@ -493,10 +499,21 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     async observe(listener: (hint: NativeChange) => void) {
       listeners.add(listener);
       if (!summaryTracker.initialized || !turnObserver.hasColdStartBaseline()) {
-        const initial = await listStoredSessions(profile).catch(() => undefined);
-        if (initial && !summaryTracker.initialized) summaryTracker.record(initial);
-        if (!turnObserver.hasColdStartBaseline()) {
-          await turnObserver.seedColdStart(initial ?? []);
+        const initial = await listStoredSessions(profile).catch((error: unknown) => {
+          diagnostics.publish({ stage: 'observe-init', code: diagnosticCode(error) });
+          return undefined;
+        });
+        if (initial !== undefined) {
+          if (!summaryTracker.initialized) {
+            const children = await loadActiveChildren();
+            const waitByParent = new Map(
+              [...children].map(([parentId, rows]) => [parentId, waitSignatureFor(rows)]),
+            );
+            summaryTracker.record(initial, waitByParent);
+          }
+          if (!turnObserver.hasColdStartBaseline()) {
+            await turnObserver.seedColdStart(initial);
+          }
         }
       }
       let stopFiles: (() => void) | undefined;
@@ -548,10 +565,9 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       discoverModels,
       createdSessions,
       enqueuePendingTurn,
-      emitPendingStarted: (nativeId, turnId, baseSnapshot) =>
-        turnObserver.emitPendingStarted(nativeId, turnId, baseSnapshot),
-      onProbeError: (error) =>
-        diagnostics.publish({ stage: 'health', code: diagnosticCode(error) }),
+      prepareCreateBaseline: (nativeId) => turnObserver.prepareCreateBaseline(nativeId),
+      notifySubmitted: (nativeId) => turnObserver.notifySubmitted(nativeId),
+      onError: (stage, error) => diagnostics.publish({ stage, code: diagnosticCode(error) }),
     });
     adapter.createModels = createModels;
     adapter.create = create;

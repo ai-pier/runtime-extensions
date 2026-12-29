@@ -124,9 +124,14 @@ function assertValidNativeTransition(transition: NativeTransition): void {
   }
   assert.equal(typeof transition.turnId, 'string');
   assert.ok(transition.turnId.length > 0);
+  assert.equal(
+    transition.turnId.startsWith('pending-'),
+    false,
+    `canonical transition must never use provisional turnId: ${transition.turnId}`,
+  );
 }
 
-test('1s ultra-fast [SILENT] turn emits turn.started and exactly one turn.completed even when nativeStatus stays IDLE', async (t) => {
+test('1s ultra-fast [SILENT] turn uses one real native turnId for turn.started and turn.completed without premature emission or duplicates', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-silent-'));
   const profile = join(root, 'antigravity');
   const work = join(root, 'work');
@@ -169,16 +174,25 @@ test('1s ultra-fast [SILENT] turn emits turn.started and exactly one turn.comple
   t.after(stop);
 
   await adapter.send(nativeId, 'ping', undefined, undefined, { requestId: 'req-silent-1' });
-
-  const started = changes.filter((c) => c.transition?.type === 'turn.started');
-  assert.equal(started.length, 1, 'app.send must immediately emit turn.started');
-  assertValidNativeTransition(started[0].transition!);
-  assert.ok(started[0].transition!.turnId.startsWith('pending-'));
+  // Must NOT emit synthetic pending-* transitions before a native turn exists.
+  assert.equal(
+    changes.filter((c) => c.transition).length,
+    0,
+    'send() must not emit provisional pending-* transitions',
+  );
 
   // Step 1: USER_INPUT lands first without PLANNER_RESPONSE while DB is still IDLE.
-  // Must NOT prematurely emit turn.completed!
+  // Emits turn.started(turn-868) and MUST NOT prematurely emit turn.completed.
   await appendFile(transcriptPath, userRow(868, 'ping', '2026-12-29T10:00:10Z') + '\n');
-  await delay(250);
+  assert.equal(
+    await waitForCondition(() =>
+      changes.some(
+        (c) => c.transition?.type === 'turn.started' && c.transition.turnId === 'turn-868',
+      ),
+    ),
+    true,
+  );
+  await delay(200);
   assert.equal(
     changes.filter((c) => c.transition?.type === 'turn.completed').length,
     0,
@@ -187,22 +201,21 @@ test('1s ultra-fast [SILENT] turn emits turn.started and exactly one turn.comple
 
   // Step 2: [SILENT] reply lands within ~1s while DB remains IDLE (never observed RUNNING).
   await appendFile(transcriptPath, modelRow(869, '[SILENT]', '2026-12-29T10:00:11Z') + '\n');
-
-  const gotCompleted = await waitForCondition(() =>
-    changes.some(
-      (c) => c.transition?.type === 'turn.completed' && c.transition.turnId === 'turn-868',
-    ),
-  );
   assert.equal(
-    gotCompleted,
+    await waitForCondition(() =>
+      changes.some(
+        (c) => c.transition?.type === 'turn.completed' && c.transition.turnId === 'turn-868',
+      ),
+    ),
     true,
-    `expected turn.completed for turn-868, got: ${JSON.stringify(changes)}`,
   );
 
-  const completed = changes.filter((c) => c.transition?.type === 'turn.completed');
-  assert.equal(completed.length, 1);
-  assert.deepEqual(completed[0].transition, { type: 'turn.completed', turnId: 'turn-868' });
-  assertValidNativeTransition(completed[0].transition!);
+  const transitions = changes.filter((c) => c.transition).map((c) => c.transition!);
+  assert.deepEqual(transitions, [
+    { type: 'turn.started', turnId: 'turn-868' },
+    { type: 'turn.completed', turnId: 'turn-868' },
+  ]);
+  for (const tr of transitions) assertValidNativeTransition(tr);
 
   // Repeated file changes, DB touches, and read() calls must NOT emit duplicates.
   await adapter.read(nativeId);
@@ -219,15 +232,11 @@ test('1s ultra-fast [SILENT] turn emits turn.started and exactly one turn.comple
   ]);
   await appendFile(transcriptPath, '\n');
   await delay(250);
-  assert.equal(
-    changes.filter((c) => c.transition?.type === 'turn.completed').length,
-    1,
-    'must deduplicate repeated file/DB updates for the same turnId',
-  );
+  assert.equal(changes.filter((c) => c.transition).length, 2);
 });
 
-test('1s turn that finishes on disk before bridge.send() resolves still emits turn.started then turn.completed', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-instant-'));
+test('P1-2: bridge.send() delayed 400ms after disk flush with live watchFiles emits strict started(turn-2) -> completed(turn-2) and back-to-back turns stay ordered', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-delayed-bridge-'));
   const profile = join(root, 'antigravity');
   const work = join(root, 'work');
   const nativeId = randomUUID();
@@ -241,7 +250,7 @@ test('1s turn that finishes on disk before bridge.send() resolves still emits tu
     {
       id: nativeId,
       cwd: work,
-      title: 'Instant Flush Chat',
+      title: 'Delayed Bridge Chat',
       updatedAt: '2026-12-29 10:10:00+00:00',
       status: 'CASCADE_RUN_STATUS_IDLE',
       notFullyIdle: 0,
@@ -256,19 +265,32 @@ test('1s turn that finishes on disk before bridge.send() resolves still emits tu
     ].join('\n') + '\n',
   );
 
-  // Even with watchFiles: false, flushing during bridge.send() triggers immediate follow-up reconcile.
+  let sendCount = 0;
   const adapter = createAgyAppAdapter({
     profile,
-    watchFiles: false,
+    watchFiles: true,
     checkWriters: async () => new Set([nativeId]),
-    bridge: createBridge(nativeId, async () => {
-      await appendFile(
-        transcriptPath,
-        [
-          userRow(2, 'quick check', '2026-12-29T10:10:01Z'),
-          modelRow(3, '[SILENT]', '2026-12-29T10:10:02Z'),
-        ].join('\n') + '\n',
-      );
+    bridge: createBridge(nativeId, async ({ text }) => {
+      sendCount += 1;
+      if (sendCount === 1) {
+        await appendFile(
+          transcriptPath,
+          [
+            userRow(2, text, '2026-12-29T10:10:01Z'),
+            modelRow(3, '[SILENT]', '2026-12-29T10:10:02Z'),
+          ].join('\n') + '\n',
+        );
+        // Simulate slow HTTP receipt returning 400ms AFTER file watcher already saw the flush.
+        await delay(400);
+      } else {
+        await appendFile(
+          transcriptPath,
+          [
+            userRow(4, text, '2026-12-29T10:10:03Z'),
+            modelRow(5, 'failed step', '2026-12-29T10:10:04Z', 'ERROR'),
+          ].join('\n') + '\n',
+        );
+      }
     }),
   });
   t.after(() => adapter.close?.());
@@ -279,18 +301,106 @@ test('1s turn that finishes on disk before bridge.send() resolves still emits tu
   });
   t.after(stop);
 
-  await adapter.send(nativeId, 'quick check', undefined, undefined, { requestId: 'req-instant' });
-  const settled = await waitForCondition(() =>
-    transitions.some((tr) => tr.type === 'turn.completed'),
+  await adapter.send(nativeId, 'round 1', undefined, undefined, { requestId: 'req-r1' });
+  assert.equal(
+    await waitForCondition(() =>
+      transitions.some((tr) => tr.type === 'turn.completed' && tr.turnId === 'turn-2'),
+    ),
+    true,
   );
-  assert.equal(settled, true);
-  assert.equal(transitions.length, 2);
-  assert.equal(transitions[0].type, 'turn.started');
-  assert.deepEqual(transitions[1], { type: 'turn.completed', turnId: 'turn-2' });
+  await adapter.send(nativeId, 'round 2', undefined, undefined, { requestId: 'req-r2' });
+  assert.equal(
+    await waitForCondition(() =>
+      transitions.some((tr) => tr.type === 'turn.failed' && tr.turnId === 'turn-4'),
+    ),
+    true,
+  );
+  await delay(150);
+
+  assert.deepEqual(transitions, [
+    { type: 'turn.started', turnId: 'turn-2' },
+    { type: 'turn.completed', turnId: 'turn-2' },
+    { type: 'turn.started', turnId: 'turn-4' },
+    { type: 'turn.failed', turnId: 'turn-4' },
+  ]);
+  for (const tr of transitions) assertValidNativeTransition(tr);
 });
 
-test('multi-second turn and approval/notFullyIdle guard never emit prematurely and emit once on true idle', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-wait-'));
+test('P1-1: 513-turn historical session produces zero replays across 10 consecutive readObserved() calls and still emits turn 514', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-513-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  const nativeId = randomUUID();
+  const logsDir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
+  const transcriptPath = join(logsDir, 'transcript_full.jsonl');
+  await mkdir(logsDir, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  seedAppDb(profile, [
+    {
+      id: nativeId,
+      cwd: work,
+      title: 'Long 513-Turn Chat',
+      updatedAt: '2026-12-29 09:00:00+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      appDataDir: basename(profile),
+    },
+  ]);
+
+  const lines: string[] = [];
+  for (let i = 0; i < 513; i++) {
+    const step = i * 2;
+    lines.push(userRow(step, `prompt-${i}`, '2026-12-29T08:00:00Z'));
+    // Include one unanswered historical turn in the middle (i === 10) to verify watermark never stalls.
+    if (i !== 10) {
+      lines.push(modelRow(step + 1, `reply-${i}`, '2026-12-29T08:00:01Z'));
+    }
+  }
+  await writeFile(transcriptPath, lines.join('\n') + '\n');
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set([nativeId]),
+  });
+  t.after(() => adapter.close?.());
+
+  const transitions: NativeTransition[] = [];
+  const stop = await adapter.observe!((change) => {
+    if (change.transition) transitions.push(change.transition);
+  });
+  t.after(stop);
+
+  for (let pass = 0; pass < 10; pass++) {
+    await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  }
+  assert.equal(
+    transitions.length,
+    0,
+    `513-turn history must emit 0 replays across 10 readObserved calls, got ${transitions.length}`,
+  );
+
+  // Append turn 514 (step 1026) -> emits exactly started(turn-1026) -> completed(turn-1026).
+  await appendFile(
+    transcriptPath,
+    [
+      userRow(1026, 'prompt-513', '2026-12-29T09:05:00Z'),
+      modelRow(1027, 'reply-513', '2026-12-29T09:05:01Z'),
+    ].join('\n') + '\n',
+  );
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+
+  assert.deepEqual(transitions, [
+    { type: 'turn.started', turnId: 'turn-1026' },
+    { type: 'turn.completed', turnId: 'turn-1026' },
+  ]);
+});
+
+test('P1-3: concurrent readObserved() suspended at checkWriters() barrier never pairs stale IDLE with a newly running intermediate reply', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-barrier-'));
   const profile = join(root, 'antigravity');
   const work = join(root, 'work');
   const nativeId = randomUUID();
@@ -305,7 +415,7 @@ test('multi-second turn and approval/notFullyIdle guard never emit prematurely a
       {
         id: nativeId,
         cwd: work,
-        title: 'Multi-step Turn',
+        title: 'Barrier Race Chat',
         updatedAt,
         status,
         notFullyIdle,
@@ -313,12 +423,108 @@ test('multi-second turn and approval/notFullyIdle guard never emit prematurely a
       },
     ]);
 
-  writeDb('CASCADE_RUN_STATUS_IDLE', 0, '2026-12-29 11:00:00+00:00');
+  writeDb('CASCADE_RUN_STATUS_IDLE', 0, '2026-12-29 10:20:00+00:00');
   await writeFile(
     transcriptPath,
     [
-      userRow(0, 'Baseline turn', '2026-12-29T10:55:00Z'),
-      modelRow(1, 'Baseline done', '2026-12-29T10:55:05Z'),
+      userRow(0, 'Old', '2026-12-29T10:15:00Z'),
+      modelRow(1, 'Old reply', '2026-12-29T10:15:02Z'),
+    ].join('\n') + '\n',
+  );
+
+  let enteredFirstCheck!: () => void;
+  const firstCheckEntered = new Promise<void>((resolve) => {
+    enteredFirstCheck = resolve;
+  });
+  let releaseFirstCheck!: () => void;
+  const firstCheckBarrier = new Promise<void>((resolve) => {
+    releaseFirstCheck = resolve;
+  });
+  let checkCalls = 0;
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => {
+      checkCalls += 1;
+      if (checkCalls === 1) {
+        enteredFirstCheck();
+        await firstCheckBarrier;
+      }
+      return new Set([nativeId]);
+    },
+  });
+  t.after(() => adapter.close?.());
+
+  const transitions: NativeTransition[] = [];
+  const stop = await adapter.observe!((change) => {
+    if (change.transition) transitions.push(change.transition);
+  });
+  t.after(stop);
+
+  // Start readObserved() while DB is IDLE; it stalls inside checkWriters().
+  const staleReadPromise = adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  await firstCheckEntered;
+
+  // While stalled, the session enters RUNNING and flushes an intermediate assistant message.
+  writeDb('CASCADE_RUN_STATUS_RUNNING', 1, '2026-12-29 10:20:05+00:00');
+  await appendFile(
+    transcriptPath,
+    [
+      userRow(2, 'Long task', '2026-12-29T10:20:05Z'),
+      modelRow(3, 'Working on step 1...', '2026-12-29T10:20:06Z'),
+    ].join('\n') + '\n',
+  );
+
+  releaseFirstCheck();
+  await staleReadPromise;
+
+  assert.equal(
+    transitions.filter((tr) => tr.type === 'turn.completed').length,
+    0,
+    `stale readObserved() must never emit premature turn.completed while RUNNING, got: ${JSON.stringify(transitions)}`,
+  );
+  assert.deepEqual(transitions, [{ type: 'turn.started', turnId: 'turn-2' }]);
+
+  // Once truly IDLE + notFullyIdle=0, next observation emits turn.completed(turn-2) once.
+  writeDb('CASCADE_RUN_STATUS_IDLE', 0, '2026-12-29 10:20:10+00:00');
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(transitions, [
+    { type: 'turn.started', turnId: 'turn-2' },
+    { type: 'turn.completed', turnId: 'turn-2' },
+  ]);
+});
+
+test('P1-4: calling adapter.list() immediately after DB flips to IDLE never consumes observer summary baseline or drops turn.completed', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-list-race-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  const nativeId = randomUUID();
+  const logsDir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
+  const transcriptPath = join(logsDir, 'transcript_full.jsonl');
+  await mkdir(logsDir, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const writeDb = (status: string, notFullyIdle: number, updatedAt: string) =>
+    seedAppDb(profile, [
+      {
+        id: nativeId,
+        cwd: work,
+        title: 'Summary Watcher Isolation',
+        updatedAt,
+        status,
+        notFullyIdle,
+        appDataDir: basename(profile),
+      },
+    ]);
+
+  writeDb('CASCADE_RUN_STATUS_IDLE', 0, '2026-12-29 10:30:00+00:00');
+  await writeFile(
+    transcriptPath,
+    [
+      userRow(0, 'Seed', '2026-12-29T10:25:00Z'),
+      modelRow(1, 'Seed reply', '2026-12-29T10:25:02Z'),
     ].join('\n') + '\n',
   );
 
@@ -336,105 +542,116 @@ test('multi-second turn and approval/notFullyIdle guard never emit prematurely a
   });
   t.after(stop);
 
-  await adapter.send(nativeId, 'run deploy script', undefined, undefined, {
-    requestId: 'req-multi',
-  });
-  assert.equal(transitions.filter((tr) => tr.type === 'turn.started').length, 1);
-
-  // Enter RUNNING with intermediate assistant text -> 0 terminal transitions.
-  writeDb('CASCADE_RUN_STATUS_RUNNING', 1, '2026-12-29 11:00:01+00:00');
+  // Enter RUNNING and write full reply while DB stays RUNNING (so transcript watcher cannot emit completed yet).
+  writeDb('CASCADE_RUN_STATUS_RUNNING', 1, '2026-12-29 10:30:01+00:00');
   await appendFile(
     transcriptPath,
     [
-      userRow(2, 'run deploy script', '2026-12-29T11:00:01Z'),
-      modelRow(3, 'Waiting for your approval before running command...', '2026-12-29T11:00:02Z'),
+      userRow(2, 'Run job', '2026-12-29T10:30:01Z'),
+      modelRow(3, 'Job done', '2026-12-29T10:30:02Z'),
     ].join('\n') + '\n',
   );
-  await delay(250);
-  assert.equal(transitions.filter((tr) => tr.type === 'turn.completed').length, 0);
-
-  // Enter WAITING_FOR_USER / notFullyIdle = 1 -> still 0 terminal transitions.
-  writeDb('CASCADE_RUN_STATUS_WAITING_FOR_USER', 1, '2026-12-29 11:00:03+00:00');
-  await delay(250);
-  assert.equal(transitions.filter((tr) => tr.type === 'turn.completed').length, 0);
-
-  // IDLE row but notFullyIdle = 1 (outstanding background child / approval) -> still 0!
-  writeDb('CASCADE_RUN_STATUS_IDLE', 1, '2026-12-29 11:00:04+00:00');
-  await delay(250);
-  assert.equal(transitions.filter((tr) => tr.type === 'turn.completed').length, 0);
-
-  // Approval granted -> resumes RUNNING -> finishes -> IDLE + notFullyIdle = 0.
-  writeDb('CASCADE_RUN_STATUS_RUNNING', 1, '2026-12-29 11:00:05+00:00');
-  await appendFile(
-    transcriptPath,
-    modelRow(4, 'Deploy finished successfully.', '2026-12-29T11:00:06Z') + '\n',
+  assert.equal(
+    await waitForCondition(() =>
+      transitions.some((tr) => tr.type === 'turn.started' && tr.turnId === 'turn-2'),
+    ),
+    true,
   );
   await delay(200);
   assert.equal(transitions.filter((tr) => tr.type === 'turn.completed').length, 0);
 
-  writeDb('CASCADE_RUN_STATUS_IDLE', 0, '2026-12-29 11:00:07+00:00');
-  const finished = await waitForCondition(() =>
-    transitions.some((tr) => tr.type === 'turn.completed' && tr.turnId === 'turn-2'),
-  );
+  // Flip DB to IDLE and IMMEDIATELY call adapter.list() BEFORE the 120ms summary debounce fires!
+  writeDb('CASCADE_RUN_STATUS_IDLE', 0, '2026-12-29 10:30:03+00:00');
+  const listed = await adapter.list();
+  assert.equal(listed.find((s) => s.nativeId === nativeId)?.activity?.state, 'idle');
+
+  // Summary watcher must STILL detect RUNNING -> IDLE and emit turn.completed(turn-2).
   assert.equal(
-    finished,
+    await waitForCondition(() =>
+      transitions.some((tr) => tr.type === 'turn.completed' && tr.turnId === 'turn-2'),
+    ),
     true,
-    `expected turn.completed for turn-2, got: ${JSON.stringify(transitions)}`,
+    `list() must not swallow summary transition; transitions=${JSON.stringify(transitions)}`,
   );
-  assert.equal(transitions.filter((tr) => tr.type === 'turn.completed').length, 1);
-  // Managed send already emitted turn.started; must not duplicate turn.started during RUNNING.
-  assert.equal(transitions.filter((tr) => tr.type === 'turn.started').length, 1);
+  assert.deepEqual(transitions, [
+    { type: 'turn.started', turnId: 'turn-2' },
+    { type: 'turn.completed', turnId: 'turn-2' },
+  ]);
 });
 
-test('failed and interrupted turns map to turn.failed and turn.interrupted (including native ERROR_MESSAGE DB steps)', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-errors-'));
+test('P1-5: cold-start RUNNING never replays historical turn-0, while native fast single and back-to-back double turns emit full started+completed pairs', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-native-multi-'));
   const profile = join(root, 'antigravity');
   const work = join(root, 'work');
-  const failedId = randomUUID();
-  const interruptedId = randomUUID();
-  const nativeErrorId = randomUUID();
-  for (const id of [failedId, interruptedId, nativeErrorId]) {
+  const runningAtBootId = randomUUID();
+  const desktopFastId = randomUUID();
+  for (const id of [runningAtBootId, desktopFastId]) {
     await mkdir(join(profile, 'brain', id, '.system_generated', 'logs'), { recursive: true });
   }
-  await mkdir(join(profile, 'conversations'), { recursive: true });
   await mkdir(work, { recursive: true });
   t.after(() => rm(root, { recursive: true, force: true }));
 
-  seedAppDb(profile, [
-    {
-      id: failedId,
-      cwd: work,
-      title: 'Failed Turn Chat',
-      updatedAt: '2026-12-29 12:00:00+00:00',
-      status: 'CASCADE_RUN_STATUS_IDLE',
-      notFullyIdle: 0,
-      appDataDir: basename(profile),
-    },
-    {
-      id: interruptedId,
-      cwd: work,
-      title: 'Interrupted Turn Chat',
-      updatedAt: '2026-12-29 12:00:00+00:00',
-      status: 'CASCADE_RUN_STATUS_IDLE',
-      notFullyIdle: 0,
-      appDataDir: basename(profile),
-    },
-    {
-      id: nativeErrorId,
-      cwd: work,
-      title: 'Native DB Error Chat',
-      updatedAt: '2026-12-29 12:00:00+00:00',
-      status: 'CASCADE_RUN_STATUS_IDLE',
-      notFullyIdle: 0,
-      appDataDir: basename(profile),
-    },
-  ]);
+  const bootTranscript = join(
+    profile,
+    'brain',
+    runningAtBootId,
+    '.system_generated',
+    'logs',
+    'transcript_full.jsonl',
+  );
+  const fastTranscript = join(
+    profile,
+    'brain',
+    desktopFastId,
+    '.system_generated',
+    'logs',
+    'transcript_full.jsonl',
+  );
+
+  // runningAtBootId starts in RUNNING summary, but its transcript tail is already-finished historical turn-0!
+  await writeFile(
+    bootTranscript,
+    [
+      userRow(0, 'Pre-boot turn', '2026-12-29T07:00:00Z'),
+      modelRow(1, 'Pre-boot reply', '2026-12-29T07:00:05Z'),
+    ].join('\n') + '\n',
+  );
+  // desktopFastId starts IDLE with historical turn-0.
+  await writeFile(
+    fastTranscript,
+    [
+      userRow(0, 'Historical turn', '2026-12-29T07:00:00Z'),
+      modelRow(1, 'Historical reply', '2026-12-29T07:00:05Z'),
+    ].join('\n') + '\n',
+  );
+
+  const writeDb = (bootStatus: string, bootNotIdle: number) =>
+    seedAppDb(profile, [
+      {
+        id: runningAtBootId,
+        cwd: work,
+        title: 'Running At Cold Start',
+        updatedAt: '2026-12-29 07:01:00+00:00',
+        status: bootStatus,
+        notFullyIdle: bootNotIdle,
+        appDataDir: basename(profile),
+      },
+      {
+        id: desktopFastId,
+        cwd: work,
+        title: 'Desktop Fast Turns',
+        updatedAt: '2026-12-29 07:00:05+00:00',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        notFullyIdle: 0,
+        appDataDir: basename(profile),
+      },
+    ]);
+  writeDb('CASCADE_RUN_STATUS_RUNNING', 1);
 
   const adapter = createAgyAppAdapter({
     profile,
-    bridge: createBridge(failedId),
-    watchFiles: true,
-    checkWriters: async () => new Set([failedId, interruptedId, nativeErrorId]),
+    watchFiles: false,
+    checkWriters: async () => new Set([runningAtBootId, desktopFastId]),
   });
   t.after(() => adapter.close?.());
 
@@ -447,65 +664,174 @@ test('failed and interrupted turns map to turn.failed and turn.interrupted (incl
   });
   t.after(stop);
 
-  // 1. PLANNER_RESPONSE status ERROR -> turn.failed
-  await adapter.send(failedId, 'trigger fail', undefined, undefined, { requestId: 'req-fail' });
-  await writeFile(
-    join(profile, 'brain', failedId, '.system_generated', 'logs', 'transcript_full.jsonl'),
-    [
-      userRow(0, 'trigger fail', '2026-12-29T12:00:05Z'),
-      modelRow(1, 'fatal error', '2026-12-29T12:00:06Z', 'ERROR'),
-    ].join('\n') + '\n',
-  );
-  assert.equal(
-    await waitForCondition(() =>
-      (bySession.get(failedId) ?? []).some(
-        (tr) => tr.type === 'turn.failed' && tr.turnId === 'turn-0',
-      ),
-    ),
-    true,
+  // 1. Cold-start RUNNING session finishes back to IDLE without writing any new turn -> ZERO replay of turn-0!
+  await adapter.readObserved!(runningAtBootId, { changedTurns: [], rewritten: false });
+  writeDb('CASCADE_RUN_STATUS_IDLE', 0);
+  await adapter.readObserved!(runningAtBootId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(
+    bySession.get(runningAtBootId) ?? [],
+    [],
+    'cold-start RUNNING with historical completed turn-0 must never replay turn-0',
   );
 
-  // 2. PLANNER_RESPONSE status CANCELLED -> turn.interrupted
-  await adapter.send(interruptedId, 'trigger cancel', undefined, undefined, {
-    requestId: 'req-cancel',
-  });
-  await writeFile(
-    join(profile, 'brain', interruptedId, '.system_generated', 'logs', 'transcript_full.jsonl'),
+  // 2. Desktop native completes TWO back-to-back turns (turn-2 and turn-4) BEFORE first observation!
+  // Intentionally reuse an older static timestamp to verify byte-offset prefix baseline works without clock assumptions.
+  await appendFile(
+    fastTranscript,
     [
-      userRow(0, 'trigger cancel', '2026-12-29T12:00:07Z'),
-      modelRow(1, 'partial', '2026-12-29T12:00:08Z', 'CANCELLED'),
+      userRow(2, 'Fast turn A', '2026-12-29T07:00:10Z'),
+      modelRow(3, 'Fast reply A', '2026-12-29T07:00:11Z'),
+      userRow(4, 'Fast turn B', '2026-12-29T07:00:12Z'),
+      modelRow(5, 'Fast reply B', '2026-12-29T07:00:13Z'),
     ].join('\n') + '\n',
   );
-  assert.equal(
-    await waitForCondition(() =>
-      (bySession.get(interruptedId) ?? []).some(
-        (tr) => tr.type === 'turn.interrupted' && tr.turnId === 'turn-0',
-      ),
-    ),
-    true,
-  );
+  await adapter.readObserved!(desktopFastId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(bySession.get(desktopFastId), [
+    { type: 'turn.started', turnId: 'turn-2' },
+    { type: 'turn.completed', turnId: 'turn-2' },
+    { type: 'turn.started', turnId: 'turn-4' },
+    { type: 'turn.completed', turnId: 'turn-4' },
+  ]);
 
-  // 3. Native ERROR_MESSAGE in conversations/<id>.db -> turn.failed
-  await adapter.send(nativeErrorId, 'hit quota limit', undefined, undefined, {
-    requestId: 'req-quota',
-  });
-  await writeFile(
-    join(profile, 'brain', nativeErrorId, '.system_generated', 'logs', 'transcript_full.jsonl'),
-    userRow(0, 'hit quota limit', '2026-12-29T12:00:09Z') + '\n',
+  // 3. Subsequent single fast turn between two observations also emits started + completed.
+  await appendFile(
+    fastTranscript,
+    [
+      userRow(6, 'Fast turn C', '2026-12-29T07:00:14Z'),
+      modelRow(7, 'Fast reply C', '2026-12-29T07:00:15Z'),
+    ].join('\n') + '\n',
   );
-  seedConversationErrorDb(profile, nativeErrorId, 1);
-  assert.equal(
-    await waitForCondition(() =>
-      (bySession.get(nativeErrorId) ?? []).some(
-        (tr) => tr.type === 'turn.failed' && tr.turnId === 'turn-0',
-      ),
-    ),
-    true,
-  );
+  await adapter.readObserved!(desktopFastId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(bySession.get(desktopFastId)?.slice(-2), [
+    { type: 'turn.started', turnId: 'turn-6' },
+    { type: 'turn.completed', turnId: 'turn-6' },
+  ]);
 });
 
-test('cold-start never replays historical turns, while native desktop-initiated turns emit turn.started and turn.completed', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-native-'));
+test('P1-6: planner status normalization (INTERRUPTED / IN_PROGRESS / GENERATING / ERROR) and late ERROR_MESSAGE DB correction', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-status-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  const statusId = randomUUID();
+  const lateErrorId = randomUUID();
+  for (const id of [statusId, lateErrorId]) {
+    await mkdir(join(profile, 'brain', id, '.system_generated', 'logs'), { recursive: true });
+  }
+  await mkdir(join(profile, 'conversations'), { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  seedAppDb(profile, [
+    {
+      id: statusId,
+      cwd: work,
+      title: 'Planner Status Normalization',
+      updatedAt: '2026-12-29 12:00:00+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      appDataDir: basename(profile),
+    },
+    {
+      id: lateErrorId,
+      cwd: work,
+      title: 'Late Native Error DB',
+      updatedAt: '2026-12-29 12:00:00+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      appDataDir: basename(profile),
+    },
+  ]);
+
+  const statusPath = join(
+    profile,
+    'brain',
+    statusId,
+    '.system_generated',
+    'logs',
+    'transcript_full.jsonl',
+  );
+  const lateErrorPath = join(
+    profile,
+    'brain',
+    lateErrorId,
+    '.system_generated',
+    'logs',
+    'transcript_full.jsonl',
+  );
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set([statusId, lateErrorId]),
+  });
+  t.after(() => adapter.close?.());
+
+  const bySession = new Map<string, NativeTransition[]>();
+  const stop = await adapter.observe!((change) => {
+    if (!change.transition) return;
+    const list = bySession.get(change.nativeId) ?? [];
+    list.push(change.transition);
+    bySession.set(change.nativeId, list);
+  });
+  t.after(stop);
+
+  // 1. PLANNER_RESPONSE IN_PROGRESS must stay non-terminal (emits turn.started only, 0 turn.completed).
+  await writeFile(
+    statusPath,
+    [
+      userRow(0, 'streaming task', '2026-12-29T12:00:01Z'),
+      modelRow(1, 'still generating...', '2026-12-29T12:00:02Z', 'IN_PROGRESS'),
+    ].join('\n') + '\n',
+  );
+  await adapter.readObserved!(statusId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(bySession.get(statusId), [{ type: 'turn.started', turnId: 'turn-0' }]);
+
+  // 2. PLANNER_RESPONSE GENERATING also stays non-terminal.
+  await appendFile(
+    statusPath,
+    modelRow(2, 'more partial...', '2026-12-29T12:00:03Z', 'GENERATING') + '\n',
+  );
+  await adapter.readObserved!(statusId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(bySession.get(statusId), [{ type: 'turn.started', turnId: 'turn-0' }]);
+
+  // 3. PLANNER_RESPONSE INTERRUPTED maps to turn.interrupted (never turn.completed!).
+  await appendFile(
+    statusPath,
+    modelRow(3, 'stopped by user', '2026-12-29T12:00:04Z', 'INTERRUPTED') + '\n',
+  );
+  await adapter.readObserved!(statusId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(bySession.get(statusId), [
+    { type: 'turn.started', turnId: 'turn-0' },
+    { type: 'turn.interrupted', turnId: 'turn-0' },
+  ]);
+
+  // 4. Late native ERROR_MESSAGE written to conversations/<id>.db AFTER initial assistant text:
+  // emits one authoritative turn.failed correction without duplicating on subsequent reads.
+  await writeFile(
+    lateErrorPath,
+    [
+      userRow(0, 'quota bound prompt', '2026-12-29T12:01:00Z'),
+      modelRow(1, 'initial partial reply', '2026-12-29T12:01:01Z', 'DONE'),
+    ].join('\n') + '\n',
+  );
+  await adapter.readObserved!(lateErrorId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(bySession.get(lateErrorId), [
+    { type: 'turn.started', turnId: 'turn-0' },
+    { type: 'turn.completed', turnId: 'turn-0' },
+  ]);
+
+  seedConversationErrorDb(profile, lateErrorId, 2);
+  await adapter.readObserved!(lateErrorId, { changedTurns: [], rewritten: false });
+  await adapter.readObserved!(lateErrorId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(bySession.get(lateErrorId), [
+    { type: 'turn.started', turnId: 'turn-0' },
+    { type: 'turn.completed', turnId: 'turn-0' },
+    { type: 'turn.failed', turnId: 'turn-0' },
+  ]);
+});
+
+test('P2: missing cold-start summary DB never seeds an empty baseline or replays history when DB recovers', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-missing-db-'));
   const profile = join(root, 'antigravity');
   const work = join(root, 'work');
   const nativeId = randomUUID();
@@ -515,39 +841,18 @@ test('cold-start never replays historical turns, while native desktop-initiated 
   await mkdir(work, { recursive: true });
   t.after(() => rm(root, { recursive: true, force: true }));
 
-  const writeDb = (
-    status: string,
-    notFullyIdle: number,
-    updatedAt: string,
-    title = 'Desktop Chat',
-  ) =>
-    seedAppDb(profile, [
-      {
-        id: nativeId,
-        cwd: work,
-        title,
-        updatedAt,
-        status,
-        notFullyIdle,
-        appDataDir: basename(profile),
-      },
-    ]);
-
-  // Seed historical completed turns before adapter/observe start.
-  writeDb('CASCADE_RUN_STATUS_IDLE', 0, '2026-12-29 08:00:00+00:00');
+  // Transcript already has historical turn-0, while conversation_summaries.db is missing at observe() start!
   await writeFile(
     transcriptPath,
     [
-      userRow(0, 'Historical 1', '2026-12-29T07:58:00Z'),
-      modelRow(1, 'Historical reply 1', '2026-12-29T07:58:05Z'),
-      userRow(2, 'Historical 2', '2026-12-29T07:59:00Z'),
-      modelRow(3, 'Historical reply 2', '2026-12-29T07:59:05Z'),
+      userRow(0, 'Historical before DB mount', '2026-12-29T06:00:00Z'),
+      modelRow(1, 'Historical answer', '2026-12-29T06:00:05Z'),
     ].join('\n') + '\n',
   );
 
   const adapter = createAgyAppAdapter({
     profile,
-    watchFiles: true,
+    watchFiles: false,
     checkWriters: async () => new Set([nativeId]),
   });
   t.after(() => adapter.close?.());
@@ -558,45 +863,39 @@ test('cold-start never replays historical turns, while native desktop-initiated 
   });
   t.after(stop);
 
-  // Touch DB title and transcript without adding a new turn -> 0 historical replay!
-  writeDb('CASCADE_RUN_STATUS_IDLE', 0, '2026-12-29 08:05:00+00:00', 'Renamed Chat');
-  await adapter.read(nativeId);
-  await delay(250);
-  assert.equal(transitions.length, 0, 'cold-start historical turns must never be replayed');
+  // DB appears later with the existing historical session -> must NOT replay turn-0!
+  seedAppDb(profile, [
+    {
+      id: nativeId,
+      cwd: work,
+      title: 'Recovered DB Chat',
+      updatedAt: '2026-12-29 06:00:05+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      appDataDir: basename(profile),
+    },
+  ]);
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(transitions, [], 'recovering summary DB must never replay historical turn-0');
 
-  // Native desktop user starts a new turn (idle -> RUNNING -> turn-4 in progress -> IDLE).
-  writeDb('CASCADE_RUN_STATUS_RUNNING', 1, '2026-12-29 08:10:00+00:00');
-  await appendFile(transcriptPath, userRow(4, 'Desktop prompt', '2026-12-29T08:10:00Z') + '\n');
-  const gotNativeStart = await waitForCondition(() =>
-    transitions.some((tr) => tr.type === 'turn.started' && tr.turnId === 'turn-4'),
+  // New turn appended after recovery emits normally.
+  await appendFile(
+    transcriptPath,
+    [
+      userRow(2, 'Post-recovery turn', '2026-12-29T14:00:00Z'),
+      modelRow(3, 'Post-recovery answer', '2026-12-29T14:00:02Z'),
+    ].join('\n') + '\n',
   );
-  assert.equal(
-    gotNativeStart,
-    true,
-    `expected native turn.started for turn-4, got: ${JSON.stringify(transitions)}`,
-  );
-  assert.equal(transitions.filter((tr) => tr.type === 'turn.completed').length, 0);
-
-  // Complete turn-4 and flip DB back to IDLE.
-  await appendFile(transcriptPath, modelRow(5, 'Desktop reply', '2026-12-29T08:10:04Z') + '\n');
-  writeDb('CASCADE_RUN_STATUS_IDLE', 0, '2026-12-29 08:10:05+00:00');
-  const gotNativeEnd = await waitForCondition(() =>
-    transitions.some((tr) => tr.type === 'turn.completed' && tr.turnId === 'turn-4'),
-  );
-  assert.equal(
-    gotNativeEnd,
-    true,
-    `expected native turn.completed for turn-4, got: ${JSON.stringify(transitions)}`,
-  );
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
   assert.deepEqual(transitions, [
-    { type: 'turn.started', turnId: 'turn-4' },
-    { type: 'turn.completed', turnId: 'turn-4' },
+    { type: 'turn.started', turnId: 'turn-2' },
+    { type: 'turn.completed', turnId: 'turn-2' },
   ]);
 });
 
-test('PierService.observe receives standard NativeTransition contract from agy-app and pure unit guards enforce waiting states & bounded memory', async (t) => {
-  // 1. Pure state machine guard verification: waiting-approval, waiting-input, notFullyIdle, running tool, bounded eviction.
-  const lifecycle = createAppTurnLifecycle({ maxSessions: 2, maxTurnsPerSession: 3 });
+test('PierService.observe receives standard NativeTransition contract on create() and pure unit guards enforce waiting states & bounded session cap', async (t) => {
+  // 1. Pure state machine guards: waiting-approval, waiting-input, notFullyIdle, running tool, bounded cap.
+  const lifecycle = createAppTurnLifecycle({ maxSessions: 2 });
   const baseSnap = (
     ranges: TranscriptSnapshot['ranges'],
     messages: TranscriptSnapshot['messages'],
@@ -609,7 +908,7 @@ test('PierService.observe receives standard NativeTransition contract from agy-a
     nativeStatus: 'CASCADE_RUN_STATUS_IDLE',
     notFullyIdle: false,
   };
-  lifecycle.recordStarted('s1', 'pending-1', baseSnap([], []));
+  lifecycle.seedSessionBaseline('s1', baseSnap([], []));
 
   const completedSnap = baseSnap(
     [
@@ -631,7 +930,7 @@ test('PierService.observe receives standard NativeTransition contract from agy-a
     200,
   );
 
-  // Every blocking state must suppress turn.completed.
+  // Every blocking state may emit turn.started(turn-0) once, and MUST suppress turn.completed.
   for (const state of ['running', 'waiting-approval', 'waiting-input'] as const) {
     assert.equal(
       isSessionBlockingTerminal({
@@ -642,16 +941,17 @@ test('PierService.observe receives standard NativeTransition contract from agy-a
       }),
       true,
     );
-    assert.deepEqual(
-      lifecycle.reconcile({
-        nativeId: 's1',
-        session: sessionBase,
-        writers: new Set(),
-        activity: { state },
-        snapshot: completedSnap,
-        hasPendingTurn: false,
-      }),
-      [],
+    const out = lifecycle.reconcile({
+      nativeId: 's1',
+      session: sessionBase,
+      writers: new Set(),
+      activity: { state },
+      snapshot: completedSnap,
+      hasPendingTurn: false,
+    });
+    assert.equal(
+      out.filter((tr) => tr.type === 'turn.completed').length,
+      0,
       `must not emit turn.completed while activity.state=${state}`,
     );
   }
@@ -706,16 +1006,18 @@ test('PierService.observe receives standard NativeTransition contract from agy-a
     [],
   );
 
-  // Once truly idle and completed -> emits exactly once, then deduplicates.
-  const emitted = lifecycle.reconcile({
-    nativeId: 's1',
-    session: sessionBase,
-    writers: new Set(),
-    activity: { state: 'idle' },
-    snapshot: completedSnap,
-    hasPendingTurn: false,
-  });
-  assert.deepEqual(emitted, [{ type: 'turn.completed', turnId: 'turn-0' }]);
+  // Once truly idle and completed -> emits turn.completed(turn-0) once, then deduplicates.
+  assert.deepEqual(
+    lifecycle.reconcile({
+      nativeId: 's1',
+      session: sessionBase,
+      writers: new Set(),
+      activity: { state: 'idle' },
+      snapshot: completedSnap,
+      hasPendingTurn: false,
+    }),
+    [{ type: 'turn.completed', turnId: 'turn-0' }],
+  );
   assert.deepEqual(
     lifecycle.reconcile({
       nativeId: 's1',
@@ -728,14 +1030,14 @@ test('PierService.observe receives standard NativeTransition contract from agy-a
     [],
   );
 
-  // Bounded session tracking enforces maxSessions cap and clear() drains state.
-  lifecycle.recordStarted('s2', 'pending-2', baseSnap([], []));
-  lifecycle.recordStarted('s3', 'pending-3', baseSnap([], []));
+  // Bounded session cap and clear().
+  lifecycle.seedSessionBaseline('s2', baseSnap([], []));
+  lifecycle.seedSessionBaseline('s3', baseSnap([], []));
   assert.equal(lifecycle.trackedSessionCount(), 2);
   lifecycle.clear();
   assert.equal(lifecycle.trackedSessionCount(), 0);
 
-  // 2. PierService integration verification (Daemon consumer contract).
+  // 2. PierService integration verification on create() with matching real native turnId.
   const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-service-'));
   const profile = join(root, 'antigravity');
   const work = join(root, 'work');
@@ -802,101 +1104,145 @@ test('PierService.observe receives standard NativeTransition contract from agy-a
   const serviceTransitions = observed
     .filter((item) => item.id === expectedPublicId && item.change.transition)
     .map((item) => item.change.transition!);
-  assert.equal(serviceTransitions.length, 2);
-  assert.equal(serviceTransitions[0].type, 'turn.started');
-  assert.deepEqual(serviceTransitions[1], { type: 'turn.completed', turnId: 'turn-0' });
+  assert.deepEqual(serviceTransitions, [
+    { type: 'turn.started', turnId: 'turn-0' },
+    { type: 'turn.completed', turnId: 'turn-0' },
+  ]);
   assert.equal(isPierTurnTerminal(serviceTransitions[1].type), true);
-  for (const tr of serviceTransitions) {
-    assertValidNativeTransition(tr);
-  }
+  for (const tr of serviceTransitions) assertValidNativeTransition(tr);
 });
 
-test('read() clearing pendingTurns before observe callback never suppresses turn.completed, and no-observer read() has zero side effects', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-read-race-'));
+test('multi-second approval/notFullyIdle wait and live conversations/<id>.db ERROR_MESSAGE watcher emit exact terminal transitions', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-wait-err-'));
   const profile = join(root, 'antigravity');
   const work = join(root, 'work');
-  const nativeId = randomUUID();
-  const logsDir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
-  const transcriptPath = join(logsDir, 'transcript_full.jsonl');
-  await mkdir(logsDir, { recursive: true });
+  const waitId = randomUUID();
+  const errorId = randomUUID();
+  for (const id of [waitId, errorId]) {
+    await mkdir(join(profile, 'brain', id, '.system_generated', 'logs'), { recursive: true });
+  }
+  await mkdir(join(profile, 'conversations'), { recursive: true });
   await mkdir(work, { recursive: true });
   t.after(() => rm(root, { recursive: true, force: true }));
 
-  seedAppDb(profile, [
-    {
-      id: nativeId,
-      cwd: work,
-      title: 'Read Race Chat',
-      updatedAt: '2026-12-29 13:00:00+00:00',
-      status: 'CASCADE_RUN_STATUS_IDLE',
-      notFullyIdle: 0,
-      appDataDir: basename(profile),
-    },
-  ]);
+  const writeDb = (waitStatus: string, waitNotIdle: number, updatedAt: string) =>
+    seedAppDb(profile, [
+      {
+        id: waitId,
+        cwd: work,
+        title: 'Approval Wait Chat',
+        updatedAt,
+        status: waitStatus,
+        notFullyIdle: waitNotIdle,
+        appDataDir: basename(profile),
+      },
+      {
+        id: errorId,
+        cwd: work,
+        title: 'Live Error DB Chat',
+        updatedAt: '2026-12-29 11:00:00+00:00',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        notFullyIdle: 0,
+        appDataDir: basename(profile),
+      },
+    ]);
+
+  const waitPath = join(
+    profile,
+    'brain',
+    waitId,
+    '.system_generated',
+    'logs',
+    'transcript_full.jsonl',
+  );
+  const errorPath = join(
+    profile,
+    'brain',
+    errorId,
+    '.system_generated',
+    'logs',
+    'transcript_full.jsonl',
+  );
+  writeDb('CASCADE_RUN_STATUS_IDLE', 0, '2026-12-29 11:00:00+00:00');
   await writeFile(
-    transcriptPath,
+    waitPath,
     [
-      userRow(0, 'Old prompt', '2026-12-29T12:55:00Z'),
-      modelRow(1, 'Old reply', '2026-12-29T12:55:02Z'),
+      userRow(0, 'Seed', '2026-12-29T10:55:00Z'),
+      modelRow(1, 'Seed done', '2026-12-29T10:55:05Z'),
     ].join('\n') + '\n',
   );
 
   const adapter = createAgyAppAdapter({
     profile,
-    bridge: createBridge(nativeId),
+    bridge: createBridge(waitId),
     watchFiles: true,
-    checkWriters: async () => new Set([nativeId]),
+    checkWriters: async () => new Set([waitId, errorId]),
   });
   t.after(() => adapter.close?.());
 
-  // Pure read() with zero observers must be completely side-effect free.
-  const preRead = await adapter.read(nativeId);
-  assert.equal(preRead.session.activity.state, 'idle');
-
-  const changes: NativeChange[] = [];
-  const stop = await adapter.observe!((change) => changes.push(change));
+  const bySession = new Map<string, NativeTransition[]>();
+  const stop = await adapter.observe!((change) => {
+    if (!change.transition) return;
+    const list = bySession.get(change.nativeId) ?? [];
+    list.push(change.transition);
+    bySession.set(change.nativeId, list);
+  });
   t.after(stop);
 
-  // Send a message, flush [SILENT] to disk, and immediately invoke read() so applyOverlay
-  // clears pendingTurns before the fs watcher callback completes.
-  await adapter.send(nativeId, 'race check', undefined, undefined, { requestId: 'req-race' });
+  // 1. Approval / WAITING_FOR_USER / notFullyIdle=1 suppresses turn.completed until true idle.
+  await adapter.send(waitId, 'deploy', undefined, undefined, { requestId: 'req-wait' });
+  writeDb('CASCADE_RUN_STATUS_WAITING_FOR_USER', 1, '2026-12-29 11:00:01+00:00');
   await appendFile(
-    transcriptPath,
+    waitPath,
     [
-      userRow(2, 'race check', '2026-12-29T13:00:05Z'),
-      modelRow(3, '[SILENT]', '2026-12-29T13:00:06Z'),
+      userRow(2, 'deploy', '2026-12-29T11:00:01Z'),
+      modelRow(3, 'Waiting for approval...', '2026-12-29T11:00:02Z'),
     ].join('\n') + '\n',
   );
-  const midRead = await adapter.read(nativeId);
-  assert.equal(midRead.session.activity.state, 'idle');
-  assert.equal(midRead.messages.filter((m) => m.provisional).length, 0);
-
-  const gotCompleted = await waitForCondition(() =>
-    changes.some(
-      (c) => c.transition?.type === 'turn.completed' && c.transition.turnId === 'turn-2',
-    ),
-  );
   assert.equal(
-    gotCompleted,
+    await waitForCondition(() =>
+      (bySession.get(waitId) ?? []).some(
+        (tr) => tr.type === 'turn.started' && tr.turnId === 'turn-2',
+      ),
+    ),
     true,
-    `expected turn.completed despite eager read(), got: ${JSON.stringify(changes)}`,
+  );
+  writeDb('CASCADE_RUN_STATUS_IDLE', 1, '2026-12-29 11:00:03+00:00');
+  await delay(250);
+  assert.equal(
+    (bySession.get(waitId) ?? []).filter((tr) => tr.type === 'turn.completed').length,
+    0,
   );
 
-  // Verify Daemon native_queue deduplication contract: [sessionId, type, turnId, itemId].
-  const emittedTransitions = changes.filter((c) => c.transition);
-  const dedupKeys = new Set(
-    emittedTransitions.map((c) =>
-      JSON.stringify([nativeId, c.transition!.type, c.transition!.turnId, c.transition!.itemId]),
+  await appendFile(waitPath, modelRow(4, 'Approved and deployed.', '2026-12-29T11:00:04Z') + '\n');
+  writeDb('CASCADE_RUN_STATUS_IDLE', 0, '2026-12-29 11:00:05+00:00');
+  assert.equal(
+    await waitForCondition(() =>
+      (bySession.get(waitId) ?? []).some(
+        (tr) => tr.type === 'turn.completed' && tr.turnId === 'turn-2',
+      ),
     ),
+    true,
   );
+  assert.deepEqual(bySession.get(waitId), [
+    { type: 'turn.started', turnId: 'turn-2' },
+    { type: 'turn.completed', turnId: 'turn-2' },
+  ]);
+
+  // 2. Live watcher detects conversations/<id>.db ERROR_MESSAGE and emits turn.started -> turn.failed.
+  await adapter.send(errorId, 'hit quota', undefined, undefined, { requestId: 'req-err' });
+  await writeFile(errorPath, userRow(0, 'hit quota', '2026-12-29T11:01:00Z') + '\n');
+  seedConversationErrorDb(profile, errorId, 1);
   assert.equal(
-    dedupKeys.size,
-    emittedTransitions.length,
-    'every emitted transition must be unique',
+    await waitForCondition(() =>
+      (bySession.get(errorId) ?? []).some(
+        (tr) => tr.type === 'turn.failed' && tr.turnId === 'turn-0',
+      ),
+    ),
+    true,
   );
-  assert.equal(emittedTransitions.filter((c) => c.transition?.type === 'turn.completed').length, 1);
-  assert.equal(
-    emittedTransitions.find((c) => c.transition?.type === 'turn.completed')?.changedTurn,
-    'turn-2',
-  );
+  assert.deepEqual(bySession.get(errorId), [
+    { type: 'turn.started', turnId: 'turn-0' },
+    { type: 'turn.failed', turnId: 'turn-0' },
+  ]);
 });

@@ -15,13 +15,9 @@ import {
   saveUploadedImages,
 } from './app-input.ts';
 import { resolveAppModelSlug } from './app-models.ts';
-import { emptySnapshot, type EnqueuePendingTurnInput, type PendingTurn } from './app-overlay.ts';
+import type { EnqueuePendingTurnInput, PendingTurn } from './app-overlay.ts';
 import type { AgyModelReadOptions } from './model-cache.ts';
-import {
-  formatPromptWithImagePaths,
-  type StoredSession,
-  type TranscriptSnapshot,
-} from './store.ts';
+import { formatPromptWithImagePaths, type StoredSession } from './store.ts';
 
 export interface AppCreateDeps {
   bridge: AgyAppBridge;
@@ -34,17 +30,14 @@ export interface AppCreateDeps {
   ) => Promise<ReplyModels>;
   createdSessions: Map<string, StoredSession>;
   enqueuePendingTurn: (nativeId: string, input: EnqueuePendingTurnInput) => PendingTurn | undefined;
-  emitPendingStarted: (
-    nativeId: string,
-    turnId: string | undefined,
-    baseSnapshot: Pick<TranscriptSnapshot, 'messages' | 'ranges'>,
-  ) => void;
-  onProbeError?: (error: unknown) => void;
+  prepareCreateBaseline: (nativeId: string) => void;
+  notifySubmitted: (nativeId: string) => void;
+  onError?: (stage: string, error: unknown) => void;
 }
 
 export function createAppCreationHandlers(deps: AppCreateDeps) {
   void deps.probeHealth().catch((error: unknown) => {
-    deps.onProbeError?.(error);
+    deps.onError?.('health', error);
   });
 
   const assertCreatable = async () => {
@@ -82,7 +75,10 @@ export function createAppCreationHandlers(deps: AppCreateDeps) {
     const projectCwd = typeof health.projectCwd === 'string' ? health.projectCwd.trim() : '';
     const sessionCwd = projectCwd
       ? await assertDirectoryWithinProject(cwd, projectCwd)
-      : await canonicalPath(cwd).catch(() => resolve(cwd));
+      : await canonicalPath(cwd).catch((error: unknown) => {
+          deps.onError?.('cwd-canonical', error);
+          return resolve(cwd);
+        });
     const hasImages = Boolean(images?.length);
     let model: string | undefined;
     if (settings && (settings.model || settings.effort || settings.permissionMode)) {
@@ -111,7 +107,8 @@ export function createAppCreationHandlers(deps: AppCreateDeps) {
       cwd: sessionCwd,
       updatedAt: now,
     });
-    const pending = deps.enqueuePendingTurn(conversationId, {
+    deps.prepareCreateBaseline(conversationId);
+    deps.enqueuePendingTurn(conversationId, {
       baseTurnCount: 0,
       baseMessageCount: 0,
       turnId: `pending-${randomUUID().slice(0, 8)}`,
@@ -120,7 +117,7 @@ export function createAppCreationHandlers(deps: AppCreateDeps) {
       uploadedImages: saved,
       startedAt: now,
     });
-    deps.emitPendingStarted(conversationId, pending?.turnId, emptySnapshot());
+    deps.notifySubmitted(conversationId);
     return {
       nativeId: conversationId,
       ...(creation?.requestId && { clientMessageId: creation.requestId }),

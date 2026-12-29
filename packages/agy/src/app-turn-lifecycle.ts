@@ -3,9 +3,10 @@ import { isNativeSessionRunning } from './app-overlay.ts';
 import type { StoredSession, TranscriptSnapshot, TurnRange } from './store.ts';
 
 export const MAX_TRACKED_LIFECYCLE_SESSIONS = 2048;
-export const MAX_EMITTED_TURNS_PER_SESSION = 512;
 
-const BLOCKING_NATIVE_STATUS_PATTERN = /(?:RUNNING|WAITING|APPROVAL|INPUT|PENDING|IN_PROGRESS)/;
+const BLOCKING_NATIVE_STATUS_PATTERN =
+  /(?:RUNNING|WAITING|APPROVAL|INPUT|PENDING|IN_PROGRESS|GENERATING|EXECUTING)/;
+const TURN_NUMBER_PATTERN = /^turn-(\d+)$/;
 
 export type TerminalTurnTransitionType = 'turn.completed' | 'turn.failed' | 'turn.interrupted';
 
@@ -17,10 +18,18 @@ export interface ColdStartSessionBaseline {
 
 interface SessionLifecycleState {
   seeded: boolean;
-  wasActive: boolean;
-  managedTurnInFlight: boolean;
-  knownTerminalTurns: Set<string>;
-  startedTurnIds: Set<string>;
+  /** Highest monotonically finalized `turn-<N>` number; -1 when none finalized yet. */
+  watermarkTurnNumber: number;
+  /** Length of the contiguous finalized prefix in `diskRanges`. */
+  watermarkRangeCount: number;
+  /** `range.id` at index `watermarkRangeCount - 1` for prefix stability verification. */
+  watermarkTailId?: string;
+  /** Currently in-flight native turnIds whose `turn.started` was emitted. */
+  activeStartedTurns: Set<string>;
+  /** Rare out-of-order terminal turnIds ahead of the contiguous watermark. */
+  terminalAfterWatermark: Set<string>;
+  /** Most recently finalized trailing turn, enabling late native ERROR_MESSAGE upgrade. */
+  lastTerminalTurn?: { turnId: string; type: TerminalTurnTransitionType };
 }
 
 export interface ReconcileTurnInput {
@@ -35,25 +44,23 @@ export interface ReconcileTurnInput {
 export interface AppTurnLifecycleOptions {
   now?: () => number;
   maxSessions?: number;
-  maxTurnsPerSession?: number;
 }
 
 function isPendingTurnId(turnId: string): boolean {
   return turnId.startsWith('pending-');
 }
 
+export function parseTurnNumber(turnId: string): number | undefined {
+  const match = TURN_NUMBER_PATTERN.exec(turnId);
+  if (!match) return undefined;
+  const value = Number(match[1]);
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 export function parseTimestampMs(value?: string): number {
   if (!value) return Number.NaN;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? parsed : Number.NaN;
-}
-
-function trimBoundedSet<T>(set: Set<T>, maxSize: number): void {
-  if (set.size <= maxSize) return;
-  for (const item of set) {
-    set.delete(item);
-    if (set.size <= maxSize) break;
-  }
 }
 
 function trimBoundedMap<K, V>(map: Map<K, V>, maxSize: number): void {
@@ -126,10 +133,61 @@ function rangeTimestampMs(range: TurnRange): number {
   return parseTimestampMs(range.startedAt);
 }
 
+function isRangeAlreadyTerminal(
+  state: SessionLifecycleState,
+  range: TurnRange,
+  index: number,
+  prefixIntact: boolean,
+): boolean {
+  if (prefixIntact && index < state.watermarkRangeCount) return true;
+  const num = parseTurnNumber(range.id);
+  if (num !== undefined && num <= state.watermarkTurnNumber) return true;
+  return state.terminalAfterWatermark.has(range.id);
+}
+
+function advanceContiguousWatermark(
+  state: SessionLifecycleState,
+  diskRanges: readonly TurnRange[],
+  prefixIntact: boolean,
+): void {
+  if (!prefixIntact) {
+    // Re-anchor prefix length from turn numbers after a transcript rewrite/truncation.
+    let count = 0;
+    while (count < diskRanges.length) {
+      const range = diskRanges[count];
+      const num = parseTurnNumber(range.id);
+      const belowNum = num !== undefined && num <= state.watermarkTurnNumber;
+      const inAfter = state.terminalAfterWatermark.has(range.id);
+      if (!belowNum && !inAfter) break;
+      if (inAfter) state.terminalAfterWatermark.delete(range.id);
+      if (num !== undefined && num > state.watermarkTurnNumber) {
+        state.watermarkTurnNumber = num;
+      }
+      count++;
+    }
+    state.watermarkRangeCount = count;
+    state.watermarkTailId = count > 0 ? diskRanges[count - 1].id : undefined;
+    return;
+  }
+
+  while (state.watermarkRangeCount < diskRanges.length) {
+    const next = diskRanges[state.watermarkRangeCount];
+    const num = parseTurnNumber(next.id);
+    const belowNum = num !== undefined && num <= state.watermarkTurnNumber;
+    const inAfter = state.terminalAfterWatermark.has(next.id);
+    if (!belowNum && !inAfter) break;
+    if (inAfter) state.terminalAfterWatermark.delete(next.id);
+    if (num !== undefined && num > state.watermarkTurnNumber) {
+      state.watermarkTurnNumber = num;
+    }
+    state.watermarkTailId = next.id;
+    state.watermarkRangeCount++;
+  }
+}
+
 export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
   const now = options.now ?? Date.now;
   const maxSessions = options.maxSessions ?? MAX_TRACKED_LIFECYCLE_SESSIONS;
-  const maxTurnsPerSession = options.maxTurnsPerSession ?? MAX_EMITTED_TURNS_PER_SESSION;
   const states = new Map<string, SessionLifecycleState>();
   const coldStartBaselines = new Map<string, ColdStartSessionBaseline>();
   let observeStartedAtMs: number | undefined;
@@ -143,41 +201,77 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     }
     state = {
       seeded: false,
-      wasActive: false,
-      managedTurnInFlight: false,
-      knownTerminalTurns: new Set(),
-      startedTurnIds: new Set(),
+      watermarkTurnNumber: -1,
+      watermarkRangeCount: 0,
+      activeStartedTurns: new Set(),
+      terminalAfterWatermark: new Set(),
     };
     states.set(nativeId, state);
     trimBoundedMap(states, maxSessions);
     return state;
   }
 
-  function rememberTerminal(state: SessionLifecycleState, turnId: string): void {
-    state.knownTerminalTurns.add(turnId);
-    trimBoundedSet(state.knownTerminalTurns, maxTurnsPerSession);
-  }
-
-  function rememberStarted(state: SessionLifecycleState, turnId: string): void {
-    state.startedTurnIds.add(turnId);
-    trimBoundedSet(state.startedTurnIds, maxTurnsPerSession);
-  }
-
-  function seedFromRanges(
+  function recordTerminalAt(
     state: SessionLifecycleState,
-    ranges: readonly TurnRange[],
-    messages: readonly Message[],
-    excludeLast = false,
+    range: TurnRange,
+    terminalType: TerminalTurnTransitionType,
+    diskRanges: readonly TurnRange[],
+    prefixIntact: boolean,
   ): void {
-    const limit = excludeLast ? Math.max(0, ranges.length - 1) : ranges.length;
-    for (let i = 0; i < limit; i++) {
-      const range = ranges[i];
-      if (isPendingTurnId(range.id)) continue;
-      const terminalType = mapTerminalRangeStatus(range.status);
-      if (terminalType && hasRangeTerminalEvidence(range, messages, terminalType)) {
-        rememberTerminal(state, range.id);
+    state.activeStartedTurns.delete(range.id);
+    const num = parseTurnNumber(range.id);
+    if (num !== undefined && num > state.watermarkTurnNumber) {
+      // Only bump numeric watermark when contiguous with prefix; otherwise park in set
+      // until earlier ranges finalize so earlier turns are never skipped.
+      if (prefixIntact && diskRanges[state.watermarkRangeCount]?.id === range.id) {
+        state.watermarkTurnNumber = num;
+        state.watermarkTailId = range.id;
+        state.watermarkRangeCount++;
+      } else {
+        state.terminalAfterWatermark.add(range.id);
       }
+    } else {
+      state.terminalAfterWatermark.add(range.id);
     }
+    advanceContiguousWatermark(state, diskRanges, prefixIntact);
+    state.lastTerminalTurn = { turnId: range.id, type: terminalType };
+  }
+
+  function seedWatermarkFromRanges(
+    state: SessionLifecycleState,
+    diskRanges: readonly TurnRange[],
+    messages: readonly Message[],
+    maxCount = diskRanges.length,
+  ): void {
+    let contiguous = 0;
+    let highestNum = state.watermarkTurnNumber;
+    let tailId: string | undefined;
+    let lastTerminal: SessionLifecycleState['lastTerminalTurn'];
+    const limit = Math.min(maxCount, diskRanges.length);
+    for (let i = 0; i < limit; i++) {
+      const range = diskRanges[i];
+      const isTrailingOverall = i === diskRanges.length - 1;
+      const terminalType = mapTerminalRangeStatus(range.status);
+      const isTerminal =
+        terminalType !== undefined && hasRangeTerminalEvidence(range, messages, terminalType);
+      // Only a live trailing turn that is still running/unanswered stays outside
+      // the historical watermark; all earlier turns are already superseded.
+      if (isTrailingOverall && !isTerminal) {
+        break;
+      }
+      contiguous = i + 1;
+      tailId = range.id;
+      const num = parseTurnNumber(range.id);
+      if (num !== undefined && num > highestNum) highestNum = num;
+      if (isTerminal) lastTerminal = { turnId: range.id, type: terminalType };
+    }
+    state.watermarkRangeCount = contiguous;
+    state.watermarkTailId = tailId;
+    state.watermarkTurnNumber = highestNum;
+    state.activeStartedTurns.clear();
+    state.terminalAfterWatermark.clear();
+    if (lastTerminal) state.lastTerminalTurn = lastTerminal;
+    state.seeded = true;
   }
 
   function seedColdStartBaselines(
@@ -195,110 +289,82 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     trimBoundedMap(coldStartBaselines, maxSessions);
   }
 
-  function recordStarted(
+  function seedSessionBaseline(
     nativeId: string,
-    turnId: string,
-    baseSnapshot?: Pick<TranscriptSnapshot, 'messages' | 'ranges'>,
-  ): NativeTransition | undefined {
+    baseSnapshot: Pick<TranscriptSnapshot, 'messages' | 'ranges'>,
+  ): void {
     const state = touchState(nativeId);
-    if (!state.seeded) {
-      if (baseSnapshot) {
-        seedFromRanges(state, baseSnapshot.ranges, baseSnapshot.messages, false);
+    if (state.seeded) return;
+    const diskRanges = baseSnapshot.ranges.filter((range) => !isPendingTurnId(range.id));
+    seedWatermarkFromRanges(state, diskRanges, baseSnapshot.messages);
+  }
+
+  function needsColdStartPrefixBaseline(
+    nativeId: string,
+    snapshotBytes: number,
+  ): number | undefined {
+    const state = states.get(nativeId);
+    if (state?.seeded) return undefined;
+    const coldMeta = coldStartBaselines.get(nativeId);
+    if (!coldMeta || coldMeta.initialBytes <= 0) return undefined;
+    return snapshotBytes > coldMeta.initialBytes ? coldMeta.initialBytes : undefined;
+  }
+
+  function countHistoricalRangesFallback(
+    diskRanges: readonly TurnRange[],
+    coldMeta: ColdStartSessionBaseline | undefined,
+  ): number {
+    if (observeStartedAtMs === undefined) return diskRanges.length;
+    const cutoff =
+      coldMeta && Number.isFinite(coldMeta.updatedAtMs)
+        ? Math.max(observeStartedAtMs, coldMeta.updatedAtMs)
+        : observeStartedAtMs;
+    // Keep any suffix of turns whose timestamp proves creation at/after observe() started.
+    let firstNewIdx = diskRanges.length;
+    while (firstNewIdx > 0) {
+      const candidate = diskRanges[firstNewIdx - 1];
+      const ts = rangeTimestampMs(candidate);
+      if (Number.isFinite(ts) && ts >= cutoff) {
+        firstNewIdx--;
+      } else {
+        break;
       }
-      state.seeded = true;
     }
-    state.wasActive = true;
-    state.managedTurnInFlight = true;
-    if (state.startedTurnIds.has(turnId)) return undefined;
-    rememberStarted(state, turnId);
-    return { type: 'turn.started', turnId };
+    return firstNewIdx;
   }
 
   function seedInitialStateOnReconcile(
     state: SessionLifecycleState,
     input: ReconcileTurnInput,
     diskRanges: readonly TurnRange[],
-    blocking: boolean,
-  ): boolean {
+  ): void {
     const coldMeta = coldStartBaselines.get(input.nativeId);
     const { messages, bytes } = input.snapshot;
     if (coldMeta) {
-      if (!blocking) {
-        if (!coldMeta.initiallyActive) {
-          const last = diskRanges.at(-1);
-          const lastTs = last ? rangeTimestampMs(last) : Number.NaN;
-          if (
-            bytes > coldMeta.initialBytes &&
-            observeStartedAtMs !== undefined &&
-            last !== undefined &&
-            Number.isFinite(lastTs) &&
-            lastTs >= observeStartedAtMs
-          ) {
-            seedFromRanges(state, diskRanges, messages, true);
-            state.seeded = true;
-            state.wasActive = false;
-            return false;
-          }
-          seedFromRanges(state, diskRanges, messages, false);
-          state.seeded = true;
-          state.wasActive = false;
-          return true;
-        }
-        // Session was already running at cold start and has now finished.
-        seedFromRanges(state, diskRanges, messages, true);
-        state.seeded = true;
-        state.wasActive = true;
-        return false;
+      if (bytes <= coldMeta.initialBytes) {
+        // No new bytes written since cold start: every already-terminal range on disk
+        // (whether cold-start summary said IDLE or RUNNING) is historical and must never replay.
+        seedWatermarkFromRanges(state, diskRanges, messages);
+        return;
       }
-      if (!coldMeta.initiallyActive) {
-        // Transitioned from cold-start idle into active: preserve any new trailing turn.
-        const last = diskRanges.at(-1);
-        const lastIsNewOrActive =
-          last !== undefined &&
-          (bytes > coldMeta.initialBytes ||
-            mapTerminalRangeStatus(last.status) === undefined ||
-            !hasRangeTerminalEvidence(
-              last,
-              messages,
-              mapTerminalRangeStatus(last.status) ?? 'turn.completed',
-            ) ||
-            (Number.isFinite(coldMeta.updatedAtMs) &&
-              parseTimestampMs(last.startedAt) > coldMeta.updatedAtMs));
-        seedFromRanges(state, diskRanges, messages, lastIsNewOrActive);
-      } else {
-        seedFromRanges(state, diskRanges, messages, true);
+      if (coldMeta.initialBytes === 0) {
+        // Transcript file did not exist at cold start -> empty historical watermark.
+        seedWatermarkFromRanges(state, [], messages);
+        return;
       }
-      state.seeded = true;
-      state.wasActive = true;
-      return false;
+      // Fallback when caller did not pre-seed from initialBytes prefix: partition by timestamp.
+      const histCount = countHistoricalRangesFallback(diskRanges, coldMeta);
+      seedWatermarkFromRanges(state, diskRanges, messages, histCount);
+      return;
     }
 
-    if (blocking) {
-      seedFromRanges(state, diskRanges, messages, true);
-      state.seeded = true;
-      state.wasActive = true;
-      return false;
+    // Session was absent from cold-start catalog (or cold-start baseline unavailable).
+    if (observeStartedAtMs === undefined) {
+      seedWatermarkFromRanges(state, diskRanges, messages);
+      return;
     }
-
-    // Newly discovered session that is already idle: only emit for turns created after observe().
-    const last = diskRanges.at(-1);
-    const lastTs = last ? rangeTimestampMs(last) : Number.NaN;
-    if (
-      observeStartedAtMs !== undefined &&
-      last !== undefined &&
-      Number.isFinite(lastTs) &&
-      lastTs >= observeStartedAtMs
-    ) {
-      seedFromRanges(state, diskRanges, messages, true);
-      state.seeded = true;
-      state.wasActive = false;
-      return false;
-    }
-
-    seedFromRanges(state, diskRanges, messages, false);
-    state.seeded = true;
-    state.wasActive = false;
-    return true;
+    const histCount = countHistoricalRangesFallback(diskRanges, undefined);
+    seedWatermarkFromRanges(state, diskRanges, messages, histCount);
   }
 
   function reconcile(input: ReconcileTurnInput): NativeTransition[] {
@@ -307,55 +373,58 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     const diskRanges = input.snapshot.ranges.filter((range) => !isPendingTurnId(range.id));
 
     if (!state.seeded) {
-      const baselineOnly = seedInitialStateOnReconcile(state, input, diskRanges, blocking);
-      if (baselineOnly) return [];
+      seedInitialStateOnReconcile(state, input, diskRanges);
+    }
+
+    const prefixIntact =
+      state.watermarkRangeCount === 0 ||
+      (state.watermarkRangeCount <= diskRanges.length &&
+        diskRanges[state.watermarkRangeCount - 1]?.id === state.watermarkTailId);
+    if (!prefixIntact) {
+      advanceContiguousWatermark(state, diskRanges, false);
     }
 
     const transitions: NativeTransition[] = [];
     const { messages } = input.snapshot;
 
-    if (blocking) {
-      // Earlier turns truncated by a newer user turn may already be terminal,
-      // but the trailing active turn must never emit a terminal transition yet.
-      for (let i = 0; i < diskRanges.length - 1; i++) {
-        const range = diskRanges[i];
-        if (state.knownTerminalTurns.has(range.id)) continue;
-        const terminalType = mapTerminalRangeStatus(range.status);
-        if (!terminalType || !hasRangeTerminalEvidence(range, messages, terminalType)) continue;
-        rememberTerminal(state, range.id);
-        transitions.push({ type: terminalType, turnId: range.id });
-      }
-
-      const last = diskRanges.at(-1);
-      if (
-        !state.managedTurnInFlight &&
-        last !== undefined &&
-        !state.knownTerminalTurns.has(last.id) &&
-        !state.startedTurnIds.has(last.id)
-      ) {
-        rememberStarted(state, last.id);
-        transitions.push({ type: 'turn.started', turnId: last.id });
-      }
-      state.wasActive = true;
-      return transitions;
+    // If a late native ERROR_MESSAGE step turned the most recently finalized trailing
+    // turn into `failed`, emit one authoritative `turn.failed` correction once idle.
+    const trailing = diskRanges.at(-1);
+    if (
+      !blocking &&
+      trailing &&
+      state.lastTerminalTurn &&
+      trailing.id === state.lastTerminalTurn.turnId &&
+      state.lastTerminalTurn.type !== 'turn.failed' &&
+      mapTerminalRangeStatus(trailing.status) === 'turn.failed'
+    ) {
+      state.lastTerminalTurn = { turnId: trailing.id, type: 'turn.failed' };
+      transitions.push({ type: 'turn.failed', turnId: trailing.id });
     }
 
-    let hasUnfinishedRange = false;
-    for (const range of diskRanges) {
-      if (state.knownTerminalTurns.has(range.id)) continue;
+    const startIdx = prefixIntact ? state.watermarkRangeCount : 0;
+    for (let i = startIdx; i < diskRanges.length; i++) {
+      const range = diskRanges[i];
+      if (isRangeAlreadyTerminal(state, range, i, prefixIntact)) continue;
+      const isLast = i === diskRanges.length - 1;
+
+      if (!state.activeStartedTurns.has(range.id)) {
+        state.activeStartedTurns.add(range.id);
+        transitions.push({ type: 'turn.started', turnId: range.id });
+      }
+
+      const canEmitTerminal = !isLast || !blocking;
+      if (!canEmitTerminal) continue;
+
       const terminalType = mapTerminalRangeStatus(range.status);
       if (!terminalType || !hasRangeTerminalEvidence(range, messages, terminalType)) {
-        hasUnfinishedRange = true;
         continue;
       }
-      rememberTerminal(state, range.id);
+
+      recordTerminalAt(state, range, terminalType, diskRanges, prefixIntact);
       transitions.push({ type: terminalType, turnId: range.id });
     }
 
-    if (transitions.length > 0 || !hasUnfinishedRange) {
-      state.wasActive = false;
-      state.managedTurnInFlight = false;
-    }
     return transitions;
   }
 
@@ -367,7 +436,8 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
 
   return {
     seedColdStartBaselines,
-    recordStarted,
+    seedSessionBaseline,
+    needsColdStartPrefixBaseline,
     reconcile,
     clear,
     trackedSessionCount: () => states.size,
