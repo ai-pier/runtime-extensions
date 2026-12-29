@@ -34,6 +34,7 @@ import {
   settlePromptSuccess,
 } from './live-controls.ts';
 import {
+  allocateNextLiveTurn,
   applyLiveSessionUpdate,
   mergeColdAndLive,
   type LiveSessionState,
@@ -268,15 +269,20 @@ export class DshSessionManager {
     images: readonly ReplyImage[],
     settings: ReplySettings | undefined,
     coldTurnIndexBeforeStart: number,
+    persistedMaxTurnNumber: number,
+    hasColdStorage: boolean,
     requestId?: string,
-    onStream?: (update: NativeStreamUpdate) => void,
   ): Promise<Receipt> {
     const blocks = formatPromptBlocks(text, images, client.capabilities.supportsImageInput);
     await applyLiveSettings(client, session, settings, (opts) => {
       this.recordCatalogTemplate(opts);
     });
 
-    const turnId = `live-turn-${randomUUID().slice(0, 8)}`;
+    const { turnId, turnNumber } = allocateNextLiveTurn(
+      session,
+      persistedMaxTurnNumber,
+      hasColdStorage,
+    );
     const startedAt = new Date().toISOString();
     let resolveCompletion!: () => void;
     const completion = new Promise<void>((resolve) => {
@@ -284,13 +290,15 @@ export class DshSessionManager {
     });
     const turn: LiveTurnState = {
       turnId,
+      turnNumber,
+      localAttemptId: randomUUID().slice(0, 8),
       startedAt,
       userText: text,
       ...(requestId && { clientMessageId: requestId }),
       coldTurnIndexBeforeStart,
       status: 'running',
       cancelling: false,
-      onStream,
+      textSegmentIndex: 0,
       entries: [],
       toolByCallId: new Map(),
       assistantByKey: new Map(),
@@ -302,6 +310,7 @@ export class DshSessionManager {
     session.updatedAt = startedAt;
     session.recencyAt = startedAt;
     session.staleApproval = undefined;
+    session.lastFailure = undefined;
 
     // Issue session/prompt BEFORE emitting turn.started so a synchronous interrupt()
     // inside a turn.started observer sees an already-dispatched promptRequestId.
@@ -315,18 +324,22 @@ export class DshSessionManager {
       transition: { type: 'turn.started', turnId },
     });
 
-    try {
-      const result = await promptPromise;
-      const settledTurnId = settlePromptSuccess(session, turn, result.stopReason, this.publish);
-      return {
-        nativeId: session.nativeId,
-        turnId: settledTurnId,
-        ...(requestId && { clientMessageId: requestId }),
-      };
-    } catch (error) {
-      settlePromptError(session, turn, error, this.publish);
-      throw error;
-    }
+    // Settle the long-running ACP session/prompt in the background so create()/send()
+    // return Receipt immediately and never lock the host SendJournal against interrupt().
+    void promptPromise.then(
+      (result) => {
+        settlePromptSuccess(session, turn, result.stopReason, this.publish);
+      },
+      (error: unknown) => {
+        settlePromptError(session, turn, error, this.publish);
+      },
+    );
+
+    return {
+      nativeId: session.nativeId,
+      turnId,
+      ...(requestId && { clientMessageId: requestId }),
+    };
   }
 
   async create(
@@ -358,7 +371,6 @@ export class DshSessionManager {
     session.busy = true;
     this.publish({ nativeId, scope: 'session' });
     try {
-      const streamCb = options?.onStream;
       return await this.runPrompt(
         client,
         session,
@@ -366,8 +378,9 @@ export class DshSessionManager {
         images,
         settings,
         0,
+        0,
+        false,
         options?.requestId,
-        streamCb ? (update) => streamCb(nativeId, update) : undefined,
       );
     } finally {
       session.busy = false;
@@ -387,6 +400,8 @@ export class DshSessionManager {
       onStream?: (update: NativeStreamUpdate) => void;
     },
     coldTurnCountBeforeStart = 0,
+    persistedMaxTurnNumber = coldTurnCountBeforeStart,
+    hasColdStorage = false,
   ): Promise<Receipt> {
     this.assertOpen();
     assertValidDshNativeId(nativeId);
@@ -413,8 +428,9 @@ export class DshSessionManager {
         images,
         settings,
         coldTurnCountBeforeStart,
+        persistedMaxTurnNumber,
+        hasColdStorage,
         context?.requestId,
-        context?.onStream,
       );
     } finally {
       session.busy = false;

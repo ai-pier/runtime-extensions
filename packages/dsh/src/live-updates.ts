@@ -119,14 +119,12 @@ export function applyLiveSessionUpdate(
     const content = asRecord(update.content);
     const text = typeof content?.text === 'string' ? content.text : '';
     if (!text) return;
-    const msgId =
-      typeof update.messageId === 'string' && update.messageId
-        ? update.messageId
-        : `thought-${turn.entries.length}`;
-    const key = `reasoning:${msgId}`;
+    const nativeMsgId = typeof update.messageId === 'string' ? update.messageId.trim() : '';
+    const itemId = nativeMsgId || `${activeTurnId}:thought-${turn.entries.length}`;
+    const key = `reasoning:${itemId}`;
     let item = turn.assistantByKey.get(key);
     if (!item) {
-      item = { id: `${activeTurnId}:reasoning:${msgId}`, kind: 'reasoning', text, at: now };
+      item = { id: itemId, kind: 'reasoning', text, at: now };
       turn.assistantByKey.set(key, item);
       turn.entries.push({ kind: 'assistant', item });
     } else {
@@ -140,33 +138,33 @@ export function applyLiveSessionUpdate(
     const content = asRecord(update.content);
     const text = typeof content?.text === 'string' ? content.text : '';
     if (!text) return;
-    const msgId =
-      typeof update.messageId === 'string' && update.messageId
-        ? update.messageId
-        : `${activeTurnId}:msg`;
-    const key = `text:${msgId}`;
+    // Preserve the upstream native messageId unwrapped so liveText.itemId matches
+    // cold assistant/message sourceMessageId 1:1 during mid-turn tool flushes.
+    const nativeMsgId = typeof update.messageId === 'string' ? update.messageId.trim() : '';
+    const itemId = nativeMsgId || `${activeTurnId}:msg-${turn.textSegmentIndex}`;
+    const key = `text:${itemId}`;
     let item = turn.assistantByKey.get(key);
     if (!item) {
-      item = { id: `${activeTurnId}:text:${msgId}`, kind: 'text', text, at: now };
+      item = { id: itemId, kind: 'text', text, at: now };
       turn.assistantByKey.set(key, item);
       turn.entries.push({ kind: 'assistant', item });
-      turn.activeStreamMessageId = item.id;
-      turn.onStream?.({ type: 'start', messageId: item.id, text });
     } else {
       item.text += text;
-      turn.onStream?.({ type: 'delta', messageId: item.id, text });
     }
+    // Stream exclusively through turn-anchored liveText (same contract as Codex):
+    // turn-anchored items retire cleanly both via native messageId match mid-turn
+    // and via canonical turnId terminal status once the turn settles.
     publish({
       nativeId: session.nativeId,
       scope: 'messages',
       changedTurn: activeTurnId,
       liveText: {
-        ...(turn.clientMessageId && { inputId: turn.clientMessageId }),
         turnId: activeTurnId,
         itemId: item.id,
         observerId,
         fromStart: true,
         text: item.text,
+        ...(item.phase && { phase: item.phase }),
       },
     });
     return;
@@ -178,11 +176,14 @@ export function applyLiveSessionUpdate(
         ? update.toolCallId
         : `call-${turn.entries.length}`;
     const name = typeof update.title === 'string' && update.title ? update.title : 'tool';
+    let hadPriorText = false;
     for (const entry of turn.entries) {
       if (entry.kind === 'assistant' && entry.item.kind === 'text') {
         entry.item.phase = 'commentary';
+        hadPriorText = true;
       }
     }
+    if (hadPriorText) turn.textSegmentIndex++;
     let tool = turn.toolByCallId.get(callId);
     if (!tool) {
       tool = {

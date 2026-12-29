@@ -270,7 +270,9 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
       assertOpen();
       const merged = resolveCombined(nativeId);
       const stored = readStoredSession(config, nativeId);
-      const coldTurnCount = stored ? buildDshTranscript(stored).ranges.length : 0;
+      const coldTranscript = stored ? buildDshTranscript(stored) : undefined;
+      const coldTurnCount = coldTranscript ? coldTranscript.ranges.length : 0;
+      const persistedMaxTurnNumber = coldTranscript ? coldTranscript.maxPersistedTurnNumber : 0;
       return manager.send(
         nativeId,
         merged.snapshot.session.cwd,
@@ -280,6 +282,8 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
         settings,
         context,
         coldTurnCount,
+        persistedMaxTurnNumber,
+        Boolean(stored),
       );
     },
 

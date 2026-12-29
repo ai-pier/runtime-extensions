@@ -17,3 +17,7 @@ Official DeepSeek Harness (`dsh`) native runtime adapter for AI Pier.
   "env": {}
 }
 ```
+
+## Custom OpenAI-Compatible Gateways (`acp` Profile)
+
+In `@deepseek-ai/dsh@0.4.0-rc.2`, the built-in `acp` profile (`id: acp`) defines its own independent default model configuration. When routing `dsh --profile acp` through a custom OpenAI-compatible gateway, make sure your DSH configuration overrides the provider and model on the `id: acp` profile (in addition to any default CLI profile), otherwise `dsh --profile acp` will continue using its built-in `acp` default provider/model.
