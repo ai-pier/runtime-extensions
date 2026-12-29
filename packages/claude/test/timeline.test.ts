@@ -77,6 +77,19 @@ test('only top-level assistant stops close a prompt, and an API error wins over 
   );
 });
 
+test('only native compaction records mark a context boundary', () => {
+  const input = row('question', 'user', '上下文已压缩');
+  for (const boundary of [
+    { ...row('compact', 'user', 'summary'), isCompactSummary: true },
+    row('block', 'assistant', [{ type: 'compaction', content: 'summary' }]),
+  ]) {
+    const messages = convertMessages([input, boundary], id);
+    assert.equal(messages[0].contextCompacted, undefined);
+    assert.equal(messages[1].contextCompacted, true);
+    assert.equal(messages[1].turnId, 'question');
+  }
+});
+
 test('an active native turn continues across the SDK compacted branch', () => {
   const compact = {
     ...row('compact', 'user', 'summary'),

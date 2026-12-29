@@ -19,6 +19,17 @@ const base: FullThread = {
   turns: [],
 };
 
+test('native context compaction carries its turn boundary', () => {
+  const messages = history({
+    ...base,
+    turns: [
+      { id: 't', status: 'completed', items: [{ id: 'compact', type: 'contextCompaction' }] },
+    ],
+  });
+  assert.equal(messages[0].contextCompacted, true);
+  assert.equal(messages[0].turnId, 't');
+});
+
 function outcomeNotice(
   status: 'failed' | 'interrupted',
   errorMessage?: string,
