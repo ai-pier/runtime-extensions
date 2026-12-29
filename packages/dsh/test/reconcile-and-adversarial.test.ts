@@ -611,42 +611,137 @@ test('P1-08 & P1-10: allow_always never projected, raw stderr never leaked on di
     await adapter2.close?.();
   }
 
-  // P1-07: Explicit serviceTier values ('fast', '', null, false) fail closed with 409 on both create() and send(),
-  // while undefined serviceTier passes cleanly.
+  // P1-07: Explicit serviceTier values ('fast', '', null, false) fail closed with 409 upfront
+  // on both create() and send() with ZERO side effects (0 session/new, 0 session/resume, 0 session/prompt,
+  // and unchanged list() both before and after ACP connection is established).
+  const tierHome = join(root, 'dsh-tier-home');
+  const tierSegDir = join(tierHome, 'sessions', '.segments');
+  const tierRecordFile = join(root, 'tier-record.json');
+  await mkdir(tierSegDir, { recursive: true });
+  const coldTierId = 'dsh-cold-tier-1';
+  createSqliteWithSessions(join(tierSegDir, 'sessions.sqlite'), [
+    {
+      sessionId: coldTierId,
+      cwd: workDir,
+      events: [
+        { seq: 0, type: 'turn/start', time: Date.UTC(2026, 11, 29, 16, 0, 0), data: { turn: 1 } },
+        {
+          seq: 1,
+          type: 'user/message',
+          time: Date.UTC(2026, 11, 29, 16, 0, 10),
+          surfaceOp: 'append',
+          data: {
+            id: 'tier-u1',
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'Cold tier baseline' }],
+          },
+        },
+        {
+          seq: 2,
+          type: 'turn/end',
+          time: Date.UTC(2026, 11, 29, 16, 0, 20),
+          data: { turn: 1, reason: { kind: 'completed' } },
+        },
+      ],
+    },
+  ]);
+
   const adapter3 = createDshAdapter({
     executable: process.execPath,
     args: [mockScript],
-    profile: dshHome,
+    profile: tierHome,
+    extraEnv: { MOCK_DSH_RECORD_FILE: tierRecordFile },
   });
   try {
     const unsupportedTiers: unknown[] = ['fast', '', null, false];
+    const listBeforeColdRejects = (await adapter3.list()).map((s) => s.nativeId).sort();
+    assert.deepEqual(listBeforeColdRejects, [coldTierId]);
+
+    // 8 rejections while cold (4 create + 4 send on cold session): zero ACP subprocess / RPC side effects.
     for (const tier of unsupportedTiers) {
       await assert.rejects(
         () =>
-          adapter3.create!(workDir, 'Tier test', [], {
+          adapter3.create!(workDir, 'Tier create rejected', [], {
             serviceTier: tier,
           } as Parameters<NonNullable<typeof adapter3.create>>[3]),
         { code: 'reply_settings_unavailable', status: 409 },
       );
-    }
-
-    const okCreated = await adapter3.create!(workDir, 'Allowed undefined tier', [], {
-      serviceTier: undefined,
-    } as Parameters<NonNullable<typeof adapter3.create>>[3]);
-
-    for (const tier of unsupportedTiers) {
       await assert.rejects(
         () =>
           adapter3.send(
-            okCreated.nativeId,
-            'Send tier test',
+            coldTierId,
+            'Tier cold send rejected',
             [],
             { serviceTier: tier } as Parameters<typeof adapter3.send>[3],
-            { requestId: `req-tier-${String(tier)}` },
+            { requestId: `req-cold-tier-${String(tier)}` },
           ),
         { code: 'reply_settings_unavailable', status: 409 },
       );
     }
+    assert.equal(
+      existsSync(tierRecordFile),
+      false,
+      'static settings rejection must occur before spawning ACP subprocess or issuing session/new / session/resume',
+    );
+    assert.deepEqual((await adapter3.list()).map((s) => s.nativeId).sort(), listBeforeColdRejects);
+
+    // Establish live connection with valid undefined serviceTier, then verify 8 more rejections add 0 RPCs & 0 sessions.
+    const okCreated = await adapter3.create!(workDir, 'Allowed undefined tier', [], {
+      serviceTier: undefined,
+    } as Parameters<NonNullable<typeof adapter3.create>>[3]);
+    const listAfterValidCreate = (await adapter3.list()).map((s) => s.nativeId).sort();
+    const recordBaseline = JSON.parse(await readFile(tierRecordFile, 'utf8')) as {
+      newSessions: unknown[];
+      resumedSessions: unknown[];
+      prompts: unknown[];
+    };
+    assert.equal(recordBaseline.newSessions.length, 1);
+    assert.equal(recordBaseline.resumedSessions.length, 0);
+    assert.equal(recordBaseline.prompts.length, 1);
+
+    for (const tier of unsupportedTiers) {
+      await assert.rejects(
+        () =>
+          adapter3.create!(workDir, 'Live tier create rejected', [], {
+            serviceTier: tier,
+          } as Parameters<NonNullable<typeof adapter3.create>>[3]),
+        { code: 'reply_settings_unavailable', status: 409 },
+      );
+      await assert.rejects(
+        () =>
+          adapter3.send(
+            okCreated.nativeId,
+            'Live tier send rejected',
+            [],
+            { serviceTier: tier } as Parameters<typeof adapter3.send>[3],
+            { requestId: `req-live-tier-${String(tier)}` },
+          ),
+        { code: 'reply_settings_unavailable', status: 409 },
+      );
+    }
+
+    const recordAfterRejects = JSON.parse(await readFile(tierRecordFile, 'utf8')) as {
+      newSessions: unknown[];
+      resumedSessions: unknown[];
+      prompts: unknown[];
+    };
+    assert.equal(
+      recordAfterRejects.newSessions.length,
+      1,
+      'rejected create must send 0 session/new',
+    );
+    assert.equal(
+      recordAfterRejects.resumedSessions.length,
+      0,
+      'rejected send must send 0 session/resume',
+    );
+    assert.equal(recordAfterRejects.prompts.length, 1, 'rejected calls must send 0 session/prompt');
+    assert.deepEqual(
+      (await adapter3.list()).map((s) => s.nativeId).sort(),
+      listAfterValidCreate,
+      'rejected calls must leave list() completely unchanged',
+    );
   } finally {
     await adapter3.close?.();
     await rm(root, { recursive: true, force: true });

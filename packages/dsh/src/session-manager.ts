@@ -25,6 +25,7 @@ import {
 import { assertValidDshNativeId, type DshConfig } from './config.ts';
 import {
   applyLiveSettings,
+  assertSupportedStaticSettings,
   disconnectAllLiveSessions,
   enqueuePermissionRequest,
   formatPromptBlocks,
@@ -340,6 +341,7 @@ export class DshSessionManager {
     },
   ): Promise<Receipt> {
     this.assertOpen();
+    assertSupportedStaticSettings(settings);
     await this.validateCwd(cwd);
     const client = await this.ensureClient(cwd);
     const createScope = options?.requestId ? { requestId: options.requestId } : undefined;
@@ -395,6 +397,7 @@ export class DshSessionManager {
         409,
       );
     }
+    assertSupportedStaticSettings(settings);
     const session = this.upsertLiveSession(nativeId, cwd, title);
     if (session.busy || session.activeTurn) {
       throw new PierError('session_in_use', '当前 DeepSeek Harness 会话正在执行中。', 409);

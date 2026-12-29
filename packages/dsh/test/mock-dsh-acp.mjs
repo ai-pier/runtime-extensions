@@ -13,6 +13,7 @@ const recorded = {
   dshHome,
   newSessions: [],
   resumedSessions: [],
+  prompts: [],
   configMutations: [],
   cancelledSessions: [],
   closedSessions: [],
@@ -460,6 +461,8 @@ rl.on('line', (line) => {
   }
 
   if (method === 'session/prompt') {
+    recorded.prompts.push({ sessionId: params.sessionId });
+    flushRecord();
     void handlePrompt(id, params);
     return;
   }

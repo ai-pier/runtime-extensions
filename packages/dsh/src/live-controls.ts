@@ -126,12 +126,11 @@ export function enqueuePermissionRequest(
   });
 }
 
-export async function applyLiveSettings(
-  client: DshAcpClient,
-  session: LiveSessionState,
-  settings: ReplySettings | undefined,
-  onCatalogUpdate: (options: DshConfigOption[]) => void,
-): Promise<void> {
+/**
+ * Validate static unsupported ReplySettings upfront before subprocess spawn,
+ * `session/new`, `session/resume`, or live session state mutation occurs.
+ */
+export function assertSupportedStaticSettings(settings: ReplySettings | undefined): void {
   if (!settings) return;
   if ('serviceTier' in settings && settings.serviceTier !== undefined) {
     throw new PierError(
@@ -161,7 +160,16 @@ export async function applyLiveSettings(
       409,
     );
   }
-  if (!settings.model && !settings.effort) return;
+}
+
+export async function applyLiveSettings(
+  client: DshAcpClient,
+  session: LiveSessionState,
+  settings: ReplySettings | undefined,
+  onCatalogUpdate: (options: DshConfigOption[]) => void,
+): Promise<void> {
+  assertSupportedStaticSettings(settings);
+  if (!settings || (!settings.model && !settings.effort)) return;
   if (settings.model) {
     const catalog = parseDshConfigOptions(
       session.configOptions,
