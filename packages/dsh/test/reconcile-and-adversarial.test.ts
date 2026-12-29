@@ -180,14 +180,22 @@ test('P1-03 & P2-2: cold/live reconciliation avoids duplicate running user messa
 
   try {
     // Case 1: Running live turn whose user/message is ALREADY written to SQLite (no turn/end yet).
-    const slowPrompt = adapter.send(sessionId, 'Running persisted user [SLOW]', [], undefined, {
-      requestId: 'req-running-persisted',
-    });
+    const slowReceipt = await adapter.send(
+      sessionId,
+      'Running persisted user [SLOW]',
+      [],
+      undefined,
+      {
+        requestId: 'req-running-persisted',
+      },
+    );
     const beforePersist = await waitFor(
       () => adapter.read(sessionId),
       (d) => Boolean(d.interruptibleTurnId),
     );
     const stableInterruptId = beforePersist.interruptibleTurnId!;
+    assert.equal(stableInterruptId, slowReceipt.turnId);
+    assert.equal(stableInterruptId, 'turn-2');
     // Simulate DSH persisting turn 2 start + user/message mid-turn before turn/end.
     const db1 = new DatabaseSync(sqlitePath);
     try {
@@ -228,7 +236,6 @@ test('P1-03 & P2-2: cold/live reconciliation avoids duplicate running user messa
 
     // Case 3: Cancel turn using the pre-persistence interruptibleTurnId while cold storage still lacks turn/end.
     await adapter.interrupt!(sessionId, stableInterruptId);
-    await slowPrompt;
 
     const afterInterrupt = await adapter.read(sessionId);
     assert.equal(afterInterrupt.session.activity?.state, 'interrupted');
@@ -250,7 +257,15 @@ test('P1-03 & P2-2: cold/live reconciliation avoids duplicate running user messa
     // Case 2: Two consecutive live turns with IDENTICAL user text (different requestIds) where ONLY the first
     // is persisted to SQLite -> repeated reads (3x) must NEVER re-consume turn 1 and drop turn 2!
     await adapter.send(sessionId, 'continue', [], undefined, { requestId: 'req-same-1' });
+    await waitFor(
+      () => adapter.read(sessionId),
+      (d) => d.session.activity?.state === 'idle' && d.turns?.length === 3,
+    );
     await adapter.send(sessionId, 'continue', [], undefined, { requestId: 'req-same-2' });
+    await waitFor(
+      () => adapter.read(sessionId),
+      (d) => d.session.activity?.state === 'idle' && d.turns?.length === 4,
+    );
 
     const db3 = new DatabaseSync(sqlitePath);
     try {
@@ -362,24 +377,28 @@ test('P1-04: synchronous interrupt inside turn.started, interrupt timeout reject
   });
   try {
     const first = await adapter2.create!(workDir, 'Warmup ok');
-    const hungSettled = adapter2
-      .send(first.nativeId, 'Hang forever [IGNORE_CANCEL]', [], undefined, {
+    await waitFor(
+      () => adapter2.read(first.nativeId),
+      (d) => d.session.activity?.state === 'idle',
+    );
+    const hungReceipt = await adapter2.send(
+      first.nativeId,
+      'Hang forever [IGNORE_CANCEL]',
+      [],
+      undefined,
+      {
         requestId: 'req-hang',
-      })
-      .then(
-        () => undefined,
-        (err: unknown) => err,
-      );
+      },
+    );
     const running = await waitFor(
       () => adapter2.read(first.nativeId),
       (d) => Boolean(d.interruptibleTurnId),
     );
+    assert.equal(running.interruptibleTurnId, hungReceipt.turnId);
     await assert.rejects(() => adapter2.interrupt!(first.nativeId, running.interruptibleTurnId!), {
       code: 'interrupt_timeout',
       status: 504,
     });
-    const hungError = await hungSettled;
-    assert.ok(hungError instanceof Error);
 
     // Session must NOT be permanently wedged on 409 session_in_use; next send reconnects cleanly!
     const recovered = await adapter2.send(
@@ -392,6 +411,10 @@ test('P1-04: synchronous interrupt inside turn.started, interrupt timeout reject
       },
     );
     assert.equal(recovered.nativeId, first.nativeId);
+    await waitFor(
+      () => adapter2.read(first.nativeId),
+      (d) => d.session.activity?.state === 'idle',
+    );
   } finally {
     await adapter2.close?.();
   }
@@ -536,13 +559,13 @@ test('P1-08 & P1-10: allow_always never projected, raw stderr never leaked on di
   });
   try {
     const created = await adapter1.create!(workDir, 'Warmup');
-    const approvalTurn = adapter1.send(
-      created.nativeId,
-      'Check [APPROVE] [ALLOW_ALWAYS]',
-      [],
-      undefined,
-      { requestId: 'req-always' },
+    await waitFor(
+      () => adapter1.read(created.nativeId),
+      (d) => d.session.activity?.state === 'idle',
     );
+    await adapter1.send(created.nativeId, 'Check [APPROVE] [ALLOW_ALWAYS]', [], undefined, {
+      requestId: 'req-always',
+    });
     const cards = await waitFor(
       () => adapter1.inspectApprovals!(created.nativeId),
       (list) => list.length === 1,
@@ -556,19 +579,21 @@ test('P1-08 & P1-10: allow_always never projected, raw stderr never leaked on di
       },
     );
     await adapter1.decideApproval!(created.nativeId, cards[0]!.key, 'accept');
-    await approvalTurn;
+    await waitFor(
+      () => adapter1.read(created.nativeId),
+      (d) => d.session.activity?.state === 'idle',
+    );
 
-    // P1-08b: Subprocess crash after writing sensitive stderr must NOT leak stderr into caller error message.
-    let caughtError: unknown;
-    try {
-      await adapter1.send(created.nativeId, 'Trigger [EMIT_STDERR_CRASH]', [], undefined, {
-        requestId: 'req-stderr',
-      });
-    } catch (error) {
-      caughtError = error;
-    }
-    assert.ok(caughtError instanceof Error);
-    assert.equal(caughtError.message.includes('SECRET_STDERR_MARKER_999'), false);
+    // P1-08b: Subprocess crash after writing sensitive stderr must NOT leak stderr into failure detail.
+    await adapter1.send(created.nativeId, 'Trigger [EMIT_STDERR_CRASH]', [], undefined, {
+      requestId: 'req-stderr',
+    });
+    const failedDetail = await waitFor(
+      () => adapter1.read(created.nativeId),
+      (d) => d.session.activity?.state === 'failed' && Boolean(d.lastFailure),
+    );
+    assert.ok(failedDetail.lastFailure);
+    assert.equal(failedDetail.lastFailure.detail.includes('SECRET_STDERR_MARKER_999'), false);
   } finally {
     await adapter1.close?.();
   }
@@ -690,6 +715,10 @@ test('P1-08 & P1-10: allow_always never projected, raw stderr never leaked on di
     const okCreated = await adapter3.create!(workDir, 'Allowed undefined tier', [], {
       serviceTier: undefined,
     } as Parameters<NonNullable<typeof adapter3.create>>[3]);
+    await waitFor(
+      () => adapter3.read(okCreated.nativeId),
+      (d) => d.session.activity?.state === 'idle',
+    );
     const listAfterValidCreate = (await adapter3.list()).map((s) => s.nativeId).sort();
     const recordBaseline = JSON.parse(await readFile(tierRecordFile, 'utf8')) as {
       newSessions: unknown[];

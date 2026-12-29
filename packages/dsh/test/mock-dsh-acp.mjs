@@ -249,6 +249,23 @@ async function handlePrompt(id, params) {
       return;
     }
 
+    if (text.includes('[DELAY]')) {
+      emit({
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-delay',
+        content: { type: 'text', text: 'Slow step ' },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      emit({
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-delay',
+        content: { type: 'text', text: 'complete.' },
+      });
+      session.inflight = undefined;
+      respond(id, { stopReason: 'end_turn' });
+      return;
+    }
+
     if (text.includes('[SLOW]')) {
       emit({
         sessionUpdate: 'agent_thought_chunk',

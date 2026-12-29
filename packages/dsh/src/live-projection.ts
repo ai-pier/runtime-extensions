@@ -6,7 +6,6 @@ import type {
   Decision,
   Message,
   NativeSession,
-  NativeStreamUpdate,
   ReplySettings,
   SessionTurnFailure,
   StepStatus,
@@ -64,8 +63,7 @@ export interface LiveTurnState {
   completedAt?: string;
   failure?: SessionTurnFailure;
   cancelling: boolean;
-  onStream?: (update: NativeStreamUpdate) => void;
-  activeStreamMessageId?: string;
+  textSegmentIndex: number;
   entries: Array<
     { kind: 'assistant'; item: LiveAssistantEntry } | { kind: 'tool'; item: LiveToolEntry }
   >;
@@ -117,8 +115,9 @@ function appendLiveEntries(
       const item = entry.item;
       const sig = `${item.kind === 'reasoning' ? 'reasoning' : 'text'}:${item.text}`;
       if (existingAssistantTexts.has(sig)) continue;
+      const isProvisionalText = turn.status === 'running' && item.kind === 'text';
       outMessages.push({
-        id: item.id,
+        id: isProvisionalText ? `live:${turnId}:${item.id}` : item.id,
         sourceMessageId: item.id,
         turnId,
         nativeType: item.kind === 'reasoning' ? 'assistant/reasoning' : 'assistant/message',
@@ -127,7 +126,7 @@ function appendLiveEntries(
         at: item.at,
         ...(item.kind === 'reasoning' && { presentation: { kind: 'reasoning' } }),
         ...(item.phase && { phase: item.phase }),
-        ...(turn.status === 'running' && item.kind === 'text' && { provisional: true }),
+        ...(isProvisionalText && { provisional: true }),
       });
     } else {
       const tool = entry.item;
@@ -339,8 +338,10 @@ export function mergeColdAndLive(
         ? { state: 'interrupted' }
         : lastRange?.status === 'failed'
           ? { state: 'failed' }
-          : (cold?.session.activity ??
-            (live?.lastFailure ? { state: 'failed' } : { state: 'idle' }));
+          : lastRange?.status === 'completed'
+            ? { state: 'idle' }
+            : (cold?.session.activity ??
+              (live?.lastFailure ? { state: 'failed' } : { state: 'idle' }));
 
   const liveCatalog = live?.configOptions
     ? parseDshConfigOptions(live.configOptions, supportsImageInput)

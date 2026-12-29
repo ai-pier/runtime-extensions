@@ -143,30 +143,30 @@ export function applyLiveSessionUpdate(
     const msgId =
       typeof update.messageId === 'string' && update.messageId
         ? update.messageId
-        : `${activeTurnId}:msg`;
+        : `${activeTurnId}:msg-${turn.textSegmentIndex}`;
     const key = `text:${msgId}`;
     let item = turn.assistantByKey.get(key);
     if (!item) {
       item = { id: `${activeTurnId}:text:${msgId}`, kind: 'text', text, at: now };
       turn.assistantByKey.set(key, item);
       turn.entries.push({ kind: 'assistant', item });
-      turn.activeStreamMessageId = item.id;
-      turn.onStream?.({ type: 'start', messageId: item.id, text });
     } else {
       item.text += text;
-      turn.onStream?.({ type: 'delta', messageId: item.id, text });
     }
+    // Stream exclusively through turn-anchored liveText (same contract as Codex):
+    // DSH ACP chunks do not carry the cold storage assistant/message UUID, so
+    // submission-anchored onStream rows could never retire once cold history loads.
     publish({
       nativeId: session.nativeId,
       scope: 'messages',
       changedTurn: activeTurnId,
       liveText: {
-        ...(turn.clientMessageId && { inputId: turn.clientMessageId }),
         turnId: activeTurnId,
         itemId: item.id,
         observerId,
         fromStart: true,
         text: item.text,
+        ...(item.phase && { phase: item.phase }),
       },
     });
     return;
@@ -178,11 +178,14 @@ export function applyLiveSessionUpdate(
         ? update.toolCallId
         : `call-${turn.entries.length}`;
     const name = typeof update.title === 'string' && update.title ? update.title : 'tool';
+    let hadPriorText = false;
     for (const entry of turn.entries) {
       if (entry.kind === 'assistant' && entry.item.kind === 'text') {
         entry.item.phase = 'commentary';
+        hadPriorText = true;
       }
     }
+    if (hadPriorText) turn.textSegmentIndex++;
     let tool = turn.toolByCallId.get(callId);
     if (!tool) {
       tool = {

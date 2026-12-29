@@ -75,9 +75,6 @@ export function disconnectAllLiveSessions(
           agent: 'dsh',
         });
         session.lastFailure = turn.failure;
-        turn.onStream?.({ type: 'turnFailed', turnId: settledTurnId });
-      } else {
-        turn.onStream?.({ type: 'interrupted' });
       }
       session.completedTurns.push(turn);
       session.activeTurn = undefined;
@@ -276,15 +273,6 @@ export function settlePromptSuccess(
     if (lastEntry?.kind === 'assistant' && lastEntry.item.kind === 'text') {
       lastEntry.item.phase = 'final_answer';
     }
-    if (turn.activeStreamMessageId) {
-      turn.onStream?.({
-        type: 'complete',
-        messageId: turn.activeStreamMessageId,
-        sourceMessageId: turn.activeStreamMessageId,
-      });
-    }
-  } else {
-    turn.onStream?.({ type: 'interrupted' });
   }
   for (const pending of turn.approvals.values()) {
     pending.resolve({ outcome: { outcome: 'cancelled' } });
@@ -302,6 +290,7 @@ export function settlePromptSuccess(
       turnId: settledTurnId,
     },
   });
+  publish({ nativeId: session.nativeId, scope: 'session' });
   return settledTurnId;
 }
 
@@ -326,9 +315,6 @@ export function settlePromptError(
       agent: 'dsh',
     });
     session.lastFailure = turn.failure;
-    turn.onStream?.({ type: 'turnFailed', turnId: settledTurnId });
-  } else {
-    turn.onStream?.({ type: 'interrupted' });
   }
   for (const pending of turn.approvals.values()) {
     pending.resolve({ outcome: { outcome: 'cancelled' } });
@@ -346,4 +332,5 @@ export function settlePromptError(
       turnId: settledTurnId,
     },
   });
+  publish({ nativeId: session.nativeId, scope: 'session' });
 }

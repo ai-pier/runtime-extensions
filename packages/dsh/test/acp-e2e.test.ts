@@ -215,7 +215,7 @@ test('E2E ACP lifecycle: create + Pier MCP + model/effort + stream + approvals +
     assert.equal(models.controls?.model, true);
     assert.equal(models.controls?.effort, true);
 
-    // 3. create() with Pier MCP injection + model/effort selection + streaming.
+    // 3. create() with Pier MCP injection + model/effort selection + non-blocking Receipt + liveText streaming.
     const streamUpdates: NativeStreamUpdate[] = [];
     const createdReceipt = await adapter.create!(
       workDir,
@@ -230,10 +230,30 @@ test('E2E ACP lifecycle: create + Pier MCP + model/effort + stream + approvals +
     );
     assert.ok(createdReceipt.nativeId.startsWith('dsh-live-'));
     assert.equal(createdReceipt.clientMessageId, 'req-create-1');
-    assert.ok(createdReceipt.turnId);
-    assert.ok(streamUpdates.some((u) => u.type === 'start'));
-    assert.ok(streamUpdates.some((u) => u.type === 'complete'));
+    assert.equal(createdReceipt.turnId, 'turn-1');
     assert.equal(adapter.pierMcpAccess!(createdReceipt.nativeId), 'read-write');
+
+    const createdDetail = await waitFor(
+      () => adapter.read(createdReceipt.nativeId),
+      (d) =>
+        d.session.activity?.state === 'idle' &&
+        d.messages.some(
+          (m) =>
+            m.role === 'assistant' &&
+            m.phase === 'final_answer' &&
+            m.text.includes('Hello DSH ACP'),
+        ),
+    );
+    // DSH streams exclusively via turn-anchored liveText (zero synthetic submission onStream rows).
+    assert.equal(streamUpdates.length, 0);
+    assert.ok(
+      changes.some(
+        (c) =>
+          c.nativeId === createdReceipt.nativeId &&
+          c.liveText?.turnId === 'turn-1' &&
+          c.liveText.text.includes('Hello DSH ACP'),
+      ),
+    );
 
     const recordAfterCreate = JSON.parse(await readFile(recordFile, 'utf8')) as {
       pid: number;
@@ -261,7 +281,6 @@ test('E2E ACP lifecycle: create + Pier MCP + model/effort + stream + approvals +
       ),
     );
 
-    const createdDetail = await adapter.read(createdReceipt.nativeId);
     assert.equal(createdDetail.canConfigureReply, true);
     assert.deepEqual(createdDetail.replySelection, {
       model: 'deepseek-official/deepseek-reasoner',
@@ -288,15 +307,9 @@ test('E2E ACP lifecycle: create + Pier MCP + model/effort + stream + approvals +
     );
 
     // 4. Native approval: approve flow + unsupported 'always' rejection.
-    const approvePromise = adapter.send(
-      createdReceipt.nativeId,
-      'Please run [APPROVE]',
-      [],
-      undefined,
-      {
-        requestId: 'req-approve-1',
-      },
-    );
+    await adapter.send(createdReceipt.nativeId, 'Please run [APPROVE]', [], undefined, {
+      requestId: 'req-approve-1',
+    });
     const approvals1 = await waitFor(
       () => adapter.inspectApprovals!(createdReceipt.nativeId),
       (list) => list.length === 1,
@@ -311,38 +324,47 @@ test('E2E ACP lifecycle: create + Pier MCP + model/effort + stream + approvals +
       { code: 'approval_choice_unsupported', status: 409 },
     );
     await adapter.decideApproval!(createdReceipt.nativeId, approvals1[0]!.key, 'accept');
-    await approvePromise;
 
-    const afterApprove = await adapter.read(createdReceipt.nativeId);
+    const afterApprove = await waitFor(
+      () => adapter.read(createdReceipt.nativeId),
+      (d) =>
+        d.session.activity?.state === 'idle' &&
+        d.messages.some((m) => m.text === 'Command ran after approval.'),
+    );
     assert.ok(afterApprove.messages.some((m) => m.text === 'Command ran after approval.'));
 
     // 5. Native approval: decline flow.
-    const declinePromise = adapter.send(
-      createdReceipt.nativeId,
-      'Try again [APPROVE]',
-      [],
-      undefined,
-      {
-        requestId: 'req-decline-1',
-      },
-    );
+    await adapter.send(createdReceipt.nativeId, 'Try again [APPROVE]', [], undefined, {
+      requestId: 'req-decline-1',
+    });
     const approvals2 = await waitFor(
       () => adapter.inspectApprovals!(createdReceipt.nativeId),
       (list) => list.length === 1,
     );
     await adapter.decideApproval!(createdReceipt.nativeId, approvals2[0]!.key, 'decline');
-    await declinePromise;
-    const afterDecline = await adapter.read(createdReceipt.nativeId);
+    const afterDecline = await waitFor(
+      () => adapter.read(createdReceipt.nativeId),
+      (d) =>
+        d.session.activity?.state === 'idle' &&
+        d.messages.some((m) => m.text === 'Command was declined.'),
+    );
     assert.ok(afterDecline.messages.some((m) => m.text === 'Command was declined.'));
 
-    // 6. Running turn: canConfigureReply stays true, steer/concurrent send reject 409, interrupt cancels cleanly.
-    const slowPromise = adapter.send(createdReceipt.nativeId, 'Long task [SLOW]', [], undefined, {
-      requestId: 'req-slow-1',
-    });
+    // 6. Running turn: send() returns immediately, canConfigureReply stays true, steer/concurrent send reject 409, interrupt cancels cleanly.
+    const slowReceipt = await adapter.send(
+      createdReceipt.nativeId,
+      'Long task [SLOW]',
+      [],
+      undefined,
+      {
+        requestId: 'req-slow-1',
+      },
+    );
     const runningDetail = await waitFor(
       () => adapter.read(createdReceipt.nativeId),
       (d) => Boolean(d.interruptibleTurnId),
     );
+    assert.equal(runningDetail.interruptibleTurnId, slowReceipt.turnId);
     assert.equal(runningDetail.session.activity?.state, 'running');
     assert.equal(runningDetail.canConfigureReply, true);
 
@@ -370,7 +392,6 @@ test('E2E ACP lifecycle: create + Pier MCP + model/effort + stream + approvals +
     });
 
     await adapter.interrupt!(createdReceipt.nativeId, runningDetail.interruptibleTurnId!);
-    await slowPromise;
     assert.ok(changes.some((c) => c.transition?.type === 'turn.interrupted'));
 
     // 7. Cross-process session/resume: cold persisted Turn 1 + live Turn 2 splice cleanly!
@@ -382,7 +403,13 @@ test('E2E ACP lifecycle: create + Pier MCP + model/effort + stream + approvals +
       { requestId: 'req-resume-1' },
     );
     assert.equal(resumedReceipt.nativeId, coldSessionId);
-    const spliced = await adapter.read(coldSessionId);
+    assert.equal(resumedReceipt.turnId, 'turn-2');
+    const spliced = await waitFor(
+      () => adapter.read(coldSessionId),
+      (d) =>
+        d.session.activity?.state === 'idle' &&
+        d.messages.some((m) => m.role === 'assistant' && m.text.includes('Resumed live prompt')),
+    );
     assert.equal(spliced.turns?.length, 2);
     assert.ok(spliced.messages.some((m) => m.role === 'user' && m.text === 'Persisted turn 1'));
     assert.ok(
@@ -434,18 +461,18 @@ test('unexpected ACP disconnect marks staleApproval and settles hanging prompt c
 
   try {
     const first = await adapter.create!(workDir, 'Warmup turn');
-    const crashPromise = adapter.send(
-      first.nativeId,
-      'Trigger [CRASH_ON_APPROVAL]',
-      [],
-      undefined,
-      {
-        requestId: 'req-crash',
-      },
+    await waitFor(
+      () => adapter.read(first.nativeId),
+      (d) => d.session.activity?.state === 'idle',
     );
-    await assert.rejects(() => crashPromise, { code: 'dsh_disconnected', status: 503 });
+    await adapter.send(first.nativeId, 'Trigger [CRASH_ON_APPROVAL]', [], undefined, {
+      requestId: 'req-crash',
+    });
 
-    const afterCrash = await adapter.read(first.nativeId);
+    const afterCrash = await waitFor(
+      () => adapter.read(first.nativeId),
+      (d) => d.session.activity?.state === 'failed' && Boolean(d.staleApproval?.at),
+    );
     assert.ok(afterCrash.staleApproval?.at);
     assert.equal(afterCrash.approvals, undefined);
     assert.equal(afterCrash.session.activity?.state, 'failed');
@@ -487,8 +514,15 @@ test('image input support, repeated identical user turns, and file-watcher obser
       { requestId: 'req-img-1' },
     );
     assert.equal(adapter.supportsImageInput, true);
+    await waitFor(
+      () => adapter.read(created.nativeId),
+      (d) => d.session.activity?.state === 'idle',
+    );
     await adapter.send(created.nativeId, 'continue', [], undefined, { requestId: 'req-repeat-2' });
-    const detail = await adapter.read(created.nativeId);
+    const detail = await waitFor(
+      () => adapter.read(created.nativeId),
+      (d) => d.session.activity?.state === 'idle' && d.turns?.length === 2,
+    );
     assert.equal(detail.turns?.length, 2);
 
     // External write to SQLite triggers chokidar storage observer and publishes NativeChange.

@@ -59,6 +59,13 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+function isPureSystemReminder(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    trimmed.length > 0 && /^(?:<system-reminder>[\s\S]*?<\/system-reminder>\s*)+$/i.test(trimmed)
+  );
+}
+
 function asBlocks(value: unknown): ContentBlockLike[] {
   return Array.isArray(value) ? (value as ContentBlockLike[]) : [];
 }
@@ -275,7 +282,7 @@ export function buildDshTranscript(
             text,
             ...(at && { at }),
           });
-        } else if (!proseOnly && text.trim()) {
+        } else if (!proseOnly && text.trim() && !isPureSystemReminder(text)) {
           messages.push({
             id: `dsh:${event.seq}:ctx`,
             sourceMessageId: msgId,
