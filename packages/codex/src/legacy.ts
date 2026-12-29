@@ -54,6 +54,12 @@ interface PermissionCacheEntry {
   revision: string;
   fingerprint?: RolloutFingerprint;
   permissionMode?: string;
+  serviceTier?: string;
+}
+
+export interface RolloutTurnContext {
+  permissionMode?: string;
+  serviceTier?: string;
 }
 
 interface InFlightRead<T> {
@@ -71,7 +77,7 @@ export class LegacyHistory {
   private readonly permissionCache = new LRUCache<string, PermissionCacheEntry>({ max: 64 });
   private readonly legacyInFlight = new Map<string, InFlightRead<Map<string, TurnFacts>>>();
   private readonly planInFlight = new Map<string, InFlightRead<Map<string, Call[]>>>();
-  private readonly permissionInFlight = new Map<string, InFlightRead<string | undefined>>();
+  private readonly permissionInFlight = new Map<string, InFlightRead<RolloutTurnContext>>();
 
   constructor(home: string) {
     this.home = home;
@@ -145,16 +151,23 @@ export class LegacyHistory {
     };
   }
 
-  async readPermissionMode(t: Thread, bypassCache = false): Promise<string | undefined> {
+  async readTurnContext(t: Thread, bypassCache = false): Promise<RolloutTurnContext> {
     const located = await this.resolveRollout(t);
-    if (!located) return undefined;
+    if (!located) return {};
     const { file, dev, ino, size, revision } = located;
     const cached = bypassCache ? this.permissionCache.peek(file) : this.permissionCache.get(file);
-    if (cached?.revision === revision) return cached.permissionMode;
-    if (bypassCache) return (await readPermissionModeSnapshot(file, size)).permissionMode;
+    if (cached?.revision === revision) {
+      return { permissionMode: cached.permissionMode, serviceTier: cached.serviceTier };
+    }
+    if (bypassCache) {
+      const snapshot = await readPermissionModeSnapshot(file, size);
+      return { permissionMode: snapshot.permissionMode, serviceTier: snapshot.serviceTier };
+    }
     return this.runSerialized(this.permissionInFlight, file, revision, async () => {
       const latest = this.permissionCache.get(file);
-      if (latest?.revision === revision) return latest.permissionMode;
+      if (latest?.revision === revision) {
+        return { permissionMode: latest.permissionMode, serviceTier: latest.serviceTier };
+      }
       const incremental =
         latest &&
         latest.dev === dev &&
@@ -162,7 +175,11 @@ export class LegacyHistory {
         size > latest.size &&
         latest.fingerprint &&
         size >= latest.fingerprint.completeOffset
-          ? { fingerprint: latest.fingerprint, permissionMode: latest.permissionMode }
+          ? {
+              fingerprint: latest.fingerprint,
+              permissionMode: latest.permissionMode,
+              serviceTier: latest.serviceTier,
+            }
           : undefined;
       const snapshot = await readPermissionModeSnapshot(file, size, incremental);
       this.permissionCache.set(file, {
@@ -172,9 +189,14 @@ export class LegacyHistory {
         revision,
         fingerprint: snapshot.fingerprint,
         permissionMode: snapshot.permissionMode,
+        serviceTier: snapshot.serviceTier,
       });
-      return snapshot.permissionMode;
+      return { permissionMode: snapshot.permissionMode, serviceTier: snapshot.serviceTier };
     });
+  }
+
+  async readPermissionMode(t: Thread, bypassCache = false): Promise<string | undefined> {
+    return (await this.readTurnContext(t, bypassCache)).permissionMode;
   }
 
   private async facts(t: Thread, bypassCache = false) {

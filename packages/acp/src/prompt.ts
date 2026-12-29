@@ -67,7 +67,15 @@ interface PromptContext {
     rawSessionId: string,
     update: AcpSessionUpdate,
   ) => boolean;
+  reconnectForSettings?: (entry: ManagedSession) => Promise<void>;
 }
+
+const NON_RECOVERABLE_SETTINGS_CODES = new Set([
+  'reply_settings_invalid',
+  'reply_settings_unavailable',
+  'image_input_unavailable',
+  'permission_mode_unavailable',
+]);
 
 export function createPromptHandler({
   label,
@@ -81,6 +89,7 @@ export function createPromptHandler({
   readPreferredMode,
   rememberPreferredMode,
   routeInFlightLoadUpdate,
+  reconnectForSettings,
 }: PromptContext) {
   function admitTurn(entry: ManagedSession, turn: Turn) {
     if (turn.admitted) return;
@@ -376,6 +385,7 @@ export function createPromptHandler({
     settings?: ReplySettings,
     requestId?: string,
     onStream?: Turn['onStream'],
+    canReconnectForSettings = false,
   ): Promise<Receipt> {
     if (entry.turn || entry.configuring)
       throw new PierError('send_in_progress', '这段会话已有轮次正在执行。', 409);
@@ -386,12 +396,28 @@ export function createPromptHandler({
     if (effectiveSettings) {
       entry.configuring = true;
       try {
-        await applySessionSettings(
-          entry,
-          effectiveSettings,
-          images.length > 0,
-          Boolean(explicitMode),
-        );
+        try {
+          await applySessionSettings(
+            entry,
+            effectiveSettings,
+            images.length > 0,
+            Boolean(explicitMode),
+          );
+        } catch (error) {
+          const canRetry =
+            canReconnectForSettings &&
+            Boolean(reconnectForSettings) &&
+            Boolean(effectiveSettings.model || effectiveSettings.effort) &&
+            !(error instanceof PierError && NON_RECOVERABLE_SETTINGS_CODES.has(error.code));
+          if (!canRetry) throw error;
+          await reconnectForSettings!(entry);
+          await applySessionSettings(
+            entry,
+            effectiveSettings,
+            images.length > 0,
+            Boolean(explicitMode),
+          );
+        }
       } finally {
         entry.configuring = false;
       }

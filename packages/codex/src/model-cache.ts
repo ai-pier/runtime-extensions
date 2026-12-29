@@ -8,7 +8,18 @@ import {
   type SessionProviderResolver,
 } from '@ai-pier/core';
 import { decode, nativeModel, type FullThread } from './protocol.ts';
+import {
+  isAllowedCodexServiceTier,
+  normalizeCodexServiceTierId,
+  normalizeNativeCodexServiceTiers,
+  readReplyServiceTier,
+  type ReplyModelsWithServiceTiers,
+  type ReplyModelWithServiceTiers,
+  type ReplySettingsWithServiceTier,
+} from './service-tier.ts';
 import type { CodexRpc } from './transport.ts';
+
+export { resolveCodexProxyServiceTier } from './service-tier.ts';
 
 export const DEFAULT_CODEX_MODEL_FRESH_TTL_MS = 10 * 60_000;
 export const DEFAULT_CODEX_MODEL_STALE_TTL_MS = 60 * 60_000;
@@ -34,7 +45,7 @@ export interface CodexModelCache {
   read(rpc: CodexRpc, options?: CodexModelReadOptions): Promise<CodexModelCatalogBase>;
   readForThread(
     rpc: CodexRpc,
-    thread?: Pick<FullThread, 'model' | 'reasoningEffort'>,
+    thread?: Pick<FullThread, 'model' | 'reasoningEffort' | 'serviceTier'>,
     options?: CodexModelReadOptions,
   ): Promise<ReplyModels>;
   clear(): void;
@@ -87,7 +98,7 @@ export async function fetchCodexModelCatalog(rpc: CodexRpc): Promise<CodexModelC
     }
   } while (cursor !== null);
 
-  const models = new Map<string, ReplyModels['models'][number]>();
+  const models = new Map<string, ReplyModelWithServiceTiers>();
   for (const entry of entries) {
     if (entry.hidden || models.has(entry.model)) continue;
     const efforts = entry.supportedReasoningEfforts.map((effort) => ({
@@ -95,6 +106,11 @@ export async function fetchCodexModelCatalog(rpc: CodexRpc): Promise<CodexModelC
       description: effort.description,
     }));
     const effortKinds = classifyCodexEffortKinds(efforts);
+    const serviceTiers = normalizeNativeCodexServiceTiers(
+      entry.serviceTiers,
+      entry.additionalSpeedTiers,
+    );
+    const defaultServiceTier = normalizeCodexServiceTierId(entry.defaultServiceTier);
     models.set(entry.model, {
       id: entry.model,
       name: entry.displayName,
@@ -104,6 +120,8 @@ export async function fetchCodexModelCatalog(rpc: CodexRpc): Promise<CodexModelC
         defaultEffort: entry.defaultReasoningEffort,
         defaultSource: 'native' as const,
       }),
+      ...(serviceTiers.length > 0 && { serviceTiers }),
+      ...(defaultServiceTier && { defaultServiceTier }),
       acceptsImages: !entry.inputModalities || entry.inputModalities.includes('image'),
     });
   }
@@ -115,23 +133,30 @@ export async function fetchCodexModelCatalog(rpc: CodexRpc): Promise<CodexModelC
 
 export function attachCodexCurrent(
   base: CodexModelCatalogBase,
-  thread?: Pick<FullThread, 'model' | 'reasoningEffort'>,
+  thread?: Pick<FullThread, 'model' | 'reasoningEffort' | 'serviceTier'>,
 ): ReplyModels {
-  return {
+  const serviceTier = normalizeCodexServiceTierId(thread?.serviceTier);
+  const current: ReplySettingsWithServiceTier | undefined =
+    thread?.model || serviceTier
+      ? {
+          ...(thread?.model && {
+            model: thread.model,
+            ...(thread.reasoningEffort && { effort: thread.reasoningEffort }),
+          }),
+          ...(serviceTier && { serviceTier }),
+        }
+      : undefined;
+  const catalog: ReplyModelsWithServiceTiers = {
     controls: base.controls,
     models: base.models,
-    ...(thread?.model && {
-      current: {
-        model: thread.model,
-        ...(thread.reasoningEffort && { effort: thread.reasoningEffort }),
-      },
-    }),
+    ...(current && { current }),
   };
+  return catalog;
 }
 
 export function attachProxyCurrent(
   catalog: ReplyModels,
-  thread?: Pick<FullThread, 'model' | 'reasoningEffort'>,
+  thread?: Pick<FullThread, 'model' | 'reasoningEffort' | 'serviceTier'>,
 ): ReplyModels {
   const currentModel = catalog.current?.model ?? thread?.model ?? undefined;
   if (!currentModel) return catalog;
@@ -145,14 +170,25 @@ export function attachProxyCurrent(
     activeModel?.efforts.some((entry) => entry.id === candidateEffort)
       ? candidateEffort
       : undefined;
-  const { effort: _droppedEffort, ...restCurrent } = catalog.current ?? {};
+  const candidateServiceTier =
+    readReplyServiceTier(catalog.current) ?? normalizeCodexServiceTierId(thread?.serviceTier);
+  const validServiceTier = isAllowedCodexServiceTier(activeModel, candidateServiceTier)
+    ? candidateServiceTier
+    : undefined;
+  const {
+    effort: _droppedEffort,
+    serviceTier: _droppedServiceTier,
+    ...restCurrent
+  } = (catalog.current ?? {}) as ReplySettingsWithServiceTier;
+  const nextCurrent: ReplySettingsWithServiceTier = {
+    ...restCurrent,
+    model: currentModel,
+    ...(validEffort && { effort: validEffort }),
+    ...(validServiceTier && { serviceTier: validServiceTier }),
+  };
   return {
     ...catalog,
-    current: {
-      ...restCurrent,
-      model: currentModel,
-      ...(validEffort && { effort: validEffort }),
-    },
+    current: nextCurrent,
   };
 }
 

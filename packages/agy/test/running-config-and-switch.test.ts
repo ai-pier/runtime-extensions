@@ -1,0 +1,172 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { PierError } from '@ai-pier/core';
+import { createAgyAdapter } from '../src/index.ts';
+import type { AgyRpc } from '../src/transport.ts';
+import { sampleModels, seedSummaryDb } from './cli-fixture.ts';
+
+test('Agy CLI keeps canConfigureReply and replyModels available during active turn and reconnects when live config switch fails', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'pier-agy-running-config-'));
+  const cwd = join(profile, 'workspace');
+  await mkdir(cwd, { recursive: true });
+  t.after(() => rm(profile, { recursive: true, force: true }));
+
+  const sessionId = randomUUID();
+  seedSummaryDb(profile, [
+    { id: sessionId, cwd, title: 'Live Agy', updatedAt: '2026-12-29T10:00:00.000Z' },
+  ]);
+
+  let releasePrompt: (() => void) | undefined;
+  let resumeCount = 0;
+  let failNextLiveSetOption = false;
+  const setOptionCalls: Array<{ configId: string; value: string }> = [];
+  const observers = new Set<(frame: Record<string, unknown> | null) => void>();
+
+  const rpc: AgyRpc = {
+    async request(method, params) {
+      const p = (params ?? {}) as Record<string, unknown>;
+      if (method === 'session/resume') {
+        resumeCount += 1;
+        return {
+          sessionId,
+          configOptions: [
+            {
+              id: 'model',
+              category: 'model',
+              currentValue: 'gemini-4-neon',
+              options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+            },
+            {
+              id: 'thought_level',
+              category: 'thought_level',
+              currentValue: 'high',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === 'session/load') {
+        return { sessionId };
+      }
+      if (method === 'session/close') return {};
+      if (method === 'session/set_config_option') {
+        setOptionCalls.push({ configId: String(p.configId), value: String(p.value) });
+        if (failNextLiveSetOption) {
+          failNextLiveSetOption = false;
+          throw new PierError(
+            'agy_protocol',
+            'Mid-session thought_level switch requires resume.',
+            502,
+          );
+        }
+        return {
+          configOptions: [
+            {
+              id: 'model',
+              category: 'model',
+              currentValue: 'gemini-4-neon',
+              options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+            },
+            {
+              id: 'thought_level',
+              category: 'thought_level',
+              currentValue: String(p.value),
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === 'session/prompt') {
+        if (!releasePrompt) {
+          for (const observer of observers) {
+            observer({
+              method: 'session/update',
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  content: { type: 'text', text: 'working...' },
+                },
+              },
+            });
+          }
+          await new Promise<void>((resolve) => {
+            releasePrompt = resolve;
+          });
+        }
+        return { stopReason: 'end_turn' };
+      }
+      throw new Error(`Unexpected RPC method: ${method}`);
+    },
+    notify() {},
+    respond() {},
+    respondError() {},
+    observe(listener) {
+      observers.add(listener);
+      return () => observers.delete(listener);
+    },
+    async close() {},
+  };
+
+  const adapter = createAgyAdapter({
+    profile,
+    rpc,
+    listModels: async () => sampleModels,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => adapter.close?.());
+
+  // 1. Start a turn and verify active turn exposes canConfigureReply: true and allows replyModels()
+  const turn1Req = randomUUID();
+  const turn1 = await adapter.send(sessionId, 'first turn', [], undefined, {
+    requestId: turn1Req,
+  });
+  assert.equal(turn1.clientMessageId, turn1Req);
+  const runningDetail = await adapter.read(sessionId);
+  assert.equal(runningDetail.canConfigureReply, true);
+  assert.ok(runningDetail.interruptibleTurnId);
+  const runningCatalog = await adapter.replyModels!(sessionId);
+  assert.equal(runningCatalog.models[0]?.id, 'gemini-4-neon');
+
+  // Finish turn 1
+  releasePrompt!();
+  await t.waitFor(
+    async () => {
+      const settled = await adapter.read(sessionId);
+      assert.equal(settled.interruptibleTurnId, undefined);
+    },
+    { interval: 10, timeout: 3000 },
+  );
+
+  // 2. On next turn, simulate live set_config_option rejection -> adapter unloads, resumes, and retries
+  assert.equal(resumeCount, 1);
+  failNextLiveSetOption = true;
+  await adapter.send(
+    sessionId,
+    'second turn with low effort',
+    [],
+    { effort: 'low' },
+    { requestId: randomUUID() },
+  );
+  assert.equal(
+    resumeCount,
+    2,
+    'adapter must cleanly unload + resume when live config switch fails',
+  );
+  assert.deepEqual(setOptionCalls, [
+    { configId: 'thought_level', value: 'low' },
+    { configId: 'thought_level', value: 'low' },
+  ]);
+  const updated = await adapter.read(sessionId);
+  assert.equal(updated.replySelection?.effort, 'low');
+});

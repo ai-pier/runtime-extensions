@@ -36,6 +36,7 @@ interface Dependencies {
   modelsFor: ReturnType<typeof createReplyModelReader>;
   permissionModes: ReturnType<typeof createPermissionReader>;
   rememberedPermissions: LRUCache<string, string>;
+  rememberedSettings: LRUCache<string, { model?: string; effort?: string }>;
   resolveProviderLaunch: ReturnType<typeof providerResolver>;
   assertOpen(): void;
   isClosed(): boolean;
@@ -62,6 +63,7 @@ export function createWriters({
   modelsFor,
   permissionModes,
   rememberedPermissions,
+  rememberedSettings,
   resolveProviderLaunch,
   assertOpen,
   isClosed,
@@ -106,6 +108,34 @@ export function createWriters({
 
   function activeTurn(nativeId: string) {
     return retained.get(nativeId)?.process.activeTurnId;
+  }
+
+  function activeSettings(nativeId: string) {
+    const fields = retained.get(nativeId)?.identityFields;
+    if (!fields || (!fields.model && !fields.effort)) return undefined;
+    return {
+      ...(fields.model && { model: fields.model }),
+      ...(fields.effort && { effort: fields.effort }),
+    };
+  }
+
+  function rememberModelAndEffort(
+    nativeId: string,
+    settings: Pick<ReplySettings, 'model' | 'effort'> | undefined,
+  ) {
+    if (!settings?.model && !settings?.effort) return;
+    rememberedSettings.set(nativeId, {
+      ...(settings.model && { model: settings.model }),
+      ...(settings.effort && { effort: settings.effort }),
+    });
+  }
+
+  async function recycleIdleRetained(nativeId: string, entry: RetainedEntry) {
+    clearTimeout(entry.timeout);
+    entry.timeout = undefined;
+    await entry.process.close();
+    await entry.finished?.catch(() => undefined);
+    if (retained.get(nativeId) === entry) retained.delete(nativeId);
   }
 
   async function target(nativeId: string, turnId: string, newInputId?: string) {
@@ -197,6 +227,10 @@ export function createWriters({
         if (currentPermission) {
           rememberedPermissions.set(id, currentPermission);
         }
+        rememberModelAndEffort(id, {
+          model: writer.identityFields.model ?? effectiveSettings?.model,
+          effort: writer.identityFields.effort ?? effectiveSettings?.effort,
+        });
         onAdmitted?.(receipt);
         resolve(receipt);
       };
@@ -224,6 +258,10 @@ export function createWriters({
           if (settledPermission) {
             rememberedPermissions.set(boundId, settledPermission);
           }
+          rememberModelAndEffort(boundId, {
+            model: writer.identityFields.model ?? effectiveSettings?.model,
+            effort: writer.identityFields.effort ?? effectiveSettings?.effort,
+          });
           if (!writer.process.ready) {
             await writer.process.close();
             return receipt;
@@ -329,13 +367,40 @@ export function createWriters({
     let releaseTransferred = false;
     try {
       if (options.quotaScope && !launchProvider.isProxy) await quota.account(session.cwd, nativeId);
-      if (!launchProvider.isProxy && (settings?.model || settings?.effort))
-        validateReplySettings(await modelsFor(session.cwd), settings, !!images?.length);
+      const priorFields = retained.get(nativeId)?.identityFields;
+      const priorSelection = rememberedSettings.get(nativeId);
+      const priorModel = priorFields?.model ?? priorSelection?.model;
+      const priorEffort = priorFields?.effort ?? priorSelection?.effort;
+      const inheritedModel = settings?.model ?? priorModel;
+      const modelChanged = Boolean(settings?.model && settings.model !== priorModel);
+      const inheritedEffort = settings?.effort ?? (!modelChanged ? priorEffort : undefined);
+      if (!launchProvider.isProxy && (settings?.model || settings?.effort)) {
+        const catalog = await modelsFor(session.cwd);
+        const validationModel =
+          settings.model ??
+          catalog.current?.model ??
+          priorModel ??
+          catalog.models.find((entry) => entry.isDefault)?.id;
+        const catalogForValidation =
+          validationModel && !catalog.current?.model
+            ? { ...catalog, current: { ...catalog.current, model: validationModel } }
+            : catalog;
+        validateReplySettings(
+          catalogForValidation,
+          { ...settings, ...(inheritedModel && !settings.model && { model: inheritedModel }) },
+          !!images?.length,
+        );
+      }
       const effectivePermission = settings?.permissionMode ?? rememberedPermissions.get(nativeId);
       const baseSettings: ReplySettings | undefined =
-        effectivePermission && !settings?.permissionMode
-          ? { ...settings, permissionMode: effectivePermission }
-          : settings;
+        settings || effectivePermission || inheritedModel || inheritedEffort
+          ? {
+              ...settings,
+              ...(inheritedModel && { model: inheritedModel }),
+              ...(inheritedEffort && { effort: inheritedEffort }),
+              ...(effectivePermission && { permissionMode: effectivePermission }),
+            }
+          : undefined;
       const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
         ? await resolveClaudeProxySettings(
             providers,
@@ -384,11 +449,11 @@ export function createWriters({
         };
         const identity = buildWriterIdentity(identityFields);
         let entry = retained.get(nativeId);
-        if (entry && !entry.process.ready) {
+        if (entry && entry.process.running) {
           throw new PierError('send_in_progress', '原会话当前无法接收下一轮。', 409);
         }
-        if (entry && entry.identity !== identity) {
-          await entry.process.close();
+        if (entry && (!entry.process.ready || entry.identity !== identity)) {
+          await recycleIdleRetained(nativeId, entry);
           const fresh = await accessFor(await readInventory(), session);
           assertOpen();
           checkIdle();
@@ -437,8 +502,17 @@ export function createWriters({
           isProxy: launchProvider.isProxy,
         });
       }
-      if (retained.has(nativeId))
-        throw new PierError('send_in_progress', '原会话仍由当前发送进程持有。', 409);
+      const existingRetained = retained.get(nativeId);
+      if (existingRetained) {
+        if (existingRetained.process.running) {
+          throw new PierError('send_in_progress', '原会话仍由当前发送进程持有。', 409);
+        }
+        await recycleIdleRetained(nativeId, existingRetained);
+        const fresh = await accessFor(await readInventory(), session);
+        assertOpen();
+        checkIdle();
+        if (fresh.mode === 'read-only') throw new PierError('read_only', fresh.reason, 409);
+      }
       const hold = holdSession(nativeId);
       try {
         // Without a client UUID only a single new prompt can identify this submission.
@@ -461,6 +535,7 @@ export function createWriters({
         if (effectiveSettings?.permissionMode) {
           rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
         }
+        rememberModelAndEffort(nativeId, effectiveSettings);
         return receipt;
       } finally {
         hold.release();
@@ -494,6 +569,7 @@ export function createWriters({
     setPermissionMode,
     accessFor,
     activeTurn,
+    activeSettings,
     ownsIdle,
     close,
   };

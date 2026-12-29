@@ -17,6 +17,7 @@ import {
 } from './protocol.ts';
 import {
   applySessionSettings,
+  applySessionSettingsWithReconnect,
   bindManagedSession,
   createActiveTurn,
   promptTransition,
@@ -487,12 +488,12 @@ export function createCommands({
       try {
         let rpc = acquired.rpc;
         const mcpAccess = mcp?.access(nativeId);
-        if (
+        const needInitialResume =
           !entry.loaded ||
           entry.mcpAccess !== mcpAccess ||
           entry.rpc !== rpc ||
-          Boolean(entry.rpcBypass) !== wantBypass
-        ) {
+          Boolean(entry.rpcBypass) !== wantBypass;
+        const resumeSession = async () => {
           if (entry.loaded) await unloadSession(entry);
           const prevSkip = entry.skipPermissions;
           const prevRpcBypass = entry.rpcBypass;
@@ -554,17 +555,27 @@ export function createCommands({
             const { permissionMode: _stale, ...rest } = entry.currentSettings;
             entry.currentSettings = rest;
           }
-        } else {
+          return { rpc, catalog };
+        };
+        if (needInitialResume) await resumeSession();
+        else {
           entry.skipPermissions = wantBypass;
           entry.unloadAfterTurn = false;
         }
         if (effectiveMode) entry.preferredMode = effectiveMode;
-
         const effectiveSettings =
           effectiveMode && !settings?.permissionMode
             ? { ...settings, permissionMode: effectiveMode }
             : settings;
-        await applySessionSettings(rpc, entry, catalog, recordAcpModels, effectiveSettings);
+        rpc = await applySessionSettingsWithReconnect({
+          rpc,
+          entry,
+          catalog,
+          recordAcpModels,
+          settings: effectiveSettings,
+          wasAlreadyLoaded: !needInitialResume,
+          reconnect: resumeSession,
+        });
 
         return await launchPromptTurn(
           rpc,

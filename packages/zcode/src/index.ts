@@ -32,9 +32,12 @@ export interface ZCodeAdapter extends Adapter {
 function validateInput(images?: readonly ReplyImage[], settings?: ReplySettings): void {
   if (images?.length)
     throw new PierError('image_input_unavailable', 'ZCode image upload is not supported yet.', 400);
+  const serviceTier = (settings as (ReplySettings & { serviceTier?: string }) | undefined)
+    ?.serviceTier;
   if (
     settings?.model ||
     settings?.effort ||
+    serviceTier ||
     settings?.permissionMode ||
     (settings?.provider && settings.provider !== 'native')
   )

@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import type {
-  NativeStreamUpdate,
-  PierMcpAccess,
-  ReplyImage,
-  ReplyModels,
-  ReplySettings,
-  SessionMcpProvider,
+import {
+  PierError,
+  type NativeStreamUpdate,
+  type PierMcpAccess,
+  type ReplyImage,
+  type ReplyModels,
+  type ReplySettings,
+  type SessionMcpProvider,
 } from '@ai-pier/core';
 import { agyFullAccessModeId, resolveAcpSelection, type AcpSessionInitResult } from './protocol.ts';
 import type {
@@ -153,5 +154,43 @@ export async function applySessionSettings(
     } else {
       entry.currentSettings = { ...entry.currentSettings, effort: resolved.effort };
     }
+  }
+}
+
+const NON_RECOVERABLE_SETTINGS_CODES = new Set([
+  'reply_settings_invalid',
+  'reply_settings_unavailable',
+  'image_input_unavailable',
+  'permission_mode_unavailable',
+]);
+
+export async function applySessionSettingsWithReconnect(params: {
+  rpc: AgyRpc;
+  entry: ManagedSession;
+  catalog: ReplyModels | undefined;
+  recordAcpModels: RecordAcpModels;
+  settings?: ReplySettings;
+  wasAlreadyLoaded: boolean;
+  reconnect: () => Promise<{ rpc: AgyRpc; catalog?: ReplyModels }>;
+}): Promise<AgyRpc> {
+  const { entry, recordAcpModels, settings, wasAlreadyLoaded, reconnect } = params;
+  try {
+    await applySessionSettings(params.rpc, entry, params.catalog, recordAcpModels, settings);
+    return params.rpc;
+  } catch (error) {
+    const canRetryAfterReconnect =
+      wasAlreadyLoaded &&
+      Boolean(settings?.model || settings?.effort) &&
+      !(error instanceof PierError && NON_RECOVERABLE_SETTINGS_CODES.has(error.code));
+    if (!canRetryAfterReconnect) throw error;
+    const reopened = await reconnect();
+    await applySessionSettings(
+      reopened.rpc,
+      entry,
+      reopened.catalog ?? params.catalog,
+      recordAcpModels,
+      settings,
+    );
+    return reopened.rpc;
   }
 }

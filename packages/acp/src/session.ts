@@ -239,7 +239,8 @@ export function buildDetailObservation(
       ...page,
       canReview: !!turn?.approvals.size,
       canConfigureReply:
-        !turn && (!!available.models.length || !!parsePermissionModesFromAcp(entry.config).length),
+        !turn?.approvals.size &&
+        (!!available.models.length || !!parsePermissionModesFromAcp(entry.config).length),
       ...(replySelection && { replySelection }),
       ...(turn && { interruptibleTurnId: turn.id }),
     },

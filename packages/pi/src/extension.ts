@@ -6,6 +6,7 @@ export { createPiAdapter, type PiAdapter, type PiOptions } from './index.ts';
 export { probePiCli, validatePiVersion, resolvePiLaunch } from './cli.ts';
 export default {
   protocolVersion: runtimeProtocolVersion,
+  hosting: 'broker' as const,
   id: 'pi',
   label: 'Pi',
   create(context) {

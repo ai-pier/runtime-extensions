@@ -140,6 +140,13 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     readPreferredMode: store.readPreferredMode,
     rememberPreferredMode: store.rememberPreferredMode,
     routeInFlightLoadUpdate: store.routeInFlightLoadUpdate,
+    reconnectForSettings: async (entry) => {
+      if (!capabilities?.supportsLoadSession && !capabilities?.supportsResumeSession) {
+        throw new PierError('session_resume_unavailable', 'ACP Agent 不支持重连恢复会话。', 409);
+      }
+      const rpc = await openRpc(tierFor(mcp?.access(entry.info.nativeId)));
+      await restore(entry, rpc, true);
+    },
   });
 
   async function openRpc(tier: McpTier = 'none'): Promise<AcpRpc> {
@@ -517,8 +524,19 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         await openRpc(tierFor(mcp?.access(nativeId)));
         checkImages(images);
       }
+      const priorEntry = locators.findByPublicId(source, nativeId);
+      const existing = priorEntry ? managed.get(priorEntry.rawSessionId) : undefined;
+      const wasAlreadyBound = Boolean(existing?.rpc && existing.rpc.closed !== true);
       const entry = await load(nativeId, true);
-      return prompt(entry, text, images, settings, context?.requestId, context?.onStream);
+      return prompt(
+        entry,
+        text,
+        images,
+        settings,
+        context?.requestId,
+        context?.onStream,
+        wasAlreadyBound,
+      );
     },
     async inspectApprovals(nativeId) {
       const { turn } = find(nativeId);

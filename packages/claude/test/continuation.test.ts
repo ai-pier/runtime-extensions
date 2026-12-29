@@ -205,7 +205,7 @@ test(
     assert.deepEqual(detail.access, { mode: 'reply' });
     assert.equal(detail.interruptibleTurnId, turnId);
     assert.equal(detail.queueableTurnId, undefined);
-    assert.equal(detail.canConfigureReply, undefined);
+    assert.equal(detail.canConfigureReply, true);
     await assert.rejects(stop(randomUUID()), { code: 'turn_changed' });
     await assert.rejects(steer('more', randomUUID(), randomUUID()), { code: 'turn_changed' });
     await assert.rejects(

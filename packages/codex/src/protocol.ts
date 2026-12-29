@@ -29,8 +29,14 @@ export const thread = z.object({
   source: z.union([z.string(), z.record(z.string(), z.unknown())]).nullish(),
   model: z.string().nullish(),
   reasoningEffort: z.string().nullish(),
+  serviceTier: z.string().nullish(),
   section: threadSection.nullish(),
   projectId: z.string().nullish(),
+});
+export const nativeServiceTier = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string(),
 });
 export const nativeModel = z.object({
   model: z.string(),
@@ -41,6 +47,9 @@ export const nativeModel = z.object({
   ),
   defaultReasoningEffort: z.string().nullish(),
   inputModalities: z.array(z.string()).optional(),
+  serviceTiers: z.array(nativeServiceTier).optional(),
+  defaultServiceTier: z.string().nullish(),
+  additionalSpeedTiers: z.array(z.string()).optional(),
 });
 export const item = z.looseObject({ id: z.string(), type: z.string() });
 export const turn = z.object({

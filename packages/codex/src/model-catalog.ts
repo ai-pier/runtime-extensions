@@ -16,6 +16,11 @@ import {
   loadBundledCodexModels,
   type CodexBundledModel,
 } from './model-catalog-bundled.ts';
+import {
+  readModelDefaultServiceTier,
+  readModelServiceTiers,
+  type CodexServiceTierOption,
+} from './service-tier.ts';
 import { hasConfigModelContextWindow } from './toml-top-level.ts';
 
 export { clearBundledCodexModelCache, loadBundledCodexModels, type CodexBundledModel };
@@ -46,6 +51,8 @@ export interface CodexProxyModelSpec {
   defaultEffort?: string;
   /** True when the provider authoritatively declares reasoning efforts for this model. */
   authoritativeEfforts?: boolean;
+  serviceTiers?: readonly CodexServiceTierOption[];
+  defaultServiceTier?: string;
   acceptsImages?: boolean;
 }
 
@@ -222,6 +229,17 @@ function cloneAndAdaptBundledModel(
     }
   }
 
+  if (spec.serviceTiers && spec.serviceTiers.length > 0) {
+    cloned.service_tiers = spec.serviceTiers.map((tier) => ({
+      id: tier.id,
+      name: tier.name,
+      description: tier.description,
+    }));
+    if (spec.defaultServiceTier) {
+      cloned.default_service_tier = spec.defaultServiceTier;
+    }
+  }
+
   if (spec.acceptsImages === false) {
     const currentModalities = Array.isArray(cloned.input_modalities)
       ? cloned.input_modalities.filter((item): item is string => typeof item === 'string')
@@ -271,7 +289,8 @@ function requiresOverrideForExactBundledMatch(
 ): boolean {
   const hasConcreteEfforts =
     Boolean(spec.authoritativeEfforts) && Array.isArray(spec.efforts) && spec.efforts.length > 0;
-  if (hasConcreteEfforts || spec.acceptsImages === false) return true;
+  const hasConcreteServiceTiers = Array.isArray(spec.serviceTiers) && spec.serviceTiers.length > 0;
+  if (hasConcreteEfforts || hasConcreteServiceTiers || spec.acceptsImages === false) return true;
   const trimmedName = spec.name?.trim();
   return Boolean(trimmedName && trimmedName !== matched.display_name);
 }
@@ -358,12 +377,16 @@ export function collectProxyModelSpecs(
     const id = model.id.trim();
     if (!id || byId.has(id)) continue;
     const rawEfforts = Array.isArray(model.efforts) ? model.efforts : [];
+    const serviceTiers = readModelServiceTiers(model);
+    const defaultServiceTier = readModelDefaultServiceTier(model);
     byId.set(id, {
       id,
       name: model.name,
       efforts: rawEfforts,
       defaultEffort: model.defaultEffort,
       authoritativeEfforts: authoritative || rawEfforts.length > 0,
+      ...(serviceTiers.length > 0 && { serviceTiers }),
+      ...(defaultServiceTier && { defaultServiceTier }),
       acceptsImages: model.acceptsImages,
     });
   }
