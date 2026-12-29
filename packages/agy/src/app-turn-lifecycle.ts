@@ -276,8 +276,8 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
   const states = new Map<string, SessionLifecycleState>();
   /**
    * Unbounded-by-LRU lightweight watermark catalog for existing cold-start sessions.
-   * Never evicted by `maxSessions` so sessions beyond 2048 never degrade into empty
-   * new sessions and replay history; pruned only when removed from disk or on clear().
+   * Never evicted by `maxSessions` or transient summary omissions so existing
+   * sessions never degrade into empty new sessions and replay history; cleared on clear().
    */
   const coldWatermarks = new Map<string, SessionWatermarkSeed>();
   /** Existing sessions whose cold-start transcript was unreadable/corrupt (deferred). */
@@ -393,15 +393,6 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     applySeed(state, { watermarkTurnNumber: -1, watermarkRangeCount: 0 });
   }
 
-  function pruneRemovedSessions(liveNativeIds: ReadonlySet<string>): void {
-    for (const id of [...coldWatermarks.keys()]) {
-      if (!liveNativeIds.has(id)) coldWatermarks.delete(id);
-    }
-    for (const id of [...deferredBaselines]) {
-      if (!liveNativeIds.has(id)) deferredBaselines.delete(id);
-    }
-  }
-
   function reconcile(input: ReconcileTurnInput): NativeTransition[] {
     const state = touchState(input.nativeId);
     const blocking = isSessionBlockingTerminal(input);
@@ -409,8 +400,9 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
 
     if (!state.seeded) {
       if (deferredBaselines.has(input.nativeId)) {
-        // Keep deferred if a non-empty file still yields 0 parsed turns (e.g. corrupt JSONL).
-        if (input.snapshot.bytes > 0 && diskRanges.length === 0) {
+        // Stay deferred whenever 0 turns are observed (0-byte truncation, transient
+        // missing file, or still-corrupt JSONL) until real history is readable again.
+        if (diskRanges.length === 0) {
           return [];
         }
         deferredBaselines.delete(input.nativeId);
@@ -525,7 +517,6 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     seedColdStartWatermarks,
     seedSessionBaseline,
     seedEmptyBaseline,
-    pruneRemovedSessions,
     reconcile,
     clear,
     trackedSessionCount: () => states.size,

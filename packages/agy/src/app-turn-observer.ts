@@ -440,10 +440,6 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
     scheduleReconcile(nativeId);
   }
 
-  function pruneRemovedSessions(liveNativeIds: ReadonlySet<string>): void {
-    lifecycle.pruneRemovedSessions(liveNativeIds);
-  }
-
   function clear(): void {
     inFlight.clear();
     pendingAgain.clear();
@@ -460,7 +456,6 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
     notifySubmitted,
     handleObservedFileChange,
     handleSummaryChanged,
-    pruneRemovedSessions,
     reconcileNow,
     scheduleReconcile,
     clear,

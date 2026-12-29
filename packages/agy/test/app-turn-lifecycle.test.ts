@@ -1699,7 +1699,11 @@ test('R3 P1-3: cold-start EACCES and corrupt JSONL (including unterminated bad l
     'transcript_full.jsonl',
   );
   t.after(async () => {
-    await chmod(eaccesPath, 0o600).catch(() => undefined);
+    try {
+      await chmod(eaccesPath, 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
     await rm(root, { recursive: true, force: true });
   });
 
@@ -1808,4 +1812,171 @@ test('R3 P1-3: cold-start EACCES and corrupt JSONL (including unterminated bad l
       { type: 'turn.completed', turnId: 'turn-2' },
     ]);
   }
+});
+
+test('R4 P1-1: transient summary DB omission never drops coldWatermarks or replays turn-0 when session returns', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-r4-p1-1-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  const nativeId = randomUUID();
+  const otherId = randomUUID();
+  const logsDir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
+  const transcriptPath = join(logsDir, 'transcript_full.jsonl');
+  await mkdir(logsDir, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  await writeFile(
+    transcriptPath,
+    [
+      userRow(0, 'Historical turn-0', '2026-12-29T16:00:00Z'),
+      modelRow(1, 'Historical reply-0', '2026-12-29T16:00:02Z'),
+    ].join('\n') + '\n',
+  );
+
+  seedAppDb(profile, [
+    {
+      id: nativeId,
+      cwd: work,
+      title: 'Target Chat',
+      updatedAt: '2026-12-29 16:00:02+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      appDataDir: basename(profile),
+    },
+    {
+      id: otherId,
+      cwd: work,
+      title: 'Other Chat',
+      updatedAt: '2026-12-29 16:00:02+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      appDataDir: basename(profile),
+    },
+  ]);
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    watchFiles: true,
+    checkWriters: async () => new Set([nativeId, otherId]),
+  });
+  t.after(() => adapter.close?.());
+
+  const transitions: NativeTransition[] = [];
+  const stop = await adapter.observe!((change) => {
+    if (change.nativeId === nativeId && change.transition) transitions.push(change.transition);
+  });
+  t.after(stop);
+
+  // Temporarily omit nativeId from conversation_summaries (e.g. transient app_data_dir filter flip)
+  // so reconcileSummaryChanges() runs while nativeId is absent.
+  const db = new DatabaseSync(join(profile, 'conversation_summaries.db'));
+  db.prepare(
+    "UPDATE conversation_summaries SET app_data_dir = 'other-dir' WHERE conversation_id = ?",
+  ).run(nativeId);
+  db.close();
+  await delay(250);
+
+  // Restore nativeId in summary DB and append turn-2 -> must emit ONLY S2 -> C2, 0 replay of turn-0!
+  const dbRestore = new DatabaseSync(join(profile, 'conversation_summaries.db'));
+  dbRestore
+    .prepare('UPDATE conversation_summaries SET app_data_dir = ? WHERE conversation_id = ?')
+    .run(basename(profile), nativeId);
+  dbRestore.close();
+
+  await appendFile(
+    transcriptPath,
+    [
+      userRow(2, 'New turn-2 after omission', '2026-12-29T16:30:00Z'),
+      modelRow(3, 'New reply-2', '2026-12-29T16:30:01Z'),
+    ].join('\n') + '\n',
+  );
+
+  assert.equal(
+    await waitForCondition(() =>
+      transitions.some((tr) => tr.type === 'turn.completed' && tr.turnId === 'turn-2'),
+    ),
+    true,
+    `expected S2->C2 after summary recovery, got: ${JSON.stringify(transitions)}`,
+  );
+  assert.deepEqual(transitions, [
+    { type: 'turn.started', turnId: 'turn-2' },
+    { type: 'turn.completed', turnId: 'turn-2' },
+  ]);
+});
+
+test('R4 P1-2: deferred baseline stays deferred across 0-byte truncation during recovery and never replays turn-0', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-r4-p1-2-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  const nativeId = randomUUID();
+  const logsDir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
+  const transcriptPath = join(logsDir, 'transcript_full.jsonl');
+  await mkdir(logsDir, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(async () => {
+    try {
+      await chmod(transcriptPath, 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // Start with corrupt JSONL so cold-start marks the session baseline deferred.
+  await writeFile(transcriptPath, '{corrupt_jsonl_line');
+  seedAppDb(profile, [
+    {
+      id: nativeId,
+      cwd: work,
+      title: 'Truncate Mid Recovery Chat',
+      updatedAt: '2026-12-29 16:40:00+00:00',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      appDataDir: basename(profile),
+    },
+  ]);
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set([nativeId]),
+  });
+  t.after(() => adapter.close?.());
+
+  const transitions: NativeTransition[] = [];
+  const stop = await adapter.observe!((change) => {
+    if (change.nativeId === nativeId && change.transition) transitions.push(change.transition);
+  });
+  t.after(stop);
+
+  // Mid-recovery truncation to 0 bytes triggers readObserved() -> must STAY deferred, NOT seed empty!
+  await writeFile(transcriptPath, '');
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(transitions, []);
+
+  // Write historical turn-0 back and observe -> absorbs turn-0 as baseline with 0 replay!
+  await writeFile(
+    transcriptPath,
+    [
+      userRow(0, 'Restored historical turn-0', '2026-12-29T16:35:00Z'),
+      modelRow(1, 'Restored historical reply-0', '2026-12-29T16:35:02Z'),
+    ].join('\n') + '\n',
+  );
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(transitions, [], 'restored turn-0 must be absorbed as baseline with 0 replay');
+
+  // Append new turn-2 -> emits ONLY S2 -> C2!
+  await appendFile(
+    transcriptPath,
+    [
+      userRow(2, 'Fresh turn-2', '2026-12-29T16:45:00Z'),
+      modelRow(3, 'Fresh reply-2', '2026-12-29T16:45:01Z'),
+    ].join('\n') + '\n',
+  );
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(transitions, [
+    { type: 'turn.started', turnId: 'turn-2' },
+    { type: 'turn.completed', turnId: 'turn-2' },
+  ]);
 });

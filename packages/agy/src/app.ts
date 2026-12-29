@@ -223,8 +223,6 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         if (!stored) continue;
         if (!turnObserver.hasColdStartBaseline()) {
           await turnObserver.seedColdStart(stored);
-        } else {
-          turnObserver.pruneRemovedSessions(new Set(stored.map((s) => s.nativeId)));
         }
         const children = await loadActiveChildren();
         const waitByParent = new Map(
