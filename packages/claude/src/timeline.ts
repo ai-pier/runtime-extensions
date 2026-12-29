@@ -450,6 +450,7 @@ export function convertMessages(
         id: row.uuid + ':0',
         role: 'system',
         nativeType: 'compact_summary',
+        contextCompacted: true,
         at: row.timestamp,
         turnId,
         text: '',
@@ -467,6 +468,7 @@ export function convertMessages(
         sourceMessageId: row.uuid,
         at: row.timestamp,
         nativeType: type,
+        ...(type === 'compaction' && { contextCompacted: true }),
         turnId,
       };
       const notices = input?.notices.get(index);

@@ -397,7 +397,7 @@ function display(p: Item, turn: Turn, threadId: string): Message[] {
     case 'hookPrompt':
       return [notice('Hook 提示', lines(p.fragments))];
     case 'contextCompaction':
-      return [notice('Codex 已压缩上下文')];
+      return [{ ...notice('Codex 已压缩上下文'), contextCompacted: true }];
     default:
       return [notice('Codex 事件 · ' + p.type)];
   }
