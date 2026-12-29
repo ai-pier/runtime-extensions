@@ -1,0 +1,416 @@
+import { existsSync } from 'node:fs';
+import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
+import { zstdDecompressSync } from 'node:zlib';
+import { z } from 'zod';
+import { nativeIdPattern, PierError } from '@ai-pier/core';
+import type { DshConfig } from './config.ts';
+import {
+  coldArchiveRowSchema,
+  extractFirstUserText,
+  extractTitleFromEvent,
+  isListableHeader,
+  MAX_EVENTS_PER_SESSION,
+  MAX_SESSIONS,
+  parseHeaderJson,
+  parseJsonlEvents,
+  readColdArchive,
+  readJsonlFile,
+  scanJsonlFiles,
+  verifyRegularFile,
+  type DshSessionHeader,
+  type DshStoredEvent,
+  type DshStoredSessionData,
+  type DshStoredSessionMeta,
+} from './storage-jsonl.ts';
+
+export type { DshSessionHeader, DshStoredEvent, DshStoredSessionData, DshStoredSessionMeta };
+
+const EVENT_CODEC_JSON = 0;
+const EVENT_CODEC_ZSTD = 1;
+const EVENT_CODEC_COLD = 254;
+const EVENT_CODEC_UNREADABLE = 255;
+
+const sqliteEventRowSchema = z.object({
+  seq: z.number().int().nonnegative(),
+  type: z.string(),
+  time: z.number().int(),
+  surface_op: z.string().nullable(),
+  source_seqs: z.string().nullable(),
+  ignorable: z.number().int().nullable(),
+  codec: z.number().int(),
+  data: z.union([z.string(), z.instanceof(Uint8Array)]),
+});
+
+type SqlRow = Record<string, SQLOutputValue>;
+
+function queryRows(db: DatabaseSync, sql: string, params: readonly SQLInputValue[] = []): SqlRow[] {
+  return db.prepare(sql).all(...params) as SqlRow[];
+}
+
+function decodeSqliteEventRow(rawRow: SqlRow): DshStoredEvent | undefined {
+  const parsed = sqliteEventRowSchema.safeParse(rawRow);
+  if (!parsed.success) return undefined;
+  const row = parsed.data;
+  if (row.codec === EVENT_CODEC_UNREADABLE || row.codec === EVENT_CODEC_COLD) return undefined;
+  try {
+    let text: string;
+    if (row.codec === EVENT_CODEC_JSON && typeof row.data === 'string') {
+      text = row.data;
+    } else if (row.codec === EVENT_CODEC_ZSTD && row.data instanceof Uint8Array) {
+      text = zstdDecompressSync(row.data).toString('utf8');
+    } else {
+      return undefined;
+    }
+    const data: unknown = JSON.parse(text);
+    const surfaceOp: unknown =
+      row.surface_op === null
+        ? undefined
+        : row.surface_op.startsWith('{')
+          ? JSON.parse(row.surface_op)
+          : row.surface_op;
+    const sourceEventSeqs: unknown =
+      row.source_seqs === null ? undefined : JSON.parse(row.source_seqs);
+    return {
+      seq: row.seq,
+      type: row.type,
+      time: row.time,
+      data,
+      ...(surfaceOp !== undefined && { surfaceOp }),
+      ...(Array.isArray(sourceEventSeqs) && { sourceEventSeqs: sourceEventSeqs as number[] }),
+      ...(row.ignorable === 1 && { ignorable: true }),
+    };
+  } catch (error) {
+    process.emitWarning(`Skipping corrupt DSH SQLite event seq=${row.seq}: ${String(error)}`, {
+      code: 'DSH_STORAGE',
+    });
+    return undefined;
+  }
+}
+
+function withReadonlySqlite<T>(sqlitePath: string, read: (db: DatabaseSync) => T): T | undefined {
+  if (!existsSync(sqlitePath)) return undefined;
+  let db: DatabaseSync | undefined;
+  let inTransaction = false;
+  try {
+    const before = verifyRegularFile(sqlitePath);
+    db = new DatabaseSync(sqlitePath, { readOnly: true, timeout: 250 });
+    const opened = verifyRegularFile(sqlitePath);
+    if (before.dev !== opened.dev || before.ino !== opened.ino) {
+      throw new PierError('database_unsafe', 'DSH SQLite file changed while opening.', 409);
+    }
+    const tables = new Set<string>();
+    for (const row of queryRows(db, "SELECT name FROM sqlite_master WHERE type = 'table'")) {
+      if (typeof row.name === 'string') tables.add(row.name);
+    }
+    if (!tables.has('sessions') || !tables.has('segments') || !tables.has('events')) {
+      return undefined;
+    }
+    db.exec('BEGIN');
+    inTransaction = true;
+    const result = read(db);
+    db.exec('COMMIT');
+    inTransaction = false;
+    return result;
+  } catch (error) {
+    if (inTransaction && db) {
+      try {
+        db.exec('ROLLBACK');
+      } catch (rollbackError) {
+        process.emitWarning(`DSH SQLite rollback failed: ${String(rollbackError)}`, {
+          code: 'DSH_STORAGE',
+        });
+      }
+    }
+    if (error instanceof PierError) throw error;
+    const code = error instanceof Error && 'code' in error ? String(error.code) : '';
+    if (code === 'ENOENT') return undefined;
+    process.emitWarning(`Skipping unreadable DSH SQLite store ${sqlitePath}: ${String(error)}`, {
+      code: 'DSH_STORAGE',
+    });
+    return undefined;
+  } finally {
+    db?.close();
+  }
+}
+
+function readSqliteEventsForSession(
+  db: DatabaseSync,
+  coldArchiveDir: string,
+  headSegmentId: number,
+): DshStoredEvent[] {
+  const hasSegmentPaths =
+    queryRows(
+      db,
+      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'segment_paths'",
+    ).length > 0;
+  const segments: Array<{ segmentId: number; endSeq: number }> = [];
+  if (hasSegmentPaths) {
+    const rows = queryRows(
+      db,
+      `SELECT m.member_id AS segment_id, m.end_seq AS end_seq
+       FROM segment_paths m
+       JOIN segments s ON s.segment_id = m.member_id
+       WHERE m.segment_id = ?
+       ORDER BY s.base_seq ASC, m.member_id ASC`,
+      [headSegmentId],
+    );
+    for (const row of rows) {
+      if (typeof row.segment_id === 'number' && typeof row.end_seq === 'number') {
+        segments.push({ segmentId: row.segment_id, endSeq: row.end_seq });
+      }
+    }
+  }
+  if (segments.length === 0) {
+    segments.push({ segmentId: headSegmentId, endSeq: Number.MAX_SAFE_INTEGER });
+  }
+
+  const hasColdTable =
+    queryRows(
+      db,
+      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'cold_segments'",
+    ).length > 0;
+
+  const events: DshStoredEvent[] = [];
+  for (const seg of segments) {
+    const rows = queryRows(
+      db,
+      `SELECT seq, type, time, surface_op, source_seqs, ignorable, codec, data
+       FROM events
+       WHERE segment_id = ? AND seq < ?
+       ORDER BY seq ASC`,
+      [seg.segmentId, seg.endSeq],
+    );
+    if (hasColdTable && rows.some((r) => r.codec === EVENT_CODEC_COLD)) {
+      const coldRaw = queryRows(
+        db,
+        'SELECT segment_id, archive, sha256, bytes FROM cold_segments WHERE segment_id = ?',
+        [seg.segmentId],
+      )[0];
+      const coldParsed = coldRaw ? coldArchiveRowSchema.safeParse(coldRaw) : undefined;
+      if (coldParsed?.success) {
+        const archived = readColdArchive(coldArchiveDir, coldParsed.data);
+        if (archived) {
+          for (const ev of archived) {
+            if (ev.seq < seg.endSeq) events.push(ev);
+            if (events.length >= MAX_EVENTS_PER_SESSION) return events;
+          }
+          continue;
+        }
+      }
+    }
+    for (const row of rows) {
+      const ev = decodeSqliteEventRow(row);
+      if (ev) events.push(ev);
+      if (events.length >= MAX_EVENTS_PER_SESSION) return events;
+    }
+  }
+  events.sort((a, b) => a.seq - b.seq);
+  return events;
+}
+
+function readSqliteSessionSummary(
+  db: DatabaseSync,
+  headSegmentId: number,
+  coldArchiveDir: string,
+): { title?: string; lastEventTime?: number; eventCount: number } {
+  const hasSegmentPaths =
+    queryRows(
+      db,
+      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'segment_paths'",
+    ).length > 0;
+  const aggSql = hasSegmentPaths
+    ? `SELECT COUNT(*) AS cnt, MAX(e.time) AS last_time
+       FROM segment_paths p
+       JOIN events e ON e.segment_id = p.member_id AND e.seq < p.end_seq
+       WHERE p.segment_id = ?`
+    : `SELECT COUNT(*) AS cnt, MAX(time) AS last_time FROM events WHERE segment_id = ?`;
+  const agg = queryRows(db, aggSql, [headSegmentId])[0];
+  const eventCount = typeof agg?.cnt === 'number' ? agg.cnt : 0;
+  const lastEventTime = typeof agg?.last_time === 'number' ? agg.last_time : undefined;
+
+  const titleSql = hasSegmentPaths
+    ? `SELECT e.seq, e.type, e.time, e.surface_op, e.source_seqs, e.ignorable, e.codec, e.data
+       FROM segment_paths p
+       JOIN events e ON e.segment_id = p.member_id AND e.seq < p.end_seq
+       WHERE p.segment_id = ? AND e.type = 'session/title'
+       ORDER BY e.seq DESC LIMIT 1`
+    : `SELECT seq, type, time, surface_op, source_seqs, ignorable, codec, data
+       FROM events WHERE segment_id = ? AND type = 'session/title'
+       ORDER BY seq DESC LIMIT 1`;
+  const titleRow = queryRows(db, titleSql, [headSegmentId])[0];
+  if (titleRow) {
+    const ev = decodeSqliteEventRow(titleRow);
+    const title = ev && extractTitleFromEvent(ev);
+    if (title) return { title, lastEventTime, eventCount };
+  }
+
+  const userSql = hasSegmentPaths
+    ? `SELECT e.seq, e.type, e.time, e.surface_op, e.source_seqs, e.ignorable, e.codec, e.data
+       FROM segment_paths p
+       JOIN events e ON e.segment_id = p.member_id AND e.seq < p.end_seq
+       WHERE p.segment_id = ? AND e.type = 'user/message'
+       ORDER BY e.seq ASC LIMIT 5`
+    : `SELECT seq, type, time, surface_op, source_seqs, ignorable, codec, data
+       FROM events WHERE segment_id = ? AND type = 'user/message'
+       ORDER BY seq ASC LIMIT 5`;
+  const userRows = queryRows(db, userSql, [headSegmentId]);
+  for (const row of userRows) {
+    const ev = decodeSqliteEventRow(row);
+    const text = ev && extractFirstUserText(ev);
+    if (text) return { title: text, lastEventTime, eventCount };
+  }
+
+  if (
+    eventCount > 0 &&
+    (titleRow?.codec === EVENT_CODEC_COLD || userRows.some((r) => r.codec === EVENT_CODEC_COLD))
+  ) {
+    const events = readSqliteEventsForSession(db, coldArchiveDir, headSegmentId);
+    let explicit: string | undefined;
+    let fallback: string | undefined;
+    for (const ev of events) {
+      const t = extractTitleFromEvent(ev);
+      if (t) explicit = t;
+      if (!fallback) fallback = extractFirstUserText(ev);
+    }
+    return { title: explicit ?? fallback, lastEventTime, eventCount };
+  }
+  return { lastEventTime, eventCount };
+}
+
+export function listStoredSessions(config: DshConfig): DshStoredSessionMeta[] {
+  const byId = new Map<string, DshStoredSessionMeta>();
+
+  const sqliteSessions = withReadonlySqlite(config.sqlitePath, (db) => {
+    const rows = queryRows(
+      db,
+      'SELECT session_id, header, head_segment_id FROM sessions ORDER BY session_id ASC LIMIT ?',
+      [MAX_SESSIONS],
+    );
+    const items: DshStoredSessionMeta[] = [];
+    for (const row of rows) {
+      if (
+        typeof row.session_id !== 'string' ||
+        typeof row.header !== 'string' ||
+        typeof row.head_segment_id !== 'number'
+      ) {
+        continue;
+      }
+      const header = parseHeaderJson(row.header, row.session_id);
+      if (!header || !isListableHeader(header)) continue;
+      const summary = readSqliteSessionSummary(db, row.head_segment_id, config.coldArchiveDir);
+      items.push({
+        id: header.id,
+        header,
+        backend: 'sqlite',
+        eventCount: summary.eventCount,
+        lastEventTime: summary.lastEventTime,
+        title: summary.title,
+        revision: `sqlite:${summary.eventCount}:${summary.lastEventTime ?? header.createdAt}`,
+      });
+    }
+    return items;
+  });
+
+  if (sqliteSessions) {
+    for (const item of sqliteSessions) byId.set(item.id, item);
+  }
+
+  for (const file of scanJsonlFiles(config.sessionsRoot)) {
+    const text = readJsonlFile(file.filePath, file.compressed);
+    if (!text) continue;
+    const parsed = parseJsonlEvents(text);
+    if (!parsed.header || !isListableHeader(parsed.header) || byId.has(parsed.header.id)) continue;
+    byId.set(parsed.header.id, {
+      id: parsed.header.id,
+      header: parsed.header,
+      backend: 'jsonl',
+      eventCount: parsed.events.length,
+      lastEventTime: parsed.lastEventTime,
+      title: parsed.title,
+      filePath: file.filePath,
+      revision: `jsonl:${file.size}:${Math.trunc(file.mtimeMs)}:${parsed.events.length}`,
+    });
+  }
+
+  return [...byId.values()];
+}
+
+export function readStoredSession(
+  config: DshConfig,
+  nativeId: string,
+): DshStoredSessionData | undefined {
+  if (!nativeIdPattern.test(nativeId)) return undefined;
+
+  const fromSqlite = withReadonlySqlite(config.sqlitePath, (db) => {
+    const row = queryRows(
+      db,
+      'SELECT session_id, header, head_segment_id FROM sessions WHERE session_id = ?',
+      [nativeId],
+    )[0];
+    if (
+      !row ||
+      typeof row.session_id !== 'string' ||
+      typeof row.header !== 'string' ||
+      typeof row.head_segment_id !== 'number'
+    ) {
+      return undefined;
+    }
+    const header = parseHeaderJson(row.header, row.session_id);
+    if (!header || !isListableHeader(header)) return undefined;
+    const events = readSqliteEventsForSession(db, config.coldArchiveDir, row.head_segment_id);
+    let explicitTitle: string | undefined;
+    let fallbackTitle: string | undefined;
+    let lastEventTime: number | undefined;
+    for (const ev of events) {
+      lastEventTime = ev.time;
+      const t = extractTitleFromEvent(ev);
+      if (t) explicitTitle = t;
+      if (!fallbackTitle) fallbackTitle = extractFirstUserText(ev);
+    }
+    return {
+      meta: {
+        id: header.id,
+        header,
+        backend: 'sqlite' as const,
+        eventCount: events.length,
+        lastEventTime,
+        title: explicitTitle ?? fallbackTitle,
+        revision: `sqlite:${events.length}:${lastEventTime ?? header.createdAt}`,
+      },
+      events,
+    };
+  });
+
+  if (fromSqlite) return fromSqlite;
+
+  for (const file of scanJsonlFiles(config.sessionsRoot)) {
+    const text = readJsonlFile(file.filePath, file.compressed);
+    if (!text) continue;
+    const parsed = parseJsonlEvents(text);
+    if (!parsed.header || parsed.header.id !== nativeId || !isListableHeader(parsed.header)) {
+      continue;
+    }
+    return {
+      meta: {
+        id: parsed.header.id,
+        header: parsed.header,
+        backend: 'jsonl',
+        eventCount: parsed.events.length,
+        lastEventTime: parsed.lastEventTime,
+        title: parsed.title,
+        filePath: file.filePath,
+        revision: `jsonl:${file.size}:${Math.trunc(file.mtimeMs)}:${parsed.events.length}`,
+      },
+      events: parsed.events,
+    };
+  }
+  return undefined;
+}
+
+export function fingerprintStoredSessions(config: DshConfig): Map<string, string> {
+  const result = new Map<string, string>();
+  for (const meta of listStoredSessions(config)) {
+    result.set(meta.id, `${meta.revision}:${meta.title ?? ''}`);
+  }
+  return result;
+}

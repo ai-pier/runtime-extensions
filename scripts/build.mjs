@@ -11,8 +11,8 @@ const contractDirectory = contractIndex < 0 ? undefined : resolve(process.argv[c
 const pack = process.argv.includes('--pack');
 const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
-const allTargets = ['claude', 'codex', 'agy', 'agy-app', 'acp', 'pi', 'zcode'];
-const defaultPackTargets = ['claude', 'codex', 'agy', 'agy-app', 'pi', 'zcode'];
+const allTargets = ['claude', 'codex', 'agy', 'agy-app', 'acp', 'pi', 'zcode', 'dsh'];
+const defaultPackTargets = ['claude', 'codex', 'agy', 'agy-app', 'pi', 'zcode', 'dsh'];
 const defaultVersions = {
   claude: '0.1.0',
   codex: '0.1.0',
@@ -21,6 +21,7 @@ const defaultVersions = {
   acp: '0.1.0',
   pi: '0.1.0',
   zcode: '0.1.0',
+  dsh: '0.1.0',
 };
 
 const rawTargets = process.env.PIER_RUNTIME_TARGETS?.trim();
@@ -56,9 +57,11 @@ for (const id of targets) {
         ? ['json-rpc-2.0', 'ws', 'zod']
         : id === 'pi' || id === 'zcode'
           ? ['chokidar', 'split2', 'zod']
-          : id === 'acp'
-            ? ['zod']
-            : ['@bufbuild/protobuf', 'chokidar', 'lru-cache', 'zod'];
+          : id === 'dsh'
+            ? ['chokidar', 'json-rpc-2.0', 'split2', 'zod']
+            : id === 'acp'
+              ? ['zod']
+              : ['@bufbuild/protobuf', 'chokidar', 'lru-cache', 'zod'];
   const entries = {
     index:
       id === 'agy-app'

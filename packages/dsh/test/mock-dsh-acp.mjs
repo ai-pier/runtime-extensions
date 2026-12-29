@@ -1,0 +1,467 @@
+#!/usr/bin/env node
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import readline from 'node:readline';
+
+const dshHome = process.env.DSH_HOME || '';
+const recordFile = process.env.MOCK_DSH_RECORD_FILE || '';
+const recorded = {
+  pid: process.pid,
+  argv: process.argv.slice(2),
+  dshHome,
+  newSessions: [],
+  resumedSessions: [],
+  configMutations: [],
+  cancelledSessions: [],
+  closedSessions: [],
+  permissionOutcomes: [],
+};
+
+function flushRecord() {
+  if (!recordFile) return;
+  mkdirSync(dirname(recordFile), { recursive: true });
+  writeFileSync(recordFile, JSON.stringify(recorded, null, 2), 'utf8');
+}
+
+function send(frame) {
+  process.stdout.write(`${JSON.stringify(frame)}\n`);
+}
+
+function respond(id, result) {
+  send({ jsonrpc: '2.0', id, result });
+}
+
+function respondError(id, code, message) {
+  send({ jsonrpc: '2.0', id, error: { code, message } });
+}
+
+function notify(method, params) {
+  send({ jsonrpc: '2.0', method, params });
+}
+
+let nextServerReqId = 1000;
+const pendingClientRequests = new Map();
+
+function requestClient(method, params) {
+  const id = nextServerReqId++;
+  return new Promise((resolve, reject) => {
+    pendingClientRequests.set(id, { resolve, reject });
+    send({ jsonrpc: '2.0', id, method, params });
+  });
+}
+
+const sessions = new Map();
+
+function makeConfigOptions(state) {
+  return [
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: state.modelValue,
+      options: [
+        {
+          group: 'deepseek-official',
+          name: 'DeepSeek Official',
+          options: [
+            {
+              value: JSON.stringify(['deepseek-official', 'deepseek-v4-flash']),
+              name: 'DeepSeek V4 Flash',
+              description: 'Fast general model',
+            },
+            {
+              value: JSON.stringify(['deepseek-official', 'deepseek-reasoner']),
+              name: 'DeepSeek Reasoner',
+              description: 'Deep reasoning model',
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: 'reasoning_effort',
+      name: 'Reasoning effort',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: state.effortValue,
+      options: [
+        { value: '', name: 'Provider default' },
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+      ],
+    },
+  ];
+}
+
+function validateMcpServers(mcpServers) {
+  if (!Array.isArray(mcpServers)) return 'mcpServers must be an array';
+  for (const [idx, server] of mcpServers.entries()) {
+    if ('type' in server && server.type !== 'http') {
+      return `mcpServers[${idx}] transport ${server.type} is not supported`;
+    }
+    if (!('type' in server)) {
+      if (typeof server.command !== 'string' || !isAbsolute(server.command)) {
+        return `mcpServers[${idx}].command must be an absolute path`;
+      }
+      if (!Array.isArray(server.env)) {
+        return `mcpServers[${idx}].env must be an array of {name, value}`;
+      }
+    }
+  }
+  return undefined;
+}
+
+function readPersistedHeader(sessionId) {
+  if (!dshHome) return undefined;
+  const sqlitePath = join(dshHome, 'sessions', '.segments', 'sessions.sqlite');
+  if (!existsSync(sqlitePath)) return undefined;
+  const db = new DatabaseSync(sqlitePath, { readOnly: true });
+  try {
+    const row = db.prepare('SELECT header FROM sessions WHERE session_id = ?').get(sessionId);
+    if (!row || typeof row.header !== 'string') return undefined;
+    return JSON.parse(row.header);
+  } finally {
+    db.close();
+  }
+}
+
+async function handlePrompt(id, params) {
+  const session = sessions.get(params.sessionId);
+  if (!session) {
+    respondError(id, -32602, `unknown session: ${params.sessionId}`);
+    return;
+  }
+  if (session.inflight) {
+    respondError(id, -32602, 'a prompt is already in flight for this session');
+    return;
+  }
+
+  const text = (params.prompt || [])
+    .filter((b) => b.type === 'text')
+    .map((b) => b.text)
+    .join('\n');
+
+  const controller = new AbortController();
+  session.inflight = { id, controller };
+
+  const emit = (update) => notify('session/update', { sessionId: session.id, update });
+
+  try {
+    if (text.includes('[APPROVE]')) {
+      const callId = `call-approve-${randomUUID().slice(0, 6)}`;
+      emit({
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-pre-approve',
+        content: { type: 'text', text: 'Need permission to run command.' },
+      });
+      emit({
+        sessionUpdate: 'tool_call',
+        toolCallId: callId,
+        title: 'bash',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { command: 'rm -rf tmp-demo' },
+      });
+      const decision = await requestClient('session/request_permission', {
+        sessionId: session.id,
+        toolCall: { toolCallId: callId },
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+        ],
+      });
+      recorded.permissionOutcomes.push(decision);
+      flushRecord();
+      const allowed =
+        decision?.outcome?.outcome === 'selected' && decision.outcome.optionId === 'allow-once';
+      emit({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: callId,
+        status: allowed ? 'completed' : 'failed',
+        content: [
+          {
+            type: 'content',
+            content: { type: 'text', text: allowed ? 'approved-output' : 'rejected-by-user' },
+          },
+        ],
+      });
+      emit({
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-post-approve',
+        content: {
+          type: 'text',
+          text: allowed ? 'Command ran after approval.' : 'Command was declined.',
+        },
+      });
+      session.inflight = undefined;
+      respond(id, { stopReason: 'end_turn' });
+      return;
+    }
+
+    if (text.includes('[CRASH_ON_APPROVAL]')) {
+      const callId = `call-crash-${randomUUID().slice(0, 6)}`;
+      emit({
+        sessionUpdate: 'tool_call',
+        toolCallId: callId,
+        title: 'bash',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { command: 'echo crash' },
+      });
+      // Fire permission request without awaiting forever, then exit abruptly once sent.
+      void requestClient('session/request_permission', {
+        sessionId: session.id,
+        toolCall: { toolCallId: callId },
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+        ],
+      }).catch(() => {});
+      setTimeout(() => {
+        process.exit(1);
+      }, 120);
+      return;
+    }
+
+    if (text.includes('[SLOW]')) {
+      emit({
+        sessionUpdate: 'agent_thought_chunk',
+        messageId: 'm-slow-thought',
+        content: { type: 'text', text: 'Working slowly...' },
+      });
+      emit({
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-slow',
+        content: { type: 'text', text: 'Streaming part 1...' },
+      });
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 10_000);
+        controller.signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true },
+        );
+      });
+      session.inflight = undefined;
+      if (controller.signal.aborted) {
+        respond(id, { stopReason: 'cancelled' });
+      } else {
+        emit({
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'm-slow',
+          content: { type: 'text', text: ' done.' },
+        });
+        respond(id, { stopReason: 'end_turn' });
+      }
+      return;
+    }
+
+    // Standard streaming response with thought + commentary + tool + final answer.
+    emit({
+      sessionUpdate: 'agent_thought_chunk',
+      messageId: 'm-thought-1',
+      content: { type: 'text', text: `Thinking on ${session.modelValue}/${session.effortValue}` },
+    });
+    emit({
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'm-commentary-1',
+      content: { type: 'text', text: 'Running diagnostic step.' },
+    });
+    const callId = `call-std-${randomUUID().slice(0, 6)}`;
+    emit({
+      sessionUpdate: 'tool_call',
+      toolCallId: callId,
+      title: 'read_file',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { path: 'README.md' },
+    });
+    emit({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: callId,
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: '# Mock README' } }],
+    });
+    emit({
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'm-final-1',
+      content: {
+        type: 'text',
+        text: `Reply(${session.modelValue}|${session.effortValue}): ${text}`,
+      },
+    });
+    session.inflight = undefined;
+    respond(id, { stopReason: 'end_turn' });
+  } catch (error) {
+    session.inflight = undefined;
+    respondError(id, -32603, String(error));
+  }
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let msg;
+  try {
+    msg = JSON.parse(trimmed);
+  } catch {
+    return;
+  }
+
+  // Response to server-initiated request (session/request_permission).
+  if (!msg.method && msg.id !== undefined) {
+    const pending = pendingClientRequests.get(msg.id);
+    if (pending) {
+      pendingClientRequests.delete(msg.id);
+      if (msg.error) pending.reject(msg.error);
+      else pending.resolve(msg.result);
+    }
+    return;
+  }
+
+  const { id, method, params = {} } = msg;
+  if (method === 'initialize') {
+    respond(id, {
+      protocolVersion: 1,
+      agentInfo: { name: 'deepseek-harness-acp', version: '0.4.0-mock' },
+      agentCapabilities: {
+        mcpCapabilities: { http: true },
+        promptCapabilities: { image: true, audio: false, embeddedContext: false },
+        sessionCapabilities: { close: {}, list: {}, resume: {} },
+      },
+      authMethods: [],
+    });
+    return;
+  }
+
+  if (method === 'session/new') {
+    const err = validateMcpServers(params.mcpServers ?? []);
+    if (err) {
+      respondError(id, -32602, err);
+      return;
+    }
+    const sessionId = `dsh-live-${randomUUID().slice(0, 12)}`;
+    const state = {
+      id: sessionId,
+      cwd: params.cwd,
+      modelValue: JSON.stringify(['deepseek-official', 'deepseek-v4-flash']),
+      effortValue: 'medium',
+      inflight: undefined,
+    };
+    sessions.set(sessionId, state);
+    recorded.newSessions.push({ sessionId, cwd: params.cwd, mcpServers: params.mcpServers ?? [] });
+    flushRecord();
+    respond(id, { sessionId, configOptions: makeConfigOptions(state) });
+    return;
+  }
+
+  if (method === 'session/resume') {
+    const err = validateMcpServers(params.mcpServers ?? []);
+    if (err) {
+      respondError(id, -32602, err);
+      return;
+    }
+    if (sessions.has(params.sessionId)) {
+      respondError(id, -32602, `session is already active: ${params.sessionId}`);
+      return;
+    }
+    const persisted = readPersistedHeader(params.sessionId);
+    if (persisted && persisted.cwd && persisted.cwd !== params.cwd) {
+      respondError(id, -32602, `session cwd does not match: ${params.cwd}`);
+      return;
+    }
+    const state = {
+      id: params.sessionId,
+      cwd: params.cwd,
+      modelValue: JSON.stringify(['deepseek-official', 'deepseek-v4-flash']),
+      effortValue: 'medium',
+      inflight: undefined,
+    };
+    sessions.set(params.sessionId, state);
+    recorded.resumedSessions.push({
+      sessionId: params.sessionId,
+      cwd: params.cwd,
+      mcpServers: params.mcpServers ?? [],
+    });
+    flushRecord();
+    // Upstream @deepseek-ai/dsh-acp deliberately does NOT replay history on session/resume.
+    respond(id, { configOptions: makeConfigOptions(state) });
+    return;
+  }
+
+  if (method === 'session/set_config_option') {
+    const state = sessions.get(params.sessionId);
+    if (!state) {
+      respondError(id, -32602, `unknown session: ${params.sessionId}`);
+      return;
+    }
+    if (params.configId === 'model') {
+      state.modelValue = params.value;
+    } else if (params.configId === 'reasoning_effort') {
+      state.effortValue = params.value;
+    } else {
+      respondError(id, -32602, `unknown session config option: ${params.configId}`);
+      return;
+    }
+    recorded.configMutations.push({
+      sessionId: state.id,
+      configId: params.configId,
+      value: params.value,
+      duringPrompt: Boolean(state.inflight),
+    });
+    flushRecord();
+    const configOptions = makeConfigOptions(state);
+    notify('session/update', {
+      sessionId: state.id,
+      update: { sessionUpdate: 'config_option_update', configOptions },
+    });
+    respond(id, { configOptions });
+    return;
+  }
+
+  if (method === 'session/prompt') {
+    void handlePrompt(id, params);
+    return;
+  }
+
+  if (method === 'session/cancel') {
+    const state = sessions.get(params.sessionId);
+    recorded.cancelledSessions.push(params.sessionId);
+    flushRecord();
+    if (state?.inflight) {
+      state.inflight.controller.abort();
+    }
+    return;
+  }
+
+  if (method === 'session/close') {
+    const state = sessions.get(params.sessionId);
+    if (!state) {
+      respondError(id, -32602, `unknown session: ${params.sessionId}`);
+      return;
+    }
+    if (state.inflight) state.inflight.controller.abort();
+    sessions.delete(params.sessionId);
+    recorded.closedSessions.push(params.sessionId);
+    flushRecord();
+    respond(id, {});
+    return;
+  }
+
+  if (id !== undefined) {
+    respondError(id, -32601, `method not found: ${method}`);
+  }
+});
+
+rl.on('close', () => {
+  flushRecord();
+  process.exit(0);
+});

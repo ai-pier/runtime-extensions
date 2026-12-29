@@ -1,0 +1,320 @@
+import {
+  nativeIdPattern,
+  PierError,
+  type Adapter,
+  type AdapterDetailReadOptions,
+  type CatalogScan,
+  type HistoryRequest,
+  type NativeChange,
+  type NativeDetail,
+  type NativeHistoryPage,
+  type NativeSession,
+  type NativeToolBody,
+  type SessionMcpProvider,
+  type ToolBodyRef,
+} from '@ai-pier/core';
+import {
+  cliNotInstalledError,
+  findDshExecutable,
+  resolveDshConfig,
+  type DshAdapterOptions,
+} from './config.ts';
+import { DshSessionManager } from './session-manager.ts';
+import { listStoredSessions, readStoredSession } from './storage.ts';
+import {
+  buildDshTranscript,
+  buildHistoryPage,
+  projectTranscriptPage,
+  resolveStoredToolBody,
+  storedMetaToNativeSession,
+} from './transcript.ts';
+import { observeDshStorage } from './watch.ts';
+
+export type { DshAdapterOptions, DshConfig, DshParsedOptions, DshRawOptions } from './config.ts';
+export { findDshExecutable, resolveDshConfig, resolveDshHome } from './config.ts';
+
+export interface DshNativeSessionRef {
+  readonly family: 'dsh';
+  readonly storage: string;
+  readonly nativeId: string;
+}
+
+export interface DshAdapter extends Adapter {
+  nativeSessionRef(nativeId: string): DshNativeSessionRef;
+}
+
+export interface CreateDshAdapterOptions extends DshAdapterOptions {
+  mcp?: SessionMcpProvider;
+}
+
+export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdapter {
+  const { env = process.env, extraEnv, mcp, source: explicitSource, ...rawOptions } = options;
+  const resolved = resolveDshConfig({ ...rawOptions, ...(extraEnv ? { env: extraEnv } : {}) }, env);
+  const config = explicitSource ? { ...resolved, source: explicitSource } : resolved;
+  const listeners = new Set<(hint: NativeChange) => void>();
+  const stopWatchers = new Set<() => Promise<void>>();
+  let closed = false;
+
+  const assertOpen = (): void => {
+    if (closed) {
+      throw new PierError('dsh_disconnected', 'DeepSeek Harness 适配器已关闭。', 503);
+    }
+  };
+
+  const publish = (change: NativeChange): void => {
+    if (closed) return;
+    for (const listener of [...listeners]) {
+      try {
+        listener(change);
+      } catch (error) {
+        process.emitWarning(error instanceof Error ? error.message : String(error), {
+          code: 'DSH_OBSERVER',
+        });
+      }
+    }
+  };
+
+  const manager = new DshSessionManager({ config, mcp, publish });
+
+  const checkCliInstalled = async (): Promise<boolean> => {
+    const found = await findDshExecutable(config.command, config.childEnv);
+    return Boolean(found);
+  };
+
+  const resolveCombined = (nativeId: string, readOptions?: AdapterDetailReadOptions) => {
+    if (!nativeIdPattern.test(nativeId)) {
+      throw new PierError('invalid_native_id', '无效的 DeepSeek Harness 会话标识。', 400);
+    }
+    const stored = readStoredSession(config, nativeId);
+    const cold = stored
+      ? buildDshTranscript(stored, { proseOnly: readOptions?.proseOnly })
+      : undefined;
+    const merged = manager.mergeWithLive(nativeId, cold);
+    if (!merged) {
+      throw new PierError('session_not_found', '没有找到这段 DeepSeek Harness 会话。', 404);
+    }
+    return merged;
+  };
+
+  return {
+    agent: 'dsh',
+    get supportsImageInput() {
+      return manager.supportsImageInput;
+    },
+    get supportsPierMcp() {
+      return manager.supportsPierMcp;
+    },
+    pierMcpAccess: (nativeId) => mcp?.access(nativeId),
+
+    nativeSessionRef(nativeId: string): DshNativeSessionRef {
+      if (!nativeIdPattern.test(nativeId)) {
+        throw new PierError('invalid_native_id', '无效的 DeepSeek Harness 会话标识。', 400);
+      }
+      return {
+        family: 'dsh',
+        storage: config.canonicalStorageRoot,
+        nativeId,
+      };
+    },
+
+    async list(
+      reportIssue?: (error: PierError) => void,
+      _scan?: CatalogScan,
+    ): Promise<NativeSession[]> {
+      assertOpen();
+      const [installed, storedList] = await Promise.all([
+        checkCliInstalled(),
+        Promise.resolve().then(() => listStoredSessions(config)),
+      ]);
+      if (!installed) {
+        reportIssue?.(cliNotInstalledError());
+      }
+      const byId = new Map<string, NativeSession>();
+      for (const meta of storedList) {
+        byId.set(meta.id, storedMetaToNativeSession(meta));
+      }
+      for (const live of manager.listLiveSessions()) {
+        const existing = byId.get(live.nativeId);
+        const approvals = manager.inspectApprovals(live.nativeId);
+        const activeTurn = live.activeTurn;
+        const activity =
+          approvals.length > 0
+            ? { state: 'waiting-approval' as const, since: live.updatedAt }
+            : activeTurn
+              ? { state: 'running' as const, since: activeTurn.startedAt }
+              : (existing?.activity ?? { state: 'idle' as const });
+        const updatedAt =
+          existing && existing.updatedAt > live.updatedAt ? existing.updatedAt : live.updatedAt;
+        byId.set(live.nativeId, {
+          nativeId: live.nativeId,
+          title: existing?.title || live.title,
+          cwd: existing?.cwd || live.cwd,
+          updatedAt,
+          recencyAt: live.recencyAt || updatedAt,
+          activity,
+        });
+      }
+      return [...byId.values()].sort((a, b) =>
+        a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0,
+      );
+    },
+
+    async locate(nativeId: string): Promise<Pick<NativeSession, 'nativeId' | 'cwd'>> {
+      assertOpen();
+      if (!nativeIdPattern.test(nativeId)) {
+        throw new PierError('invalid_native_id', '无效的 DeepSeek Harness 会话标识。', 400);
+      }
+      const stored = readStoredSession(config, nativeId);
+      if (stored) {
+        return { nativeId: stored.meta.id, cwd: stored.meta.header.cwd ?? '' };
+      }
+      const live = manager.getSession(nativeId);
+      if (live) {
+        return { nativeId: live.nativeId, cwd: live.cwd };
+      }
+      throw new PierError('session_not_found', '没有找到这段 DeepSeek Harness 会话。', 404);
+    },
+
+    async lookup(nativeId: string): Promise<NativeSession> {
+      assertOpen();
+      const merged = resolveCombined(nativeId);
+      return { ...merged.snapshot.session, activity: merged.activity };
+    },
+
+    async read(nativeId: string, readOptions?: AdapterDetailReadOptions): Promise<NativeDetail> {
+      assertOpen();
+      const merged = resolveCombined(nativeId, readOptions);
+      const installed = await checkCliInstalled();
+      const page = projectTranscriptPage(nativeId, merged.snapshot, readOptions);
+      const hasApprovals = merged.approvals.length > 0;
+      const isRunning = Boolean(merged.interruptibleTurnId);
+
+      const access: NativeDetail['access'] = !installed
+        ? { mode: 'read-only', reason: cliNotInstalledError().message }
+        : hasApprovals
+          ? { mode: 'read-only', reason: 'DeepSeek Harness 正在等待原生审批。' }
+          : isRunning
+            ? { mode: 'read-only', reason: 'DeepSeek Harness 正在执行当前轮次。' }
+            : { mode: 'reply' };
+
+      // Upstream @deepseek-ai/dsh-acp supports session/set_config_option while idle AND while running
+      // (changes take effect from the next model step), so writable sessions keep canConfigureReply: true.
+      const canConfigureReply = installed;
+
+      return {
+        ...page,
+        session: { ...merged.snapshot.session, activity: merged.activity },
+        access,
+        canConfigureReply,
+        resumesOnSend: installed,
+        ...(hasApprovals && { canReview: true, approvals: merged.approvals }),
+        ...(merged.staleApproval && { staleApproval: merged.staleApproval }),
+        ...(merged.interruptibleTurnId && { interruptibleTurnId: merged.interruptibleTurnId }),
+        ...(merged.replySelection && { replySelection: merged.replySelection }),
+        ...(merged.snapshot.lastReplyModel && { lastReplyModel: merged.snapshot.lastReplyModel }),
+        ...(merged.lastFailure && { lastFailure: merged.lastFailure }),
+      };
+    },
+
+    async readHistory(nativeId: string, request: HistoryRequest): Promise<NativeHistoryPage> {
+      assertOpen();
+      const merged = resolveCombined(nativeId);
+      return buildHistoryPage(
+        { nativeId: merged.snapshot.session.nativeId, cwd: merged.snapshot.session.cwd },
+        merged.snapshot,
+        request,
+      );
+    },
+
+    async readToolBody(nativeId: string, ref: ToolBodyRef): Promise<NativeToolBody> {
+      assertOpen();
+      const merged = resolveCombined(nativeId);
+      return resolveStoredToolBody(
+        { nativeId: merged.snapshot.session.nativeId, cwd: merged.snapshot.session.cwd },
+        merged.snapshot,
+        ref,
+      );
+    },
+
+    async createModels(cwd: string) {
+      assertOpen();
+      return manager.createModels(cwd);
+    },
+
+    async replyModels(nativeId: string) {
+      assertOpen();
+      const merged = resolveCombined(nativeId);
+      return manager.replyModels(nativeId, merged.snapshot.session.cwd);
+    },
+
+    async create(cwd, text, images = [], settings, creationOptions) {
+      assertOpen();
+      return manager.create(cwd, text, images, settings, creationOptions);
+    },
+
+    async send(nativeId, text, images = [], settings, context) {
+      assertOpen();
+      const merged = resolveCombined(nativeId);
+      const coldTurnCount = readStoredSession(config, nativeId)
+        ? buildDshTranscript(readStoredSession(config, nativeId)!).ranges.length
+        : 0;
+      return manager.send(
+        nativeId,
+        merged.snapshot.session.cwd,
+        merged.snapshot.session.title,
+        text,
+        images,
+        settings,
+        context,
+        coldTurnCount,
+      );
+    },
+
+    async interrupt(nativeId: string, turnId: string) {
+      assertOpen();
+      await manager.interrupt(nativeId, turnId);
+    },
+
+    async inspectApprovals(nativeId: string) {
+      assertOpen();
+      return manager.inspectApprovals(nativeId);
+    },
+
+    async decideApproval(nativeId: string, key: string, decision) {
+      assertOpen();
+      manager.decideApproval(nativeId, key, decision);
+    },
+
+    async observe(listener: (hint: NativeChange) => void) {
+      assertOpen();
+      listeners.add(listener);
+      let stop: () => Promise<void>;
+      try {
+        stop = await observeDshStorage(config, publish);
+      } catch (error) {
+        listeners.delete(listener);
+        throw error;
+      }
+      if (closed) {
+        await stop();
+        throw new PierError('dsh_disconnected', 'DeepSeek Harness 适配器已关闭。', 503);
+      }
+      stopWatchers.add(stop);
+      return () => {
+        listeners.delete(listener);
+        stopWatchers.delete(stop);
+        void stop();
+      };
+    },
+
+    async close() {
+      if (closed) return;
+      closed = true;
+      listeners.clear();
+      const stops = [...stopWatchers];
+      stopWatchers.clear();
+      await Promise.allSettled(stops.map((fn) => fn()));
+      await manager.close();
+    },
+  };
+}

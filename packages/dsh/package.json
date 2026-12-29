@@ -1,0 +1,17 @@
+{
+  "name": "@ai-pier/runtime-dsh",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/extension.ts"
+  },
+  "dependencies": {
+    "@ai-pier/core": "workspace:*",
+    "chokidar": "4.0.3",
+    "json-rpc-2.0": "1.7.1",
+    "split2": "4.2.0",
+    "zod": "4.6.7"
+  }
+}

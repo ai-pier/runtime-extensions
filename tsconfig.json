@@ -22,5 +22,10 @@
     "allowJs": true,
     "checkJs": false
   },
-  "include": ["packages/*/src/**/*.ts", "packages/pi/test/**/*.ts", "packages/zcode/test/**/*.ts"]
+  "include": [
+    "packages/*/src/**/*.ts",
+    "packages/pi/test/**/*.ts",
+    "packages/zcode/test/**/*.ts",
+    "packages/dsh/test/**/*.ts"
+  ]
 }
