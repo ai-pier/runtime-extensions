@@ -204,8 +204,16 @@ function stepStatusFromTranscript(
   exitCode?: number,
   output?: string,
 ): StepStatus {
-  const upper = (status ?? '').toUpperCase();
-  if (upper === 'RUNNING' || upper === 'IN_PROGRESS' || upper === 'PENDING') return 'running';
+  const upper = (status ?? '').trim().toUpperCase();
+  if (
+    upper === 'RUNNING' ||
+    upper === 'IN_PROGRESS' ||
+    upper === 'PENDING' ||
+    upper === 'GENERATING' ||
+    upper === 'EXECUTING'
+  ) {
+    return 'running';
+  }
   if (upper === 'CANCELLED' || upper === 'CANCELED' || upper === 'INTERRUPTED')
     return 'interrupted';
   if (upper === 'ERROR' || upper === 'FAILED') return 'failed';
@@ -357,12 +365,8 @@ export function buildSnapshotFromRows(
     if (type === 'PLANNER_RESPONSE') {
       if (typeof row.model === 'string' && row.model) lastReplyModel = row.model;
       const meta = turnMeta.get(currentTurnId);
-      if (meta) {
-        const st = str(row.status).toUpperCase();
-        if (st === 'RUNNING') meta.status = 'running';
-        else if (st === 'ERROR' || st === 'FAILED') meta.status = 'failed';
-        else if (st === 'CANCELLED' || st === 'CANCELED') meta.status = 'interrupted';
-        else if (st === 'DONE' || st === 'COMPLETED' || st === 'SUCCESS') meta.status = 'completed';
+      if (meta && str(row.status).trim()) {
+        meta.status = stepStatusFromTranscript(row.status);
       }
 
       let atComputed = false;

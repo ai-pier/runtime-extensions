@@ -53,12 +53,12 @@ import { observeAgyFiles } from './watch.ts';
 import { createAppModelCache, mergeAppModels, resolveAppModelSlug } from './app-models.ts';
 import { type AgyModelReadOptions } from './model-cache.ts';
 import {
-  assertDirectoryWithinProject,
   canonicalPath,
   cleanupSavedUploads,
   saveUploadedImages,
   type SavedUpload,
 } from './app-input.ts';
+import { createAppCreationHandlers } from './app-create.ts';
 import { createAppOverlay, emptySnapshot, isNativeSessionRunning } from './app-overlay.ts';
 import {
   assertSupportedAppDelivery,
@@ -67,6 +67,7 @@ import {
   waitSignatureFor,
 } from './app-detail.ts';
 import { createAgyAppQuota, type AgyAppQuotaHooks } from './app-quota.ts';
+import { createAppTurnObserver } from './app-turn-observer.ts';
 import { agyAppQuotaAttribution } from './quota-attribution.ts';
 export { resolveAppModelSlug } from './app-models.ts';
 const diagnostics = channel('ai-pier.agy-app.observation');
@@ -122,13 +123,23 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     resolveModels: async () => {
       if (options.listModels) return (await options.listModels()).models;
       const cached = modelCache.peek();
-      void modelCache.read({ refresh: false }).catch(() => undefined);
+      void modelCache.read({ refresh: false }).catch((error: unknown) => {
+        diagnostics.publish({ stage: 'quota-models', code: diagnosticCode(error) });
+      });
       return cached?.models;
     },
   });
   const listeners = new Set<(hint: NativeChange) => void>();
-  const { enqueuePendingTurn, hasActivePendingTurn, activityFor, snapshotFor, clear } =
-    createAppOverlay(profile, { now: options.now });
+  const fileWatchers = new Set<() => void>();
+  let closed = false;
+  const {
+    enqueuePendingTurn,
+    hasActivePendingTurn,
+    applyOverlay,
+    activityFor,
+    snapshotFor,
+    clear,
+  } = createAppOverlay(profile, { now: options.now });
   const createdSessions = new Map<string, StoredSession>();
   const summaryTracker = createSummaryChangeTracker();
   let reconcilingSummary = false;
@@ -138,6 +149,40 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     executable,
     env,
     onError: (error) => diagnostics.publish({ stage: 'models', code: diagnosticCode(error) }),
+  });
+
+  const publish = (hint: NativeChange) => {
+    for (const listener of [...listeners]) {
+      try {
+        listener(hint);
+      } catch (error) {
+        diagnostics.publish({ stage: 'listener', code: diagnosticCode(error) });
+      }
+    }
+  };
+
+  async function lookupObservedSession(nativeId: string): Promise<StoredSession | undefined> {
+    const stored = await lookupStoredSession(profile, nativeId);
+    if (stored) {
+      createdSessions.delete(nativeId);
+      return stored;
+    }
+    return createdSessions.get(nativeId);
+  }
+
+  const turnObserver = createAppTurnObserver({
+    profile,
+    now: options.now,
+    hasListeners: () => listeners.size > 0,
+    isClosed: () => closed,
+    publish,
+    lookupSession: lookupObservedSession,
+    checkWriters,
+    waitingForSession,
+    hasActivePendingTurn,
+    applyOverlay,
+    activityFor,
+    onError: (stage, error) => diagnostics.publish({ stage, code: diagnosticCode(error) }),
   });
 
   async function loadActiveChildren(): Promise<Map<string, ActiveChildSummary[]>> {
@@ -176,12 +221,15 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         summaryPending = false;
         const stored = await listStoredSessions(profile);
         if (!stored) continue;
+        if (!turnObserver.hasColdStartBaseline()) {
+          await turnObserver.seedColdStart(stored);
+        }
         const children = await loadActiveChildren();
         const waitByParent = new Map(
           [...children].map(([parentId, rows]) => [parentId, waitSignatureFor(rows)]),
         );
         for (const nativeId of summaryTracker.record(stored, waitByParent)) {
-          publish({ nativeId, scope: 'session' });
+          turnObserver.handleSummaryChanged(nativeId);
         }
       } while (summaryPending);
     } finally {
@@ -189,24 +237,9 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     }
   }
 
-  const publish = (hint: NativeChange) => {
-    for (const listener of [...listeners]) {
-      try {
-        listener(hint);
-      } catch {
-        // Ignore observer listener errors.
-      }
-    }
-  };
-
   async function requireSession(nativeId: string): Promise<StoredSession> {
-    const stored = await lookupStoredSession(profile, nativeId);
-    if (stored) {
-      createdSessions.delete(nativeId);
-      return stored;
-    }
-    const created = createdSessions.get(nativeId);
-    if (created) return created;
+    const session = await lookupObservedSession(nativeId);
+    if (session) return session;
     throw new PierError('session_not_found', '原生来源中没有找到这段会话', 404);
   }
 
@@ -245,6 +278,9 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       waitingForSession(session, undefined, isRunning),
     ]);
     const activity = activityFor(session, writers, waiting);
+    if (selection && 'observe' in selection && listeners.size > 0) {
+      await turnObserver.reconcileNow(nativeId);
+    }
     const access: Access = health?.canSend ? { mode: 'reply' } : readOnlyAccess;
     const {
       page,
@@ -288,10 +324,6 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       ]);
       const stored = rawStored ?? [];
       const childrenByParent = await loadActiveChildren();
-      const waitByParent = new Map(
-        [...childrenByParent].map(([parentId, rows]) => [parentId, waitSignatureFor(rows)]),
-      );
-      summaryTracker.record(stored, waitByParent);
       const seen = new Set(stored.map((s) => s.nativeId));
       const merged = [...stored];
       for (const [id, created] of createdSessions) {
@@ -431,6 +463,15 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         text,
         saved.map((item) => item.path),
       );
+      // Preserve any authoritative cold-start watermark and flush unconsumed prior
+      // desktop turns BEFORE calling bridge.send() so S2 -> C2 -> S4 -> C4 stays
+      // strictly ordered even if bridge.send() flushes slowly or quickly.
+      if (!isSteer) {
+        turnObserver.prepareSendBaseline(nativeId, snapshot);
+        if (listeners.size > 0) {
+          await turnObserver.reconcileNow(nativeId);
+        }
+      }
       let receipt: { conversationId: string };
       try {
         receipt = await bridge.send({
@@ -443,19 +484,16 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         throw error;
       }
       const now = new Date((options.now ?? Date.now)()).toISOString();
-      const baseTurnCount = snapshot.ranges.length;
-      const baseMessageCount = snapshot.messages.length;
       enqueuePendingTurn(nativeId, {
-        baseTurnCount,
-        baseMessageCount,
+        baseTurnCount: snapshot.ranges.length,
+        baseMessageCount: snapshot.messages.length,
         turnId: `pending-${randomUUID().slice(0, 8)}`,
         ...(context?.requestId && { requestId: context.requestId }),
         text,
         uploadedImages: saved,
         startedAt: now,
       });
-      publish({ nativeId, scope: 'messages' });
-      publish({ nativeId, scope: 'session' });
+      turnObserver.notifySubmitted(nativeId);
       return {
         nativeId: receipt.conversationId,
         ...(context?.requestId && { clientMessageId: context.requestId }),
@@ -463,30 +501,58 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     },
     async observe(listener: (hint: NativeChange) => void) {
       listeners.add(listener);
-      if (!summaryTracker.initialized) {
-        const initial = await listStoredSessions(profile).catch(() => undefined);
-        if (initial) summaryTracker.record(initial);
+      if (!summaryTracker.initialized || !turnObserver.hasColdStartBaseline()) {
+        const initial = await listStoredSessions(profile).catch((error: unknown) => {
+          diagnostics.publish({ stage: 'observe-init', code: diagnosticCode(error) });
+          return undefined;
+        });
+        if (initial !== undefined) {
+          if (!summaryTracker.initialized) {
+            const children = await loadActiveChildren();
+            const waitByParent = new Map(
+              [...children].map(([parentId, rows]) => [parentId, waitSignatureFor(rows)]),
+            );
+            summaryTracker.record(initial, waitByParent);
+          }
+          if (!turnObserver.hasColdStartBaseline()) {
+            await turnObserver.seedColdStart(initial);
+          }
+        }
       }
       let stopFiles: (() => void) | undefined;
       if (options.watchFiles !== false) {
         try {
-          stopFiles = await observeAgyFiles(profile, publish, {
+          stopFiles = await observeAgyFiles(profile, turnObserver.handleObservedFileChange, {
             onSummaryChange: () => {
               void reconcileSummaryChanges();
             },
           });
+          if (stopFiles) fileWatchers.add(stopFiles);
         } catch (error) {
           diagnostics.publish({ stage: 'watch', code: diagnosticCode(error) });
         }
       }
       return () => {
         listeners.delete(listener);
-        stopFiles?.();
+        if (stopFiles) {
+          fileWatchers.delete(stopFiles);
+          stopFiles();
+        }
       };
     },
     async close() {
+      closed = true;
       healthTracker.close();
       listeners.clear();
+      for (const stop of fileWatchers) {
+        try {
+          stop();
+        } catch (error) {
+          diagnostics.publish({ stage: 'watch-close', code: diagnosticCode(error) });
+        }
+      }
+      fileWatchers.clear();
+      turnObserver.clear();
       modelCache.clear();
       clear();
       createdSessions.clear();
@@ -494,87 +560,20 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
   };
 
   if (enableCreate) {
-    void healthTracker.probe().catch(() => {});
-    const assertCreatable = async () => {
-      const health = await healthTracker.probe(true);
-      if (!health) {
-        throw new PierError(
-          'create_unavailable',
-          'Antigravity App Sidecar 桥接未运行，请先打开 Antigravity App 并启用 Pier Sidecar 后再试。',
-          409,
-        );
-      }
-      if (!health.canCreate) {
-        throw new PierError(
-          'create_unavailable',
-          'Antigravity App Sidecar 尚未绑定 projectId，请在 ~/.gemini/config/config.json 中配置。',
-          409,
-        );
-      }
-      return health;
-    };
-
-    adapter.createModels = async (_cwd: string, readOptions?: AgyModelReadOptions) => {
-      await assertCreatable();
-      return discoverModels(undefined, readOptions);
-    };
-
-    adapter.create = async (
-      cwd: string,
-      text: string,
-      images?: readonly ReplyImage[],
-      settings?: ReplySettings,
-      creation?: { requestId?: string },
-    ): Promise<Receipt> => {
-      const health = await assertCreatable();
-      const projectCwd = typeof health.projectCwd === 'string' ? health.projectCwd.trim() : '';
-      const sessionCwd = projectCwd
-        ? await assertDirectoryWithinProject(cwd, projectCwd)
-        : await canonicalPath(cwd).catch(() => resolve(cwd));
-      const hasImages = Boolean(images?.length);
-      let model: string | undefined;
-      if (settings && (settings.model || settings.effort || settings.permissionMode)) {
-        const catalog = await discoverModels();
-        model = resolveAppModelSlug(catalog, settings, hasImages);
-      }
-      const saved = hasImages ? await saveUploadedImages(sidecarUploadDir, images!) : [];
-      const payloadText = formatPromptWithImagePaths(
-        text,
-        saved.map((item) => item.path),
-      );
-      let conversationId: string;
-      try {
-        ({ conversationId } = await bridge.create({
-          text: payloadText,
-          ...(model && { model }),
-        }));
-      } catch (error) {
-        await cleanupSavedUploads(saved);
-        throw error;
-      }
-      const now = new Date((options.now ?? Date.now)()).toISOString();
-      createdSessions.set(conversationId, {
-        nativeId: conversationId,
-        title: '',
-        cwd: sessionCwd,
-        updatedAt: now,
-      });
-      enqueuePendingTurn(conversationId, {
-        baseTurnCount: 0,
-        baseMessageCount: 0,
-        turnId: `pending-${randomUUID().slice(0, 8)}`,
-        ...(creation?.requestId && { requestId: creation.requestId }),
-        text,
-        uploadedImages: saved,
-        startedAt: now,
-      });
-      publish({ nativeId: conversationId, scope: 'session' });
-      publish({ nativeId: conversationId, scope: 'messages' });
-      return {
-        nativeId: conversationId,
-        ...(creation?.requestId && { clientMessageId: creation.requestId }),
-      };
-    };
+    const { createModels, create } = createAppCreationHandlers({
+      bridge,
+      sidecarUploadDir,
+      now: options.now,
+      probeHealth: (force) => healthTracker.probe(force),
+      discoverModels,
+      createdSessions,
+      enqueuePendingTurn,
+      prepareCreateBaseline: (nativeId) => turnObserver.prepareCreateBaseline(nativeId),
+      notifySubmitted: (nativeId) => turnObserver.notifySubmitted(nativeId),
+      onError: (stage, error) => diagnostics.publish({ stage, code: diagnosticCode(error) }),
+    });
+    adapter.createModels = createModels;
+    adapter.create = create;
   }
 
   return adapter;
