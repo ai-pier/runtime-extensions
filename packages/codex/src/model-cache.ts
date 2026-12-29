@@ -12,7 +12,9 @@ import {
   filterCodexServiceTierForCatalog,
   normalizeCodexServiceTierId,
   normalizeNativeCodexServiceTiers,
+  projectCodexServiceTierForDetail,
   readReplyServiceTier,
+  reportCodexServiceTierDiagnostic,
   type ReplyModelsWithServiceTiers,
   type ReplyModelWithServiceTiers,
   type ReplySettingsWithServiceTier,
@@ -41,11 +43,18 @@ export interface CodexModelCacheOptions {
   load?: (rpc: CodexRpc) => Promise<CodexModelCatalogBase>;
 }
 
+export type CodexCurrentSelectionSource = Pick<
+  FullThread,
+  'model' | 'reasoningEffort' | 'serviceTier'
+> & {
+  permissionMode?: string;
+};
+
 export interface CodexModelCache {
   read(rpc: CodexRpc, options?: CodexModelReadOptions): Promise<CodexModelCatalogBase>;
   readForThread(
     rpc: CodexRpc,
-    thread?: Pick<FullThread, 'model' | 'reasoningEffort' | 'serviceTier'>,
+    thread?: CodexCurrentSelectionSource,
     options?: CodexModelReadOptions,
   ): Promise<ReplyModels>;
   clear(): void;
@@ -131,25 +140,40 @@ export async function fetchCodexModelCatalog(rpc: CodexRpc): Promise<CodexModelC
   };
 }
 
+export function buildCodexReplySelection(params: {
+  model?: string | null;
+  effort?: string | null;
+  serviceTier?: string;
+  permissionMode?: string;
+}): ReplySettingsWithServiceTier | undefined {
+  const model = params.model ?? undefined;
+  const effort = model && params.effort ? params.effort : undefined;
+  const serviceTier = params.serviceTier || undefined;
+  const permissionMode = params.permissionMode || undefined;
+  if (!model && !serviceTier && !permissionMode) return undefined;
+  return {
+    ...(model && { model }),
+    ...(effort && { effort }),
+    ...(serviceTier && { serviceTier }),
+    ...(permissionMode && { permissionMode }),
+  };
+}
+
 export function attachCodexCurrent(
   base: CodexModelCatalogBase,
-  thread?: Pick<FullThread, 'model' | 'reasoningEffort' | 'serviceTier'>,
+  thread?: CodexCurrentSelectionSource,
 ): ReplyModels {
   const serviceTier = filterCodexServiceTierForCatalog(
     { controls: base.controls, models: base.models },
     thread?.model ?? undefined,
     thread?.serviceTier ?? undefined,
   );
-  const current: ReplySettingsWithServiceTier | undefined =
-    thread?.model || serviceTier
-      ? {
-          ...(thread?.model && {
-            model: thread.model,
-            ...(thread.reasoningEffort && { effort: thread.reasoningEffort }),
-          }),
-          ...(serviceTier && { serviceTier }),
-        }
-      : undefined;
+  const current = buildCodexReplySelection({
+    model: thread?.model,
+    effort: thread?.reasoningEffort,
+    serviceTier,
+    permissionMode: thread?.permissionMode,
+  });
   const catalog: ReplyModelsWithServiceTiers = {
     controls: base.controls,
     models: base.models,
@@ -160,10 +184,14 @@ export function attachCodexCurrent(
 
 export function attachProxyCurrent(
   catalog: ReplyModels,
-  thread?: Pick<FullThread, 'model' | 'reasoningEffort' | 'serviceTier'>,
+  thread?: CodexCurrentSelectionSource,
 ): ReplyModels {
   const currentModel = catalog.current?.model ?? thread?.model ?? undefined;
-  if (!currentModel) return catalog;
+  const permissionMode = thread?.permissionMode ?? catalog.current?.permissionMode;
+  if (!currentModel) {
+    const current = buildCodexReplySelection({ permissionMode });
+    return current ? { ...catalog, current: { ...(catalog.current ?? {}), ...current } } : catalog;
+  }
   const activeModel = findReplyModel(catalog.models, currentModel);
   const candidateEffort = normalizeReplyEffortId(
     catalog.current?.effort ?? thread?.reasoningEffort,
@@ -184,18 +212,67 @@ export function attachProxyCurrent(
   const {
     effort: _droppedEffort,
     serviceTier: _droppedServiceTier,
+    permissionMode: _droppedPermissionMode,
     ...restCurrent
   } = (catalog.current ?? {}) as ReplySettingsWithServiceTier;
   const nextCurrent: ReplySettingsWithServiceTier = {
     ...restCurrent,
-    model: currentModel,
-    ...(validEffort && { effort: validEffort }),
-    ...(validServiceTier && { serviceTier: validServiceTier }),
+    ...buildCodexReplySelection({
+      model: currentModel,
+      effort: validEffort,
+      serviceTier: validServiceTier,
+      permissionMode,
+    }),
   };
   return {
     ...catalog,
     current: nextCurrent,
   };
+}
+
+export async function projectCodexDetailSelection(params: {
+  source: CodexCurrentSelectionSource;
+  assignedProviderId: string | undefined;
+  providers: SessionProviderResolver | undefined;
+  loadNativeCatalog: () => Promise<ReplyModels>;
+}): Promise<ReplySettingsWithServiceTier | undefined> {
+  const { source, assignedProviderId, providers, loadNativeCatalog } = params;
+  if (
+    assignedProviderId &&
+    assignedProviderId !== nativeProviderId &&
+    providers?.models &&
+    (source.serviceTier || source.reasoningEffort)
+  ) {
+    try {
+      const catalog = await providers.models(assignedProviderId, {
+        currentModel: source.model ?? undefined,
+        currentEffort: source.reasoningEffort ?? undefined,
+      });
+      return attachProxyCurrent(catalog, source).current as
+        | ReplySettingsWithServiceTier
+        | undefined;
+    } catch (error) {
+      reportCodexServiceTierDiagnostic('detail-selection-proxy', error);
+      return buildCodexReplySelection({
+        model: source.model,
+        effort: source.reasoningEffort,
+        permissionMode: source.permissionMode,
+      });
+    }
+  }
+  const serviceTier = await projectCodexServiceTierForDetail({
+    rawServiceTier: source.serviceTier ?? undefined,
+    assignedProviderId,
+    modelId: source.model ?? undefined,
+    providers,
+    loadNativeCatalog,
+  });
+  return buildCodexReplySelection({
+    model: source.model,
+    effort: source.reasoningEffort,
+    serviceTier,
+    permissionMode: source.permissionMode,
+  });
 }
 
 export async function resolveCodexProxyEffort(

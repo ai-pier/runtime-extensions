@@ -51,19 +51,20 @@ import { connectCodex, controlSocketEndpoint } from './transport.ts';
 import type { CodexRpc } from './transport.ts';
 import {
   attachProxyCurrent,
+  buildCodexReplySelection,
   createCodexModelCache,
+  projectCodexDetailSelection,
   resolveCodexProxyEffort,
+  type CodexCurrentSelectionSource,
   type CodexModelReadOptions,
 } from './model-cache.ts';
 import {
   hasRawServiceTier,
   normalizeCodexServiceTierId,
-  projectCodexServiceTierForDetail,
   resolveAuthoritativeCodexServiceTier,
   resolveCodexReplySettings,
   shouldClearStaleCodexServiceTier,
   type PendingServiceTierRecord,
-  type ReplySettingsWithServiceTier,
 } from './service-tier.ts';
 import { createCodexProxyPool, type ProxyPoolEntry } from './proxy-pool.ts';
 import { decode, fullThread, item, summary, thread, turn } from './protocol.ts';
@@ -1091,6 +1092,30 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     if (submission) throw new PierError('question_stale', '该问题已失效或会话已变更。', 409);
     return [];
   }
+  function resolveSelectionSource(
+    thread: Pick<FullThread, 'id' | 'model' | 'reasoningEffort' | 'serviceTier'>,
+    turnContext: {
+      permissionMode?: string;
+      serviceTierSeen?: boolean;
+      serviceTier?: string;
+      revision?: string;
+    },
+  ): CodexCurrentSelectionSource {
+    const permissionMode = rememberedPermissions.get(thread.id) ?? turnContext.permissionMode;
+    const serviceTier = resolveAuthoritativeCodexServiceTier({
+      threadServiceTier: thread.serviceTier,
+      rollout: turnContext,
+      remembered: rememberedServiceTiers.get(thread.id),
+      onStaleRemembered: () => rememberedServiceTiers.delete(thread.id),
+    });
+    return {
+      model: thread.model,
+      reasoningEffort: thread.reasoningEffort,
+      serviceTier,
+      permissionMode,
+    };
+  }
+
   async function detail(
     rpc: CodexRpc,
     source: ThreadHistory,
@@ -1108,14 +1133,8 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       legacy.readTurnContext(source, bypassCache),
       activity.resolveNativeGroups(source),
     ]);
-    const permissionMode = rememberedPermissions.get(source.id) ?? turnContext.permissionMode;
-    const rawServiceTier = resolveAuthoritativeCodexServiceTier({
-      threadServiceTier: source.serviceTier,
-      rollout: turnContext,
-      remembered: rememberedServiceTiers.get(source.id),
-      onStaleRemembered: () => rememberedServiceTiers.delete(source.id),
-    });
     const t = projectObservedTurn(source, observed.activeTurnId);
+    const selectionSource = resolveSelectionSource(t, turnContext);
     const projected = mergeLivePlans(projectObservedTurn(legacyProjected, observed.activeTurnId));
     const messages = history(projected, toolBodies);
     const route =
@@ -1124,10 +1143,9 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         : await replyRoute(rpc, t, activity, observed.writerHeld);
     const access: Access = route.mode === 'read-only' ? route : { mode: 'reply' };
     const assigned = providers?.assigned(t.id);
-    const serviceTier = await projectCodexServiceTierForDetail({
-      rawServiceTier,
+    const replySelection = await projectCodexDetailSelection({
+      source: selectionSource,
       assignedProviderId: assigned,
-      modelId: t.model ?? undefined,
       providers,
       loadNativeCatalog: () =>
         modelCache.readForThread(rpc, undefined, { providerId: nativeProviderId }),
@@ -1169,17 +1187,6 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       })(),
     ]);
     const canReview = approvals.length > 0;
-    const replySelection: ReplySettingsWithServiceTier | undefined =
-      t.model || permissionMode || serviceTier
-        ? {
-            ...(t.model && {
-              model: t.model,
-              ...(t.reasoningEffort && { effort: t.reasoningEffort }),
-            }),
-            ...(serviceTier && { serviceTier }),
-            ...(permissionMode && { permissionMode }),
-          }
-        : undefined;
     return {
       session: {
         ...summary(t, observed, nativeGroups),
@@ -1769,13 +1776,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         );
       }
       const turnContext = await legacy.readTurnContext(t);
-      const currentServiceTier = resolveAuthoritativeCodexServiceTier({
-        threadServiceTier: t.serviceTier,
-        rollout: turnContext,
-        remembered: rememberedServiceTiers.get(nativeId),
-        onStaleRemembered: () => rememberedServiceTiers.delete(nativeId),
-      });
-      const threadWithTier = currentServiceTier ? { ...t, serviceTier: currentServiceTier } : t;
+      const selectionSource = resolveSelectionSource(t, turnContext);
       if (assigned !== nativeProviderId) {
         if (providers?.models) {
           const catalog = await providers.models(assigned, {
@@ -1783,7 +1784,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
             currentModel: t.model ?? undefined,
             currentEffort: t.reasoningEffort ?? undefined,
           });
-          return attachProxyCurrent(catalog, threadWithTier);
+          return attachProxyCurrent(catalog, selectionSource);
         }
         const profile = providers?.list().find((item) => item.id === assigned);
         if (profile && profile.mode === 'proxy') {
@@ -1794,11 +1795,13 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
               ...(profile.models ?? []),
             ]),
           ];
+          const current = buildCodexReplySelection({
+            model: t.model ?? profile.defaultModel,
+            permissionMode: selectionSource.permissionMode,
+          });
           return {
             controls: { model: true, effort: false },
-            ...(t.model || profile.defaultModel
-              ? { current: { model: t.model ?? profile.defaultModel } }
-              : {}),
+            ...(current && { current }),
             models: names.map((id, index) => ({
               id,
               name: id,
@@ -1809,7 +1812,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           };
         }
       }
-      return modelCache.readForThread(rpc, threadWithTier, {
+      return modelCache.readForThread(rpc, selectionSource, {
         ...readOptions,
         providerId: assigned,
       });

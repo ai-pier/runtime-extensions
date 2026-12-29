@@ -12,6 +12,13 @@ import {
 
 const serviceTierDiagnostics = channel('ai-pier.codex.observation');
 
+export function reportCodexServiceTierDiagnostic(stage: string, error: unknown): void {
+  serviceTierDiagnostics.publish({
+    stage,
+    code: error instanceof PierError ? error.code : 'catalog_unavailable',
+  });
+}
+
 export const STANDARD_CODEX_SERVICE_TIER = 'default';
 
 const SERVICE_TIER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;

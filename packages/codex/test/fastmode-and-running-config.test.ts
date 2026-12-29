@@ -514,6 +514,7 @@ test('Codex proxy fails closed on undeclared serviceTier and forwards declared s
         baseUrl: 'https://proxy.example.com/v1',
         defaultModel: 'proxy-fast',
         models: ['proxy-fast', 'proxy-plain'],
+        hasCredentials: true,
       },
     ],
     resolve: async () => ({
@@ -554,7 +555,7 @@ test('Codex proxy fails closed on undeclared serviceTier and forwards declared s
     home,
     providers,
     rpc: proxyRpc,
-    connectProxy: async () => proxyRpc,
+    proxyRpc: async () => proxyRpc,
   });
   t.after(() => adapter.close?.());
 
@@ -608,6 +609,10 @@ test('Codex proxy fails closed on undeclared serviceTier and forwards declared s
       JSON.stringify({
         type: 'session_meta',
         payload: { id: 'proxy-stale-1', cwd: home, model_provider: 'proxy-gw' },
+      }),
+      JSON.stringify({
+        type: 'turn_context',
+        payload: { sandbox_policy: { type: 'read-only' } },
       }),
       JSON.stringify({
         type: 'event_msg',
@@ -666,7 +671,7 @@ test('Codex proxy fails closed on undeclared serviceTier and forwards declared s
     home,
     providers,
     rpc: staleRpc,
-    connectProxy: async () => staleRpc,
+    proxyRpc: async () => staleRpc,
   });
   t.after(() => staleAdapter.close?.());
   await staleAdapter.send('proxy-stale-1', 'move to tier-less model', [], {
@@ -679,21 +684,16 @@ test('Codex proxy fails closed on undeclared serviceTier and forwards declared s
     home,
     providers,
     rpc: staleRpc,
-    connectProxy: async () => staleRpc,
+    proxyRpc: async () => staleRpc,
   });
   t.after(() => coldStaleAdapter.close?.());
   const coldDetail = await coldStaleAdapter.read('proxy-stale-1');
   const coldCatalog = await coldStaleAdapter.replyModels!('proxy-stale-1');
-  assert.equal(coldDetail.replySelection?.model, 'proxy-plain');
-  assert.equal(
-    (coldDetail.replySelection as ReplySettingsWithServiceTier | undefined)?.serviceTier,
-    undefined,
-  );
-  assert.equal(coldCatalog.current?.model, 'proxy-plain');
-  assert.equal(
-    (coldCatalog.current as ReplySettingsWithServiceTier | undefined)?.serviceTier,
-    undefined,
-  );
+  assert.deepEqual(coldDetail.replySelection, {
+    model: 'proxy-plain',
+    permissionMode: 'read-only',
+  });
+  assert.deepEqual(coldDetail.replySelection, coldCatalog.current);
 
   // Proxy catalog lookup failure with explicit serviceTier must fail closed instead of dropping
   const failingAdapter = createCodexAdapter({
@@ -705,7 +705,7 @@ test('Codex proxy fails closed on undeclared serviceTier and forwards declared s
       },
     },
     rpc: proxyRpc,
-    connectProxy: async () => proxyRpc,
+    proxyRpc: async () => proxyRpc,
   });
   t.after(() => failingAdapter.close?.());
   await assert.rejects(
@@ -794,15 +794,14 @@ test('Codex cold rollout reads real thread_settings_applied events and external 
 
   // 1. Fresh instance reads real thread_settings_applied.thread_settings.service_tier='priority'
   const cold = await coldAdapter.read('real-tier-1');
-  assert.equal(
-    (cold.replySelection as ReplySettingsWithServiceTier | undefined)?.serviceTier,
-    'priority',
-  );
-  assert.equal(
-    ((await coldAdapter.replyModels!('real-tier-1')).current as ReplySettingsWithServiceTier)
-      ?.serviceTier,
-    'priority',
-  );
+  const coldCatalog = await coldAdapter.replyModels!('real-tier-1');
+  assert.deepEqual(cold.replySelection, {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    serviceTier: 'priority',
+    permissionMode: 'ask-user',
+  });
+  assert.deepEqual(cold.replySelection, coldCatalog.current);
 
   // 2. Seed in-memory tier via turn/start, then simulate external client resetting rollout to null
   await coldAdapter.send('real-tier-1', 'run fast', [], {
@@ -890,4 +889,276 @@ test('Codex hybrid catalog projects serviceTiers for generic models and strips u
   assert.equal(prefixed?.service_tiers, undefined);
   assert.equal(prefixed?.default_service_tier, undefined);
   assert.equal(prefixed?.additional_speed_tiers, undefined);
+});
+
+test('Codex read().replySelection and replyModels().current stay deeply equal (including permissionMode) across hot-switch, restart/resume, and fresh cold-read (R3 P1-01)', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-selection-parity-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const rolloutDir = join(home, 'sessions', '2026', '12', '29');
+  await mkdir(rolloutDir, { recursive: true });
+  const proxyRollout = join(rolloutDir, 'rollout-parity-proxy-1.jsonl');
+  await writeFile(
+    proxyRollout,
+    [
+      JSON.stringify({
+        type: 'session_meta',
+        payload: { id: 'parity-proxy-1', cwd: home, model_provider: 'proxy-gw' },
+      }),
+      JSON.stringify({
+        type: 'turn_context',
+        payload: { approval_policy: 'on-request' },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'thread_settings_applied',
+          thread_settings: { service_tier: 'priority' },
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const nativeRollout = join(rolloutDir, 'rollout-parity-native-1.jsonl');
+  await writeFile(
+    nativeRollout,
+    [
+      JSON.stringify({
+        type: 'session_meta',
+        payload: { id: 'parity-native-1', cwd: home, model_provider: 'openai' },
+      }),
+      JSON.stringify({
+        type: 'turn_context',
+        payload: { sandbox_policy: { type: 'read-only' } },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'thread_settings_applied',
+          thread_settings: { service_tier: 'priority' },
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const assigned = new Map<string, string>([['parity-proxy-1', 'proxy-gw']]);
+  let proxyLoaded = true;
+  let proxyModel = 'proxy-fast';
+  let proxyEffort: string | undefined = 'high';
+  let resumeCalls = 0;
+
+  const makeParityRpc = (defaultProvider: 'openai' | 'proxy-gw'): CodexRpc => ({
+    async request(method, params) {
+      const p = (params ?? {}) as Params;
+      if (method === 'config/read') {
+        return {
+          config: {
+            model_provider: defaultProvider,
+            model_providers: {
+              'proxy-gw': {
+                base_url: 'https://proxy.example.com/v1',
+                requires_openai_auth: false,
+              },
+            },
+          },
+        };
+      }
+      if (method === 'model/list') {
+        return {
+          data: [
+            {
+              model: 'gpt-6.3-astra',
+              displayName: 'GPT-6.3-Astra',
+              supportedReasoningEfforts: [{ reasoningEffort: 'high', description: 'High' }],
+              defaultReasoningEffort: 'high',
+              serviceTiers: [{ id: 'priority', name: 'Fast', description: '2x speed' }],
+              inputModalities: ['text'],
+            },
+          ],
+          nextCursor: null,
+        };
+      }
+      if (method === 'thread/loaded/list') {
+        return { data: proxyLoaded ? ['parity-proxy-1', 'parity-native-1'] : ['parity-native-1'] };
+      }
+      if (method === 'thread/turns/list') return { data: [], nextCursor: null };
+      if (method === 'thread/read') {
+        const id = String(p.threadId);
+        if (id === 'parity-native-1') {
+          return {
+            thread: {
+              id,
+              cwd: home,
+              path: nativeRollout,
+              preview: 'native parity',
+              updatedAt: 40,
+              status: { type: 'idle' },
+              historyMode: 'legacy',
+              model: 'gpt-6.3-astra',
+              reasoningEffort: 'high',
+              turns: [],
+            },
+          };
+        }
+        return {
+          thread: {
+            id: 'parity-proxy-1',
+            cwd: home,
+            path: proxyRollout,
+            preview: 'proxy parity',
+            updatedAt: 50,
+            status: proxyLoaded ? { type: 'idle' } : { type: 'notLoaded' },
+            historyMode: 'legacy',
+            modelProvider: 'proxy-gw',
+            model: proxyModel,
+            ...(proxyEffort && { reasoningEffort: proxyEffort }),
+            turns: [],
+          },
+        };
+      }
+      if (method === 'thread/resume') {
+        resumeCalls += 1;
+        proxyLoaded = true;
+        if (typeof p.model === 'string') proxyModel = p.model;
+        return {
+          thread: {
+            id: 'parity-proxy-1',
+            cwd: home,
+            path: proxyRollout,
+            preview: 'proxy parity',
+            updatedAt: 51,
+            status: { type: 'idle' },
+            historyMode: 'legacy',
+            modelProvider: 'proxy-gw',
+            model: proxyModel,
+            ...(proxyEffort && { reasoningEffort: proxyEffort }),
+            turns: [],
+          },
+        };
+      }
+      if (method === 'turn/start') {
+        if (typeof p.model === 'string') proxyModel = p.model;
+        if (typeof p.effort === 'string') proxyEffort = p.effort;
+        return { turn: { id: `turn-parity-${resumeCalls}` } };
+      }
+      throw new Error(`Unexpected method: ${method}`);
+    },
+  });
+  const nativeParityRpc = makeParityRpc('openai');
+  const proxyParityRpc = makeParityRpc('proxy-gw');
+
+  const providers: SessionProviderResolver = {
+    assigned: (id) => assigned.get(id),
+    list: () => [
+      {
+        id: 'proxy-gw',
+        label: 'Proxy GW',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        baseUrl: 'https://proxy.example.com/v1',
+        defaultModel: 'proxy-fast',
+        models: ['proxy-fast', 'proxy-plain'],
+        hasCredentials: true,
+      },
+    ],
+    resolve: async () => ({
+      profile: {
+        id: 'proxy-gw',
+        label: 'Proxy GW',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        baseUrl: 'https://proxy.example.com/v1',
+        defaultModel: 'proxy-fast',
+        models: ['proxy-fast', 'proxy-plain'],
+      },
+      apiKey: 'secret',
+    }),
+    remember: async (id, providerId) => {
+      assigned.set(id, providerId);
+    },
+    models: async (): Promise<ReplyModels> => ({
+      controls: { model: true, effort: true },
+      models: [
+        {
+          id: 'proxy-fast',
+          name: 'Proxy Fast',
+          isDefault: true,
+          efforts: [{ id: 'high', description: 'High' }],
+          serviceTiers: [{ id: 'priority', name: 'Fast', description: '2x speed' }],
+        } as ReplyModelWithServiceTiers,
+        {
+          id: 'proxy-plain',
+          name: 'Proxy Plain',
+          efforts: [],
+        },
+      ],
+    }),
+  };
+
+  const adapter = createCodexAdapter({
+    home,
+    providers,
+    rpc: nativeParityRpc,
+    proxyRpc: async () => proxyParityRpc,
+  });
+  t.after(() => adapter.close?.());
+
+  // 1. Hot-switch: set permissionMode to read-only and switch to tier-less / effort-less proxy-plain
+  await adapter.setPermissionMode!('parity-proxy-1', 'read-only');
+  await adapter.send('parity-proxy-1', 'hot switch to plain', [], { model: 'proxy-plain' });
+  const hotDetail = await adapter.read('parity-proxy-1');
+  const hotCatalog = await adapter.replyModels!('parity-proxy-1');
+  assert.deepEqual(hotDetail.replySelection, {
+    model: 'proxy-plain',
+    permissionMode: 'read-only',
+  });
+  assert.deepEqual(hotDetail.replySelection, hotCatalog.current);
+
+  // 2. Restart / resume: unload thread, resume with new model + effort + serviceTier + permissionMode
+  proxyLoaded = false;
+  await adapter.send('parity-proxy-1', 'resume with fast full-access', [], {
+    model: 'proxy-fast',
+    effort: 'high',
+    serviceTier: 'priority',
+    permissionMode: 'full-access',
+  } as ReplySettingsWithServiceTier);
+  assert.equal(resumeCalls, 1);
+  const resumedDetail = await adapter.read('parity-proxy-1');
+  const resumedCatalog = await adapter.replyModels!('parity-proxy-1');
+  assert.deepEqual(resumedDetail.replySelection, {
+    model: 'proxy-fast',
+    effort: 'high',
+    serviceTier: 'priority',
+    permissionMode: 'full-access',
+  });
+  assert.deepEqual(resumedDetail.replySelection, resumedCatalog.current);
+
+  // 3. Fresh cold-read: brand-new adapter instance with zero memory reads persisted rollout for both native and proxy
+  proxyModel = 'proxy-plain';
+  proxyEffort = 'high'; // Stale effort on tier-less/effort-less model must be trimmed identically by both APIs
+  const coldAdapter = createCodexAdapter({
+    home,
+    providers,
+    rpc: nativeParityRpc,
+    proxyRpc: async () => proxyParityRpc,
+  });
+  t.after(() => coldAdapter.close?.());
+
+  const coldProxyDetail = await coldAdapter.read('parity-proxy-1');
+  const coldProxyCatalog = await coldAdapter.replyModels!('parity-proxy-1');
+  assert.deepEqual(coldProxyDetail.replySelection, {
+    model: 'proxy-plain',
+    permissionMode: 'ask-user',
+  });
+  assert.deepEqual(coldProxyDetail.replySelection, coldProxyCatalog.current);
+
+  const coldNativeDetail = await coldAdapter.read('parity-native-1');
+  const coldNativeCatalog = await coldAdapter.replyModels!('parity-native-1');
+  assert.deepEqual(coldNativeDetail.replySelection, {
+    model: 'gpt-6.3-astra',
+    effort: 'high',
+    serviceTier: 'priority',
+    permissionMode: 'read-only',
+  });
+  assert.deepEqual(coldNativeDetail.replySelection, coldNativeCatalog.current);
 });
