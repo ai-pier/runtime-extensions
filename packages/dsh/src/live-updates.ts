@@ -119,14 +119,12 @@ export function applyLiveSessionUpdate(
     const content = asRecord(update.content);
     const text = typeof content?.text === 'string' ? content.text : '';
     if (!text) return;
-    const msgId =
-      typeof update.messageId === 'string' && update.messageId
-        ? update.messageId
-        : `thought-${turn.entries.length}`;
-    const key = `reasoning:${msgId}`;
+    const nativeMsgId = typeof update.messageId === 'string' ? update.messageId.trim() : '';
+    const itemId = nativeMsgId || `${activeTurnId}:thought-${turn.entries.length}`;
+    const key = `reasoning:${itemId}`;
     let item = turn.assistantByKey.get(key);
     if (!item) {
-      item = { id: `${activeTurnId}:reasoning:${msgId}`, kind: 'reasoning', text, at: now };
+      item = { id: itemId, kind: 'reasoning', text, at: now };
       turn.assistantByKey.set(key, item);
       turn.entries.push({ kind: 'assistant', item });
     } else {
@@ -140,22 +138,22 @@ export function applyLiveSessionUpdate(
     const content = asRecord(update.content);
     const text = typeof content?.text === 'string' ? content.text : '';
     if (!text) return;
-    const msgId =
-      typeof update.messageId === 'string' && update.messageId
-        ? update.messageId
-        : `${activeTurnId}:msg-${turn.textSegmentIndex}`;
-    const key = `text:${msgId}`;
+    // Preserve the upstream native messageId unwrapped so liveText.itemId matches
+    // cold assistant/message sourceMessageId 1:1 during mid-turn tool flushes.
+    const nativeMsgId = typeof update.messageId === 'string' ? update.messageId.trim() : '';
+    const itemId = nativeMsgId || `${activeTurnId}:msg-${turn.textSegmentIndex}`;
+    const key = `text:${itemId}`;
     let item = turn.assistantByKey.get(key);
     if (!item) {
-      item = { id: `${activeTurnId}:text:${msgId}`, kind: 'text', text, at: now };
+      item = { id: itemId, kind: 'text', text, at: now };
       turn.assistantByKey.set(key, item);
       turn.entries.push({ kind: 'assistant', item });
     } else {
       item.text += text;
     }
     // Stream exclusively through turn-anchored liveText (same contract as Codex):
-    // DSH ACP chunks do not carry the cold storage assistant/message UUID, so
-    // submission-anchored onStream rows could never retire once cold history loads.
+    // turn-anchored items retire cleanly both via native messageId match mid-turn
+    // and via canonical turnId terminal status once the turn settles.
     publish({
       nativeId: session.nativeId,
       scope: 'messages',

@@ -28,6 +28,8 @@ export interface DshTranscriptSnapshot {
   readonly messages: readonly Message[];
   readonly ranges: readonly TurnRange[];
   readonly toolBodies: ReadonlyMap<string, StoredToolBody>;
+  /** Highest 1-based persisted turn number seen across all native turn events (including empty turns). */
+  readonly maxPersistedTurnNumber: number;
   readonly lastReplyModel?: string;
   readonly replySelection?: ReplySettings;
   readonly lastFailure?: SessionTurnFailure;
@@ -59,11 +61,16 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+const SYSTEM_REMINDER_BLOCK_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/gi;
+
 function isPureSystemReminder(text: string): boolean {
   const trimmed = text.trim();
-  return (
-    trimmed.length > 0 && /^(?:<system-reminder>[\s\S]*?<\/system-reminder>\s*)+$/i.test(trimmed)
-  );
+  if (!trimmed) return false;
+  return trimmed.replace(SYSTEM_REMINDER_BLOCK_RE, '').trim().length === 0;
+}
+
+function positiveTurnNumber(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : undefined;
 }
 
 function asBlocks(value: unknown): ContentBlockLike[] {
@@ -189,6 +196,7 @@ export function buildDshTranscript(
   const toolObservedAfterIndexByTurn = new Map<string, number>();
 
   let currentTurnId = 'turn-0';
+  let maxPersistedTurnNumber = 0;
   const cwd = meta.header.cwd ?? '';
   let explicitTitle: string | undefined;
   let fallbackTitle: string | undefined;
@@ -236,14 +244,18 @@ export function buildDshTranscript(
         break;
       }
       case 'turn/start': {
-        const turnNo = typeof rec?.turn === 'number' ? rec.turn : turnMeta.size + 1;
+        const turnNo =
+          positiveTurnNumber(rec?.turn) ?? Math.max(maxPersistedTurnNumber, turnMeta.size) + 1;
+        maxPersistedTurnNumber = Math.max(maxPersistedTurnNumber, turnNo);
         currentTurnId = `turn-${turnNo}`;
         ensureTurn(currentTurnId, event.time);
         recencyAtMs = event.time;
         break;
       }
       case 'turn/end': {
-        const turnId = typeof rec?.turn === 'number' ? `turn-${rec.turn}` : currentTurnId;
+        const turnNo = positiveTurnNumber(rec?.turn);
+        if (turnNo !== undefined) maxPersistedTurnNumber = Math.max(maxPersistedTurnNumber, turnNo);
+        const turnId = turnNo !== undefined ? `turn-${turnNo}` : currentTurnId;
         const entry = ensureTurn(turnId, event.time);
         const mapped = mapTurnEndStatus(rec?.reason, at);
         entry.status = mapped.status;
@@ -296,14 +308,17 @@ export function buildDshTranscript(
         break;
       }
       case 'assistant/message': {
-        const turnId = typeof rec?.turn === 'number' ? `turn-${rec.turn}` : currentTurnId;
+        const turnNo = positiveTurnNumber(rec?.turn);
+        if (turnNo !== undefined) maxPersistedTurnNumber = Math.max(maxPersistedTurnNumber, turnNo);
+        const turnId = turnNo !== undefined ? `turn-${turnNo}` : currentTurnId;
         ensureTurn(turnId, event.time);
         const msg = asRecord(rec?.message);
         const source = asRecord(msg?.source);
         const model = typeof source?.model === 'string' ? source.model : undefined;
         const provider = typeof source?.provider === 'string' ? source.provider : undefined;
         if (model) lastReplyModel = provider ? `${provider}/${model}` : model;
-        const msgId = typeof msg?.id === 'string' && msg.id ? msg.id : `dsh-assistant-${event.seq}`;
+        const rawMsgId = typeof msg?.id === 'string' ? msg.id.trim() : '';
+        const msgId = rawMsgId || `dsh-assistant-${event.seq}`;
         const blocks = asBlocks(msg?.content);
         const hasToolCallInMessage = blocks.some((b) => b.type === 'tool-call');
         let blockIdx = 0;
@@ -316,7 +331,7 @@ export function buildDshTranscript(
             if (!proseOnly) {
               messages.push({
                 id: `dsh:${event.seq}:reasoning:${blockIdx++}`,
-                sourceMessageId: msgId,
+                sourceMessageId: `${msgId}:reasoning`,
                 turnId,
                 nativeType: 'assistant/reasoning',
                 role: 'assistant',
@@ -349,8 +364,10 @@ export function buildDshTranscript(
         break;
       }
       case 'tool/call': {
+        const turnNo = positiveTurnNumber(rec?.turn);
+        if (turnNo !== undefined) maxPersistedTurnNumber = Math.max(maxPersistedTurnNumber, turnNo);
         if (proseOnly) break;
-        const turnId = typeof rec?.turn === 'number' ? `turn-${rec.turn}` : currentTurnId;
+        const turnId = turnNo !== undefined ? `turn-${turnNo}` : currentTurnId;
         ensureTurn(turnId, event.time);
         const callId = typeof rec?.callId === 'string' ? rec.callId : `call-${event.seq}`;
         const name = typeof rec?.name === 'string' ? rec.name : 'tool';
@@ -387,8 +404,10 @@ export function buildDshTranscript(
         break;
       }
       case 'tool/result': {
+        const turnNo = positiveTurnNumber(rec?.turn);
+        if (turnNo !== undefined) maxPersistedTurnNumber = Math.max(maxPersistedTurnNumber, turnNo);
         if (proseOnly) break;
-        const turnId = typeof rec?.turn === 'number' ? `turn-${rec.turn}` : currentTurnId;
+        const turnId = turnNo !== undefined ? `turn-${turnNo}` : currentTurnId;
         const msg = asRecord(rec?.message);
         const callId = typeof msg?.toolCallId === 'string' ? msg.toolCallId : `call-${event.seq}`;
         const status: StepStatus = msg?.isError === true ? 'failed' : 'completed';
@@ -494,6 +513,7 @@ export function buildDshTranscript(
     messages,
     ranges,
     toolBodies,
+    maxPersistedTurnNumber,
     ...(lastReplyModel && { lastReplyModel }),
     ...(replySelection && { replySelection }),
     ...(lastFailure && { lastFailure }),

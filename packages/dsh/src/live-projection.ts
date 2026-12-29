@@ -51,6 +51,8 @@ export interface LiveAssistantEntry {
 
 export interface LiveTurnState {
   readonly turnId: string;
+  readonly turnNumber: number;
+  readonly localAttemptId: string;
   /** Cold turn ID already anchored to this live turn for stable 1:1 matching across reads. */
   matchedColdTurnId?: string;
   readonly startedAt: string;
@@ -91,6 +93,42 @@ export interface LiveSessionState {
   completedTurns: LiveTurnState[];
 }
 
+function isUnpersistedFailedAttempt(turn: LiveTurnState, hasColdStorage: boolean): boolean {
+  if (turn.status !== 'failed' && turn.status !== 'interrupted') return false;
+  if (turn.matchedColdTurnId) return false;
+  return hasColdStorage || turn.entries.length === 0;
+}
+
+/**
+ * Retire local pre-persistence failed/interrupted attempts and compute the next canonical
+ * 1-based turn number strictly from persisted storage plus committed live turns.
+ */
+export function allocateNextLiveTurn(
+  session: LiveSessionState,
+  persistedMaxTurnNumber: number,
+  hasColdStorage: boolean,
+): { turnId: string; turnNumber: number } {
+  session.completedTurns = session.completedTurns.filter(
+    (completed) => !isUnpersistedFailedAttempt(completed, hasColdStorage),
+  );
+  let maxTurnNo = Math.max(0, persistedMaxTurnNumber);
+  const scanTurnId = (id: string | undefined) => {
+    if (!id) return;
+    const match = /^turn-(\d+)$/.exec(id);
+    if (match) maxTurnNo = Math.max(maxTurnNo, Number(match[1]));
+  };
+  for (const completed of session.completedTurns) {
+    maxTurnNo = Math.max(maxTurnNo, completed.turnNumber);
+    scanTurnId(completed.matchedColdTurnId);
+  }
+  if (session.activeTurn) {
+    maxTurnNo = Math.max(maxTurnNo, session.activeTurn.turnNumber);
+    scanTurnId(session.activeTurn.matchedColdTurnId);
+  }
+  const turnNumber = maxTurnNo + 1;
+  return { turnId: `turn-${turnNumber}`, turnNumber };
+}
+
 function appendLiveEntries(
   turnId: string,
   turn: LiveTurnState,
@@ -109,16 +147,27 @@ function appendLiveEntries(
       .filter((m) => m.turnId === turnId && m.role === 'assistant')
       .map((m) => `${m.presentation?.kind ?? 'text'}:${m.text}`),
   );
+  const existingAssistantSourceIds = new Set(
+    existingMessages
+      .filter((m) => m.turnId === turnId && m.role === 'assistant' && m.sourceMessageId)
+      .map((m) => `${m.presentation?.kind ?? 'text'}:${m.sourceMessageId}`),
+  );
 
   for (const entry of turn.entries) {
     if (entry.kind === 'assistant') {
       const item = entry.item;
-      const sig = `${item.kind === 'reasoning' ? 'reasoning' : 'text'}:${item.text}`;
-      if (existingAssistantTexts.has(sig)) continue;
+      const kindKey = item.kind === 'reasoning' ? 'reasoning' : 'text';
+      const sourceMessageId = item.kind === 'reasoning' ? `${item.id}:reasoning` : item.id;
+      if (
+        existingAssistantSourceIds.has(`${kindKey}:${sourceMessageId}`) ||
+        existingAssistantTexts.has(`${kindKey}:${item.text}`)
+      ) {
+        continue;
+      }
       const isProvisionalText = turn.status === 'running' && item.kind === 'text';
       outMessages.push({
-        id: isProvisionalText ? `live:${turnId}:${item.id}` : item.id,
-        sourceMessageId: item.id,
+        id: isProvisionalText ? `live:${turnId}:${item.id}` : `${turnId}:${kindKey}:${item.id}`,
+        sourceMessageId,
         turnId,
         nativeType: item.kind === 'reasoning' ? 'assistant/reasoning' : 'assistant/message',
         role: 'assistant',
@@ -253,13 +302,33 @@ export function mergeColdAndLive(
   }
 
   const messages: Message[] = [];
+  const coldMaxTurnNumber = cold?.maxPersistedTurnNumber ?? 0;
+  const retiredUnpersisted = new Set<LiveTurnState>();
   const extraByColdIndex = new Map<number, LiveTurnState>();
   const unpersistedTurns: LiveTurnState[] = [];
-  for (const turn of liveTurns) {
+  for (let i = 0; i < liveTurns.length; i++) {
+    const turn = liveTurns[i]!;
     if (fullyPersistedCompleted.has(turn)) continue;
     const matchedIdx = matchedColdIndexByTurn.get(turn);
-    if (matchedIdx !== undefined) extraByColdIndex.set(matchedIdx, turn);
-    else unpersistedTurns.push(turn);
+    if (matchedIdx !== undefined) {
+      extraByColdIndex.set(matchedIdx, turn);
+      continue;
+    }
+    const isUnpersistedTerminalFailure =
+      (turn.status === 'failed' || turn.status === 'interrupted') &&
+      !turn.matchedColdTurnId &&
+      (cold !== undefined || turn.entries.length === 0);
+    const hasLaterWork =
+      i < liveTurns.length - 1 ||
+      (cold !== undefined && (coldMaxTurnNumber >= turn.turnNumber || turnMeta.has(turn.turnId)));
+    if (isUnpersistedTerminalFailure && hasLaterWork) {
+      retiredUnpersisted.add(turn);
+      continue;
+    }
+    unpersistedTurns.push(turn);
+  }
+  if (live && retiredUnpersisted.size > 0) {
+    live.completedTurns = live.completedTurns.filter((t) => !retiredUnpersisted.has(t));
   }
 
   for (let idx = 0; idx < coldRanges.length; idx++) {
@@ -307,7 +376,8 @@ export function mergeColdAndLive(
   }
 
   for (const turn of unpersistedTurns) {
-    const turnId = turn.turnId;
+    // Isolate an unpersisted attempt whose turnId would collide with an existing cold turn.
+    const turnId = turnMeta.has(turn.turnId) ? `unpersisted-${turn.localAttemptId}` : turn.turnId;
     turnMeta.set(turnId, {
       status: turn.status,
       startedAt: turn.startedAt,
@@ -347,7 +417,10 @@ export function mergeColdAndLive(
     ? parseDshConfigOptions(live.configOptions, supportsImageInput)
     : undefined;
   const replySelection = liveCatalog?.replyModels.current ?? cold?.replySelection;
-  const lastFailure = live?.lastFailure ?? cold?.lastFailure;
+  const lastFailure =
+    !activeTurn && lastRange?.status === 'completed'
+      ? undefined
+      : (live?.lastFailure ?? cold?.lastFailure);
 
   const updatedAt =
     live && (!cold || live.updatedAt > cold.session.updatedAt)
@@ -373,6 +446,7 @@ export function mergeColdAndLive(
       messages,
       ranges,
       toolBodies,
+      maxPersistedTurnNumber: coldMaxTurnNumber,
       ...(cold?.lastReplyModel && { lastReplyModel: cold.lastReplyModel }),
       ...(replySelection && { replySelection }),
       ...(lastFailure && { lastFailure }),

@@ -270,13 +270,9 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
       assertOpen();
       const merged = resolveCombined(nativeId);
       const stored = readStoredSession(config, nativeId);
-      const coldRanges = stored ? buildDshTranscript(stored).ranges : [];
-      const coldTurnCount = coldRanges.length;
-      let maxTurnNo = merged.snapshot.ranges.length;
-      for (const range of merged.snapshot.ranges) {
-        const match = /^turn-(\d+)$/.exec(range.id);
-        if (match) maxTurnNo = Math.max(maxTurnNo, Number(match[1]));
-      }
+      const coldTranscript = stored ? buildDshTranscript(stored) : undefined;
+      const coldTurnCount = coldTranscript ? coldTranscript.ranges.length : 0;
+      const persistedMaxTurnNumber = coldTranscript ? coldTranscript.maxPersistedTurnNumber : 0;
       return manager.send(
         nativeId,
         merged.snapshot.session.cwd,
@@ -286,7 +282,8 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
         settings,
         context,
         coldTurnCount,
-        maxTurnNo + 1,
+        persistedMaxTurnNumber,
+        Boolean(stored),
       );
     },
 

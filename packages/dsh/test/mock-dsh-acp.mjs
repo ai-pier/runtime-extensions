@@ -249,6 +249,83 @@ async function handlePrompt(id, params) {
       return;
     }
 
+    if (text.includes('[FAIL_PRE_WRITE]')) {
+      session.inflight = undefined;
+      respondError(id, -32000, 'Simulated upstream failure before turn/start persisted');
+      return;
+    }
+
+    if (text.includes('[CANCEL_PRE_WRITE]')) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 10_000);
+        controller.signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true },
+        );
+      });
+      session.inflight = undefined;
+      respond(id, { stopReason: controller.signal.aborted ? 'cancelled' : 'end_turn' });
+      return;
+    }
+
+    if (text.includes('[TOOL_BEFORE_AFTER]')) {
+      emit({
+        sessionUpdate: 'agent_thought_chunk',
+        messageId: 'msg-before-1',
+        content: { type: 'text', text: 'Planning tool step.' },
+      });
+      emit({
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'msg-before-1',
+        content: { type: 'text', text: 'before' },
+      });
+      const callId = 'call-before-after-1';
+      emit({
+        sessionUpdate: 'tool_call',
+        toolCallId: callId,
+        title: 'bash',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { command: 'echo mid-tool' },
+      });
+      try {
+        await requestClient('session/request_permission', {
+          sessionId: session.id,
+          toolCall: {
+            toolCallId: callId,
+            title: 'bash',
+            kind: 'other',
+            rawInput: { command: 'echo mid-tool' },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ],
+        });
+      } catch {
+        // Ignore disconnect during test teardown.
+      }
+      emit({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: callId,
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'mid-tool-ok' } }],
+      });
+      emit({
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'msg-after-1',
+        content: { type: 'text', text: 'after' },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      session.inflight = undefined;
+      respond(id, { stopReason: 'end_turn' });
+      return;
+    }
+
     if (text.includes('[DELAY]')) {
       emit({
         sessionUpdate: 'agent_message_chunk',

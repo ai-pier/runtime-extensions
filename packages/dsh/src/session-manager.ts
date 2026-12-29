@@ -34,6 +34,7 @@ import {
   settlePromptSuccess,
 } from './live-controls.ts';
 import {
+  allocateNextLiveTurn,
   applyLiveSessionUpdate,
   mergeColdAndLive,
   type LiveSessionState,
@@ -261,22 +262,6 @@ export class DshSessionManager {
     return existing;
   }
 
-  private nextTurnId(session: LiveSessionState, nextColdTurnNumber: number): string {
-    let maxTurnNo = Math.max(0, nextColdTurnNumber - 1, session.consumedColdTurnCount);
-    const scanTurnId = (id: string | undefined) => {
-      if (!id) return;
-      const match = /^turn-(\d+)$/.exec(id);
-      if (match) maxTurnNo = Math.max(maxTurnNo, Number(match[1]));
-    };
-    for (const completed of session.completedTurns) {
-      scanTurnId(completed.turnId);
-      scanTurnId(completed.matchedColdTurnId);
-    }
-    scanTurnId(session.activeTurn?.turnId);
-    scanTurnId(session.activeTurn?.matchedColdTurnId);
-    return `turn-${maxTurnNo + 1}`;
-  }
-
   private async runPrompt(
     client: DshAcpClient,
     session: LiveSessionState,
@@ -284,7 +269,8 @@ export class DshSessionManager {
     images: readonly ReplyImage[],
     settings: ReplySettings | undefined,
     coldTurnIndexBeforeStart: number,
-    nextColdTurnNumber: number,
+    persistedMaxTurnNumber: number,
+    hasColdStorage: boolean,
     requestId?: string,
   ): Promise<Receipt> {
     const blocks = formatPromptBlocks(text, images, client.capabilities.supportsImageInput);
@@ -292,7 +278,11 @@ export class DshSessionManager {
       this.recordCatalogTemplate(opts);
     });
 
-    const turnId = this.nextTurnId(session, nextColdTurnNumber);
+    const { turnId, turnNumber } = allocateNextLiveTurn(
+      session,
+      persistedMaxTurnNumber,
+      hasColdStorage,
+    );
     const startedAt = new Date().toISOString();
     let resolveCompletion!: () => void;
     const completion = new Promise<void>((resolve) => {
@@ -300,6 +290,8 @@ export class DshSessionManager {
     });
     const turn: LiveTurnState = {
       turnId,
+      turnNumber,
+      localAttemptId: randomUUID().slice(0, 8),
       startedAt,
       userText: text,
       ...(requestId && { clientMessageId: requestId }),
@@ -318,6 +310,7 @@ export class DshSessionManager {
     session.updatedAt = startedAt;
     session.recencyAt = startedAt;
     session.staleApproval = undefined;
+    session.lastFailure = undefined;
 
     // Issue session/prompt BEFORE emitting turn.started so a synchronous interrupt()
     // inside a turn.started observer sees an already-dispatched promptRequestId.
@@ -385,7 +378,8 @@ export class DshSessionManager {
         images,
         settings,
         0,
-        1,
+        0,
+        false,
         options?.requestId,
       );
     } finally {
@@ -406,7 +400,8 @@ export class DshSessionManager {
       onStream?: (update: NativeStreamUpdate) => void;
     },
     coldTurnCountBeforeStart = 0,
-    nextColdTurnNumber = coldTurnCountBeforeStart + 1,
+    persistedMaxTurnNumber = coldTurnCountBeforeStart,
+    hasColdStorage = false,
   ): Promise<Receipt> {
     this.assertOpen();
     assertValidDshNativeId(nativeId);
@@ -433,7 +428,8 @@ export class DshSessionManager {
         images,
         settings,
         coldTurnCountBeforeStart,
-        nextColdTurnNumber,
+        persistedMaxTurnNumber,
+        hasColdStorage,
         context?.requestId,
       );
     } finally {
