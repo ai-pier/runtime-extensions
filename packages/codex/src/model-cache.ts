@@ -9,7 +9,7 @@ import {
 } from '@ai-pier/core';
 import { decode, nativeModel, type FullThread } from './protocol.ts';
 import {
-  isAllowedCodexServiceTier,
+  filterCodexServiceTierForCatalog,
   normalizeCodexServiceTierId,
   normalizeNativeCodexServiceTiers,
   readReplyServiceTier,
@@ -135,7 +135,11 @@ export function attachCodexCurrent(
   base: CodexModelCatalogBase,
   thread?: Pick<FullThread, 'model' | 'reasoningEffort' | 'serviceTier'>,
 ): ReplyModels {
-  const serviceTier = normalizeCodexServiceTierId(thread?.serviceTier);
+  const serviceTier = filterCodexServiceTierForCatalog(
+    { controls: base.controls, models: base.models },
+    thread?.model ?? undefined,
+    thread?.serviceTier ?? undefined,
+  );
   const current: ReplySettingsWithServiceTier | undefined =
     thread?.model || serviceTier
       ? {
@@ -172,9 +176,11 @@ export function attachProxyCurrent(
       : undefined;
   const candidateServiceTier =
     readReplyServiceTier(catalog.current) ?? normalizeCodexServiceTierId(thread?.serviceTier);
-  const validServiceTier = isAllowedCodexServiceTier(activeModel, candidateServiceTier)
-    ? candidateServiceTier
-    : undefined;
+  const validServiceTier = filterCodexServiceTierForCatalog(
+    catalog,
+    currentModel,
+    candidateServiceTier,
+  );
   const {
     effort: _droppedEffort,
     serviceTier: _droppedServiceTier,

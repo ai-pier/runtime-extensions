@@ -153,14 +153,72 @@ test('Pi cleanly restarts persistent RPC process when live set_thinking_level fa
   });
 });
 
-test('Pi fails closed on silent ACK mismatch (P1-08) and releases durable ownership after clean pre-prompt reopen failure (P1-09)', async (t) => {
+test('Pi rejects unsupported serviceTier before any RPC, session creation, or ownership writes (R2 P1-04)', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { join } = await import('node:path');
+  const { mock, create } = await setup(t);
+  const adapter = create();
+
+  const countActiveWriters = () => {
+    const db = new DatabaseSync(join(mock.stateDir, 'pi-ownership.sqlite'));
+    try {
+      const row = db
+        .prepare("SELECT count(*) AS count FROM writers WHERE state='active'")
+        .get() as {
+        count: number;
+      };
+      return row.count;
+    } finally {
+      db.close();
+    }
+  };
+
+  // Seed one released cold session so cold send & fork paths are also exercised
+  const seeded = await adapter.create!(mock.cwd, 'Seed session');
+  await adapter.close!();
+  const coldAdapter = create();
+
+  const commandsBefore = (await mock.commands()).length;
+  const sessionsBefore = (await coldAdapter.list()).length;
+  const activeWritersBefore = countActiveWriters();
+
+  for (const rawTier of ['fast', '', null, false]) {
+    const badSettings = { serviceTier: rawTier } as unknown as Record<string, unknown>;
+    await assert.rejects(coldAdapter.create!(mock.cwd, 'bad create', [], badSettings), {
+      code: 'reply_settings_unavailable',
+      status: 409,
+    });
+    await assert.rejects(coldAdapter.send(seeded.nativeId, 'bad cold send', [], badSettings), {
+      code: 'reply_settings_unavailable',
+      status: 409,
+    });
+    await assert.rejects(coldAdapter.fork!(seeded.nativeId, { settings: badSettings }), {
+      code: 'reply_settings_unavailable',
+      status: 409,
+    });
+    await assert.rejects(
+      coldAdapter.fork!(seeded.nativeId, { text: 'bad fork with text', settings: badSettings }),
+      { code: 'reply_settings_unavailable', status: 409 },
+    );
+  }
+
+  assert.equal((await mock.commands()).length, commandsBefore, 'must not spawn or call any RPC');
+  assert.equal((await coldAdapter.list()).length, sessionsBefore, 'must not create any session');
+  assert.equal(countActiveWriters(), activeWritersBefore, 'must not write active ownership rows');
+});
+
+test('Pi fails closed immediately on 1st ACK mismatch with 0 reopens and 0 prompts (R2 P1-08)', async (t) => {
   const { mock, create } = await setup(t);
   const { connectPi } = await import('../src/rpc.ts');
+  let connectCount = 0;
+  let setThinkingCalls = 0;
   let promptCalls = 0;
 
   const adapter = create({
     connect: async (opts) => {
       const inner: PiRpc = await connectPi(opts);
+      connectCount += 1;
+      const attempt = connectCount;
       return {
         get cleanlyClosed() {
           return inner.cleanlyClosed;
@@ -170,8 +228,9 @@ test('Pi fails closed on silent ACK mismatch (P1-08) and releases durable owners
         close: () => inner.close(),
         async request(type, fields) {
           if (type === 'set_thinking_level' && fields?.level === 'high') {
-            // Silently ACK without actually changing native thinkingLevel
-            return { level: 'low' };
+            setThinkingCalls += 1;
+            // Attempt 1 silently ACKs stale level, whereas attempt 2 WOULD succeed if reopened
+            if (attempt === 1) return { level: 'low' };
           }
           if (type === 'prompt') promptCalls += 1;
           return inner.request(type, fields);
@@ -181,16 +240,58 @@ test('Pi fails closed on silent ACK mismatch (P1-08) and releases durable owners
   });
 
   const created = await adapter.create!(mock.cwd, 'Initial', [], { effort: 'low' });
+  assert.equal(connectCount, 1);
   assert.equal(promptCalls, 1);
 
-  // P1-08: mismatch persists across reopen -> fails closed before sending prompt
   await assert.rejects(adapter.send(created.nativeId, 'Must not send', [], { effort: 'high' }), {
     code: 'reply_settings_mismatch',
     status: 409,
   });
+  assert.equal(connectCount, 1, 'reply_settings_mismatch must never reopen Pi process');
+  assert.equal(setThinkingCalls, 1, 'reply_settings_mismatch must never retry set_thinking_level');
   assert.equal(promptCalls, 1, 'silent ACK mismatch must never dispatch prompt');
+});
 
-  // P1-09: both initial and reopened processes exited cleanly before prompt -> fresh adapter reacquires ownership!
+test('Pi releases durable ownership after clean pre-prompt reopen failure on RPC error (P1-09)', async (t) => {
+  const { mock, create } = await setup(t);
+  const { connectPi } = await import('../src/rpc.ts');
+  let connectCount = 0;
+  let promptCalls = 0;
+
+  const adapter = create({
+    connect: async (opts) => {
+      const inner: PiRpc = await connectPi(opts);
+      connectCount += 1;
+      return {
+        get cleanlyClosed() {
+          return inner.cleanlyClosed;
+        },
+        observe: (listener) => inner.observe(listener),
+        respond: (id, fields) => inner.respond(id, fields),
+        close: () => inner.close(),
+        async request(type, fields) {
+          if (type === 'set_thinking_level' && fields?.level === 'high') {
+            throw new PierError('pi_command_failed', 'RPC refused thinking switch.', 502);
+          }
+          if (type === 'prompt') promptCalls += 1;
+          return inner.request(type, fields);
+        },
+      };
+    },
+  });
+
+  const created = await adapter.create!(mock.cwd, 'Initial', [], { effort: 'low' });
+  assert.equal(connectCount, 1);
+  assert.equal(promptCalls, 1);
+
+  await assert.rejects(
+    adapter.send(created.nativeId, 'Fails before prompt across reopen', [], { effort: 'high' }),
+    { code: 'pi_command_failed' },
+  );
+  assert.equal(connectCount, 2, 'RPC command failure retries once on reopened session');
+  assert.equal(promptCalls, 1, 'failed reopen config must never dispatch prompt');
+
+  // Both initial and reopened processes exited cleanly before prompt -> fresh adapter reacquires ownership!
   const freshAdapter = create();
   const recovered = await freshAdapter.send(created.nativeId, 'Recovered on fresh adapter');
   assert.equal(recovered.nativeId, created.nativeId);

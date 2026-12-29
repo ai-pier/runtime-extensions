@@ -582,18 +582,116 @@ test('Codex proxy fails closed on undeclared serviceTier and forwards declared s
   );
   assert.equal(turnStarts.length, 1, 'rejected proxy serviceTier must never invoke turn/start');
 
-  // Switching to proxy-plain without serviceTier succeeds and clears stale priority echo
+  // Switching to proxy-plain without serviceTier clears native priority via serviceTier: null
   await adapter.send(created.nativeId, 'plain without tier', [], {
     model: 'proxy-plain',
   });
   assert.equal(turnStarts.length, 2);
-  assert.equal(turnStarts[1]?.serviceTier, undefined);
+  assert.equal(turnStarts[1]?.serviceTier, null);
   assert.equal(
     (
       (await adapter.read(created.nativeId)).replySelection as
         | ReplySettingsWithServiceTier
         | undefined
     )?.serviceTier,
+    undefined,
+  );
+
+  // Even when a persisted rollout still holds old service_tier='priority' on proxy-plain,
+  // read().replySelection and replyModels().current both strip unsupported tier consistently (R2 P1-01)
+  const rolloutDir = join(home, 'sessions', '2026', '12', '29');
+  await mkdir(rolloutDir, { recursive: true });
+  const staleRollout = join(rolloutDir, 'rollout-proxy-stale-1.jsonl');
+  await writeFile(
+    staleRollout,
+    [
+      JSON.stringify({
+        type: 'session_meta',
+        payload: { id: 'proxy-stale-1', cwd: home, model_provider: 'proxy-gw' },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'thread_settings_applied',
+          thread_settings: { service_tier: 'priority' },
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+  assigned.set('proxy-stale-1', 'proxy-gw');
+  const staleTurnStarts: Params[] = [];
+  let staleModel = 'proxy-fast';
+  const staleRpc: CodexRpc = {
+    async request(method, params) {
+      const p = (params ?? {}) as Params;
+      if (method === 'config/read') {
+        return {
+          config: {
+            model_provider: 'proxy-gw',
+            model_providers: {
+              'proxy-gw': {
+                base_url: 'https://proxy.example.com/v1',
+                requires_openai_auth: false,
+              },
+            },
+          },
+        };
+      }
+      if (method === 'thread/loaded/list') return { data: ['proxy-stale-1'] };
+      if (method === 'thread/turns/list') return { data: [], nextCursor: null };
+      if (method === 'thread/read') {
+        return {
+          thread: {
+            id: 'proxy-stale-1',
+            cwd: home,
+            path: staleRollout,
+            preview: 'stale proxy rollout',
+            updatedAt: 50,
+            status: { type: 'idle' },
+            historyMode: 'legacy',
+            model: staleModel,
+            turns: [],
+          },
+        };
+      }
+      if (method === 'turn/start') {
+        staleTurnStarts.push(p);
+        if (typeof p.model === 'string') staleModel = p.model;
+        return { turn: { id: `stale-turn-${staleTurnStarts.length}` } };
+      }
+      throw new Error(`Unexpected method: ${method}`);
+    },
+  };
+  const staleAdapter = createCodexAdapter({
+    home,
+    providers,
+    rpc: staleRpc,
+    connectProxy: async () => staleRpc,
+  });
+  t.after(() => staleAdapter.close?.());
+  await staleAdapter.send('proxy-stale-1', 'move to tier-less model', [], {
+    model: 'proxy-plain',
+  });
+  assert.equal(staleTurnStarts[0]?.serviceTier, null, 'must explicitly clear stale native tier');
+
+  // Fresh cold instance reading the same stale rollout still trims priority on BOTH read() and replyModels()
+  const coldStaleAdapter = createCodexAdapter({
+    home,
+    providers,
+    rpc: staleRpc,
+    connectProxy: async () => staleRpc,
+  });
+  t.after(() => coldStaleAdapter.close?.());
+  const coldDetail = await coldStaleAdapter.read('proxy-stale-1');
+  const coldCatalog = await coldStaleAdapter.replyModels!('proxy-stale-1');
+  assert.equal(coldDetail.replySelection?.model, 'proxy-plain');
+  assert.equal(
+    (coldDetail.replySelection as ReplySettingsWithServiceTier | undefined)?.serviceTier,
+    undefined,
+  );
+  assert.equal(coldCatalog.current?.model, 'proxy-plain');
+  assert.equal(
+    (coldCatalog.current as ReplySettingsWithServiceTier | undefined)?.serviceTier,
     undefined,
   );
 

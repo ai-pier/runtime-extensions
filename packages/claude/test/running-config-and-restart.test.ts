@@ -134,8 +134,9 @@ rl.on('line', (line) => {
           const list = sessions.get(row.sessionId) ?? [];
           list.push(row);
           sessions.set(row.sessionId, list);
-        } catch {
-          // Process exited concurrently
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code !== 'ENOENT' && code !== 'ESRCH') throw error;
         }
       }
       return { sessions, reportsStatus: true };
@@ -370,8 +371,9 @@ rl.on('line', (line) => {
           const list = sessions.get(row.sessionId) ?? [];
           list.push(row);
           sessions.set(row.sessionId, list);
-        } catch {
-          // Process exited concurrently
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code !== 'ENOENT' && code !== 'ESRCH') throw error;
         }
       }
       return { sessions, reportsStatus: true };
@@ -398,4 +400,6 @@ rl.on('line', (line) => {
   });
   const catalog = await adapter.replyModels!(nativeId);
   assert.equal(catalog.current?.model, 'claude-opus-4-6');
+  assert.equal(catalog.current?.effort, 'high');
+  assert.equal(catalog.current?.permissionMode, 'plan');
 });

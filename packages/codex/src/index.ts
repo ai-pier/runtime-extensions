@@ -58,8 +58,10 @@ import {
 import {
   hasRawServiceTier,
   normalizeCodexServiceTierId,
+  projectCodexServiceTierForDetail,
   resolveAuthoritativeCodexServiceTier,
   resolveCodexReplySettings,
+  shouldClearStaleCodexServiceTier,
   type PendingServiceTierRecord,
   type ReplySettingsWithServiceTier,
 } from './service-tier.ts';
@@ -1107,7 +1109,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       activity.resolveNativeGroups(source),
     ]);
     const permissionMode = rememberedPermissions.get(source.id) ?? turnContext.permissionMode;
-    const serviceTier = resolveAuthoritativeCodexServiceTier({
+    const rawServiceTier = resolveAuthoritativeCodexServiceTier({
       threadServiceTier: source.serviceTier,
       rollout: turnContext,
       remembered: rememberedServiceTiers.get(source.id),
@@ -1122,6 +1124,14 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         : await replyRoute(rpc, t, activity, observed.writerHeld);
     const access: Access = route.mode === 'read-only' ? route : { mode: 'reply' };
     const assigned = providers?.assigned(t.id);
+    const serviceTier = await projectCodexServiceTierForDetail({
+      rawServiceTier,
+      assignedProviderId: assigned,
+      modelId: t.model ?? undefined,
+      providers,
+      loadNativeCatalog: () =>
+        modelCache.readForThread(rpc, undefined, { providerId: nativeProviderId }),
+    });
     if (
       waitingForApproval(t) &&
       assigned &&
@@ -1926,7 +1936,29 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           modelCache.readForThread(rpc, t, { providerId: target.providerId }),
         resolveProxyEffort: resolveCodexProxyEffort,
       });
-      const preTurnRolloutRevision = (await legacy.readTurnContext(t)).revision;
+      const preTurnContext = await legacy.readTurnContext(t);
+      const preTurnRolloutRevision = preTurnContext.revision;
+      const priorServiceTier = resolveAuthoritativeCodexServiceTier({
+        threadServiceTier: t.serviceTier,
+        rollout: preTurnContext,
+        remembered: rememberedServiceTiers.get(nativeId),
+      });
+      const clearStaleServiceTier =
+        !effectiveServiceTier &&
+        (await shouldClearStaleCodexServiceTier({
+          isProxy: target.isProxy,
+          providerId: target.providerId,
+          targetModel: effectiveModel ?? t.model ?? undefined,
+          priorServiceTier,
+          providers,
+          loadNativeCatalog: () =>
+            modelCache.readForThread(rpc, t, { providerId: target.providerId }),
+        }));
+      const serviceTierParam = effectiveServiceTier
+        ? { serviceTier: effectiveServiceTier }
+        : clearStaleServiceTier
+          ? { serviceTier: null }
+          : {};
       if (route.mode === 'resume') {
         // The native server acquires the original thread's writer lock. Only an explicit send can claim it.
         const access = mcp?.access(nativeId);
@@ -1936,10 +1968,11 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
             ? target.contextWindows?.get(resumeModel)
             : undefined;
         const resumeConfig =
-          access || effectiveServiceTier || resumeContextWindow
+          access || effectiveServiceTier || clearStaleServiceTier || resumeContextWindow
             ? {
                 ...(access && { mcp_servers: mcp!.servers(access, { nativeId }) }),
                 ...(effectiveServiceTier && { service_tier: effectiveServiceTier }),
+                ...(clearStaleServiceTier && { service_tier: null }),
                 ...(resumeContextWindow && { model_context_window: resumeContextWindow }),
               }
             : undefined;
@@ -1951,7 +1984,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
             ...threadPermission,
             ...(target.isProxy && { modelProvider: target.providerId }),
             ...(effectiveModel && { model: effectiveModel }),
-            ...(effectiveServiceTier && { serviceTier: effectiveServiceTier }),
+            ...serviceTierParam,
             ...(resumeConfig && { config: resumeConfig }),
           }),
           'thread/resume',
@@ -1968,7 +2001,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         rememberThreadServiceTier(
           nativeId,
           effectiveServiceTier,
-          resumedPayload.serviceTier,
+          clearStaleServiceTier ? null : resumedPayload.serviceTier,
           preTurnRolloutRevision,
         );
         if (target.proxyEntry) proxyPool.rememberThread(nativeId, target.proxyEntry);
@@ -1982,13 +2015,18 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           ...permission,
           ...(effectiveModel && { model: effectiveModel }),
           ...(effectiveEffort && { effort: effectiveEffort }),
-          ...(effectiveServiceTier && { serviceTier: effectiveServiceTier }),
+          ...serviceTierParam,
         }),
         method,
       );
       if (effectiveServiceTier) {
         rememberedServiceTiers.set(nativeId, {
           tier: effectiveServiceTier,
+          rolloutRevision: preTurnRolloutRevision,
+        });
+      } else if (clearStaleServiceTier) {
+        rememberedServiceTiers.set(nativeId, {
+          tier: undefined,
           rolloutRevision: preTurnRolloutRevision,
         });
       } else if (settings?.model && settings.model !== t.model) {

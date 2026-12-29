@@ -201,13 +201,16 @@ test('Agy serializes concurrent sends during async resume/config (P1-06) and fai
 
   let releaseResume: (() => void) | undefined;
   let holdFirstResume = true;
-  let ignoreEffortSwitch = false;
+  let resumeCalls = 0;
+  let setConfigCalls = 0;
+  let mismatchFirstThenAllow = false;
   let promptCount = 0;
 
   const rpc: AgyRpc = {
     async request(method, params) {
       const p = (params ?? {}) as Record<string, unknown>;
       if (method === 'session/resume') {
+        resumeCalls += 1;
         if (holdFirstResume) {
           holdFirstResume = false;
           await new Promise<void>((resolve) => {
@@ -238,7 +241,9 @@ test('Agy serializes concurrent sends during async resume/config (P1-06) and fai
       if (method === 'session/load') return { sessionId };
       if (method === 'session/close') return {};
       if (method === 'session/set_config_option') {
-        const applied = ignoreEffortSwitch ? 'high' : String(p.value);
+        setConfigCalls += 1;
+        // Simulate: 1st ACK returns stale 'high', whereas a reconnect retry WOULD succeed if allowed
+        const applied = mismatchFirstThenAllow && setConfigCalls === 1 ? 'high' : String(p.value);
         return {
           configOptions: [
             {
@@ -296,12 +301,15 @@ test('Agy serializes concurrent sends during async resume/config (P1-06) and fai
     { interval: 10, timeout: 2000 },
   );
   assert.equal(promptCount, 1);
+  assert.equal(resumeCalls, 1);
 
-  // P1-08: server ACKs set_config_option but keeps currentValue='high' when 'low' was requested -> fail closed before prompt
-  ignoreEffortSwitch = true;
+  // P1-08: 1st ACK returns stale 'high' even though a reconnect would succeed -> immediate fail-closed, 0 reconnects, 0 retries, 0 prompts
+  mismatchFirstThenAllow = true;
   await assert.rejects(
     adapter.send(sessionId, 'must not send', [], { effort: 'low' }, { requestId: randomUUID() }),
     { code: 'reply_settings_mismatch', status: 409 },
   );
+  assert.equal(resumeCalls, 1, 'reply_settings_mismatch must never trigger reconnect');
+  assert.equal(setConfigCalls, 1, 'reply_settings_mismatch must never retry set_config_option');
   assert.equal(promptCount, 1, 'mismatched config ACK must never proceed to session/prompt');
 });

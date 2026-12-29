@@ -65,34 +65,35 @@ export async function piModels(
   };
 }
 
+export function assertSupportedPiSettings(settings: ReplySettings | undefined): void {
+  if (!settings) return;
+  const raw = settings as Record<string, unknown>;
+  if (Object.hasOwn(settings, 'serviceTier') && raw.serviceTier !== undefined) {
+    throw new PierError(
+      'reply_settings_unavailable',
+      'Pi does not support serviceTier settings.',
+      409,
+    );
+  }
+  if (
+    (Object.hasOwn(settings, 'permissionMode') && raw.permissionMode !== undefined) ||
+    (Object.hasOwn(settings, 'disallowedTools') && raw.disallowedTools !== undefined) ||
+    (Object.hasOwn(settings, 'provider') && raw.provider !== undefined && raw.provider !== 'native')
+  ) {
+    throw new PierError(
+      'reply_settings_invalid',
+      'Pi supports only native providers and no permission modes.',
+      400,
+    );
+  }
+}
+
 export async function configurePi(
   rpc: PiRpc,
   settings: ReplySettings | undefined,
   hasImages: boolean,
 ): Promise<ReplySettings | undefined> {
-  if (settings) {
-    const raw = settings as Record<string, unknown>;
-    if (Object.hasOwn(settings, 'serviceTier') && raw.serviceTier !== undefined) {
-      throw new PierError(
-        'reply_settings_unavailable',
-        'Pi does not support serviceTier settings.',
-        409,
-      );
-    }
-    if (
-      (Object.hasOwn(settings, 'permissionMode') && raw.permissionMode !== undefined) ||
-      (Object.hasOwn(settings, 'disallowedTools') && raw.disallowedTools !== undefined) ||
-      (Object.hasOwn(settings, 'provider') &&
-        raw.provider !== undefined &&
-        raw.provider !== 'native')
-    ) {
-      throw new PierError(
-        'reply_settings_invalid',
-        'Pi supports only native providers and no permission modes.',
-        400,
-      );
-    }
-  }
+  assertSupportedPiSettings(settings);
   if (!settings?.model && !settings?.effort && !hasImages) return undefined;
   const { models } = await piModels(rpc);
   const state = await rpc.request('get_state');

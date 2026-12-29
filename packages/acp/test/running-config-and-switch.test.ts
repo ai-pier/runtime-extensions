@@ -225,7 +225,10 @@ test('ACP recovers using fresh child rpc.capabilities after real subprocess cras
   const statePath = join(dir, 'agent-state.json');
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  await writeFile(statePath, JSON.stringify({ spawns: 0, mode: 'crash-once', prompts: 0 }));
+  await writeFile(
+    statePath,
+    JSON.stringify({ spawns: 0, mode: 'crash-once', prompts: 0, loads: 0, setOptions: 0 }),
+  );
   await writeFile(
     scriptPath,
     `#!/usr/bin/env node
@@ -282,14 +285,21 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (method === 'session/new') {
     send({ id, result: { sessionId, configOptions: configOptions() } });
   } else if (method === 'session/load') {
+    const cur = readState();
+    cur.loads += 1;
+    writeState(cur);
     send({ id, result: { sessionId, configOptions: configOptions() } });
   } else if (method === 'session/set_config_option') {
     const cur = readState();
+    cur.setOptions += 1;
+    writeState(cur);
     if (cur.mode === 'crash-once' && cur.spawns === 1) {
       process.exit(1);
     }
-    if (cur.mode === 'mismatch') {
-      // ACK success while leaving currentValue unchanged
+    if (cur.mode === 'mismatch-first-then-succeed') {
+      // Simulate: 1st ACK returns stale effort, whereas a reconnect retry WOULD succeed if allowed
+      cur.mode = 'normal';
+      writeState(cur);
       send({ id, result: { configOptions: configOptions() } });
       continue;
     }
@@ -352,14 +362,16 @@ for await (const line of createInterface({ input: process.stdin })) {
     { interval: 10, timeout: 3000 },
   );
 
-  // P1-08: server ACKs set_config_option while keeping effort unchanged -> fails closed before session/prompt
+  // P1-08: 1st ACK returns stale effort even though a reconnect would succeed -> immediate fail-closed, 0 loads, 0 retries, 0 prompts
   const { readFile } = await import('node:fs/promises');
   const before = JSON.parse(await readFile(statePath, 'utf8')) as {
     spawns: number;
     mode: string;
     prompts: number;
+    loads: number;
+    setOptions: number;
   };
-  await writeFile(statePath, JSON.stringify({ ...before, mode: 'mismatch' }));
+  await writeFile(statePath, JSON.stringify({ ...before, mode: 'mismatch-first-then-succeed' }));
   await assert.rejects(
     adapter.send(
       created.nativeId,
@@ -370,6 +382,16 @@ for await (const line of createInterface({ input: process.stdin })) {
     ),
     { code: 'reply_settings_mismatch', status: 409 },
   );
-  const after = JSON.parse(await readFile(statePath, 'utf8')) as { prompts: number };
+  const after = JSON.parse(await readFile(statePath, 'utf8')) as {
+    prompts: number;
+    loads: number;
+    setOptions: number;
+  };
+  assert.equal(after.loads, before.loads, 'mismatch must never trigger session/load reconnect');
+  assert.equal(
+    after.setOptions,
+    before.setOptions + 1,
+    'mismatch must never retry set_config_option',
+  );
   assert.equal(after.prompts, before.prompts, 'mismatch must never invoke session/prompt');
 });

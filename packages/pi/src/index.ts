@@ -23,7 +23,12 @@ import type { Owned } from './session.ts';
 import { PiEvents } from './events.ts';
 import { PiOwnership } from './ownership.ts';
 import { piImages } from './images.ts';
-import { configurePi, piModels, piSelectionFromState } from './models.ts';
+import {
+  assertSupportedPiSettings,
+  configurePi,
+  piModels,
+  piSelectionFromState,
+} from './models.ts';
 import { findPiExecutable } from './cli.ts';
 export { probePiCli, validatePiVersion, resolvePiLaunch, findPiExecutable } from './cli.ts';
 export { resolvePiPaths } from './config.ts';
@@ -214,6 +219,7 @@ export function createPiAdapter(options: PiOptions): PiAdapter {
     'invalid_request',
     'reply_settings_invalid',
     'reply_settings_unavailable',
+    'reply_settings_mismatch',
     'image_input_unavailable',
   ]);
   async function prompt(
@@ -391,6 +397,7 @@ export function createPiAdapter(options: PiOptions): PiAdapter {
     sessionProvider: () => 'native',
     permissionModes: async () => [],
     async create(cwd, text, images, settings, context) {
+      assertSupportedPiSettings(settings);
       if (!isAbsolute(cwd)) throw new PierError('invalid_request', 'Pi cwd must be absolute.', 400);
       cwd = await realpath(cwd);
       const owned = await open(cwd);
@@ -447,6 +454,7 @@ export function createPiAdapter(options: PiOptions): PiAdapter {
       }
     },
     async send(nativeId, text, images, settings, context) {
+      assertSupportedPiSettings(settings);
       if (context?.delivery)
         throw new PierError(
           'pi_delivery_unsupported',

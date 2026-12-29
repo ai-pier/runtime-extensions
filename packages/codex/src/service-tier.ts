@@ -1,5 +1,7 @@
+import { channel } from 'node:diagnostics_channel';
 import {
   findReplyModel,
+  nativeProviderId,
   PierError,
   validateReplySettings,
   type ReplyModel,
@@ -7,6 +9,8 @@ import {
   type ReplySettings,
   type SessionProviderResolver,
 } from '@ai-pier/core';
+
+const serviceTierDiagnostics = channel('ai-pier.codex.observation');
 
 export const STANDARD_CODEX_SERVICE_TIER = 'default';
 
@@ -225,6 +229,94 @@ export function resolveAuthoritativeCodexServiceTier(params: {
   }
   // 3. Before rollout flushes (or when no rollout file exists), return pending remembered tier.
   return params.remembered?.tier;
+}
+
+export function filterCodexServiceTierForCatalog(
+  catalog: ReplyModels | undefined,
+  modelId: string | undefined,
+  serviceTier: string | undefined,
+): string | undefined {
+  const normalized = normalizeCodexServiceTierId(serviceTier);
+  if (!normalized) return undefined;
+  if (!catalog || catalog.models.length === 0) return undefined;
+  const model = findReplyModel(
+    catalog.models,
+    modelId ?? catalog.current?.model ?? catalog.models.find((entry) => entry.isDefault)?.id,
+  );
+  return isAllowedCodexServiceTier(model, normalized) ? normalized : undefined;
+}
+
+export async function projectCodexServiceTierForDetail(params: {
+  rawServiceTier: string | undefined;
+  assignedProviderId: string | undefined;
+  modelId: string | undefined;
+  providers: SessionProviderResolver | undefined;
+  loadNativeCatalog: () => Promise<ReplyModels>;
+}): Promise<string | undefined> {
+  const normalized = normalizeCodexServiceTierId(params.rawServiceTier);
+  if (!normalized) return undefined;
+  if (params.assignedProviderId && params.assignedProviderId !== nativeProviderId) {
+    if (!params.providers?.models) return undefined;
+    try {
+      const catalog = await params.providers.models(params.assignedProviderId, {
+        currentModel: params.modelId,
+      });
+      return filterCodexServiceTierForCatalog(catalog, params.modelId, normalized);
+    } catch (error) {
+      serviceTierDiagnostics.publish({
+        stage: 'detail-service-tier-proxy',
+        code: error instanceof PierError ? error.code : 'catalog_unavailable',
+      });
+      return undefined;
+    }
+  }
+  try {
+    const catalog = await params.loadNativeCatalog();
+    return filterCodexServiceTierForCatalog(catalog, params.modelId, normalized);
+  } catch (error) {
+    serviceTierDiagnostics.publish({
+      stage: 'detail-service-tier-native',
+      code: error instanceof PierError ? error.code : 'catalog_unavailable',
+    });
+    return normalized;
+  }
+}
+
+export async function shouldClearStaleCodexServiceTier(params: {
+  isProxy: boolean;
+  providerId: string;
+  targetModel: string | undefined;
+  priorServiceTier: string | undefined;
+  providers: SessionProviderResolver | undefined;
+  loadNativeCatalog: () => Promise<ReplyModels>;
+}): Promise<boolean> {
+  const prior = normalizeCodexServiceTierId(params.priorServiceTier);
+  if (!prior) return false;
+  if (params.isProxy) {
+    if (!params.providers?.models) return true;
+    try {
+      const catalog = await params.providers.models(params.providerId, {
+        currentModel: params.targetModel,
+      });
+      return filterCodexServiceTierForCatalog(catalog, params.targetModel, prior) === undefined;
+    } catch (error) {
+      serviceTierDiagnostics.publish({
+        stage: 'clear-service-tier-proxy',
+        code: error instanceof PierError ? error.code : 'catalog_unavailable',
+      });
+      return true;
+    }
+  }
+  try {
+    const catalog = await params.loadNativeCatalog();
+    return filterCodexServiceTierForCatalog(catalog, params.targetModel, prior) === undefined;
+  } catch (error) {
+    serviceTierDiagnostics.publish({
+      stage: 'clear-service-tier-native',
+      code: error instanceof PierError ? error.code : 'catalog_unavailable',
+    });
+    return false;
+  }
 }
 
 export async function resolveCodexReplySettings(params: {

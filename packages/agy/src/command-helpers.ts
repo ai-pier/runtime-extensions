@@ -218,6 +218,7 @@ export async function applySessionSettings(
 const NON_RECOVERABLE_SETTINGS_CODES = new Set([
   'reply_settings_invalid',
   'reply_settings_unavailable',
+  'reply_settings_mismatch',
   'image_input_unavailable',
   'permission_mode_unavailable',
 ]);
