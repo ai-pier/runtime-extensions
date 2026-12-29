@@ -11,19 +11,26 @@ import {
 import { normalizeCodexServiceTierId } from './service-tier.ts';
 
 const TURN_CONTEXT_NEEDLE = Buffer.from('"turn_context"');
-const NO_EVENTS: ReadonlySet<string> = new Set();
+const SETTINGS_APPLIED_NEEDLE = Buffer.from('"thread_settings_applied"');
+const ALLOWED_EVENTS: ReadonlySet<string> = new Set(['thread_settings_applied']);
 const NO_RESPONSE_ITEMS: ReadonlySet<string> = new Set();
 
 export interface PermissionModeSnapshot {
   fingerprint?: RolloutFingerprint;
   permissionMode?: string;
   serviceTier?: string;
+  serviceTierSeen?: boolean;
 }
 
 export function inferCodexServiceTier(payload: unknown): string | undefined {
   if (!payload || typeof payload !== 'object') return undefined;
   const record = payload as Record<string, unknown>;
   return normalizeCodexServiceTierId(record.service_tier ?? record.serviceTier);
+}
+
+function hasExplicitServiceTierField(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  return Object.hasOwn(payload, 'service_tier') || Object.hasOwn(payload, 'serviceTier');
 }
 
 export function inferCodexPermissionMode(payload: unknown): string | undefined {
@@ -63,24 +70,46 @@ export function inferCodexPermissionMode(payload: unknown): string | undefined {
 
 function turnContextFromLine(
   line: Buffer,
-): { permissionMode?: string; serviceTier?: string } | undefined {
+): { permissionMode?: string; serviceTier?: string; hasServiceTier: boolean } | undefined {
   if (!line.length) return undefined;
-  if (isIgnorableRolloutLine(line, NO_EVENTS, NO_RESPONSE_ITEMS)) return undefined;
-  if (line.indexOf(TURN_CONTEXT_NEEDLE) === -1) return undefined;
+  if (isIgnorableRolloutLine(line, ALLOWED_EVENTS, NO_RESPONSE_ITEMS)) return undefined;
+  const hasTurnContext = line.indexOf(TURN_CONTEXT_NEEDLE) !== -1;
+  const hasSettingsApplied = line.indexOf(SETTINGS_APPLIED_NEEDLE) !== -1;
+  if (!hasTurnContext && !hasSettingsApplied) return undefined;
   const parsed = objectValue(JSON.parse(line.toString('utf8')) as unknown);
-  if (parsed?.type !== 'turn_context') return undefined;
-  return {
-    permissionMode: inferCodexPermissionMode(parsed.payload),
-    serviceTier: inferCodexServiceTier(parsed.payload),
-  };
+  if (parsed?.type === 'turn_context') {
+    const payload = objectValue(parsed.payload);
+    return {
+      permissionMode: inferCodexPermissionMode(payload),
+      serviceTier: inferCodexServiceTier(payload),
+      hasServiceTier: hasExplicitServiceTierField(payload),
+    };
+  }
+  if (parsed?.type === 'event_msg') {
+    const payload = objectValue(parsed.payload);
+    if (payload?.type !== 'thread_settings_applied') return undefined;
+    const threadSettings = objectValue(payload.thread_settings ?? payload.threadSettings);
+    if (!threadSettings) return undefined;
+    return {
+      permissionMode: inferCodexPermissionMode(threadSettings),
+      serviceTier: inferCodexServiceTier(threadSettings),
+      hasServiceTier: hasExplicitServiceTierField(threadSettings),
+    };
+  }
+  return undefined;
 }
 
 export async function readPermissionModeSnapshot(
   file: string,
   size: number,
-  previous?: { fingerprint: RolloutFingerprint; permissionMode?: string; serviceTier?: string },
+  previous?: {
+    fingerprint: RolloutFingerprint;
+    permissionMode?: string;
+    serviceTier?: string;
+    serviceTierSeen?: boolean;
+  },
 ): Promise<PermissionModeSnapshot> {
-  if (!size) return { permissionMode: undefined, serviceTier: undefined };
+  if (!size) return { permissionMode: undefined, serviceTier: undefined, serviceTierSeen: false };
   const handle = await open(file, 'r');
   try {
     if (
@@ -90,6 +119,7 @@ export async function readPermissionModeSnapshot(
     ) {
       let permissionMode = previous.permissionMode;
       let serviceTier = previous.serviceTier;
+      let serviceTierSeen = Boolean(previous.serviceTierSeen);
       const scannedOffset = await scanRolloutLines(
         handle,
         previous.fingerprint.completeOffset,
@@ -98,7 +128,10 @@ export async function readPermissionModeSnapshot(
           const context = turnContextFromLine(line);
           if (!context) return;
           if (context.permissionMode) permissionMode = context.permissionMode;
-          serviceTier = context.serviceTier;
+          if (context.hasServiceTier) {
+            serviceTierSeen = true;
+            serviceTier = context.serviceTier;
+          }
         },
       );
       const completeOffset = Math.max(previous.fingerprint.completeOffset, scannedOffset);
@@ -106,26 +139,26 @@ export async function readPermissionModeSnapshot(
         completeOffset > previous.fingerprint.completeOffset
           ? await captureRolloutFingerprint(handle, completeOffset)
           : previous.fingerprint;
-      return { fingerprint, permissionMode, serviceTier };
+      return { fingerprint, permissionMode, serviceTier, serviceTierSeen };
     }
 
     let permissionMode: string | undefined;
     let serviceTier: string | undefined;
-    let sawTurnContext = false;
+    let serviceTierSeen = false;
     const { lastNewlineOffset } = await scanRolloutLinesReverse(handle, size, (line) => {
       const context = turnContextFromLine(line);
       if (!context) return;
-      if (!sawTurnContext) {
-        sawTurnContext = true;
+      if (!serviceTierSeen && context.hasServiceTier) {
+        serviceTierSeen = true;
         serviceTier = context.serviceTier;
       }
-      if (context.permissionMode) {
+      if (!permissionMode && context.permissionMode) {
         permissionMode = context.permissionMode;
-        return false;
       }
+      if (permissionMode && serviceTierSeen) return false;
     });
     const fingerprint = await captureRolloutFingerprint(handle, lastNewlineOffset);
-    return { fingerprint, permissionMode, serviceTier };
+    return { fingerprint, permissionMode, serviceTier, serviceTierSeen };
   } finally {
     await handle.close();
   }

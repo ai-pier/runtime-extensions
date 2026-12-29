@@ -43,7 +43,7 @@ import {
   snapshotFor,
   settingsUnavailable,
 } from './session.ts';
-import { createPromptHandler } from './prompt.ts';
+import { assertSupportedAcpSettings, createPromptHandler } from './prompt.ts';
 
 export interface AcpAdapterOptions {
   id: string;
@@ -141,10 +141,11 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     rememberPreferredMode: store.rememberPreferredMode,
     routeInFlightLoadUpdate: store.routeInFlightLoadUpdate,
     reconnectForSettings: async (entry) => {
-      if (!capabilities?.supportsLoadSession && !capabilities?.supportsResumeSession) {
+      const rpc = await openRpc(tierFor(mcp?.access(entry.info.nativeId)));
+      const rpcCaps = rpc.capabilities;
+      if (!rpcCaps?.supportsLoadSession && !rpcCaps?.supportsResumeSession) {
         throw new PierError('session_resume_unavailable', 'ACP Agent 不支持重连恢复会话。', 409);
       }
-      const rpc = await openRpc(tierFor(mcp?.access(entry.info.nativeId)));
       await restore(entry, rpc, true);
     },
   });
@@ -233,9 +234,10 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         409,
       );
     }
-    const method = capabilities?.supportsLoadSession
+    const rpcCaps = rpc.capabilities;
+    const method = rpcCaps?.supportsLoadSession
       ? 'session/load'
-      : forSend && capabilities?.supportsResumeSession
+      : forSend && rpcCaps?.supportsResumeSession
         ? 'session/resume'
         : undefined;
     if (!method)
@@ -396,6 +398,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     settings,
     creation,
   ) => {
+    assertSupportedAcpSettings(settings);
     const access = creation?.pierMcp;
     const rpc = await openRpc(tierFor(access));
     if (capabilities?.supportsNewSession === false)
@@ -520,6 +523,7 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
       return decodeBase64Image(snapshotFor(entry).images.get(key)?.base64);
     },
     async send(nativeId, text, images = [], settings, context) {
+      assertSupportedAcpSettings(settings);
       if (images.length) {
         await openRpc(tierFor(mcp?.access(nativeId)));
         checkImages(images);

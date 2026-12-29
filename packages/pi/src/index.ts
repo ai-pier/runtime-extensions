@@ -191,25 +191,29 @@ export function createPiAdapter(options: PiOptions): PiAdapter {
       throw error;
     }
   }
-  async function reopenOwned(current: Owned): Promise<Owned> {
+  async function reopenOwned(
+    current: Owned,
+  ): Promise<{ owned: Owned; priorCleanlyClosed: boolean }> {
     const record = current.record;
     if (!record)
       throw new PierError('pi_disconnected', 'Cannot restart an unbound Pi session.', 409);
     await dispose(current, false);
+    const priorCleanlyClosed = current.rpc.cleanlyClosed === true;
     const fresh = await open(record.cwd, record.file);
     try {
       await confirm(fresh, record);
       fresh.registered = true;
       managed.set(record.nativeId, fresh);
-      return fresh;
+      return { owned: fresh, priorCleanlyClosed };
     } catch (error) {
-      await dispose(fresh, false);
+      await dispose(fresh, priorCleanlyClosed);
       throw error;
     }
   }
   const NON_RESTARTABLE_PI_CODES = new Set([
     'invalid_request',
     'reply_settings_invalid',
+    'reply_settings_unavailable',
     'image_input_unavailable',
   ]);
   async function prompt(
@@ -228,6 +232,7 @@ export function createPiAdapter(options: PiOptions): PiAdapter {
       throw new PierError('session_in_use', 'Owned Pi operation is active.', 409);
     owned.busy = true;
     let promptDispatched = false;
+    let priorProcessesCleanlyClosed = true;
     try {
       let appliedSelection: ReplySettings | undefined;
       try {
@@ -238,7 +243,9 @@ export function createPiAdapter(options: PiOptions): PiAdapter {
         }
         if (owned.record && (settings?.model || settings?.effort)) {
           owned.busy = false;
-          owned = await reopenOwned(owned);
+          const reopened = await reopenOwned(owned);
+          priorProcessesCleanlyClosed &&= reopened.priorCleanlyClosed;
+          owned = reopened.owned;
           owned.busy = true;
           appliedSelection = await configurePi(owned.rpc, settings, nativeImages.length > 0);
         } else {
@@ -302,7 +309,8 @@ export function createPiAdapter(options: PiOptions): PiAdapter {
         promptDispatched ||
         !(error instanceof PierError && NON_RESTARTABLE_PI_CODES.has(error.code))
       ) {
-        await dispose(owned, false);
+        const canReleaseOnCleanExit = !promptDispatched && priorProcessesCleanlyClosed;
+        await dispose(owned, canReleaseOnCleanExit);
       }
       throw error;
     } finally {

@@ -204,4 +204,172 @@ for await (const line of createInterface({ input: process.stdin })) {
     },
     { interval: 10, timeout: 3000 },
   );
+
+  // P1-04: explicit serviceTier fails closed on create and send
+  for (const tier of ['priority', '']) {
+    const badSettings = { serviceTier: tier } as unknown as Record<string, unknown>;
+    await assert.rejects(adapter.create!(dir, 'bad', [], badSettings), {
+      code: 'reply_settings_unavailable',
+      status: 409,
+    });
+    await assert.rejects(adapter.send(created.nativeId, 'bad', [], badSettings), {
+      code: 'reply_settings_unavailable',
+      status: 409,
+    });
+  }
+});
+
+test('ACP recovers using fresh child rpc.capabilities after real subprocess crash during set_config_option (P1-07) and fails closed on ACK mismatch (P1-08)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-acp-crash-mismatch-'));
+  const scriptPath = join(dir, 'acp-crash-agent.mjs');
+  const statePath = join(dir, 'agent-state.json');
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeFile(statePath, JSON.stringify({ spawns: 0, mode: 'crash-once', prompts: 0 }));
+  await writeFile(
+    scriptPath,
+    `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const statePath = ${JSON.stringify(statePath)};
+const readState = () => JSON.parse(readFileSync(statePath, 'utf8'));
+const writeState = (s) => writeFileSync(statePath, JSON.stringify(s));
+const st = readState();
+st.spawns += 1;
+writeState(st);
+
+let currentEffort = 'low';
+const sessionId = 'acp-crash-1';
+
+function send(frame) {
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\\n');
+}
+function configOptions() {
+  return [
+    {
+      id: 'model',
+      category: 'model',
+      type: 'select',
+      currentValue: 'model-a',
+      options: [{ value: 'model-a', name: 'Model A' }],
+    },
+    {
+      id: 'thought_level',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: currentEffort,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'high', name: 'High' },
+      ],
+    },
+  ];
+}
+
+for await (const line of createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') {
+    send({
+      id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true },
+        configOptions: configOptions(),
+      },
+    });
+  } else if (method === 'session/new') {
+    send({ id, result: { sessionId, configOptions: configOptions() } });
+  } else if (method === 'session/load') {
+    send({ id, result: { sessionId, configOptions: configOptions() } });
+  } else if (method === 'session/set_config_option') {
+    const cur = readState();
+    if (cur.mode === 'crash-once' && cur.spawns === 1) {
+      process.exit(1);
+    }
+    if (cur.mode === 'mismatch') {
+      // ACK success while leaving currentValue unchanged
+      send({ id, result: { configOptions: configOptions() } });
+      continue;
+    }
+    if (params.configId === 'thought_level') currentEffort = params.value;
+    send({ id, result: { configOptions: configOptions() } });
+  } else if (method === 'session/prompt') {
+    const cur = readState();
+    cur.prompts += 1;
+    writeState(cur);
+    send({
+      method: 'session/update',
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'reborn:' + currentEffort + ':spawns=' + cur.spawns },
+        },
+      },
+    });
+    send({ id, result: { stopReason: 'end_turn' } });
+  }
+}
+`,
+    { mode: 0o755 },
+  );
+
+  const adapter = createAcpAdapter({
+    id: 'acp-crash',
+    label: 'ACP Crash',
+    source: dir,
+    stateDir: join(dir, 'state'),
+    command: scriptPath,
+    args: [],
+    env: process.env,
+  });
+  t.after(() => adapter.close?.());
+
+  const created = await adapter.create!(dir, 'turn 1', [], undefined, { requestId: randomUUID() });
+  await t.waitFor(
+    async () =>
+      assert.equal((await adapter.read(created.nativeId)).session.activity?.state, 'idle'),
+    { interval: 10, timeout: 3000 },
+  );
+
+  // P1-07: first child exits on set_config_option -> clears global capabilities -> reconnect opens fresh child & succeeds
+  await adapter.send(
+    created.nativeId,
+    'turn 2 after crash',
+    [],
+    { effort: 'high' },
+    { requestId: randomUUID() },
+  );
+  await t.waitFor(
+    async () => {
+      const detail = await adapter.read(created.nativeId);
+      assert.equal(detail.session.activity?.state, 'idle');
+      assert.equal(detail.replySelection?.effort, 'high');
+      assert.ok(detail.messages.some((m) => m.text.includes('reborn:high:spawns=2')));
+    },
+    { interval: 10, timeout: 3000 },
+  );
+
+  // P1-08: server ACKs set_config_option while keeping effort unchanged -> fails closed before session/prompt
+  const { readFile } = await import('node:fs/promises');
+  const before = JSON.parse(await readFile(statePath, 'utf8')) as {
+    spawns: number;
+    mode: string;
+    prompts: number;
+  };
+  await writeFile(statePath, JSON.stringify({ ...before, mode: 'mismatch' }));
+  await assert.rejects(
+    adapter.send(
+      created.nativeId,
+      'must not prompt on mismatch',
+      [],
+      { effort: 'low' },
+      { requestId: randomUUID() },
+    ),
+    { code: 'reply_settings_mismatch', status: 409 },
+  );
+  const after = JSON.parse(await readFile(statePath, 'utf8')) as { prompts: number };
+  assert.equal(after.prompts, before.prompts, 'mismatch must never invoke session/prompt');
 });

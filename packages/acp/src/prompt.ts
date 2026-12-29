@@ -77,6 +77,20 @@ const NON_RECOVERABLE_SETTINGS_CODES = new Set([
   'permission_mode_unavailable',
 ]);
 
+export function assertSupportedAcpSettings(settings: ReplySettings | undefined): void {
+  if (
+    settings &&
+    Object.hasOwn(settings, 'serviceTier') &&
+    (settings as Record<string, unknown>).serviceTier !== undefined
+  ) {
+    throw new PierError(
+      'reply_settings_unavailable',
+      'ACP Agent 不支持速度档位（serviceTier）设置。',
+      409,
+    );
+  }
+}
+
 export function createPromptHandler({
   label,
   source,
@@ -300,6 +314,13 @@ export function createPromptHandler({
       }
     }
     const applied = catalog(entry.config).current?.permissionMode ?? mode;
+    if (applied !== mode) {
+      throw new PierError(
+        'permission_mode_unavailable',
+        `ACP Agent 未确认权限模式切换为 ${mode}（实际为 ${applied}）。`,
+        409,
+      );
+    }
     if (persist) {
       rememberPreferredMode(entry, applied);
     } else {
@@ -340,6 +361,7 @@ export function createPromptHandler({
     hasImages: boolean,
     persistPermissionMode: boolean,
   ) {
+    assertSupportedAcpSettings(settings);
     const { rawSessionId: sessionId, config } = entry;
     const current = catalog(config);
     if ((settings.model || settings.effort) && !current.models.length) settingsUnavailable();
@@ -354,7 +376,17 @@ export function createPromptHandler({
     }
     const modelOption = option('model');
     if (modelOption) {
-      if (model && model !== current.current?.model) await setOption(entry, modelOption.id, model);
+      if (model && model !== current.current?.model) {
+        await setOption(entry, modelOption.id, model);
+        const appliedModel = catalog(entry.config).current?.model;
+        if (appliedModel && appliedModel !== model) {
+          throw new PierError(
+            'reply_settings_mismatch',
+            `ACP Agent 未确认切换模型到 ${model}（当前仍为 ${appliedModel}）。`,
+            409,
+          );
+        }
+      }
     } else if (model || effort) {
       const selected = current.models.find((item) => item.id === (model ?? current.current?.model));
       if (!selected || !config.models) settingsUnavailable();
@@ -366,8 +398,21 @@ export function createPromptHandler({
       if (!config.models.availableModels.some((item) => item.modelId === modelId))
         settingsUnavailable();
       if (modelId !== config.models.currentModelId) {
-        await request('session/set_model', { modelId });
-        recordConfig({ models: { ...config.models, currentModelId: modelId } }, entry);
+        const rawSetModel = await request('session/set_model', { modelId });
+        const parsedSetModel = decodeAcp(acpSessionInitResult, rawSetModel, 'session/set_model');
+        if (parsedSetModel.models || parsedSetModel.configOptions) {
+          recordConfig(parsedSetModel, entry);
+          const actualModelId = entry.config.models?.currentModelId;
+          if (actualModelId && actualModelId !== modelId) {
+            throw new PierError(
+              'reply_settings_mismatch',
+              `ACP Agent 未确认切换模型到 ${modelId}（当前仍为 ${actualModelId}）。`,
+              409,
+            );
+          }
+        } else {
+          recordConfig({ models: { ...config.models, currentModelId: modelId } }, entry);
+        }
       }
     }
     const afterModel = catalog(entry.config);
@@ -375,6 +420,14 @@ export function createPromptHandler({
       const effortOption = option('thought_level');
       if (!effortOption) settingsUnavailable();
       await setOption(entry, effortOption.id, effort);
+      const appliedEffort = catalog(entry.config).current?.effort;
+      if (appliedEffort !== effort) {
+        throw new PierError(
+          'reply_settings_mismatch',
+          `ACP Agent 未确认切换思考深度到 ${effort}（当前仍为 ${appliedEffort ?? 'unknown'}）。`,
+          409,
+        );
+      }
     }
   }
 

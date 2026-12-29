@@ -141,7 +141,7 @@ export function createPiReader(options: PiReaderOptions) {
       const parsed = assistantSchema.safeParse(entry.message);
       if (parsed.success && parsed.data.model) {
         lastReplyModel = parsed.data.model;
-        if (!persistedModel && parsed.data.provider) {
+        if (parsed.data.provider) {
           persistedModel = `${parsed.data.provider}/${parsed.data.model}`;
         }
       }

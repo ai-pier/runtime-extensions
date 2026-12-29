@@ -138,34 +138,93 @@ export function validateCodexNativeServiceTier(
   return normalized;
 }
 
+export function hasRawServiceTier(settings: ReplySettings | undefined): boolean {
+  return Boolean(
+    settings &&
+    Object.hasOwn(settings, 'serviceTier') &&
+    (settings as Record<string, unknown>).serviceTier !== undefined,
+  );
+}
+
 export async function resolveCodexProxyServiceTier(
   providers: SessionProviderResolver | undefined,
   providerId: string,
   effectiveModel: string | undefined,
-  requestedServiceTier: string | undefined,
+  settings: ReplySettings | undefined,
 ): Promise<string | undefined> {
-  const normalized = normalizeCodexServiceTierId(requestedServiceTier);
-  if (!normalized) return undefined;
-  // Fail closed: without an authoritative proxy catalog declaring serviceTiers, never send one.
-  if (!providers?.models) return undefined;
+  if (!hasRawServiceTier(settings)) return undefined;
+  const raw = (settings as Record<string, unknown>).serviceTier;
+  const normalized = normalizeCodexServiceTierId(raw);
+  if (!normalized) {
+    throw new PierError('reply_settings_invalid', '所选速度档位无效。', 400);
+  }
+  // Fail closed: explicit serviceTier requests require an authoritative proxy catalog declaring it.
+  if (!providers?.models) {
+    throw new PierError('reply_settings_unavailable', '当前代理通道未声明速度档位能力。', 409);
+  }
   let catalog: ReplyModels;
   try {
     catalog = await providers.models(providerId, {
       currentModel: effectiveModel,
     });
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (error instanceof PierError) throw error;
+    throw new PierError(
+      'reply_settings_unavailable',
+      '无法校验代理通道的速度档位支持情况，请稍后重试。',
+      503,
+    );
   }
-  if (catalog.models.length === 0) return undefined;
+  if (catalog.models.length === 0) {
+    throw new PierError(
+      'reply_settings_unavailable',
+      '当前代理通道未声明可用模型与速度档位。',
+      409,
+    );
+  }
   const model = findReplyModel(
     catalog.models,
     effectiveModel ?? catalog.current?.model ?? catalog.models.find((entry) => entry.isDefault)?.id,
   );
-  return isAllowedCodexServiceTier(model, normalized) ? normalized : undefined;
+  if (!isAllowedCodexServiceTier(model, normalized)) {
+    throw new PierError('reply_settings_invalid', '当前代理通道或所选模型不支持该速度档位。', 409);
+  }
+  return normalized;
 }
 
-export function hasRawServiceTier(settings: ReplySettings | undefined): boolean {
-  return Boolean(settings && (settings as ReplySettingsWithServiceTier).serviceTier !== undefined);
+export interface PendingServiceTierRecord {
+  tier: string | undefined;
+  rolloutRevision?: string;
+}
+
+export function resolveAuthoritativeCodexServiceTier(params: {
+  threadServiceTier: string | null | undefined;
+  rollout: { serviceTierSeen?: boolean; serviceTier?: string; revision?: string };
+  remembered: PendingServiceTierRecord | undefined;
+  onStaleRemembered?: () => void;
+}): string | undefined {
+  // 1. Explicit serviceTier from native thread/read RPC (string or explicit null) is authoritative.
+  if (params.threadServiceTier !== undefined) {
+    const normalized = normalizeCodexServiceTierId(params.threadServiceTier);
+    if (params.remembered && params.remembered.tier !== normalized) {
+      params.onStaleRemembered?.();
+    }
+    return normalized;
+  }
+  // 2. Persisted rollout thread_settings_applied / turn_context is the durable source of truth.
+  if (params.rollout.serviceTierSeen) {
+    if (
+      params.remembered &&
+      params.remembered.rolloutRevision !== undefined &&
+      params.rollout.revision === params.remembered.rolloutRevision
+    ) {
+      return params.remembered.tier;
+    }
+    if (params.remembered) params.onStaleRemembered?.();
+    return params.rollout.serviceTier;
+  }
+  // 3. Before rollout flushes (or when no rollout file exists), return pending remembered tier.
+  return params.remembered?.tier;
 }
 
 export async function resolveCodexReplySettings(params: {
@@ -207,7 +266,7 @@ export async function resolveCodexReplySettings(params: {
         params.providers,
         params.providerId,
         modelForProxy,
-        readReplyServiceTier(settings),
+        settings,
       )
     : validatedNativeServiceTier;
   return { effectiveEffort, effectiveServiceTier };

@@ -70,12 +70,29 @@ export async function configurePi(
   settings: ReplySettings | undefined,
   hasImages: boolean,
 ): Promise<ReplySettings | undefined> {
-  if (settings?.permissionMode || (settings?.provider && settings.provider !== 'native'))
-    throw new PierError(
-      'reply_settings_invalid',
-      'Pi supports only native providers and no permission modes.',
-      400,
-    );
+  if (settings) {
+    const raw = settings as Record<string, unknown>;
+    if (Object.hasOwn(settings, 'serviceTier') && raw.serviceTier !== undefined) {
+      throw new PierError(
+        'reply_settings_unavailable',
+        'Pi does not support serviceTier settings.',
+        409,
+      );
+    }
+    if (
+      (Object.hasOwn(settings, 'permissionMode') && raw.permissionMode !== undefined) ||
+      (Object.hasOwn(settings, 'disallowedTools') && raw.disallowedTools !== undefined) ||
+      (Object.hasOwn(settings, 'provider') &&
+        raw.provider !== undefined &&
+        raw.provider !== 'native')
+    ) {
+      throw new PierError(
+        'reply_settings_invalid',
+        'Pi supports only native providers and no permission modes.',
+        400,
+      );
+    }
+  }
   if (!settings?.model && !settings?.effort && !hasImages) return undefined;
   const { models } = await piModels(rpc);
   const state = await rpc.request('get_state');
@@ -93,10 +110,27 @@ export async function configurePi(
   if (settings?.model)
     await rpc.request('set_model', { provider: selected.provider, modelId: selected.id });
   if (settings?.effort) await rpc.request('set_thinking_level', { level: settings.effort });
-  const priorSelection = piSelectionFromState(state);
-  const nextEffort = settings?.effort ?? (selected.reasoning ? priorSelection?.effort : undefined);
+  const confirmedState =
+    settings?.model || settings?.effort ? await rpc.request('get_state') : state;
+  const confirmed = piSelectionFromState(confirmedState);
+  const expectedModel = modelKey(selected);
+  if (settings?.model && confirmed?.model !== expectedModel) {
+    throw new PierError(
+      'reply_settings_mismatch',
+      `Pi did not apply requested model ${expectedModel} (active: ${confirmed?.model ?? 'unknown'}).`,
+      409,
+    );
+  }
+  if (settings?.effort && confirmed?.effort !== settings.effort) {
+    throw new PierError(
+      'reply_settings_mismatch',
+      `Pi did not apply requested thinking level ${settings.effort} (active: ${confirmed?.effort ?? 'unknown'}).`,
+      409,
+    );
+  }
+  const nextEffort = settings?.effort ?? (selected.reasoning ? confirmed?.effort : undefined);
   return {
-    model: modelKey(selected),
+    model: expectedModel,
     ...(nextEffort && { effort: nextEffort }),
   };
 }

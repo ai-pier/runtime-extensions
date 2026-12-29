@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { ReplyModels, SessionProviderResolver } from '@ai-pier/core';
 import { createCodexAdapter, type CodexRpc } from '../src/index.ts';
+import { synthesizeHybridCodexCatalog } from '../src/model-catalog.ts';
 import type {
   ReplyModelWithServiceTiers,
   ReplySettingsWithServiceTier,
@@ -19,6 +20,7 @@ test('Codex keeps canConfigureReply and replyModels available during active turn
   const steerCalls: Params[] = [];
   const turnStartCalls: Params[] = [];
   let running = true;
+  let activeServiceTier: string | null = 'priority';
   const observers = new Set<(frame: unknown) => void>();
 
   const rpc: CodexRpc = {
@@ -75,7 +77,7 @@ test('Codex keeps canConfigureReply and replyModels available during active turn
             historyMode: 'legacy',
             model: 'gpt-6.3-astra',
             reasoningEffort: 'low',
-            serviceTier: 'priority',
+            serviceTier: activeServiceTier,
             turns: [
               {
                 id: 'turn-1',
@@ -92,6 +94,7 @@ test('Codex keeps canConfigureReply and replyModels available during active turn
       }
       if (method === 'turn/start') {
         turnStartCalls.push(p);
+        if (typeof p.serviceTier === 'string') activeServiceTier = p.serviceTier;
         return { turn: { id: 'turn-2' } };
       }
       throw new Error(`Unexpected method: ${method}`);
@@ -139,6 +142,14 @@ test('Codex keeps canConfigureReply and replyModels available during active turn
   assert.equal(
     (after.replySelection as ReplySettingsWithServiceTier | undefined)?.serviceTier,
     'default',
+  );
+
+  // Explicit null from authoritative thread/read clears stale in-memory serviceTier
+  activeServiceTier = null;
+  const afterReset = await adapter.read('active-1');
+  assert.equal(
+    (afterReset.replySelection as ReplySettingsWithServiceTier | undefined)?.serviceTier,
+    undefined,
   );
 });
 
@@ -487,6 +498,7 @@ test('Codex proxy fails closed on undeclared serviceTier and forwards declared s
         };
       }
       if (method === 'thread/loaded/list') return { data: ['proxy-tier-1'] };
+      if (method === 'thread/turns/list') return { data: [], nextCursor: null };
       throw new Error(`Unexpected method: ${method}`);
     },
   };
@@ -553,13 +565,231 @@ test('Codex proxy fails closed on undeclared serviceTier and forwards declared s
   } as ReplySettingsWithServiceTier);
   assert.equal(turnStarts[0]?.serviceTier, 'priority');
 
-  await adapter.send(created.nativeId, 'plain', [], {
+  // P1-01: explicit undeclared / invalid proxy serviceTier must reject fail-closed without calling turn/start
+  await assert.rejects(
+    adapter.send(created.nativeId, 'plain with priority', [], {
+      model: 'proxy-plain',
+      serviceTier: 'priority',
+    } as ReplySettingsWithServiceTier),
+    { code: 'reply_settings_invalid', status: 409 },
+  );
+  await assert.rejects(
+    adapter.send(created.nativeId, 'malformed tier', [], {
+      model: 'proxy-fast',
+      serviceTier: '!!',
+    } as ReplySettingsWithServiceTier),
+    { code: 'reply_settings_invalid', status: 400 },
+  );
+  assert.equal(turnStarts.length, 1, 'rejected proxy serviceTier must never invoke turn/start');
+
+  // Switching to proxy-plain without serviceTier succeeds and clears stale priority echo
+  await adapter.send(created.nativeId, 'plain without tier', [], {
     model: 'proxy-plain',
+  });
+  assert.equal(turnStarts.length, 2);
+  assert.equal(turnStarts[1]?.serviceTier, undefined);
+  assert.equal(
+    (
+      (await adapter.read(created.nativeId)).replySelection as
+        | ReplySettingsWithServiceTier
+        | undefined
+    )?.serviceTier,
+    undefined,
+  );
+
+  // Proxy catalog lookup failure with explicit serviceTier must fail closed instead of dropping
+  const failingAdapter = createCodexAdapter({
+    home,
+    providers: {
+      ...providers,
+      models: async () => {
+        throw new Error('catalog offline');
+      },
+    },
+    rpc: proxyRpc,
+    connectProxy: async () => proxyRpc,
+  });
+  t.after(() => failingAdapter.close?.());
+  await assert.rejects(
+    failingAdapter.send(created.nativeId, 'catalog failed', [], {
+      model: 'proxy-fast',
+      serviceTier: 'priority',
+    } as ReplySettingsWithServiceTier),
+    { code: 'reply_settings_unavailable', status: 503 },
+  );
+  assert.equal(turnStarts.length, 2);
+});
+
+test('Codex cold rollout reads real thread_settings_applied events and external reset overrides stale memory (P1-02)', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-rollout-tier-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const rolloutDir = join(home, 'sessions', '2026', '12', '29');
+  await mkdir(rolloutDir, { recursive: true });
+  const rolloutPath = join(rolloutDir, 'rollout-real-tier-1.jsonl');
+  await writeFile(
+    rolloutPath,
+    [
+      JSON.stringify({
+        type: 'session_meta',
+        payload: { id: 'real-tier-1', cwd: home, model_provider: 'openai' },
+      }),
+      JSON.stringify({
+        type: 'turn_context',
+        payload: { approval_policy: 'on-request' },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'thread_settings_applied',
+          thread_settings: { service_tier: 'priority' },
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const rpc: CodexRpc = {
+    async request(method) {
+      if (method === 'config/read') return { config: { model_provider: 'openai' } };
+      if (method === 'thread/loaded/list') return { data: ['real-tier-1'] };
+      if (method === 'thread/turns/list') return { data: [], nextCursor: null };
+      if (method === 'model/list') {
+        return {
+          data: [
+            {
+              model: 'gpt-6.3-astra',
+              displayName: 'GPT-6.3-Astra',
+              supportedReasoningEfforts: [{ reasoningEffort: 'low', description: 'Low' }],
+              defaultReasoningEffort: 'low',
+              serviceTiers: [{ id: 'priority', name: 'Fast', description: '2x speed' }],
+              inputModalities: ['text'],
+            },
+          ],
+          nextCursor: null,
+        };
+      }
+      if (method === 'thread/read') {
+        return {
+          thread: {
+            id: 'real-tier-1',
+            cwd: home,
+            path: rolloutPath,
+            preview: 'real rollout',
+            updatedAt: 30,
+            status: { type: 'idle' },
+            historyMode: 'legacy',
+            model: 'gpt-6.3-astra',
+            reasoningEffort: 'low',
+            turns: [],
+          },
+        };
+      }
+      if (method === 'turn/start') {
+        return { turn: { id: 'turn-mem-1' } };
+      }
+      throw new Error(`Unexpected method: ${method}`);
+    },
+  };
+
+  const coldAdapter = createCodexAdapter({ home, rpc });
+  t.after(() => coldAdapter.close?.());
+
+  // 1. Fresh instance reads real thread_settings_applied.thread_settings.service_tier='priority'
+  const cold = await coldAdapter.read('real-tier-1');
+  assert.equal(
+    (cold.replySelection as ReplySettingsWithServiceTier | undefined)?.serviceTier,
+    'priority',
+  );
+  assert.equal(
+    ((await coldAdapter.replyModels!('real-tier-1')).current as ReplySettingsWithServiceTier)
+      ?.serviceTier,
+    'priority',
+  );
+
+  // 2. Seed in-memory tier via turn/start, then simulate external client resetting rollout to null
+  await coldAdapter.send('real-tier-1', 'run fast', [], {
+    model: 'gpt-6.3-astra',
     serviceTier: 'priority',
   } as ReplySettingsWithServiceTier);
-  assert.equal(
-    turnStarts[1]?.serviceTier,
-    undefined,
-    'undeclared proxy serviceTier must fail closed',
+  await writeFile(
+    rolloutPath,
+    [
+      JSON.stringify({
+        type: 'session_meta',
+        payload: { id: 'real-tier-1', cwd: home, model_provider: 'openai' },
+      }),
+      JSON.stringify({
+        type: 'turn_context',
+        payload: { approval_policy: 'on-request' },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'thread_settings_applied',
+          thread_settings: { service_tier: 'priority' },
+        },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'thread_settings_applied',
+          thread_settings: { service_tier: null },
+        },
+      }),
+    ].join('\n') + '\n',
   );
+  const afterExternalReset = await coldAdapter.read('real-tier-1');
+  assert.equal(
+    (afterExternalReset.replySelection as ReplySettingsWithServiceTier | undefined)?.serviceTier,
+    undefined,
+    'external rollout reset to null must supersede stale in-memory priority tier',
+  );
+});
+
+test('Codex hybrid catalog projects serviceTiers for generic models and strips unauthorized bundled speed tiers (P1-03)', () => {
+  const bundled = [
+    {
+      slug: 'gpt-6.3-astra',
+      display_name: 'GPT-6.3-Astra',
+      supported_reasoning_levels: [{ effort: 'low', description: 'Low' }],
+      default_reasoning_level: 'low',
+      service_tiers: [{ id: 'priority', name: 'Fast', description: '2x speed' }],
+      default_service_tier: 'priority',
+      additional_speed_tiers: ['fast'],
+    },
+  ];
+  const blueprint = synthesizeHybridCodexCatalog(bundled, [
+    {
+      id: 'vendor-custom',
+      name: 'Vendor Custom',
+      efforts: [{ id: 'high', description: 'High' }],
+      defaultEffort: 'high',
+      serviceTiers: [{ id: 'priority', name: 'Fast', description: 'Custom fast tier' }],
+      defaultServiceTier: 'priority',
+    },
+    {
+      id: 'gpt-6.3-astra',
+      name: 'GPT-6.3-Astra',
+    },
+    {
+      id: 'proxy-gpt-6.3-astra',
+      name: 'Proxy Astra',
+    },
+  ]);
+
+  const custom = blueprint.payload.models.find((m) => m.slug === 'vendor-custom');
+  assert.deepEqual(custom?.service_tiers, [
+    { id: 'priority', name: 'Fast', description: 'Custom fast tier' },
+  ]);
+  assert.equal(custom?.default_service_tier, 'priority');
+
+  const exactMatch = blueprint.payload.models.find((m) => m.slug === 'gpt-6.3-astra');
+  assert.equal(exactMatch?.service_tiers, undefined);
+  assert.equal(exactMatch?.default_service_tier, undefined);
+  assert.equal(exactMatch?.additional_speed_tiers, undefined);
+
+  const prefixed = blueprint.payload.models.find((m) => m.slug === 'proxy-gpt-6.3-astra');
+  assert.equal(prefixed?.service_tiers, undefined);
+  assert.equal(prefixed?.default_service_tier, undefined);
+  assert.equal(prefixed?.additional_speed_tiers, undefined);
 });

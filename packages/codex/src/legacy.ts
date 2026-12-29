@@ -55,11 +55,14 @@ interface PermissionCacheEntry {
   fingerprint?: RolloutFingerprint;
   permissionMode?: string;
   serviceTier?: string;
+  serviceTierSeen?: boolean;
 }
 
 export interface RolloutTurnContext {
   permissionMode?: string;
   serviceTier?: string;
+  serviceTierSeen?: boolean;
+  revision?: string;
 }
 
 interface InFlightRead<T> {
@@ -157,16 +160,31 @@ export class LegacyHistory {
     const { file, dev, ino, size, revision } = located;
     const cached = bypassCache ? this.permissionCache.peek(file) : this.permissionCache.get(file);
     if (cached?.revision === revision) {
-      return { permissionMode: cached.permissionMode, serviceTier: cached.serviceTier };
+      return {
+        permissionMode: cached.permissionMode,
+        serviceTier: cached.serviceTier,
+        serviceTierSeen: cached.serviceTierSeen,
+        revision,
+      };
     }
     if (bypassCache) {
       const snapshot = await readPermissionModeSnapshot(file, size);
-      return { permissionMode: snapshot.permissionMode, serviceTier: snapshot.serviceTier };
+      return {
+        permissionMode: snapshot.permissionMode,
+        serviceTier: snapshot.serviceTier,
+        serviceTierSeen: snapshot.serviceTierSeen,
+        revision,
+      };
     }
     return this.runSerialized(this.permissionInFlight, file, revision, async () => {
       const latest = this.permissionCache.get(file);
       if (latest?.revision === revision) {
-        return { permissionMode: latest.permissionMode, serviceTier: latest.serviceTier };
+        return {
+          permissionMode: latest.permissionMode,
+          serviceTier: latest.serviceTier,
+          serviceTierSeen: latest.serviceTierSeen,
+          revision,
+        };
       }
       const incremental =
         latest &&
@@ -179,6 +197,7 @@ export class LegacyHistory {
               fingerprint: latest.fingerprint,
               permissionMode: latest.permissionMode,
               serviceTier: latest.serviceTier,
+              serviceTierSeen: latest.serviceTierSeen,
             }
           : undefined;
       const snapshot = await readPermissionModeSnapshot(file, size, incremental);
@@ -190,8 +209,14 @@ export class LegacyHistory {
         fingerprint: snapshot.fingerprint,
         permissionMode: snapshot.permissionMode,
         serviceTier: snapshot.serviceTier,
+        serviceTierSeen: snapshot.serviceTierSeen,
       });
-      return { permissionMode: snapshot.permissionMode, serviceTier: snapshot.serviceTier };
+      return {
+        permissionMode: snapshot.permissionMode,
+        serviceTier: snapshot.serviceTier,
+        serviceTierSeen: snapshot.serviceTierSeen,
+        revision,
+      };
     });
   }
 

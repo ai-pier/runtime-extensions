@@ -17,8 +17,10 @@ import {
   type CodexBundledModel,
 } from './model-catalog-bundled.ts';
 import {
+  normalizeCodexServiceTierId,
   readModelDefaultServiceTier,
   readModelServiceTiers,
+  STANDARD_CODEX_SERVICE_TIER,
   type CodexServiceTierOption,
 } from './service-tier.ts';
 import { hasConfigModelContextWindow } from './toml-top-level.ts';
@@ -181,6 +183,40 @@ function reconcileDefaultEffort(
   return levels[0].effort;
 }
 
+function projectCatalogServiceTiers(spec: CodexProxyModelSpec): {
+  service_tiers?: Array<{ id: string; name: string; description: string }>;
+  default_service_tier?: string;
+} {
+  if (!Array.isArray(spec.serviceTiers) || spec.serviceTiers.length === 0) return {};
+  const tiers = spec.serviceTiers.map((tier) => ({
+    id: tier.id,
+    name: tier.name,
+    description: tier.description,
+  }));
+  const normalizedDefault = normalizeCodexServiceTierId(spec.defaultServiceTier);
+  const defaultTier =
+    normalizedDefault &&
+    (normalizedDefault === STANDARD_CODEX_SERVICE_TIER ||
+      tiers.some((tier) => tier.id === normalizedDefault))
+      ? normalizedDefault
+      : undefined;
+  return {
+    service_tiers: tiers,
+    ...(defaultTier && { default_service_tier: defaultTier }),
+  };
+}
+
+function hasBundledServiceTiers(model: CodexBundledModel): boolean {
+  const tiers = model.service_tiers;
+  const legacyTiers = model.additional_speed_tiers;
+  const defaultTier = model.default_service_tier;
+  return (
+    (Array.isArray(tiers) && tiers.length > 0) ||
+    (Array.isArray(legacyTiers) && legacyTiers.length > 0) ||
+    typeof defaultTier === 'string'
+  );
+}
+
 function cloneAndAdaptBundledModel(
   matched: CodexBundledModel,
   spec: CodexProxyModelSpec,
@@ -229,14 +265,14 @@ function cloneAndAdaptBundledModel(
     }
   }
 
-  if (spec.serviceTiers && spec.serviceTiers.length > 0) {
-    cloned.service_tiers = spec.serviceTiers.map((tier) => ({
-      id: tier.id,
-      name: tier.name,
-      description: tier.description,
-    }));
-    if (spec.defaultServiceTier) {
-      cloned.default_service_tier = spec.defaultServiceTier;
+  delete cloned.service_tiers;
+  delete cloned.default_service_tier;
+  delete cloned.additional_speed_tiers;
+  const projectedTiers = projectCatalogServiceTiers(spec);
+  if (projectedTiers.service_tiers) {
+    cloned.service_tiers = projectedTiers.service_tiers;
+    if (projectedTiers.default_service_tier) {
+      cloned.default_service_tier = projectedTiers.default_service_tier;
     }
   }
 
@@ -260,6 +296,7 @@ function buildGenericNonGptModel(spec: CodexProxyModelSpec, priority: number): C
     levels.push({ effort, description: entry.description?.trim() || effort });
   }
   const defaultEffort = reconcileDefaultEffort(levels, spec.defaultEffort, undefined);
+  const projectedTiers = projectCatalogServiceTiers(spec);
   const displayName = spec.name?.trim() || spec.id;
   return {
     slug: spec.id,
@@ -267,6 +304,7 @@ function buildGenericNonGptModel(spec: CodexProxyModelSpec, priority: number): C
     description: `Proxy model ${displayName}`,
     ...(defaultEffort && { default_reasoning_level: defaultEffort }),
     supported_reasoning_levels: levels,
+    ...projectedTiers,
     shell_type: 'shell_command',
     visibility: 'list',
     supported_in_api: true,
@@ -290,7 +328,14 @@ function requiresOverrideForExactBundledMatch(
   const hasConcreteEfforts =
     Boolean(spec.authoritativeEfforts) && Array.isArray(spec.efforts) && spec.efforts.length > 0;
   const hasConcreteServiceTiers = Array.isArray(spec.serviceTiers) && spec.serviceTiers.length > 0;
-  if (hasConcreteEfforts || hasConcreteServiceTiers || spec.acceptsImages === false) return true;
+  if (
+    hasConcreteEfforts ||
+    hasConcreteServiceTiers ||
+    hasBundledServiceTiers(matched) ||
+    spec.acceptsImages === false
+  ) {
+    return true;
+  }
   const trimmedName = spec.name?.trim();
   return Boolean(trimmedName && trimmedName !== matched.display_name);
 }

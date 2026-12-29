@@ -11,7 +11,14 @@ import {
 import type { LRUCache } from 'lru-cache';
 import { readRegistration, sessionAccess, type Inventory } from './activity.ts';
 import { openNativeContinuation, resumeClaude } from './native.ts';
-import { normalizeClaudeDisallowedTools, reportNativeError } from './native-process.ts';
+import {
+  assertSupportedClaudeSettings,
+  catalogWithFallbackCurrentModel,
+  normalizeClaudeDisallowedTools,
+  reportNativeError,
+  resolveConfirmedClaudeSelection,
+  type NativeInitSelection,
+} from './native-process.ts';
 import { turnChanged } from './continuation.ts';
 import {
   createStartWriters,
@@ -110,31 +117,47 @@ export function createWriters({
     return retained.get(nativeId)?.process.activeTurnId;
   }
 
-  function activeSettings(nativeId: string) {
-    const fields = retained.get(nativeId)?.identityFields;
-    if (!fields || (!fields.model && !fields.effort)) return undefined;
+  function activeSettings(nativeId: string): ReplySettings | undefined {
+    const entry = retained.get(nativeId);
+    if (!entry) return undefined;
+    const source = entry.confirmedSelection ?? entry.identityFields;
+    if (!source.model && !source.effort && !source.permissionMode) return undefined;
     return {
-      ...(fields.model && { model: fields.model }),
-      ...(fields.effort && { effort: fields.effort }),
+      ...(source.model && { model: source.model }),
+      ...(source.effort && { effort: source.effort }),
+      ...(source.permissionMode && { permissionMode: source.permissionMode }),
     };
   }
 
-  function rememberModelAndEffort(
+  function syncRememberedSelection(
     nativeId: string,
-    settings: Pick<ReplySettings, 'model' | 'effort'> | undefined,
+    selection: Pick<ReplySettings, 'model' | 'effort' | 'permissionMode'> | undefined,
   ) {
-    if (!settings?.model && !settings?.effort) return;
-    rememberedSettings.set(nativeId, {
-      ...(settings.model && { model: settings.model }),
-      ...(settings.effort && { effort: settings.effort }),
-    });
+    if (selection?.permissionMode) rememberedPermissions.set(nativeId, selection.permissionMode);
+    if (selection?.model || selection?.effort) {
+      rememberedSettings.set(nativeId, {
+        ...(selection.model && { model: selection.model }),
+        ...(selection.effort && { effort: selection.effort }),
+      });
+    }
+  }
+
+  function recordNativeInit(
+    nativeId: string,
+    writer: RetainedEntry | undefined,
+    init: NativeInitSelection,
+    catalog?: import('@ai-pier/core').ReplyModels,
+  ) {
+    const confirmed = resolveConfirmedClaudeSelection(writer?.identityFields, init, catalog);
+    if (writer) writer.confirmedSelection = confirmed;
+    syncRememberedSelection(nativeId, confirmed);
   }
 
   async function recycleIdleRetained(nativeId: string, entry: RetainedEntry) {
     clearTimeout(entry.timeout);
     entry.timeout = undefined;
     await entry.process.close();
-    await entry.finished?.catch(() => undefined);
+    await entry.finished?.catch((error: unknown) => reportNativeError('recycle-drain', error));
     if (retained.get(nativeId) === entry) retained.delete(nativeId);
   }
 
@@ -172,6 +195,7 @@ export function createWriters({
       const applied = await entry.process.setPermissionMode(mode);
       entry.identityFields = { ...entry.identityFields, permissionMode: applied };
       entry.identity = buildWriterIdentity(entry.identityFields);
+      entry.confirmedSelection = { ...entry.confirmedSelection, permissionMode: applied };
       rememberedPermissions.set(nativeId, applied);
       changed(nativeId);
       return { permissionMode: applied };
@@ -222,14 +246,11 @@ export function createWriters({
         if (settled) return;
         settled = true;
         const id = receipt.nativeId || getSessionId();
-        const currentPermission =
-          writer.identityFields.permissionMode ?? effectiveSettings?.permissionMode;
-        if (currentPermission) {
-          rememberedPermissions.set(id, currentPermission);
-        }
-        rememberModelAndEffort(id, {
-          model: writer.identityFields.model ?? effectiveSettings?.model,
-          effort: writer.identityFields.effort ?? effectiveSettings?.effort,
+        const selection = writer.confirmedSelection ?? writer.identityFields;
+        syncRememberedSelection(id, {
+          model: selection.model ?? effectiveSettings?.model,
+          effort: selection.effort ?? effectiveSettings?.effort,
+          permissionMode: selection.permissionMode ?? effectiveSettings?.permissionMode,
         });
         onAdmitted?.(receipt);
         resolve(receipt);
@@ -253,14 +274,11 @@ export function createWriters({
           const observedScope = quota.sessionScope(boundId);
           if (!isProxy && observedScope)
             await providers?.remember(boundId, providerId, observedScope);
-          const settledPermission =
-            writer.identityFields.permissionMode ?? effectiveSettings?.permissionMode;
-          if (settledPermission) {
-            rememberedPermissions.set(boundId, settledPermission);
-          }
-          rememberModelAndEffort(boundId, {
-            model: writer.identityFields.model ?? effectiveSettings?.model,
-            effort: writer.identityFields.effort ?? effectiveSettings?.effort,
+          const selection = writer.confirmedSelection ?? writer.identityFields;
+          syncRememberedSelection(boundId, {
+            model: selection.model ?? effectiveSettings?.model,
+            effort: selection.effort ?? effectiveSettings?.effort,
+            permissionMode: selection.permissionMode ?? effectiveSettings?.permissionMode,
           });
           if (!writer.process.ready) {
             await writer.process.close();
@@ -322,6 +340,7 @@ export function createWriters({
     currentExecutable,
     continuationExtraArgs,
     buildWriterIdentity,
+    recordNativeInit,
     runRetainedTurn,
     assertOpen,
     isClosed,
@@ -361,6 +380,7 @@ export function createWriters({
         409,
       );
     }
+    assertSupportedClaudeSettings(settings);
     await validatePermissionMode(permissionModes, settings?.permissionMode);
     const normalizedDisallowedTools = normalizeClaudeDisallowedTools(settings?.disallowedTools);
     const launchProvider = await resolveProviderLaunch(assignedProvider, settings?.model);
@@ -374,19 +394,11 @@ export function createWriters({
       const inheritedModel = settings?.model ?? priorModel;
       const modelChanged = Boolean(settings?.model && settings.model !== priorModel);
       const inheritedEffort = settings?.effort ?? (!modelChanged ? priorEffort : undefined);
+      let validatedCatalog: import('@ai-pier/core').ReplyModels | undefined;
       if (!launchProvider.isProxy && (settings?.model || settings?.effort)) {
-        const catalog = await modelsFor(session.cwd);
-        const validationModel =
-          settings.model ??
-          catalog.current?.model ??
-          priorModel ??
-          catalog.models.find((entry) => entry.isDefault)?.id;
-        const catalogForValidation =
-          validationModel && !catalog.current?.model
-            ? { ...catalog, current: { ...catalog.current, model: validationModel } }
-            : catalog;
+        validatedCatalog = await modelsFor(session.cwd);
         validateReplySettings(
-          catalogForValidation,
+          catalogWithFallbackCurrentModel(validatedCatalog, settings.model, priorModel),
           { ...settings, ...(inheritedModel && !settings.model && { model: inheritedModel }) },
           !!images?.length,
         );
@@ -475,6 +487,9 @@ export function createWriters({
               await releaseOnClose?.();
             },
             () => changed(nativeId),
+            {
+              onNativeInit: (init) => recordNativeInit(nativeId, created, init, validatedCatalog),
+            },
           );
           releaseTransferred = true;
           created = { identity, identityFields, process };
@@ -517,8 +532,9 @@ export function createWriters({
       try {
         // Without a client UUID only a single new prompt can identify this submission.
         const previous = new Set((await history.read(nativeId)).turns.map(({ id }) => id));
+        let resumeInit: NativeInitSelection | undefined;
         const receipt = await resumeClaude(
-          launch,
+          { ...launch, onNativeInit: (init) => (resumeInit = init) },
           session,
           text,
           images,
@@ -532,10 +548,12 @@ export function createWriters({
         const observedScope = quota.sessionScope(nativeId);
         if (!launchProvider.isProxy && observedScope)
           await providers?.remember(nativeId, launchProvider.providerId, observedScope);
-        if (effectiveSettings?.permissionMode) {
-          rememberedPermissions.set(nativeId, effectiveSettings.permissionMode);
-        }
-        rememberModelAndEffort(nativeId, effectiveSettings);
+        const confirmed = resolveConfirmedClaudeSelection(
+          effectiveSettings,
+          resumeInit,
+          validatedCatalog,
+        );
+        syncRememberedSelection(nativeId, confirmed);
         return receipt;
       } finally {
         hold.release();

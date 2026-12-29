@@ -208,8 +208,11 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
       withActivity(session, inventory, async () => openTurn, waiting),
     ]);
     const idle = observed.activity?.state === 'idle';
-    const currentPermissionMode = rememberedPermissions.get(nativeId) ?? defaultPermissionMode;
     const retainedSelection = writers.activeSettings(nativeId);
+    const currentPermissionMode =
+      retainedSelection?.permissionMode ??
+      rememberedPermissions.get(nativeId) ??
+      defaultPermissionMode;
     const rememberedSelection = rememberedSettings.get(nativeId);
     const currentModel = retainedSelection?.model ?? rememberedSelection?.model;
     const currentEffort = retainedSelection?.effort ?? rememberedSelection?.effort;

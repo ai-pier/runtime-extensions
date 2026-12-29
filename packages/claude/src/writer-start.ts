@@ -12,7 +12,12 @@ import {
   type TurnSummary,
 } from '@ai-pier/core';
 import { openNativeContinuation } from './native.ts';
-import { normalizeClaudeDisallowedTools, reportNativeError } from './native-process.ts';
+import {
+  assertSupportedClaudeSettings,
+  normalizeClaudeDisallowedTools,
+  reportNativeError,
+  type NativeInitSelection,
+} from './native-process.ts';
 import { prepareStartWatcher } from './start-watcher.ts';
 import type { CompatibleOptions } from './index.ts';
 import type { createProfileReader } from './profile-reader.ts';
@@ -35,6 +40,7 @@ export interface WriterIdentityFields {
 export type RetainedEntry = {
   identity: string;
   identityFields: WriterIdentityFields;
+  confirmedSelection?: ReplySettings;
   process: ReturnType<typeof openNativeContinuation>;
   timeout?: NodeJS.Timeout;
   finished?: Promise<void>;
@@ -67,6 +73,12 @@ interface StartWriterDeps {
   currentExecutable(): string;
   continuationExtraArgs(providerExtraArgs: readonly string[]): string[];
   buildWriterIdentity(fields: WriterIdentityFields): string;
+  recordNativeInit(
+    nativeId: string,
+    writer: RetainedEntry | undefined,
+    init: NativeInitSelection,
+    catalog?: import('@ai-pier/core').ReplyModels,
+  ): void;
   runRetainedTurn(params: RetainedTurnParams): Promise<Receipt>;
   assertOpen(): void;
   isClosed(): boolean;
@@ -84,6 +96,7 @@ export function createStartWriters({
   currentExecutable,
   continuationExtraArgs,
   buildWriterIdentity,
+  recordNativeInit,
   runRetainedTurn,
   assertOpen,
   isClosed,
@@ -99,6 +112,7 @@ export function createStartWriters({
     creation,
   ) => {
     assertOpen();
+    assertSupportedClaudeSettings(settings);
     await validatePermissionMode(permissionModes, settings?.permissionMode);
     const normalizedDisallowedTools = normalizeClaudeDisallowedTools(settings?.disallowedTools);
     const launchProvider = await resolveProviderLaunch(settings?.provider, settings?.model);
@@ -107,8 +121,11 @@ export function createStartWriters({
     let holdTransferred = false;
     let startWatcher: Awaited<ReturnType<typeof prepareStartWatcher>> | undefined;
     try {
-      if (!launchProvider.isProxy && (settings?.model || settings?.effort))
-        validateReplySettings(await modelsFor(cwd), settings, !!images.length);
+      let validatedCatalog: import('@ai-pier/core').ReplyModels | undefined;
+      if (!launchProvider.isProxy && (settings?.model || settings?.effort)) {
+        validatedCatalog = await modelsFor(cwd);
+        validateReplySettings(validatedCatalog, settings, !!images.length);
+      }
       const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
         ? await resolveClaudeProxySettings(
             providers,
@@ -166,7 +183,11 @@ export function createStartWriters({
           await releaseOnClose?.();
         },
         () => changed(nativeId),
-        { mode: { kind: 'create' }, startWatcher },
+        {
+          mode: { kind: 'create' },
+          startWatcher,
+          onNativeInit: (init) => recordNativeInit(nativeId, writer, init, validatedCatalog),
+        },
       );
       startWatcher = undefined;
       releaseTransferred = true;
@@ -216,6 +237,7 @@ export function createStartWriters({
     if (!text.trim() && !images.length) {
       throw new PierError('fork_prompt_required', 'Claude Code Fork 会话时需要提供首条消息。', 400);
     }
+    assertSupportedClaudeSettings(settings);
     await validatePermissionMode(permissionModes, settings?.permissionMode);
     const normalizedDisallowedTools = normalizeClaudeDisallowedTools(settings?.disallowedTools);
     const targetProvider = settings?.provider ?? providers?.assigned(nativeId) ?? nativeProviderId;
@@ -225,8 +247,11 @@ export function createStartWriters({
     let holdTransferred = false;
     let startWatcher: Awaited<ReturnType<typeof prepareStartWatcher>> | undefined;
     try {
-      if (!launchProvider.isProxy && (settings?.model || settings?.effort))
-        validateReplySettings(await modelsFor(sourceSession.cwd), settings, !!images.length);
+      let validatedCatalog: import('@ai-pier/core').ReplyModels | undefined;
+      if (!launchProvider.isProxy && (settings?.model || settings?.effort)) {
+        validatedCatalog = await modelsFor(sourceSession.cwd);
+        validateReplySettings(validatedCatalog, settings, !!images.length);
+      }
       const effectiveSettings: ReplySettings | undefined = launchProvider.isProxy
         ? await resolveClaudeProxySettings(
             providers,
@@ -311,6 +336,7 @@ export function createStartWriters({
           mode: { kind: 'fork', sourceNativeId: sourceSession.nativeId },
           startWatcher,
           onSessionId: persistForkBindings,
+          onNativeInit: (init) => recordNativeInit(init.sessionId, writer, init, validatedCatalog),
         },
       );
       startWatcher = undefined;

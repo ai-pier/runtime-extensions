@@ -27,12 +27,27 @@ test('ZCode declares broker hosting and fails closed on unsupported reply settin
 
     for (const settings of [
       { model: 'any-model' },
+      { model: '' },
       { effort: 'high' },
+      { effort: null as unknown as string },
       { permissionMode: 'full-access' },
+      { permissionMode: false as unknown as string },
       { provider: 'proxy-1' },
+      { provider: '' },
       { serviceTier: 'priority' } as ReplySettings,
+      { serviceTier: '' } as ReplySettings,
+      { serviceTier: null } as unknown as ReplySettings,
+      { disallowedTools: [] },
     ]) {
+      await assert.rejects(adapter.create!(f.root, 'hello', [], settings), {
+        code: 'reply_settings_unavailable',
+        status: 409,
+      });
       await assert.rejects(adapter.send('s', 'hello', [], settings), {
+        code: 'reply_settings_unavailable',
+        status: 409,
+      });
+      await assert.rejects(adapter.fork!('s', { settings }), {
         code: 'reply_settings_unavailable',
         status: 409,
       });

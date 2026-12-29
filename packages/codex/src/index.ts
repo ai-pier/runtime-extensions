@@ -58,7 +58,9 @@ import {
 import {
   hasRawServiceTier,
   normalizeCodexServiceTierId,
+  resolveAuthoritativeCodexServiceTier,
   resolveCodexReplySettings,
+  type PendingServiceTierRecord,
   type ReplySettingsWithServiceTier,
 } from './service-tier.ts';
 import { createCodexProxyPool, type ProxyPoolEntry } from './proxy-pool.ts';
@@ -424,14 +426,15 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   const activity = new ActivityReader(config.home);
   const legacy = new LegacyHistory(config.home);
   const rememberedPermissions = new Map<string, string>();
-  const rememberedServiceTiers = new Map<string, string>();
+  const rememberedServiceTiers = new Map<string, PendingServiceTierRecord>();
   const rememberThreadServiceTier = (
     nativeId: string,
     requested: string | undefined,
     responseTier: string | null | undefined,
+    rolloutRevision?: string,
   ) => {
     const effective = requested ?? normalizeCodexServiceTierId(responseTier);
-    if (effective) rememberedServiceTiers.set(nativeId, effective);
+    if (effective) rememberedServiceTiers.set(nativeId, { tier: effective, rolloutRevision });
     else if (responseTier === null) rememberedServiceTiers.delete(nativeId);
   };
   const listeners = new Set<(hint: NativeChange) => void>();
@@ -1104,10 +1107,12 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       activity.resolveNativeGroups(source),
     ]);
     const permissionMode = rememberedPermissions.get(source.id) ?? turnContext.permissionMode;
-    const serviceTier =
-      rememberedServiceTiers.get(source.id) ??
-      normalizeCodexServiceTierId(source.serviceTier) ??
-      turnContext.serviceTier;
+    const serviceTier = resolveAuthoritativeCodexServiceTier({
+      threadServiceTier: source.serviceTier,
+      rollout: turnContext,
+      remembered: rememberedServiceTiers.get(source.id),
+      onStaleRemembered: () => rememberedServiceTiers.delete(source.id),
+    });
     const t = projectObservedTurn(source, observed.activeTurnId);
     const projected = mergeLivePlans(projectObservedTurn(legacyProjected, observed.activeTurnId));
     const messages = history(projected, toolBodies);
@@ -1290,7 +1295,12 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       if ((await originalDirectory(started.thread.cwd)) !== cwd)
         throw new PierError('codex_identity', '新会话的工作目录与请求不一致。', 502);
       const nativeId = started.thread.id;
-      rememberThreadServiceTier(nativeId, effectiveServiceTier, started.serviceTier);
+      rememberThreadServiceTier(
+        nativeId,
+        effectiveServiceTier,
+        started.serviceTier,
+        (await legacy.readTurnContext(started.thread)).revision,
+      );
       if (target.proxyEntry) proxyPool.rememberThread(nativeId, target.proxyEntry);
       if (access) mcp!.remember(nativeId, access, { requestId: creation?.requestId });
       await providers?.remember(
@@ -1450,7 +1460,12 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         if (forked.thread.id === nativeId)
           throw new PierError('codex_identity', 'Codex Fork 未生成独立的新会话标识。', 502);
         const nextId = forked.thread.id;
-        rememberThreadServiceTier(nextId, effectiveServiceTier, forked.serviceTier);
+        rememberThreadServiceTier(
+          nextId,
+          effectiveServiceTier,
+          forked.serviceTier,
+          (await legacy.readTurnContext(forked.thread)).revision,
+        );
         if (target.proxyEntry) proxyPool.rememberThread(nextId, target.proxyEntry);
         if (inheritedMcp) mcp!.remember(nextId, inheritedMcp, { requestId });
         await providers?.remember(
@@ -1743,10 +1758,13 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           409,
         );
       }
-      const currentServiceTier =
-        rememberedServiceTiers.get(nativeId) ??
-        normalizeCodexServiceTierId(t.serviceTier) ??
-        (await legacy.readTurnContext(t)).serviceTier;
+      const turnContext = await legacy.readTurnContext(t);
+      const currentServiceTier = resolveAuthoritativeCodexServiceTier({
+        threadServiceTier: t.serviceTier,
+        rollout: turnContext,
+        remembered: rememberedServiceTiers.get(nativeId),
+        onStaleRemembered: () => rememberedServiceTiers.delete(nativeId),
+      });
       const threadWithTier = currentServiceTier ? { ...t, serviceTier: currentServiceTier } : t;
       if (assigned !== nativeProviderId) {
         if (providers?.models) {
@@ -1908,6 +1926,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           modelCache.readForThread(rpc, t, { providerId: target.providerId }),
         resolveProxyEffort: resolveCodexProxyEffort,
       });
+      const preTurnRolloutRevision = (await legacy.readTurnContext(t)).revision;
       if (route.mode === 'resume') {
         // The native server acquires the original thread's writer lock. Only an explicit send can claim it.
         const access = mcp?.access(nativeId);
@@ -1946,7 +1965,12 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           resumed.canAcceptDirectInput === false
         )
           throw new PierError('session_read_only', '恢复后的会话当前无法开始下一轮。', 409);
-        rememberThreadServiceTier(nativeId, effectiveServiceTier, resumedPayload.serviceTier);
+        rememberThreadServiceTier(
+          nativeId,
+          effectiveServiceTier,
+          resumedPayload.serviceTier,
+          preTurnRolloutRevision,
+        );
         if (target.proxyEntry) proxyPool.rememberThread(nativeId, target.proxyEntry);
         if (observedRpc === rpc) controlSubscriptions.add(nativeId);
       }
@@ -1962,7 +1986,14 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         }),
         method,
       );
-      if (effectiveServiceTier) rememberedServiceTiers.set(nativeId, effectiveServiceTier);
+      if (effectiveServiceTier) {
+        rememberedServiceTiers.set(nativeId, {
+          tier: effectiveServiceTier,
+          rolloutRevision: preTurnRolloutRevision,
+        });
+      } else if (settings?.model && settings.model !== t.model) {
+        rememberedServiceTiers.delete(nativeId);
+      }
       if (settings?.permissionMode) rememberedPermissions.set(nativeId, settings.permissionMode);
       return { nativeId, turnId: result.turn.id, ...identity };
     },

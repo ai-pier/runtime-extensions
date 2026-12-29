@@ -169,4 +169,139 @@ test('Agy CLI keeps canConfigureReply and replyModels available during active tu
   ]);
   const updated = await adapter.read(sessionId);
   assert.equal(updated.replySelection?.effort, 'low');
+
+  // P1-04: explicit serviceTier fails closed on create, send, and fork
+  for (const tier of ['priority', '']) {
+    const badSettings = { serviceTier: tier } as unknown as Record<string, unknown>;
+    await assert.rejects(adapter.create!(cwd, 'bad', [], badSettings), {
+      code: 'reply_settings_unavailable',
+      status: 409,
+    });
+    await assert.rejects(adapter.send(sessionId, 'bad', [], badSettings), {
+      code: 'reply_settings_unavailable',
+      status: 409,
+    });
+    await assert.rejects(adapter.fork!(sessionId, { text: 'bad', settings: badSettings }), {
+      code: 'reply_settings_unavailable',
+      status: 409,
+    });
+  }
+});
+
+test('Agy serializes concurrent sends during async resume/config (P1-06) and fails closed on silent config mismatch (P1-08)', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'pier-agy-race-mismatch-'));
+  const cwd = join(profile, 'workspace');
+  await mkdir(cwd, { recursive: true });
+  t.after(() => rm(profile, { recursive: true, force: true }));
+
+  const sessionId = randomUUID();
+  seedSummaryDb(profile, [
+    { id: sessionId, cwd, title: 'Race & Mismatch', updatedAt: '2026-12-29T10:00:00.000Z' },
+  ]);
+
+  let releaseResume: (() => void) | undefined;
+  let holdFirstResume = true;
+  let ignoreEffortSwitch = false;
+  let promptCount = 0;
+
+  const rpc: AgyRpc = {
+    async request(method, params) {
+      const p = (params ?? {}) as Record<string, unknown>;
+      if (method === 'session/resume') {
+        if (holdFirstResume) {
+          holdFirstResume = false;
+          await new Promise<void>((resolve) => {
+            releaseResume = resolve;
+          });
+        }
+        return {
+          sessionId,
+          configOptions: [
+            {
+              id: 'model',
+              category: 'model',
+              currentValue: 'gemini-4-neon',
+              options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+            },
+            {
+              id: 'thought_level',
+              category: 'thought_level',
+              currentValue: 'high',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === 'session/load') return { sessionId };
+      if (method === 'session/close') return {};
+      if (method === 'session/set_config_option') {
+        const applied = ignoreEffortSwitch ? 'high' : String(p.value);
+        return {
+          configOptions: [
+            {
+              id: 'model',
+              category: 'model',
+              currentValue: 'gemini-4-neon',
+              options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+            },
+            {
+              id: 'thought_level',
+              category: 'thought_level',
+              currentValue: applied,
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === 'session/prompt') {
+        promptCount += 1;
+        return { stopReason: 'end_turn' };
+      }
+      throw new Error(`Unexpected RPC method: ${method}`);
+    },
+    notify() {},
+    respond() {},
+    respondError() {},
+    observe() {
+      return () => {};
+    },
+    async close() {},
+  };
+
+  const adapter = createAgyAdapter({
+    profile,
+    rpc,
+    listModels: async () => sampleModels,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => adapter.close?.());
+
+  // P1-06: concurrent send during pending session/resume rejects immediately with send_in_progress
+  const firstSend = adapter.send(sessionId, 'first', [], undefined, { requestId: randomUUID() });
+  await t.waitFor(() => assert.ok(releaseResume), { interval: 10, timeout: 2000 });
+  await assert.rejects(
+    adapter.send(sessionId, 'concurrent second', [], undefined, { requestId: randomUUID() }),
+    { code: 'send_in_progress', status: 409 },
+  );
+  releaseResume!();
+  await firstSend;
+  await t.waitFor(
+    async () => assert.equal((await adapter.read(sessionId)).interruptibleTurnId, undefined),
+    { interval: 10, timeout: 2000 },
+  );
+  assert.equal(promptCount, 1);
+
+  // P1-08: server ACKs set_config_option but keeps currentValue='high' when 'low' was requested -> fail closed before prompt
+  ignoreEffortSwitch = true;
+  await assert.rejects(
+    adapter.send(sessionId, 'must not send', [], { effort: 'low' }, { requestId: randomUUID() }),
+    { code: 'reply_settings_mismatch', status: 409 },
+  );
+  assert.equal(promptCount, 1, 'mismatched config ACK must never proceed to session/prompt');
 });

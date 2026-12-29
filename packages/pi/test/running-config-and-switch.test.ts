@@ -59,11 +59,19 @@ test('Pi extension declares broker hosting, reports canConfigureReply and replyS
     effort: 'low',
   });
 
-  // Invalid effort fails closed without killing the healthy owned writer
+  // Invalid effort or unsupported serviceTier fails closed without killing the healthy owned writer (P1-04)
   await assert.rejects(
     adapter.send(created.nativeId, 'invalid effort', [], { effort: 'ultra-invalid' }),
     { code: 'reply_settings_invalid', status: 409 },
   );
+  for (const tier of ['priority', '']) {
+    await assert.rejects(
+      adapter.send(created.nativeId, 'unsupported tier', [], {
+        serviceTier: tier,
+      } as unknown as Record<string, unknown>),
+      { code: 'reply_settings_unavailable', status: 409 },
+    );
+  }
   assert.equal((await adapter.read(created.nativeId)).access.mode, 'reply');
 
   // Switch effort mid-conversation on persistent owned RPC process
@@ -143,4 +151,115 @@ test('Pi cleanly restarts persistent RPC process when live set_thinking_level fa
     model: 'example/mock-model',
     effort: 'high',
   });
+});
+
+test('Pi fails closed on silent ACK mismatch (P1-08) and releases durable ownership after clean pre-prompt reopen failure (P1-09)', async (t) => {
+  const { mock, create } = await setup(t);
+  const { connectPi } = await import('../src/rpc.ts');
+  let promptCalls = 0;
+
+  const adapter = create({
+    connect: async (opts) => {
+      const inner: PiRpc = await connectPi(opts);
+      return {
+        get cleanlyClosed() {
+          return inner.cleanlyClosed;
+        },
+        observe: (listener) => inner.observe(listener),
+        respond: (id, fields) => inner.respond(id, fields),
+        close: () => inner.close(),
+        async request(type, fields) {
+          if (type === 'set_thinking_level' && fields?.level === 'high') {
+            // Silently ACK without actually changing native thinkingLevel
+            return { level: 'low' };
+          }
+          if (type === 'prompt') promptCalls += 1;
+          return inner.request(type, fields);
+        },
+      };
+    },
+  });
+
+  const created = await adapter.create!(mock.cwd, 'Initial', [], { effort: 'low' });
+  assert.equal(promptCalls, 1);
+
+  // P1-08: mismatch persists across reopen -> fails closed before sending prompt
+  await assert.rejects(adapter.send(created.nativeId, 'Must not send', [], { effort: 'high' }), {
+    code: 'reply_settings_mismatch',
+    status: 409,
+  });
+  assert.equal(promptCalls, 1, 'silent ACK mismatch must never dispatch prompt');
+
+  // P1-09: both initial and reopened processes exited cleanly before prompt -> fresh adapter reacquires ownership!
+  const freshAdapter = create();
+  const recovered = await freshAdapter.send(created.nativeId, 'Recovered on fresh adapter');
+  assert.equal(recovered.nativeId, created.nativeId);
+});
+
+test('Pi cold read folds latest assistant model chronologically after model switches (P1-10)', async (t) => {
+  const { mkdir, writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { mock, create } = await setup(t);
+
+  const sessionFolder = join(mock.sessionDir, '--encoded-dir--');
+  await mkdir(sessionFolder, { recursive: true });
+  const rawId = 'pi-cold-fold-1';
+  const sessionFile = join(sessionFolder, `${rawId}.jsonl`);
+  const t0 = '2026-12-29T10:00:00.000Z';
+  const t1 = '2026-12-29T10:01:00.000Z';
+  const t2 = '2026-12-29T10:02:00.000Z';
+  await writeFile(
+    sessionFile,
+    [
+      JSON.stringify({ type: 'session', version: 3, id: rawId, timestamp: t0, cwd: mock.cwd }),
+      JSON.stringify({
+        type: 'message',
+        id: 'u1',
+        parentId: null,
+        timestamp: t0,
+        message: { role: 'user', content: [{ type: 'text', text: 'first' }] },
+      }),
+      JSON.stringify({
+        type: 'message',
+        id: 'a1',
+        parentId: 'u1',
+        timestamp: t0,
+        message: {
+          role: 'assistant',
+          provider: 'example',
+          model: 'model-old',
+          content: [{ type: 'text', text: 'old reply' }],
+          stopReason: 'stop',
+        },
+      }),
+      JSON.stringify({
+        type: 'message',
+        id: 'u2',
+        parentId: 'a1',
+        timestamp: t1,
+        message: { role: 'user', content: [{ type: 'text', text: 'second' }] },
+      }),
+      JSON.stringify({
+        type: 'message',
+        id: 'a2',
+        parentId: 'u2',
+        timestamp: t2,
+        message: {
+          role: 'assistant',
+          provider: 'example',
+          model: 'model-new',
+          content: [{ type: 'text', text: 'new reply' }],
+          stopReason: 'stop',
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const reader = create();
+  const listed = await reader.list();
+  const target = listed.find((item) => item.nativeId.includes(rawId) || item.title === 'first');
+  assert.ok(target);
+  const coldDetail = await reader.read(target.nativeId);
+  assert.equal(coldDetail.lastReplyModel, 'model-new');
+  assert.equal(coldDetail.replySelection?.model, 'example/model-new');
 });

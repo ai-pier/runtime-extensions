@@ -14,6 +14,7 @@ import {
 import { startClaude } from './native-start.ts';
 import { object } from './tool-step.ts';
 import {
+  extractNativeInitSelection,
   formatNativeDiagnosticLine,
   nativeResultSchema,
   resumeProcess,
@@ -103,8 +104,12 @@ export async function resumeClaude(
       const row = object(raw);
       onQuotaEvent?.(row, session.nativeId);
       progress?.ingest(row);
-      if (row.type === 'system' && row.subtype === 'init')
+      if (row.type === 'system' && row.subtype === 'init') {
         initialized = row.session_id === session.nativeId;
+        if (initialized) {
+          launch.onNativeInit?.(extractNativeInitSelection(row, session.nativeId));
+        }
+      }
       if (row.type === 'result' && row.parent_tool_use_id == null && row.parent_agent_id == null)
         result = nativeResultSchema.parse(row);
     } catch {
