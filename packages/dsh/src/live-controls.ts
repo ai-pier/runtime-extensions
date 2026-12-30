@@ -203,6 +203,15 @@ export function currentModelWireValue(
   return typeof modelOpt?.currentValue === 'string' ? modelOpt.currentValue : undefined;
 }
 
+export function currentEffortWireValue(
+  configOptions: readonly DshConfigOption[] | undefined,
+): string | undefined {
+  const effortOpt = configOptions?.find(
+    (opt) => opt.id === 'reasoning_effort' || opt.category === 'thought_level',
+  );
+  return typeof effortOpt?.currentValue === 'string' ? effortOpt.currentValue : undefined;
+}
+
 /**
  * Validate dynamic model and effort selections against a DSH config option catalog
  * before issuing `session/new` or `session/set_config_option` mutations.
@@ -311,6 +320,7 @@ export async function applyLiveSettings(
   if (!settings || (!settings.model && !settings.effort)) return;
   const supportsImages = client.capabilities.supportsImageInput;
   const previousModelWireValue = currentModelWireValue(session.configOptions);
+  const previousEffortWireValue = currentEffortWireValue(session.configOptions);
 
   let targetModelWireValue: string | undefined;
   if (settings.model) {
@@ -379,8 +389,20 @@ export async function applyLiveSettings(
         );
         session.configOptions = reverted.configOptions;
         onModelCatalogUpdate(previousModelWireValue, reverted.configOptions);
+        if (
+          previousEffortWireValue !== undefined &&
+          currentEffortWireValue(session.configOptions) !== previousEffortWireValue
+        ) {
+          const restoredEffort = await client.setConfigOption(
+            session.nativeId,
+            'reasoning_effort',
+            previousEffortWireValue,
+          );
+          session.configOptions = restoredEffort.configOptions;
+          onModelCatalogUpdate(previousModelWireValue, restoredEffort.configOptions);
+        }
       } catch (rollbackError: unknown) {
-        process.emitWarning(`DSH model rollback failed: ${String(rollbackError)}`, {
+        process.emitWarning(`DSH model/effort rollback failed: ${String(rollbackError)}`, {
           code: 'DSH_ACP',
         });
       }

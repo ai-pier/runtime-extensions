@@ -491,13 +491,24 @@ export function buildDshTranscript(
   const updatedAt = isoTime(updatedAtMs) ?? new Date(0).toISOString();
   const recencyAt = isoTime(recencyAtMs) ?? updatedAt;
   const scannedLastTurn = lastTurnFactFromEvent(lastTurnEvent);
-  const lastTurn =
+  const usedTruncatedTail =
     meta.lastTurn?.seq !== undefined &&
-    (scannedLastTurn.seq === undefined || meta.lastTurn.seq > scannedLastTurn.seq)
-      ? meta.lastTurn
-      : scannedLastTurn;
+    (scannedLastTurn.seq === undefined || meta.lastTurn.seq > scannedLastTurn.seq);
+  const lastTurn = usedTruncatedTail ? meta.lastTurn! : scannedLastTurn;
   const activity = lastTurn.activity;
-  if (activity.state !== 'failed') lastFailure = undefined;
+  if (usedTruncatedTail) {
+    lastFailure =
+      activity.state === 'failed'
+        ? mapTurnEndStatus(lastTurn.endReason, isoTime(lastTurn.timeMs)).failure
+        : undefined;
+  } else if (activity.state !== 'failed') {
+    lastFailure = undefined;
+  }
+  maxPersistedTurnNumber = Math.max(
+    maxPersistedTurnNumber,
+    meta.maxPersistedTurnNumber ?? 0,
+    lastTurn.turnNumber ?? 0,
+  );
 
   return {
     session: {

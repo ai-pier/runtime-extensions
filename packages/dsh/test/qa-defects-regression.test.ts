@@ -9,7 +9,13 @@ import { fileURLToPath } from 'node:url';
 import { zstdCompressSync } from 'node:zlib';
 import type { NativeChange } from '@ai-pier/core';
 import { createDshAdapter } from '../src/index.ts';
-import { SQLITE_LAST_TURN_SEGMENT_SQL } from '../src/storage.ts';
+import {
+  clearSqliteTailCacheForTests,
+  SQLITE_LAST_TURN_INCREMENTAL_SQL,
+  SQLITE_LAST_TURN_SEGMENT_SQL,
+  SQLITE_SEGMENTS_SQL,
+} from '../src/storage.ts';
+import { querySqliteLastTurnFact, resolveSqliteSegments } from '../src/storage-sqlite-tail.ts';
 
 const mockScript = fileURLToPath(new URL('./mock-dsh-acp.mjs', import.meta.url));
 
@@ -907,6 +913,340 @@ test('R1/P1-4: per-model catalog isolation, atomic model rollback on send() effo
   } finally {
     stopObserve();
     await adapter.close!();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('R2/P1-A: send() model switch that auto-downgrades effort then fails 409 rolls back BOTH model and effort', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-r2-p1a-'));
+  const dshHome = join(root, 'dsh-home');
+  const workspace = join(root, 'project');
+  await mkdir(dshHome, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+
+  const adapter = createDshAdapter({
+    executable: process.execPath,
+    args: [mockScript],
+    profile: dshHome,
+    extraEnv: { MOCK_DSH_NARROW_REASONER_EFFORTS: '1' },
+  });
+  const changes: NativeChange[] = [];
+  const stopObserve = await adapter.observe!((change) => changes.push(change));
+
+  try {
+    // 1. Start session with (deepseek-v4-flash, high).
+    const created = await adapter.create!(workspace, 'Start flash high', [], {
+      model: 'deepseek-official/deepseek-v4-flash',
+      effort: 'high',
+    });
+    await waitForCondition(() =>
+      changes.some(
+        (c) => c.nativeId === created.nativeId && c.transition?.type === 'turn.completed',
+      ),
+    );
+    const before = await adapter.read(created.nativeId);
+    assert.equal(before.replySelection?.model, 'deepseek-official/deepseek-v4-flash');
+    assert.equal(before.replySelection?.effort, 'high');
+
+    // 2. Request (deepseek-reasoner, bogus): upstream auto-downgrades effort high -> low when switching
+    //    to reasoner, then effort='bogus' fails 409; rollback MUST restore BOTH model AND effort='high'.
+    await assert.rejects(
+      adapter.send(created.nativeId, 'Should roll back both', [], {
+        model: 'deepseek-official/deepseek-reasoner',
+        effort: 'bogus',
+      }),
+      { code: 'reply_settings_invalid', status: 409 },
+    );
+
+    const after = await adapter.read(created.nativeId);
+    assert.equal(after.replySelection?.model, 'deepseek-official/deepseek-v4-flash');
+    assert.equal(
+      after.replySelection?.effort,
+      'high',
+      'rollback after failed model+effort send must restore original effort high',
+    );
+  } finally {
+    stopObserve();
+    await adapter.close!();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('R2/P1-B: dynamic newSession narrowing failure leaves zero orphan in list/read on same instance AND after restart', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-r2-p1b-'));
+  const dshHome = join(root, 'dsh-home');
+  const workspace = join(root, 'project');
+  const recordFile = join(root, 'rpc-record.json');
+  await mkdir(dshHome, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+
+  const adapter1 = createDshAdapter({
+    executable: process.execPath,
+    args: [mockScript],
+    profile: dshHome,
+    extraEnv: {
+      MOCK_DSH_RECORD_FILE: recordFile,
+      MOCK_DSH_DYNAMIC_NARROW_MAIN: '1',
+      MOCK_DSH_PERSIST_EMPTY_SQLITE: '1',
+    },
+  });
+
+  let leakedNativeId = '';
+  try {
+    // Probe sees full efforts (high allowed), but main session/new dynamically narrows options
+    // and persists an empty 0-turn shell row in SQLite that session/close does not delete.
+    await assert.rejects(
+      adapter1.create!(workspace, 'Dynamic narrow fail', [], { effort: 'high' }),
+      { code: 'reply_settings_invalid', status: 409 },
+    );
+    const record = JSON.parse(await readFile(recordFile, 'utf8')) as {
+      newSessions: Array<{ sessionId: string }>;
+    };
+    leakedNativeId = record.newSessions[0]!.sessionId;
+    assert.ok(leakedNativeId);
+
+    // Same instance: list(), read(), lookup(), locate() must all hide/reject the empty shell.
+    assert.deepEqual(await adapter1.list(), []);
+    await assert.rejects(adapter1.read(leakedNativeId), { code: 'session_not_found', status: 404 });
+    await assert.rejects(adapter1.lookup!(leakedNativeId), {
+      code: 'session_not_found',
+      status: 404,
+    });
+    await assert.rejects(adapter1.locate!(leakedNativeId), {
+      code: 'session_not_found',
+      status: 404,
+    });
+  } finally {
+    await adapter1.close!();
+  }
+
+  // Fresh adapter instance (simulating restart): empty 0-turn shell must stay 0-orphan in list() & read().
+  const adapter2 = createDshAdapter({
+    executable: process.execPath,
+    args: [mockScript],
+    profile: dshHome,
+  });
+  try {
+    assert.deepEqual(await adapter2.list(), []);
+    await assert.rejects(adapter2.read(leakedNativeId), { code: 'session_not_found', status: 404 });
+  } finally {
+    await adapter2.close!();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('R2/P1-C: >50k truncated session preserves turn-2 failure details in read() and allocates turn-3 on send()', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-r2-p1c-'));
+  const dshHome = join(root, 'dsh-home');
+  const segmentsDir = join(dshHome, 'sessions', '.segments');
+  const workspace = join(root, 'project');
+  await mkdir(segmentsDir, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+
+  const sqlitePath = join(segmentsDir, 'sessions.sqlite');
+  const sessionId = 'dsh-r2-p1c-50k-turn2';
+  const t0 = Date.UTC(2026, 11, 29, 12, 0, 0);
+
+  seedSqliteWithEvents(sqlitePath, sessionId, workspace, [
+    { seq: 0, type: 'turn/start', time: t0 + 1, data: { turn: 1 } },
+    {
+      seq: 1,
+      type: 'user/message',
+      time: t0 + 2,
+      data: {
+        id: 'u1',
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'Turn 1' }],
+      },
+    },
+    {
+      seq: 2,
+      type: 'turn/end',
+      time: t0 + 3,
+      data: {
+        turn: 1,
+        reason: { kind: 'error', error: { code: 'old_error', message: 'Turn 1 old error' } },
+      },
+    },
+  ]);
+
+  const db = new DatabaseSync(sqlitePath);
+  try {
+    db.exec('BEGIN');
+    const ins = db.prepare(
+      'INSERT INTO events (segment_id, seq, type, time, surface_op, source_seqs, ignorable, codec, data) VALUES (1, ?, ?, ?, NULL, NULL, NULL, 0, ?)',
+    );
+    const noop = JSON.stringify({ kind: 'padding' });
+    for (let seq = 3; seq <= 50_020; seq++) {
+      ins.run(seq, 'meta/noop', t0 + seq, noop);
+    }
+    ins.run(50_021, 'turn/start', t0 + 60_000, JSON.stringify({ turn: 2 }));
+    ins.run(
+      50_022,
+      'turn/end',
+      t0 + 60_010,
+      JSON.stringify({
+        turn: 2,
+        reason: {
+          kind: 'error',
+          error: { code: 'turn2_real_error', message: 'Turn 2 real failure' },
+        },
+      }),
+    );
+    db.exec('COMMIT');
+  } finally {
+    db.close();
+  }
+
+  const adapter = createDshAdapter({
+    executable: process.execPath,
+    args: [mockScript],
+    profile: dshHome,
+  });
+  const changes: NativeChange[] = [];
+  const stopObserve = await adapter.observe!((change) => changes.push(change));
+
+  try {
+    const listed = await adapter.list();
+    assert.equal(listed.find((s) => s.nativeId === sessionId)?.activity?.state, 'failed');
+
+    const detail = await adapter.read(sessionId);
+    assert.equal(detail.session.activity?.state, 'failed');
+    assert.equal(detail.lastFailure?.code, 'turn2_real_error');
+    assert.match(detail.lastFailure?.detail ?? '', /Turn 2 real failure/);
+
+    // Subsequent send() must allocate turn-3 (never collide with persisted turn-2).
+    const receipt = await adapter.send(sessionId, 'Turn 3 after 50k');
+    assert.equal(receipt.turnId, 'turn-3');
+    await waitForCondition(() =>
+      changes.some((c) => c.nativeId === sessionId && c.transition?.type === 'turn.completed'),
+    );
+  } finally {
+    stopObserve();
+    await adapter.close!();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('R2/Perf: resolveSqliteSegments has zero TEMP B-TREE and 49,999-row non-turn tail hits bounded incremental cache in O(1)/O(delta)', async () => {
+  clearSqliteTailCacheForTests();
+  const root = await mkdtemp(join(tmpdir(), 'dsh-r2-perf-'));
+  const dshHome = join(root, 'dsh-home');
+  const segmentsDir = join(dshHome, 'sessions', '.segments');
+  const workspace = join(root, 'project');
+  await mkdir(segmentsDir, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+
+  const sqlitePath = join(segmentsDir, 'sessions.sqlite');
+  const sessionId = 'dsh-r2-perf-long-tail';
+  const t0 = Date.UTC(2026, 11, 29, 13, 0, 0);
+
+  seedSqliteWithEvents(sqlitePath, sessionId, workspace, [
+    { seq: 0, type: 'turn/start', time: t0 + 1, data: { turn: 1 } },
+    {
+      seq: 1,
+      type: 'turn/end',
+      time: t0 + 2,
+      data: { turn: 1, reason: { kind: 'error', error: { code: 'e_tail', message: 'failed' } } },
+    },
+  ]);
+
+  const db = new DatabaseSync(sqlitePath);
+  try {
+    db.exec('BEGIN');
+    const ins = db.prepare(
+      'INSERT INTO events (segment_id, seq, type, time, surface_op, source_seqs, ignorable, codec, data) VALUES (1, ?, ?, ?, NULL, NULL, NULL, 0, ?)',
+    );
+    const titleData = JSON.stringify({ title: 'Title churn' });
+    for (let seq = 2; seq <= 50_000; seq++) {
+      ins.run(seq, 'session/title', t0 + seq, titleData);
+    }
+    db.exec('COMMIT');
+
+    // 1. Verify zero USE TEMP B-TREE for segment resolution AND incremental tail scan.
+    for (const [label, sql, params] of [
+      ['SQLITE_SEGMENTS_SQL', SQLITE_SEGMENTS_SQL, [1]],
+      ['SQLITE_LAST_TURN_SEGMENT_SQL', SQLITE_LAST_TURN_SEGMENT_SQL, [1, Number.MAX_SAFE_INTEGER]],
+      [
+        'SQLITE_LAST_TURN_INCREMENTAL_SQL',
+        SQLITE_LAST_TURN_INCREMENTAL_SQL,
+        [1, 50_000, Number.MAX_SAFE_INTEGER],
+      ],
+    ] as const) {
+      const plan = (
+        db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail?: string }>
+      )
+        .map((r) => String(r.detail ?? ''))
+        .join(' | ');
+      assert.doesNotMatch(plan, /USE TEMP B-TREE/i, `${label} must avoid TEMP B-TREE: ${plan}`);
+    }
+
+    const segments = resolveSqliteSegments(db, 1);
+    const decodeRow = (row: Record<string, unknown>) =>
+      typeof row.seq === 'number' && typeof row.type === 'string' && typeof row.time === 'number'
+        ? {
+            seq: row.seq,
+            type: row.type,
+            time: row.time,
+            data: typeof row.data === 'string' ? (JSON.parse(row.data) as unknown) : row.data,
+          }
+        : undefined;
+
+    // 2. First cold read populates cache.
+    const first = querySqliteLastTurnFact({
+      db,
+      sqlitePath,
+      sessionId,
+      segments,
+      coldCodec: 254,
+      decodeRow,
+    });
+    assert.equal(first.lastTurn.activity.state, 'failed');
+    assert.equal(first.lastTurn.seq, 1);
+
+    // 3. Second read with unchanged maxSeq hits O(1) cache (zero scan).
+    const t2 = performance.now();
+    const second = querySqliteLastTurnFact({
+      db,
+      sqlitePath,
+      sessionId,
+      segments,
+      coldCodec: 254,
+      decodeRow,
+    });
+    const elapsedSecond = performance.now() - t2;
+    assert.equal(second.scannedIncrementalOnly, true);
+    assert.equal(second.lastTurn.activity.state, 'failed');
+    assert.ok(
+      elapsedSecond < 10,
+      `cached tail lookup should be <10ms, got ${elapsedSecond.toFixed(2)}ms`,
+    );
+
+    // 4. Append 1 non-turn session/title row -> incremental scan inspects only the 1 new row (O(delta)).
+    db.prepare(
+      'INSERT INTO events (segment_id, seq, type, time, surface_op, source_seqs, ignorable, codec, data) VALUES (1, 50001, ?, ?, NULL, NULL, NULL, 0, ?)',
+    ).run('session/title', t0 + 50_001, titleData);
+
+    const t3 = performance.now();
+    const third = querySqliteLastTurnFact({
+      db,
+      sqlitePath,
+      sessionId,
+      segments,
+      coldCodec: 254,
+      decodeRow,
+    });
+    const elapsedThird = performance.now() - t3;
+    assert.equal(third.scannedIncrementalOnly, true);
+    assert.equal(third.lastTurn.activity.state, 'failed');
+    assert.equal(third.lastTurn.seq, 1);
+    assert.ok(
+      elapsedThird < 10,
+      `incremental delta lookup should be <10ms, got ${elapsedThird.toFixed(2)}ms`,
+    );
+  } finally {
+    db.close();
     await rm(root, { recursive: true, force: true });
   }
 });

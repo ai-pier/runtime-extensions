@@ -97,6 +97,9 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
 
   const resolveCombined = (nativeId: string, readOptions?: AdapterDetailReadOptions) => {
     assertValidDshNativeId(nativeId);
+    if (manager.isAbortedEmptySession(nativeId) && !manager.getSession(nativeId)) {
+      throw new PierError('session_not_found', '没有找到这段 DeepSeek Harness 会话。', 404);
+    }
     const stored = readStoredSession(config, nativeId);
     const cold = stored
       ? buildDshTranscript(stored, { proseOnly: readOptions?.proseOnly })
@@ -174,6 +177,9 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
     async locate(nativeId: string): Promise<Pick<NativeSession, 'nativeId' | 'cwd'>> {
       assertOpen();
       assertValidDshNativeId(nativeId);
+      if (manager.isAbortedEmptySession(nativeId) && !manager.getSession(nativeId)) {
+        throw new PierError('session_not_found', '没有找到这段 DeepSeek Harness 会话。', 404);
+      }
       const stored = readStoredSession(config, nativeId);
       if (stored) {
         return { nativeId: stored.meta.id, cwd: stored.meta.header.cwd ?? '' };

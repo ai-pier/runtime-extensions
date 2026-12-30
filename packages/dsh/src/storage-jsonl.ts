@@ -48,6 +48,8 @@ export interface DshLastTurnFact {
   readonly activity: Activity;
   readonly timeMs?: number;
   readonly seq?: number;
+  readonly turnNumber?: number;
+  readonly endReason?: unknown;
 }
 
 export interface DshStoredSessionMeta {
@@ -59,6 +61,8 @@ export interface DshStoredSessionMeta {
   readonly title?: string;
   readonly activity?: Activity;
   readonly lastTurn?: DshLastTurnFact;
+  readonly maxPersistedTurnNumber?: number;
+  readonly hasConversationActivity?: boolean;
   readonly filePath?: string;
   readonly revision: string;
 }
@@ -105,11 +109,30 @@ export function lastTurnFactFromEvent(
   event: Pick<DshStoredEvent, 'seq' | 'type' | 'time' | 'data'> | undefined,
 ): DshLastTurnFact {
   if (!event) return { activity: { state: 'idle' } };
+  const rec =
+    event.data && typeof event.data === 'object' && !Array.isArray(event.data)
+      ? (event.data as { turn?: unknown; reason?: unknown })
+      : undefined;
+  const turnNumber =
+    typeof rec?.turn === 'number' && Number.isInteger(rec.turn) && rec.turn > 0
+      ? rec.turn
+      : undefined;
   return {
     activity: activityFromLastTurnEvent(event),
     timeMs: event.time,
     seq: event.seq,
+    ...(turnNumber !== undefined && { turnNumber }),
+    ...(event.type === 'turn/end' && rec?.reason !== undefined && { endReason: rec.reason }),
   };
+}
+
+export function isConversationEventType(type: string): boolean {
+  return (
+    type === 'turn/start' ||
+    type === 'turn/end' ||
+    type === 'user/message' ||
+    type === 'assistant/message'
+  );
 }
 
 export interface DshStoredSessionData {
@@ -241,6 +264,7 @@ export function parseJsonlEvents(text: string): {
   title?: string;
   activity: Activity;
   lastTurn: DshLastTurnFact;
+  hasConversationActivity: boolean;
 } {
   const lines = text.split('\n');
   const completeCount = Math.max(0, lines.length - 1);
@@ -250,6 +274,7 @@ export function parseJsonlEvents(text: string): {
   let explicitTitle: string | undefined;
   let fallbackTitle: string | undefined;
   let lastTurnEvent: DshStoredEvent | undefined;
+  let hasConversationActivity = false;
   let totalBytes = 0;
 
   for (let i = 0; i < completeCount; i++) {
@@ -285,6 +310,7 @@ export function parseJsonlEvents(text: string): {
     };
     events.push(ev);
     if (lastEventTime === undefined || ev.time > lastEventTime) lastEventTime = ev.time;
+    if (isConversationEventType(ev.type)) hasConversationActivity = true;
     if (
       (ev.type === 'turn/start' || ev.type === 'turn/end') &&
       (!lastTurnEvent || ev.seq >= lastTurnEvent.seq)
@@ -303,6 +329,7 @@ export function parseJsonlEvents(text: string): {
     title: explicitTitle ?? fallbackTitle,
     activity: lastTurn.activity,
     lastTurn,
+    hasConversationActivity,
   };
 }
 
