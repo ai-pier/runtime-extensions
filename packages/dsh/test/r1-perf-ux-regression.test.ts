@@ -707,3 +707,173 @@ test('P2-04 & Extra: read/readToolBody clone cached objects and lookup() recency
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('R2-01A: cold lookup(), read(), and hot lookup() agree on recencyAt even when >5 context user/message rows follow the real user prompt', async () => {
+  clearSqliteTailCacheForTests();
+  const root = mkdtempSync(join(tmpdir(), 'dsh-r2-01a-'));
+  try {
+    const segDir = join(root, 'sessions', '.segments');
+    mkdirSync(segDir, { recursive: true });
+    const sqlitePath = join(segDir, 'sessions.sqlite');
+    const db = createBaseSqlite(sqlitePath);
+    const sid = 'sess-r2-01a-ctx';
+    const t0 = Date.UTC(2026, 11, 29, 13, 0, 0);
+    const turnStartMs = t0;
+    const realUserMs = t0 + 1;
+    try {
+      db.prepare('INSERT INTO sessions (session_id, header, head_segment_id) VALUES (?, ?, 1)').run(
+        sid,
+        JSON.stringify({ version: 4, id: sid, createdAt: t0, cwd: root }),
+      );
+      db.prepare('INSERT INTO segments (segment_id, segment_uuid, base_seq) VALUES (1, ?, 0)').run(
+        randomUUID(),
+      );
+      db.prepare(
+        'INSERT INTO segment_paths (segment_id, member_id, end_seq) VALUES (1, 1, 100)',
+      ).run();
+      const ins = db.prepare(
+        'INSERT INTO events (segment_id, seq, type, time, surface_op, source_seqs, ignorable, codec, data) VALUES (1, ?, ?, ?, NULL, NULL, 0, 0, ?)',
+      );
+      ins.run(0, 'turn/start', turnStartMs, JSON.stringify({ turn: 1 }));
+      ins.run(
+        1,
+        'user/message',
+        realUserMs,
+        JSON.stringify({
+          id: 'u-real',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'Real prompt' }],
+        }),
+      );
+      // 5 trailing context-sourced user/message events after the real user message.
+      for (let i = 0; i < 5; i++) {
+        ins.run(
+          2 + i,
+          'user/message',
+          realUserMs + 1 + i,
+          JSON.stringify({
+            id: `u-ctx-${i}`,
+            source: { kind: 'context' },
+            content: [{ type: 'text', text: `Injected context ${i}` }],
+          }),
+        );
+      }
+      ins.run(
+        7,
+        'turn/end',
+        realUserMs + 10,
+        JSON.stringify({ turn: 1, reason: { kind: 'completed' } }),
+      );
+
+      const adapter = createDshAdapter({ profile: root, env: {} });
+      try {
+        const expected = new Date(realUserMs).toISOString();
+        const coldLookup = await adapter.lookup(sid);
+        const fullRead = await adapter.read(sid);
+        const hotLookup = await adapter.lookup(sid);
+
+        assert.equal(
+          coldLookup.recencyAt,
+          expected,
+          'cold lookup must not be truncated by LIMIT 5',
+        );
+        assert.equal(fullRead.session.recencyAt, expected);
+        assert.equal(hotLookup.recencyAt, expected);
+      } finally {
+        await adapter.close!();
+      }
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('R2-01B: >50k truncated session keeps recencyAt identical across cold lookup, full read, hot lookup, and proseOnly', async () => {
+  clearSqliteTailCacheForTests();
+  const root = mkdtempSync(join(tmpdir(), 'dsh-r2-01b-'));
+  try {
+    const segDir = join(root, 'sessions', '.segments');
+    mkdirSync(segDir, { recursive: true });
+    const sqlitePath = join(segDir, 'sessions.sqlite');
+    const db = createBaseSqlite(sqlitePath);
+    const sid = 'sess-r2-01b-50k';
+    const t0 = Date.UTC(2026, 11, 29, 23, 20, 0);
+    const tailTurnStartMs = t0 + 50_002;
+    const tailUserMs = t0 + 50_003;
+    try {
+      db.prepare('INSERT INTO sessions (session_id, header, head_segment_id) VALUES (?, ?, 1)').run(
+        sid,
+        JSON.stringify({ version: 4, id: sid, createdAt: t0, cwd: root }),
+      );
+      db.prepare('INSERT INTO segments (segment_id, segment_uuid, base_seq) VALUES (1, ?, 0)').run(
+        randomUUID(),
+      );
+      db.prepare(
+        'INSERT INTO segment_paths (segment_id, member_id, end_seq) VALUES (1, 1, 60000)',
+      ).run();
+      const ins = db.prepare(
+        'INSERT INTO events (segment_id, seq, type, time, surface_op, source_seqs, ignorable, codec, data) VALUES (1, ?, ?, ?, NULL, NULL, 0, 0, ?)',
+      );
+      db.exec('BEGIN');
+      ins.run(0, 'turn/start', t0, JSON.stringify({ turn: 1 }));
+      ins.run(
+        1,
+        'user/message',
+        t0 + 1,
+        JSON.stringify({
+          id: 'u-1',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'early' }],
+        }),
+      );
+      const toolPayload = JSON.stringify({ turn: 1, callId: 'c', name: 'bash', arguments: '{}' });
+      for (let seq = 2; seq <= 50_005; seq++) {
+        ins.run(seq, 'tool/call', t0 + seq, toolPayload);
+      }
+      ins.run(50_006, 'turn/start', tailTurnStartMs, JSON.stringify({ turn: 2 }));
+      ins.run(
+        50_007,
+        'user/message',
+        tailUserMs,
+        JSON.stringify({
+          id: 'u-2',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'latest user' }],
+        }),
+      );
+      ins.run(
+        50_008,
+        'turn/end',
+        tailUserMs + 10,
+        JSON.stringify({ turn: 2, reason: { kind: 'completed' } }),
+      );
+      db.exec('COMMIT');
+
+      const adapter = createDshAdapter({ profile: root, env: {} });
+      try {
+        const expected = new Date(tailUserMs).toISOString();
+        const coldLookup = await adapter.lookup(sid);
+        const fullRead = await adapter.read(sid);
+        const hotLookup = await adapter.lookup(sid);
+        const proseRead = await adapter.read(sid, { proseOnly: true, bypassCache: true });
+
+        assert.equal(coldLookup.recencyAt, expected);
+        assert.equal(fullRead.session.recencyAt, expected);
+        assert.equal(
+          hotLookup.recencyAt,
+          expected,
+          'hot lookup after truncated full read must not regress recencyAt',
+        );
+        assert.equal(proseRead.session.recencyAt, expected);
+      } finally {
+        await adapter.close!();
+      }
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

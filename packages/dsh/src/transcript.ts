@@ -489,6 +489,12 @@ export function buildDshTranscript(
 
   const ranges = buildTurnRanges(messages, turnMeta);
   const updatedAt = isoTime(updatedAtMs) ?? new Date(0).toISOString();
+  if (
+    meta.recencyAtMs !== undefined &&
+    (recencyAtMs === undefined || meta.recencyAtMs > recencyAtMs)
+  ) {
+    recencyAtMs = meta.recencyAtMs;
+  }
   const recencyAt = isoTime(recencyAtMs) ?? updatedAt;
   const scannedLastTurn = lastTurnFactFromEvent(lastTurnEvent);
   const usedTruncatedTail =

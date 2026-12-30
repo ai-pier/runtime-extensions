@@ -163,6 +163,53 @@ export function readSqliteEventsForSession(
   return { events, truncated: false, usedColdArchive };
 }
 
+export function querySqliteRecencyAtMs(
+  db: DatabaseSync,
+  segments: readonly SqliteSegmentSlice[],
+): { recencyAtMs?: number; needsCold: boolean } {
+  let recencyAtMs: number | undefined;
+  let needsCold = false;
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const seg = segments[i]!;
+    const turnStartRow = queryRows(
+      db,
+      `SELECT time FROM events
+       WHERE segment_id = ? AND seq < ? AND type = 'turn/start'
+       ORDER BY seq DESC
+       LIMIT 1`,
+      [seg.segmentId, seg.endSeq],
+    )[0];
+    if (typeof turnStartRow?.time === 'number') {
+      recencyAtMs = turnStartRow.time;
+      break;
+    }
+  }
+  const userStmt = db.prepare(
+    `SELECT seq, type, time, surface_op, source_seqs, ignorable, codec, data
+     FROM events
+     WHERE segment_id = ? AND seq < ? AND type = 'user/message'
+     ORDER BY seq DESC`,
+  );
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const seg = segments[i]!;
+    let foundUser = false;
+    for (const raw of userStmt.iterate(seg.segmentId, seg.endSeq) as Iterable<SqlRow>) {
+      if (raw.codec === EVENT_CODEC_COLD) {
+        needsCold = true;
+        break;
+      }
+      const ev = decodeSqliteEventRow(raw);
+      if (ev && isUserSourceEvent(ev)) {
+        if (recencyAtMs === undefined || ev.time > recencyAtMs) recencyAtMs = ev.time;
+        foundUser = true;
+        break;
+      }
+    }
+    if (foundUser) break;
+  }
+  return { recencyAtMs, needsCold };
+}
+
 export function readSqliteSessionSummary(
   db: DatabaseSync,
   sqlitePath: string,
@@ -260,48 +307,9 @@ export function readSqliteSessionSummary(
     }
   }
 
-  let recencyAtMs: number | undefined;
-  for (let i = segments.length - 1; i >= 0; i--) {
-    const seg = segments[i]!;
-    const turnStartRow = queryRows(
-      db,
-      `SELECT time FROM events
-       WHERE segment_id = ? AND seq < ? AND type = 'turn/start'
-       ORDER BY seq DESC
-       LIMIT 1`,
-      [seg.segmentId, seg.endSeq],
-    )[0];
-    if (typeof turnStartRow?.time === 'number') {
-      recencyAtMs = turnStartRow.time;
-      break;
-    }
-  }
-  for (let i = segments.length - 1; i >= 0; i--) {
-    const seg = segments[i]!;
-    const latestUserRows = queryRows(
-      db,
-      `SELECT seq, type, time, surface_op, source_seqs, ignorable, codec, data
-       FROM events
-       WHERE segment_id = ? AND seq < ? AND type = 'user/message'
-       ORDER BY seq DESC
-       LIMIT 5`,
-      [seg.segmentId, seg.endSeq],
-    );
-    let foundUser = false;
-    for (const row of latestUserRows) {
-      if (row.codec === EVENT_CODEC_COLD) {
-        needsCold = true;
-        break;
-      }
-      const ev = decodeSqliteEventRow(row);
-      if (ev && isUserSourceEvent(ev)) {
-        if (recencyAtMs === undefined || ev.time > recencyAtMs) recencyAtMs = ev.time;
-        foundUser = true;
-        break;
-      }
-    }
-    if (foundUser) break;
-  }
+  const recencyFact = querySqliteRecencyAtMs(db, segments);
+  let recencyAtMs = recencyFact.recencyAtMs;
+  if (recencyFact.needsCold) needsCold = true;
 
   let usedColdArchive = false;
   if (eventCount > 0 && needsCold) {

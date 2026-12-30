@@ -33,6 +33,7 @@ import { readZeroWriteSqlite } from './storage-sqlite-open.ts';
 import {
   decodeSqliteEventRow,
   EVENT_CODEC_COLD,
+  querySqliteRecencyAtMs,
   readSqliteEventsForSession,
   readSqliteSessionSummary,
 } from './storage-sqlite-read.ts';
@@ -375,7 +376,7 @@ function readStoredSessionInternal(
     wasTruncated = truncated;
     const scanned = summarizeStoredEvents(events);
     if (!scanned.hasConversationActivity && !truncated) return undefined;
-    let { lastEventTime, lastTurn } = scanned;
+    let { lastEventTime, recencyAtMs, lastTurn } = scanned;
     let maxPersistedTurnNumber = lastTurn.turnNumber;
     if (truncated || proseOnly) {
       for (const seg of segments) {
@@ -393,6 +394,13 @@ function readStoredSessionInternal(
       }
     }
     if (truncated) {
+      const tailRecency = querySqliteRecencyAtMs(db, segments);
+      if (
+        tailRecency.recencyAtMs !== undefined &&
+        (recencyAtMs === undefined || tailRecency.recencyAtMs > recencyAtMs)
+      ) {
+        recencyAtMs = tailRecency.recencyAtMs;
+      }
       const tail = querySqliteLastTurnFact({
         db,
         sqlitePath: config.sqlitePath,
@@ -420,7 +428,7 @@ function readStoredSessionInternal(
         backend: 'sqlite' as const,
         eventCount: events.length,
         lastEventTime,
-        ...(scanned.recencyAtMs !== undefined && { recencyAtMs: scanned.recencyAtMs }),
+        ...(recencyAtMs !== undefined && { recencyAtMs }),
         title: scanned.title,
         activity: lastTurn.activity,
         lastTurn,
