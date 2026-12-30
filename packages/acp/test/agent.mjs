@@ -208,6 +208,20 @@ for await (const line of createInterface({ input: process.stdin })) {
           });
         } else if (text === 'approve-once-only') {
           permission('once-only', 'once');
+        } else if (text === 'approve-always-config-only') {
+          pending.add('always-cfg');
+          send({
+            id: 'always-cfg',
+            method: 'session/request_permission',
+            params: {
+              sessionId: activeSessionId,
+              toolCall: { toolCallId: 'always-cfg', kind: 'execute', title: 'echo cfg' },
+              options: [
+                { kind: 'allow_always_config', optionId: 'cfg-always', name: 'Always allow' },
+                { kind: 'reject_once', optionId: 'cfg-deny', name: 'Deny' },
+              ],
+            },
+          });
         } else if (text === 'progress-hold') {
           emit(
             {

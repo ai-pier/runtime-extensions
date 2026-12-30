@@ -39,8 +39,8 @@ function emitStream(onStream: Turn['onStream'], update: NativeStreamUpdate) {
   if (!onStream) return;
   try {
     onStream(update);
-  } catch {
-    // Ignore stream consumer errors.
+  } catch (error) {
+    process.emitWarning(String(error), { code: 'ACP_STREAM' });
   }
 }
 
@@ -112,8 +112,8 @@ export function createPromptHandler({
     if (turn.requestId && entry.historyComplete) {
       try {
         locators.recordTurnRequest(source, entry.info.nativeId, turn.id, turn.requestId);
-      } catch {
-        // Best-effort replay hint: live turn is already admitted and holds requestId in memory.
+      } catch (error) {
+        process.emitWarning(String(error), { code: 'ACP_LOCATOR' });
       }
     }
     publish({

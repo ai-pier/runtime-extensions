@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { stat } from 'node:fs/promises';
 import {
   PierError,
   type Approval,
@@ -24,15 +23,18 @@ import {
 } from './acp-client.ts';
 import { assertValidDshNativeId, type DshConfig } from './config.ts';
 import {
+  applyApprovalDecision,
   applyLiveSettings,
   assertSupportedStaticSettings,
+  currentModelWireValue,
   disconnectAllLiveSessions,
   enqueuePermissionRequest,
   formatPromptBlocks,
+  prevalidateCreateSettings,
   probeDshModelsIsolated,
-  resolveLiveSettingValues,
   settlePromptError,
   settlePromptSuccess,
+  validateWorkingDirectory,
 } from './live-controls.ts';
 import {
   allocateNextLiveTurn,
@@ -54,8 +56,12 @@ export class DshSessionManager {
   private readonly activatingBySession = new Map<string, Promise<void>>();
   private client?: DshAcpClient;
   private connecting?: Promise<DshAcpClient>;
-  /** Session-agnostic model/effort catalog with `currentValue` stripped to prevent cross-session leakage. */
-  private cachedCatalogOptions?: DshConfigOption[];
+  /** Default create-time model/effort catalog (never overwritten by per-session model switches). */
+  private defaultCreateCatalogOptions?: DshConfigOption[];
+  /** Per-model stripped config options keyed by wire value to isolate model-specific effort sets. */
+  private readonly catalogByModelWireValue = new Map<string, DshConfigOption[]>();
+  /** Native IDs whose pre-prompt setup failed after session/new; hidden if empty on disk. */
+  private readonly abortedEmptySessionIds = new Set<string>();
   private closed = false;
 
   constructor(options: {
@@ -92,15 +98,30 @@ export class DshSessionManager {
     return [...this.sessions.values()];
   }
 
+  isAbortedEmptySession(nativeId: string): boolean {
+    return this.abortedEmptySessionIds.has(nativeId);
+  }
+
   private assertOpen(): void {
     if (this.closed) {
       throw new PierError('dsh_disconnected', 'DeepSeek Harness 适配器已关闭。', 503);
     }
   }
 
-  private recordCatalogTemplate(options: readonly DshConfigOption[] | undefined): void {
+  private recordDefaultCatalogTemplate(options: readonly DshConfigOption[] | undefined): void {
     const stripped = stripConfigCurrentValues(options);
-    if (stripped) this.cachedCatalogOptions = stripped;
+    if (!stripped) return;
+    this.defaultCreateCatalogOptions = stripped;
+    const wire = currentModelWireValue(options);
+    if (wire) this.catalogByModelWireValue.set(wire, stripped);
+  }
+
+  private recordModelCatalogTemplate(
+    modelWireValue: string | undefined,
+    options: readonly DshConfigOption[] | undefined,
+  ): void {
+    const stripped = stripConfigCurrentValues(options);
+    if (stripped && modelWireValue) this.catalogByModelWireValue.set(modelWireValue, stripped);
   }
 
   private async ensureClient(cwd?: string): Promise<DshAcpClient> {
@@ -118,7 +139,7 @@ export class DshSessionManager {
             const session = this.sessions.get(params.sessionId);
             if (!session) return;
             applyLiveSessionUpdate(session, params, this.observerId, this.publish, (opts) => {
-              this.recordCatalogTemplate(opts);
+              this.recordModelCatalogTemplate(currentModelWireValue(opts), opts);
             });
           },
           onPermissionRequest: (params) =>
@@ -158,29 +179,19 @@ export class DshSessionManager {
     return toDshAcpMcpServers(this.mcp.servers(access, scope));
   }
 
-  private async validateCwd(cwd: string): Promise<void> {
-    if (!cwd || !cwd.trim()) {
-      throw new PierError('invalid_request', '工作目录不能为空。', 400);
-    }
-    try {
-      const info = await stat(cwd);
-      if (!info.isDirectory()) {
-        throw new PierError('invalid_request', `工作目录不是有效文件夹：${cwd}`, 400);
-      }
-    } catch (error) {
-      if (error instanceof PierError) throw error;
-      throw new PierError('invalid_request', `工作目录不存在或不可访问：${cwd}`, 400);
-    }
-  }
-
   async createModels(cwd: string): Promise<ReplyModels> {
     this.assertOpen();
-    if (this.cachedCatalogOptions) {
-      const parsed = parseDshConfigOptions(this.cachedCatalogOptions, this.supportsImageInput);
+    if (this.defaultCreateCatalogOptions) {
+      const parsed = parseDshConfigOptions(
+        this.defaultCreateCatalogOptions,
+        this.supportsImageInput,
+      );
       if (parsed.replyModels.models.length > 0) return parsed.replyModels;
     }
-    await this.validateCwd(cwd);
-    return probeDshModelsIsolated(this.config, cwd, (opts) => this.recordCatalogTemplate(opts));
+    await validateWorkingDirectory(cwd);
+    return probeDshModelsIsolated(this.config, cwd, (opts) =>
+      this.recordDefaultCatalogTemplate(opts),
+    );
   }
 
   private async ensureSessionActivated(
@@ -203,7 +214,10 @@ export class DshSessionManager {
       const resumed = await client.resumeSession(session.nativeId, session.cwd, mcpServers);
       session.activatedOnClient = true;
       session.configOptions = resumed.configOptions;
-      this.recordCatalogTemplate(resumed.configOptions);
+      this.recordModelCatalogTemplate(
+        currentModelWireValue(resumed.configOptions),
+        resumed.configOptions,
+      );
     })();
     this.activatingBySession.set(session.nativeId, promise);
     try {
@@ -275,16 +289,21 @@ export class DshSessionManager {
     requestId?: string,
   ): Promise<Receipt> {
     const blocks = formatPromptBlocks(text, images, client.capabilities.supportsImageInput);
-    await applyLiveSettings(client, session, settings, (opts) => {
-      this.recordCatalogTemplate(opts);
-    });
+    await applyLiveSettings(
+      client,
+      session,
+      settings,
+      (wire, opts) => this.recordModelCatalogTemplate(wire, opts),
+      (wire) => this.catalogByModelWireValue.get(wire),
+    );
 
     const { turnId, turnNumber } = allocateNextLiveTurn(
       session,
       persistedMaxTurnNumber,
       hasColdStorage,
     );
-    const startedAt = new Date().toISOString();
+    const startedAtMs = Date.now();
+    const startedAt = new Date(startedAtMs).toISOString();
     let resolveCompletion!: () => void;
     const completion = new Promise<void>((resolve) => {
       resolveCompletion = resolve;
@@ -310,6 +329,8 @@ export class DshSessionManager {
     session.activeTurn = turn;
     session.updatedAt = startedAt;
     session.recencyAt = startedAt;
+    session.lastTurnTimeMs = startedAtMs;
+    session.lastTerminalStatus = undefined;
     session.staleApproval = undefined;
     session.lastFailure = undefined;
 
@@ -359,13 +380,17 @@ export class DshSessionManager {
     if (text.length === 0 && images.length === 0) {
       throw new PierError('invalid_request', '消息内容不能为空。', 400);
     }
-    await this.validateCwd(cwd);
-    if (settings?.model || settings?.effort) {
-      if (!this.cachedCatalogOptions) {
-        await probeDshModelsIsolated(this.config, cwd, (opts) => this.recordCatalogTemplate(opts));
-      }
-      resolveLiveSettingValues(this.cachedCatalogOptions, settings, this.supportsImageInput);
-    }
+    await validateWorkingDirectory(cwd);
+    await prevalidateCreateSettings({
+      config: this.config,
+      cwd,
+      settings,
+      supportsImages: this.supportsImageInput,
+      getDefaultCatalog: () => this.defaultCreateCatalogOptions,
+      getModelCatalog: (wire) => this.catalogByModelWireValue.get(wire),
+      onDefaultCatalog: (opts) => this.recordDefaultCatalogTemplate(opts),
+      onModelCatalog: (wire, opts) => this.recordModelCatalogTemplate(wire, opts),
+    });
     const client = await this.ensureClient(cwd);
     formatPromptBlocks(text, images, client.capabilities.supportsImageInput);
     const createScope = options?.requestId ? { requestId: options.requestId } : undefined;
@@ -375,7 +400,7 @@ export class DshSessionManager {
     const session = this.upsertLiveSession(nativeId, cwd, text.trim().slice(0, 160));
     session.activatedOnClient = true;
     session.configOptions = created.configOptions;
-    this.recordCatalogTemplate(created.configOptions);
+    this.recordDefaultCatalogTemplate(created.configOptions);
     session.busy = true;
     try {
       const receipt = await this.runPrompt(
@@ -396,6 +421,7 @@ export class DshSessionManager {
       return receipt;
     } catch (error) {
       if (!session.activeTurn) {
+        this.abortedEmptySessionIds.add(nativeId);
         this.sessions.delete(nativeId);
         await client.closeSession(nativeId).catch((closeError: unknown) => {
           process.emitWarning(`DSH session/close cleanup failed: ${String(closeError)}`, {
@@ -520,30 +546,7 @@ export class DshSessionManager {
   decideApproval(nativeId: string, key: string, decision: Decision): void {
     this.assertOpen();
     assertValidDshNativeId(nativeId);
-    if (decision === 'always') {
-      throw new PierError(
-        'approval_choice_unsupported',
-        'DeepSeek Harness ACP 仅支持一次性审批决策，不支持“始终允许”。',
-        409,
-      );
-    }
-    const session = this.sessions.get(nativeId);
-    const turn = session?.activeTurn;
-    const pending = turn?.approvals.get(key);
-    if (!session || !turn || !pending) {
-      throw new PierError('approval_stale', '原生审批已结束或连接已变更。', 409);
-    }
-    const optionId = pending.optionFor[decision];
-    if (!optionId) {
-      throw new PierError(
-        'approval_choice_unsupported',
-        `DeepSeek Harness 当前审批不支持 "${decision}" 决策。`,
-        409,
-      );
-    }
-    turn.approvals.delete(key);
-    pending.resolve({ outcome: { outcome: 'selected', optionId } });
-    this.publish({ nativeId, scope: 'session' });
+    applyApprovalDecision(this.sessions.get(nativeId), nativeId, key, decision, this.publish);
   }
 
   mergeWithLive(nativeId: string, cold: DshTranscriptSnapshot | undefined) {
@@ -553,7 +556,14 @@ export class DshSessionManager {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    const activeClient = this.client ?? (await this.connecting?.catch(() => undefined));
+    const activeClient =
+      this.client ??
+      (await this.connecting?.catch((error: unknown) => {
+        process.emitWarning(`DSH connect failed during close: ${String(error)}`, {
+          code: 'DSH_ACP',
+        });
+        return undefined;
+      }));
     this.client = undefined;
     this.connecting = undefined;
     this.activatingBySession.clear();

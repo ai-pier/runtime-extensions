@@ -84,3 +84,42 @@ test('QA1-D007: submitting always when native approval omits allow_always return
     [{ outcome: { outcome: 'selected', optionId: 'once-only-0' } }],
   );
 });
+
+test('QA1-D007/P1-3: allow_always_config + reject_once maps to always (never accept) and rejects accept without consuming approval', async (t) => {
+  const { dir, mount } = await fixture(t);
+  const runtime = await mount('perm-always-config-only', {
+    preset: 'opencode',
+    env: { MOCK_ID: raw, MOCK_CAPS: '{"loadSession":true}' },
+  });
+  const { adapter, frames } = runtime;
+
+  const receipt = await adapter.create!(dir, 'approve-always-config-only');
+  const [card] = await t.waitFor(
+    async () => {
+      const cards = await adapter.inspectApprovals!(mapped);
+      assert.equal(cards.length, 1);
+      return cards;
+    },
+    { interval: 10 },
+  );
+
+  // Persistent grant must never silently map to one-shot `accept`.
+  assert.deepEqual(card.choices, ['always', 'decline']);
+
+  await assert.rejects(
+    adapter.decideApproval!(mapped, card.key, 'accept'),
+    (error: unknown) =>
+      (error as { code?: string; status?: number }).code === 'approval_choice_unsupported' &&
+      (error as { status?: number }).status === 409,
+  );
+  assert.equal(frames().length, 0);
+  assert.equal((await adapter.inspectApprovals!(mapped)).length, 1);
+
+  await adapter.decideApproval!(mapped, card.key, 'always');
+  await runtime.finished(receipt);
+
+  assert.deepEqual(
+    frames().map((f) => f.result),
+    [{ outcome: { outcome: 'selected', optionId: 'cfg-always' } }],
+  );
+});

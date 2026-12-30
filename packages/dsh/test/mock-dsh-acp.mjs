@@ -56,6 +56,9 @@ function requestClient(method, params) {
 const sessions = new Map();
 
 function makeConfigOptions(state) {
+  const narrowReasoner =
+    process.env.MOCK_DSH_NARROW_REASONER_EFFORTS === '1' &&
+    state.modelValue === JSON.stringify(['deepseek-official', 'deepseek-reasoner']);
   return [
     {
       id: 'model',
@@ -87,13 +90,18 @@ function makeConfigOptions(state) {
       name: 'Reasoning effort',
       category: 'thought_level',
       type: 'select',
-      currentValue: state.effortValue,
-      options: [
-        { value: '', name: 'Provider default' },
-        { value: 'low', name: 'Low' },
-        { value: 'medium', name: 'Medium' },
-        { value: 'high', name: 'High' },
-      ],
+      currentValue: narrowReasoner && state.effortValue === 'high' ? 'low' : state.effortValue,
+      options: narrowReasoner
+        ? [
+            { value: '', name: 'Provider default' },
+            { value: 'low', name: 'Low' },
+          ]
+        : [
+            { value: '', name: 'Provider default' },
+            { value: 'low', name: 'Low' },
+            { value: 'medium', name: 'Medium' },
+            { value: 'high', name: 'High' },
+          ],
     },
   ];
 }

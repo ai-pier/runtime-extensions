@@ -11,8 +11,8 @@ import {
   type TurnSummary,
 } from '@ai-pier/core';
 import { buildTurnRanges, type StoredToolBody, type TurnRange } from './pagination.ts';
-import type { DshStoredSessionData, DshStoredSessionMeta } from './storage.ts';
-import { activityFromTurnStatus, turnStatusFromEndReason } from './storage-jsonl.ts';
+import type { DshLastTurnFact, DshStoredSessionData, DshStoredSessionMeta } from './storage.ts';
+import { lastTurnFactFromEvent, turnStatusFromEndReason } from './storage-jsonl.ts';
 
 export {
   buildHistoryPage,
@@ -34,6 +34,7 @@ export interface DshTranscriptSnapshot {
   readonly lastReplyModel?: string;
   readonly replySelection?: ReplySettings;
   readonly lastFailure?: SessionTurnFailure;
+  readonly lastTurn?: DshLastTurnFact;
   readonly revision: string;
 }
 
@@ -195,8 +196,9 @@ export function buildDshTranscript(
   let lastReplyModel: string | undefined;
   let replySelection: ReplySettings | undefined;
   let lastFailure: SessionTurnFailure | undefined;
+  let lastTurnEvent: DshStoredSessionData['events'][number] | undefined;
   let recencyAtMs: number | undefined;
-  let updatedAtMs = meta.header.createdAt;
+  let updatedAtMs = Math.max(meta.header.createdAt, meta.lastEventTime ?? meta.header.createdAt);
 
   const ensureTurn = (turnId: string, timeMs: number): MutableTurnMeta => {
     let entry = turnMeta.get(turnId);
@@ -241,6 +243,8 @@ export function buildDshTranscript(
         maxPersistedTurnNumber = Math.max(maxPersistedTurnNumber, turnNo);
         currentTurnId = `turn-${turnNo}`;
         ensureTurn(currentTurnId, event.time);
+        if (!lastTurnEvent || event.seq >= lastTurnEvent.seq) lastTurnEvent = event;
+        lastFailure = undefined;
         recencyAtMs = event.time;
         break;
       }
@@ -249,6 +253,7 @@ export function buildDshTranscript(
         if (turnNo !== undefined) maxPersistedTurnNumber = Math.max(maxPersistedTurnNumber, turnNo);
         const turnId = turnNo !== undefined ? `turn-${turnNo}` : currentTurnId;
         const entry = ensureTurn(turnId, event.time);
+        if (!lastTurnEvent || event.seq >= lastTurnEvent.seq) lastTurnEvent = event;
         const mapped = mapTurnEndStatus(rec?.reason, at);
         entry.status = mapped.status;
         entry.completedAt = at;
@@ -256,7 +261,7 @@ export function buildDshTranscript(
           entry.durationMs = event.time - entry.startedAtMs;
         }
         if (mapped.failure) lastFailure = mapped.failure;
-        else if (mapped.status === 'completed') lastFailure = undefined;
+        else lastFailure = undefined;
         break;
       }
       case 'user/message': {
@@ -485,8 +490,14 @@ export function buildDshTranscript(
   const ranges = buildTurnRanges(messages, turnMeta);
   const updatedAt = isoTime(updatedAtMs) ?? new Date(0).toISOString();
   const recencyAt = isoTime(recencyAtMs) ?? updatedAt;
-  const lastRange = ranges.at(-1);
-  const activity = activityFromTurnStatus(lastRange?.status);
+  const scannedLastTurn = lastTurnFactFromEvent(lastTurnEvent);
+  const lastTurn =
+    meta.lastTurn?.seq !== undefined &&
+    (scannedLastTurn.seq === undefined || meta.lastTurn.seq > scannedLastTurn.seq)
+      ? meta.lastTurn
+      : scannedLastTurn;
+  const activity = lastTurn.activity;
+  if (activity.state !== 'failed') lastFailure = undefined;
 
   return {
     session: {
@@ -504,18 +515,19 @@ export function buildDshTranscript(
     ...(lastReplyModel && { lastReplyModel }),
     ...(replySelection && { replySelection }),
     ...(lastFailure && { lastFailure }),
+    lastTurn,
     revision: meta.revision,
   };
 }
 
 export function storedMetaToNativeSession(meta: DshStoredSessionMeta): NativeSession {
-  const updatedAt =
-    isoTime(meta.lastEventTime ?? meta.header.createdAt) ?? new Date(0).toISOString();
+  const updatedAtMs = Math.max(meta.header.createdAt, meta.lastEventTime ?? meta.header.createdAt);
+  const updatedAt = isoTime(updatedAtMs) ?? new Date(0).toISOString();
   return {
     nativeId: meta.id,
     title: meta.title ?? '',
     cwd: meta.header.cwd ?? '',
     updatedAt,
-    activity: meta.activity ?? { state: 'idle' },
+    activity: meta.lastTurn?.activity ?? meta.activity ?? { state: 'idle' },
   };
 }

@@ -57,26 +57,46 @@ function approvalDescription(request: AcpPermissionRequest, cwd?: string): strin
   if (Object.keys(input).length > 0) {
     try {
       return JSON.stringify(input).slice(0, 1000);
-    } catch {
-      return str(toolCall.name) || '权限请求';
+    } catch (error) {
+      if (error instanceof TypeError) return str(toolCall.name) || '权限请求';
+      throw error;
     }
   }
   return str(toolCall.name) || '权限请求';
 }
 
+function isExplicitPermissionKind(kind: string | undefined): boolean {
+  return /^(allow|reject)_(once|always)(?:_|$)/i.test(kind ?? '');
+}
+
+function isPersistentAllowOption(opt: AcpPermissionRequest['params']['options'][number]): boolean {
+  return (
+    /^allow_always(?:_|$)/i.test(opt.kind ?? '') ||
+    /\balways\b/i.test(`${opt.optionId} ${opt.name}`)
+  );
+}
+
+function matchesKind(kind: string | undefined, matcher: string | RegExp): boolean {
+  if (!kind) return false;
+  return typeof matcher === 'string' ? kind === matcher : matcher.test(kind);
+}
+
 function pickOption(
   options: AcpPermissionRequest['params']['options'],
-  preferredKinds: readonly string[],
+  preferredKinds: readonly (string | RegExp)[],
   fallbackPattern: RegExp,
+  exclude?: (opt: AcpPermissionRequest['params']['options'][number]) => boolean,
 ) {
-  for (const kind of preferredKinds) {
-    const match = options.find((opt) => opt.kind === kind);
+  for (const matcher of preferredKinds) {
+    const match = options.find((opt) => matchesKind(opt.kind, matcher));
     if (match) return match.optionId;
   }
-  // A label such as "Don't allow" must not override an explicit reject kind.
+  // A label such as "Don't allow" or a persistent allow_always_* kind must not
+  // fall through into an incompatible text fallback.
   return options.find(
     (opt) =>
-      !/^(allow|reject)_(once|always)$/.test(opt.kind ?? '') &&
+      !isExplicitPermissionKind(opt.kind) &&
+      !exclude?.(opt) &&
       (fallbackPattern.test(opt.optionId) || fallbackPattern.test(opt.name)),
   )?.optionId;
 }
@@ -87,7 +107,11 @@ export function pickAutoApproveOption(
   const parsed = acpPermissionRequest.safeParse(frame);
   if (!parsed.success) return undefined;
   const { sessionId, options } = parsed.data.params;
-  const optionId = pickOption(options, ['allow_always', 'allow_once'], /allow|accept|approve/i);
+  const optionId = pickOption(
+    options,
+    ['allow_always', 'allow_always_config', /^allow_always_/i, 'allow_once', /^allow_once_/i],
+    /allow|accept|approve/i,
+  );
   if (!optionId) return undefined;
   return { requestId: parsed.data.id, sessionId, optionId };
 }
@@ -116,15 +140,29 @@ export function buildPendingApproval(
   if (!parsed.success) return undefined;
   const req = parsed.data;
   const { sessionId, toolCall, options } = req.params;
-  const declineId = pickOption(options, ['reject_once', 'reject_always'], /deny|reject|decline/i);
+  const declineId = pickOption(
+    options,
+    ['reject_once', 'reject_always', /^reject_/i],
+    /deny|reject|decline/i,
+  );
   const optionFor: Partial<Record<Decision, string>> = {};
   const choices: Decision[] = [];
 
   if (includeAlways) {
-    // Distinguish "allow once" from "allow always for this session" so the card
-    // round-trips the native option instead of collapsing both into accept.
-    const onceId = pickOption(options, ['allow_once'], /allow|accept|approve/i);
-    const alwaysId = pickOption(options, ['allow_always', 'allow_always_config'], /always/i);
+    // Distinguish "allow once" from persistent "allow always" options so persistent
+    // grants (including allow_always_config / allow_always_*) never silently map to accept.
+    const onceId = pickOption(
+      options,
+      ['allow_once', /^allow_once_/i],
+      /allow|accept|approve/i,
+      isPersistentAllowOption,
+    );
+    const alwaysId = pickOption(
+      options,
+      ['allow_always', 'allow_always_config', /^allow_always_/i],
+      /\balways\b/i,
+      (opt) => /^reject_/i.test(opt.kind ?? ''),
+    );
     if (onceId) {
       optionFor.accept = onceId;
       choices.push('accept');
@@ -141,8 +179,11 @@ export function buildPendingApproval(
   } else {
     const acceptId = pickOption(
       options,
-      allowAlwaysAsAccept ? ['allow_once', 'allow_always'] : ['allow_once'],
+      allowAlwaysAsAccept
+        ? ['allow_once', /^allow_once_/i, 'allow_always', 'allow_always_config', /^allow_always_/i]
+        : ['allow_once', /^allow_once_/i],
       /allow|accept|approve/i,
+      allowAlwaysAsAccept ? undefined : isPersistentAllowOption,
     );
     if (acceptId) {
       optionFor.accept = acceptId;

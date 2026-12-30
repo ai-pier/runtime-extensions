@@ -143,15 +143,17 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
         reportIssue?.(cliNotInstalledError());
       }
       const byId = new Map<string, NativeSession>();
+      const storedById = new Map(storedList.map((meta) => [meta.id, meta]));
       for (const meta of storedList) {
+        if (manager.isAbortedEmptySession(meta.id) && meta.eventCount === 0) continue;
         byId.set(meta.id, storedMetaToNativeSession(meta));
       }
       for (const live of manager.listLiveSessions()) {
         const existing = byId.get(live.nativeId);
+        const storedMeta = storedById.get(live.nativeId);
         const activity = projectSessionActivity({
           live,
-          coldActivity: existing?.activity,
-          coldUpdatedAt: existing?.updatedAt,
+          coldLastTurn: storedMeta?.lastTurn,
         });
         const updatedAt =
           existing && existing.updatedAt > live.updatedAt ? existing.updatedAt : live.updatedAt;

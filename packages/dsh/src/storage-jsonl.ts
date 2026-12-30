@@ -44,6 +44,12 @@ export interface DshStoredEvent {
   readonly ignorable?: boolean;
 }
 
+export interface DshLastTurnFact {
+  readonly activity: Activity;
+  readonly timeMs?: number;
+  readonly seq?: number;
+}
+
 export interface DshStoredSessionMeta {
   readonly id: string;
   readonly header: DshSessionHeader;
@@ -52,6 +58,7 @@ export interface DshStoredSessionMeta {
   readonly lastEventTime?: number;
   readonly title?: string;
   readonly activity?: Activity;
+  readonly lastTurn?: DshLastTurnFact;
   readonly filePath?: string;
   readonly revision: string;
 }
@@ -92,6 +99,17 @@ export function activityFromLastTurnEvent(
       ? (event.data as { reason?: unknown }).reason
       : undefined;
   return activityFromTurnStatus(turnStatusFromEndReason(reason));
+}
+
+export function lastTurnFactFromEvent(
+  event: Pick<DshStoredEvent, 'seq' | 'type' | 'time' | 'data'> | undefined,
+): DshLastTurnFact {
+  if (!event) return { activity: { state: 'idle' } };
+  return {
+    activity: activityFromLastTurnEvent(event),
+    timeMs: event.time,
+    seq: event.seq,
+  };
 }
 
 export interface DshStoredSessionData {
@@ -222,6 +240,7 @@ export function parseJsonlEvents(text: string): {
   lastEventTime?: number;
   title?: string;
   activity: Activity;
+  lastTurn: DshLastTurnFact;
 } {
   const lines = text.split('\n');
   const completeCount = Math.max(0, lines.length - 1);
@@ -265,18 +284,25 @@ export function parseJsonlEvents(text: string): {
       ...(parsed.data.ignorable && { ignorable: true }),
     };
     events.push(ev);
-    lastEventTime = ev.time;
-    if (ev.type === 'turn/start' || ev.type === 'turn/end') lastTurnEvent = ev;
+    if (lastEventTime === undefined || ev.time > lastEventTime) lastEventTime = ev.time;
+    if (
+      (ev.type === 'turn/start' || ev.type === 'turn/end') &&
+      (!lastTurnEvent || ev.seq >= lastTurnEvent.seq)
+    ) {
+      lastTurnEvent = ev;
+    }
     const title = extractTitleFromEvent(ev);
     if (title) explicitTitle = title;
     if (!fallbackTitle) fallbackTitle = extractFirstUserText(ev);
   }
+  const lastTurn = lastTurnFactFromEvent(lastTurnEvent);
   return {
     header,
     events,
     lastEventTime,
     title: explicitTitle ?? fallbackTitle,
-    activity: activityFromLastTurnEvent(lastTurnEvent),
+    activity: lastTurn.activity,
+    lastTurn,
   };
 }
 

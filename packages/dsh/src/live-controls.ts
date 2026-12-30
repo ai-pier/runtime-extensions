@@ -1,9 +1,10 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   classifyTurnFailure,
   PierError,
+  type Decision,
   type NativeChange,
   type ReplyImage,
   type ReplyModels,
@@ -51,7 +52,8 @@ export function disconnectAllLiveSessions(
   sessions: Iterable<LiveSessionState>,
   publish: (change: NativeChange) => void,
 ): void {
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
   for (const session of sessions) {
     session.activatedOnClient = false;
     const turn = session.activeTurn;
@@ -67,6 +69,8 @@ export function disconnectAllLiveSessions(
       turn.status = turn.cancelling ? 'interrupted' : 'failed';
       turn.completedAt = now;
       session.updatedAt = now;
+      session.lastTurnTimeMs = nowMs;
+      session.lastTerminalStatus = turn.status;
       const settledTurnId = turn.turnId;
       if (!turn.cancelling) {
         turn.failure = classifyTurnFailure({
@@ -124,6 +128,38 @@ export function enqueuePermissionRequest(
   });
 }
 
+export function applyApprovalDecision(
+  session: LiveSessionState | undefined,
+  nativeId: string,
+  key: string,
+  decision: Decision,
+  publish: (change: NativeChange) => void,
+): void {
+  if (decision === 'always') {
+    throw new PierError(
+      'approval_choice_unsupported',
+      'DeepSeek Harness ACP 仅支持一次性审批决策，不支持“始终允许”。',
+      409,
+    );
+  }
+  const turn = session?.activeTurn;
+  const pending = turn?.approvals.get(key);
+  if (!session || !turn || !pending) {
+    throw new PierError('approval_stale', '原生审批已结束或连接已变更。', 409);
+  }
+  const optionId = pending.optionFor[decision];
+  if (!optionId) {
+    throw new PierError(
+      'approval_choice_unsupported',
+      `DeepSeek Harness 当前审批不支持 "${decision}" 决策。`,
+      409,
+    );
+  }
+  turn.approvals.delete(key);
+  pending.resolve({ outcome: { outcome: 'selected', optionId } });
+  publish({ nativeId, scope: 'session' });
+}
+
 /**
  * Validate static unsupported ReplySettings upfront before subprocess spawn,
  * `session/new`, `session/resume`, or live session state mutation occurs.
@@ -158,6 +194,13 @@ export function assertSupportedStaticSettings(settings: ReplySettings | undefine
       409,
     );
   }
+}
+
+export function currentModelWireValue(
+  configOptions: readonly DshConfigOption[] | undefined,
+): string | undefined {
+  const modelOpt = configOptions?.find((opt) => opt.id === 'model' || opt.category === 'model');
+  return typeof modelOpt?.currentValue === 'string' ? modelOpt.currentValue : undefined;
 }
 
 /**
@@ -199,47 +242,168 @@ export function resolveLiveSettingValues(
   return { modelWireValue, effortWireValue };
 }
 
+export async function validateWorkingDirectory(cwd: string): Promise<void> {
+  if (!cwd || !cwd.trim()) {
+    throw new PierError('invalid_request', '工作目录不能为空。', 400);
+  }
+  try {
+    const info = await stat(cwd);
+    if (!info.isDirectory()) {
+      throw new PierError('invalid_request', `工作目录不是有效文件夹：${cwd}`, 400);
+    }
+  } catch (error) {
+    if (error instanceof PierError) throw error;
+    throw new PierError('invalid_request', `工作目录不存在或不可访问：${cwd}`, 400);
+  }
+}
+
+export async function prevalidateCreateSettings(params: {
+  config: DshConfig;
+  cwd: string;
+  settings: ReplySettings | undefined;
+  supportsImages: boolean;
+  getDefaultCatalog: () => readonly DshConfigOption[] | undefined;
+  getModelCatalog: (wireValue: string) => readonly DshConfigOption[] | undefined;
+  onDefaultCatalog: (options: readonly DshConfigOption[] | undefined) => void;
+  onModelCatalog: (wireValue: string, options: readonly DshConfigOption[] | undefined) => void;
+}): Promise<void> {
+  const { settings } = params;
+  if (!settings?.model && !settings?.effort) return;
+  if (!params.getDefaultCatalog()) {
+    await probeDshModelsIsolated(params.config, params.cwd, params.onDefaultCatalog);
+  }
+  if (settings.model) {
+    const { modelWireValue } = resolveLiveSettingValues(
+      params.getDefaultCatalog(),
+      { model: settings.model },
+      params.supportsImages,
+    );
+    if (settings.effort && modelWireValue) {
+      let targetCatalog = params.getModelCatalog(modelWireValue);
+      if (!targetCatalog) {
+        await probeDshModelsIsolated(params.config, params.cwd, params.onDefaultCatalog, {
+          targetModelWireValue: modelWireValue,
+          onModelCatalogUpdate: params.onModelCatalog,
+        });
+        targetCatalog = params.getModelCatalog(modelWireValue) ?? params.getDefaultCatalog();
+      }
+      resolveLiveSettingValues(targetCatalog, { effort: settings.effort }, params.supportsImages);
+    }
+    return;
+  }
+  if (settings.effort) {
+    resolveLiveSettingValues(
+      params.getDefaultCatalog(),
+      { effort: settings.effort },
+      params.supportsImages,
+    );
+  }
+}
+
 export async function applyLiveSettings(
   client: DshAcpClient,
   session: LiveSessionState,
   settings: ReplySettings | undefined,
-  onCatalogUpdate: (options: DshConfigOption[]) => void,
+  onModelCatalogUpdate: (modelWireValue: string | undefined, options: DshConfigOption[]) => void,
+  lookupModelCatalog?: (modelWireValue: string) => readonly DshConfigOption[] | undefined,
 ): Promise<void> {
-  const initial = resolveLiveSettingValues(
-    session.configOptions,
-    settings,
-    client.capabilities.supportsImageInput,
-  );
+  assertSupportedStaticSettings(settings);
   if (!settings || (!settings.model && !settings.effort)) return;
-  if (initial.modelWireValue !== undefined) {
-    const updated = await client.setConfigOption(session.nativeId, 'model', initial.modelWireValue);
-    session.configOptions = updated.configOptions;
-    onCatalogUpdate(updated.configOptions);
+  const supportsImages = client.capabilities.supportsImageInput;
+  const previousModelWireValue = currentModelWireValue(session.configOptions);
+
+  let targetModelWireValue: string | undefined;
+  if (settings.model) {
+    targetModelWireValue = resolveLiveSettingValues(
+      session.configOptions,
+      { model: settings.model },
+      supportsImages,
+    ).modelWireValue;
   }
+
+  if (targetModelWireValue === undefined || targetModelWireValue === previousModelWireValue) {
+    if (settings.effort) {
+      const resolved = resolveLiveSettingValues(
+        session.configOptions,
+        { effort: settings.effort },
+        supportsImages,
+      );
+      const updated = await client.setConfigOption(
+        session.nativeId,
+        'reasoning_effort',
+        resolved.effortWireValue!,
+      );
+      session.configOptions = updated.configOptions;
+      onModelCatalogUpdate(currentModelWireValue(updated.configOptions), updated.configOptions);
+    }
+    return;
+  }
+
   if (settings.effort) {
+    const cachedTarget = lookupModelCatalog?.(targetModelWireValue);
+    if (cachedTarget) {
+      resolveLiveSettingValues(cachedTarget, { effort: settings.effort }, supportsImages);
+    }
+  }
+
+  const updatedModel = await client.setConfigOption(
+    session.nativeId,
+    'model',
+    targetModelWireValue,
+  );
+  session.configOptions = updatedModel.configOptions;
+  onModelCatalogUpdate(targetModelWireValue, updatedModel.configOptions);
+
+  if (!settings.effort) return;
+
+  try {
     const resolvedAfterModel = resolveLiveSettingValues(
       session.configOptions,
       { effort: settings.effort },
-      client.capabilities.supportsImageInput,
+      supportsImages,
     );
-    const updated = await client.setConfigOption(
+    const updatedEffort = await client.setConfigOption(
       session.nativeId,
       'reasoning_effort',
       resolvedAfterModel.effortWireValue!,
     );
-    session.configOptions = updated.configOptions;
-    onCatalogUpdate(updated.configOptions);
+    session.configOptions = updatedEffort.configOptions;
+    onModelCatalogUpdate(targetModelWireValue, updatedEffort.configOptions);
+  } catch (error) {
+    if (previousModelWireValue !== undefined) {
+      try {
+        const reverted = await client.setConfigOption(
+          session.nativeId,
+          'model',
+          previousModelWireValue,
+        );
+        session.configOptions = reverted.configOptions;
+        onModelCatalogUpdate(previousModelWireValue, reverted.configOptions);
+      } catch (rollbackError: unknown) {
+        process.emitWarning(`DSH model rollback failed: ${String(rollbackError)}`, {
+          code: 'DSH_ACP',
+        });
+      }
+    }
+    throw error;
   }
 }
 
 /**
- * Probe available models using an isolated temporary `DSH_HOME` so no empty probe sessions
- * pollute the user's real `$DSH_HOME/sessions`.
+ * Probe available models (and optionally a specific target model's effort options) using an
+ * isolated temporary `DSH_HOME` so no empty probe sessions pollute the user's real `$DSH_HOME/sessions`.
  */
 export async function probeDshModelsIsolated(
   config: DshConfig,
   cwd: string,
-  onCatalogUpdate: (options: readonly DshConfigOption[] | undefined) => void,
+  onDefaultCatalogUpdate: (options: readonly DshConfigOption[] | undefined) => void,
+  options?: {
+    targetModelWireValue?: string;
+    onModelCatalogUpdate?: (
+      modelWireValue: string,
+      configOptions: readonly DshConfigOption[] | undefined,
+    ) => void;
+  },
 ): Promise<ReplyModels> {
   const probeHome = await mkdtemp(join(tmpdir(), 'pier-dsh-probe-'));
   let probeClient: DshAcpClient | undefined;
@@ -257,7 +421,12 @@ export async function probeDshModelsIsolated(
       },
     });
     const created = await probeClient.newSession(cwd, []);
-    onCatalogUpdate(created.configOptions);
+    onDefaultCatalogUpdate(created.configOptions);
+    const targetWire = options?.targetModelWireValue;
+    if (targetWire && targetWire !== currentModelWireValue(created.configOptions)) {
+      const switched = await probeClient.setConfigOption(created.sessionId, 'model', targetWire);
+      options?.onModelCatalogUpdate?.(targetWire, switched.configOptions);
+    }
     await probeClient.closeSession(created.sessionId).catch((error: unknown) => {
       process.emitWarning(`DSH probe session/close failed: ${String(error)}`, {
         code: 'DSH_ACP',
@@ -287,13 +456,16 @@ export function settlePromptSuccess(
   stopReason: string,
   publish: (change: NativeChange) => void,
 ): string {
-  const completedAt = new Date().toISOString();
+  const completedAtMs = Date.now();
+  const completedAt = new Date(completedAtMs).toISOString();
   const wasCancelled = turn.cancelling || stopReason === 'cancelled';
   const settledTurnId = turn.turnId;
   if (session.activeTurn !== turn) return settledTurnId;
   turn.status = wasCancelled ? 'interrupted' : 'completed';
   turn.completedAt = completedAt;
   session.updatedAt = completedAt;
+  session.lastTurnTimeMs = completedAtMs;
+  session.lastTerminalStatus = turn.status;
   if (!wasCancelled) {
     session.lastFailure = undefined;
     const lastEntry = turn.entries.at(-1);
@@ -328,13 +500,16 @@ export function settlePromptError(
   publish: (change: NativeChange) => void,
 ): void {
   if (session.activeTurn !== turn) return;
-  const completedAt = new Date().toISOString();
+  const completedAtMs = Date.now();
+  const completedAt = new Date(completedAtMs).toISOString();
   const settledTurnId = turn.turnId;
   const message = error instanceof Error ? error.message : String(error);
   const code = error instanceof PierError ? error.code : 'turn_failed';
   turn.status = turn.cancelling ? 'interrupted' : 'failed';
   turn.completedAt = completedAt;
   session.updatedAt = completedAt;
+  session.lastTurnTimeMs = completedAtMs;
+  session.lastTerminalStatus = turn.status;
   if (!turn.cancelling) {
     turn.failure = classifyTurnFailure({
       code,

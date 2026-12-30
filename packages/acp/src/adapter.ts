@@ -83,8 +83,8 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     for (const listener of [...listeners]) {
       try {
         listener(change);
-      } catch {
-        // Ignore observer listener failures.
+      } catch (error) {
+        process.emitWarning(String(error), { code: 'ACP_OBSERVER' });
       }
     }
   }
@@ -584,9 +584,10 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
         const pending = [...connections.values()];
         connections.clear();
         liveRpcs.clear();
-        await Promise.allSettled(
-          pending.map(async (p) => (await p.catch(() => undefined))?.close?.()),
-        );
+        const onCloseErr = (error: unknown) => {
+          process.emitWarning(String(error), { code: 'ACP_CLOSE' });
+        };
+        await Promise.allSettled(pending.map(async (p) => (await p.catch(onCloseErr))?.close?.()));
       } finally {
         store.clear();
         locators.close();
