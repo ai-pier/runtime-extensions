@@ -81,14 +81,6 @@ export function parseTurnNumber(turnId: string): number | undefined {
   return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-function trimBoundedMap<K, V>(map: Map<K, V>, maxSize: number): void {
-  if (map.size <= maxSize) return;
-  for (const key of map.keys()) {
-    map.delete(key);
-    if (map.size <= maxSize) break;
-  }
-}
-
 export function isNativeStatusActive(nativeStatus?: string): boolean {
   if (!nativeStatus) return false;
   return BLOCKING_NATIVE_STATUS_PATTERN.test(nativeStatus.toUpperCase());
@@ -298,6 +290,7 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
             watermarkRangeCount: value.watermarkRangeCount,
           }),
           ...(value.watermarkTailId !== undefined && { watermarkTailId: value.watermarkTailId }),
+          ...(value.lastTerminalTurn && { lastTerminalTurn: value.lastTerminalTurn }),
           ...(value.pendingColdTail && { pendingColdTail: value.pendingColdTail }),
         });
       }
@@ -318,9 +311,31 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     state.seeded = true;
   }
 
+  function hasDurableWatermark(state: SessionLifecycleState): boolean {
+    return (
+      state.watermarkTurnNumber >= 0 ||
+      state.watermarkRangeCount > 0 ||
+      state.watermarkTailId !== undefined ||
+      state.lastTerminalTurn !== undefined ||
+      state.pendingColdTail !== undefined
+    );
+  }
+
   function syncColdWatermark(nativeId: string, state: SessionLifecycleState): void {
-    if (coldWatermarks.has(nativeId)) {
+    if (coldWatermarks.has(nativeId) || hasDurableWatermark(state)) {
+      evictedColdBaselines.delete(nativeId);
       coldWatermarks.set(nativeId, toWatermarkSeed(state));
+    }
+  }
+
+  function trimHotStates(): void {
+    if (states.size <= maxSessions) return;
+    for (const [evictedId, evictedState] of states) {
+      if (evictedState.seeded && hasDurableWatermark(evictedState)) {
+        syncColdWatermark(evictedId, evictedState);
+      }
+      states.delete(evictedId);
+      if (states.size <= maxSessions) break;
     }
   }
 
@@ -350,7 +365,7 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
       }
     }
     states.set(nativeId, state);
-    trimBoundedMap(states, maxSessions);
+    trimHotStates();
     return state;
   }
 

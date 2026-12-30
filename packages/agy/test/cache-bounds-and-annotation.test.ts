@@ -23,7 +23,8 @@ import {
   registerAnnotationProfileWatch,
 } from '../src/annotation-cache.ts';
 import { createAppTurnLifecycle } from '../src/app-turn-lifecycle.ts';
-import { closeSummaryDatabases, listStoredSessions } from '../src/store.ts';
+import { createAppTurnObserver } from '../src/app-turn-observer.ts';
+import { closeSummaryDatabases, listStoredSessions, type StoredSession } from '../src/store.ts';
 import { buildSnapshotFromRows, type RawTranscriptRow } from '../src/transcript.ts';
 import {
   AGY_TRANSCRIPT_CACHE_MAX_BYTES,
@@ -356,6 +357,163 @@ test('P1-02: coldWatermarks eviction preserves per-session baseline (0 replay on
     lifecycle.pruneKnownSessions(new Set(['s-8192', 's-external-new']));
     assert.equal(lifecycle.evictedColdBaselineCount(), 0);
     assert.equal(lifecycle.coldWatermarkCount(), 8192);
+  }
+
+  // Case 5: Evicted cold baseline preserves lastTerminalTurn so late ERROR_MESSAGE upgrade still emits turn.failed.
+  {
+    const lifecycle = createAppTurnLifecycle({ maxColdWatermarks: 2 });
+    lifecycle.seedColdStartWatermarks(
+      new Map([
+        [
+          's-late-err',
+          {
+            watermarkTurnNumber: 1,
+            watermarkRangeCount: 1,
+            watermarkTailId: 'turn-1',
+            lastTerminalTurn: { turnId: 'turn-1', type: 'turn.completed' },
+          },
+        ],
+        ['s-keep-1', { watermarkTurnNumber: 1, watermarkRangeCount: 1, watermarkTailId: 'turn-1' }],
+        ['s-keep-2', { watermarkTurnNumber: 1, watermarkRangeCount: 1, watermarkTailId: 'turn-1' }],
+      ]),
+    );
+    assert.equal(lifecycle.evictedColdBaselineCount(), 1);
+    const failedRows = [userRowObj(1, 'q1'), plannerRowObj(2, 'err', { status: 'ERROR' })];
+    const failedSnap = buildSnapshotFromRows('s-late-err', failedRows, 'rev-fail', 200);
+    const upgradeEvents = lifecycle.reconcile({
+      nativeId: 's-late-err',
+      session: idleSession('s-late-err'),
+      writers: new Set(),
+      activity: { state: 'idle' },
+      snapshot: failedSnap,
+      hasPendingTurn: false,
+    });
+    assert.deepEqual(upgradeEvents, [{ type: 'turn.failed', turnId: 'turn-1' }]);
+  }
+});
+
+test('R3 P1: external new sessions evicted from 2,048-entry hot states cache never replay turn-1 or turn-1+turn-7, and still emit new turn-8 (real JSONL + createAppTurnObserver)', async () => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-r3-hot-evict-'));
+  try {
+    const extSingleId = 'ext-single-0001';
+    const extMultiId = 'ext-multi-0002';
+    const writeSessionRows = async (nativeId: string, rows: readonly RawTranscriptRow[]) => {
+      const dir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
+      await mkdir(dir, { recursive: true });
+      await writeFile(
+        join(dir, 'transcript_full.jsonl'),
+        rows.map((r) => JSON.stringify(r)).join('\n') + '\n',
+        'utf8',
+      );
+    };
+
+    const sessionsById = new Map<string, StoredSession>();
+    const registerIdle = (nativeId: string) => {
+      sessionsById.set(nativeId, {
+        nativeId,
+        title: nativeId,
+        cwd: profile,
+        updatedAt: '2026-12-30T00:00:00Z',
+        nativeStatus: 'IDLE',
+        notFullyIdle: false,
+      });
+    };
+
+    const emitted: Array<{ nativeId: string; type: string; turnId: string }> = [];
+    const observer = createAppTurnObserver({
+      profile,
+      hasListeners: () => true,
+      isClosed: () => false,
+      publish(change) {
+        if (change.transition) {
+          emitted.push({
+            nativeId: change.nativeId,
+            type: change.transition.type,
+            turnId: change.transition.turnId,
+          });
+        }
+      },
+      lookupSession: async (id) => sessionsById.get(id),
+      checkWriters: async () => new Set(),
+      waitingForSession: async () => [],
+      hasActivePendingTurn: () => false,
+      applyOverlay: (_id, snap) => snap,
+      activityFor: () => ({ state: 'idle' }),
+    });
+
+    try {
+      // Cold start completes with 0 initial sessions.
+      await observer.seedColdStart([]);
+
+      // 1. Two brand-new external sessions appear after cold start: one with turn-1, one with turn-1 + turn-7.
+      registerIdle(extSingleId);
+      registerIdle(extMultiId);
+      await writeSessionRows(extSingleId, [
+        userRowObj(1, 'external single q1'),
+        plannerRowObj(2, 'external single a1'),
+      ]);
+      await writeSessionRows(extMultiId, [
+        userRowObj(1, 'external multi q1'),
+        plannerRowObj(2, 'external multi a1'),
+        userRowObj(7, 'external multi q7'),
+        plannerRowObj(8, 'external multi a7'),
+      ]);
+
+      await observer.reconcileNow(extSingleId);
+      await observer.reconcileNow(extMultiId);
+      assert.deepEqual(emitted, [
+        { nativeId: extSingleId, type: 'turn.started', turnId: 'turn-1' },
+        { nativeId: extSingleId, type: 'turn.completed', turnId: 'turn-1' },
+        { nativeId: extMultiId, type: 'turn.started', turnId: 'turn-1' },
+        { nativeId: extMultiId, type: 'turn.completed', turnId: 'turn-1' },
+        { nativeId: extMultiId, type: 'turn.started', turnId: 'turn-7' },
+        { nativeId: extMultiId, type: 'turn.completed', turnId: 'turn-7' },
+      ]);
+      emitted.length = 0;
+
+      // 2. Reconcile 2,048 distinct sibling sessions to evict BOTH extSingleId and extMultiId from the 2,048 hot `states` LRU.
+      for (let i = 0; i < 2048; i++) {
+        const fillerId = `filler-${String(i).padStart(4, '0')}`;
+        registerIdle(fillerId);
+        await observer.reconcileNow(fillerId);
+      }
+      assert.deepEqual(emitted, []);
+
+      // 3. Re-read both evicted external sessions unchanged -> MUST emit 0 events (zero historical replay!).
+      await observer.reconcileNow(extSingleId);
+      await observer.reconcileNow(extMultiId);
+      assert.deepEqual(
+        emitted,
+        [],
+        'evicted external new sessions must emit 0 events on unchanged re-read',
+      );
+
+      // 4. Append a genuinely new turn-8 to extMultiId on disk -> MUST emit started(turn-8) -> completed(turn-8).
+      const multiFile = join(
+        profile,
+        'brain',
+        extMultiId,
+        '.system_generated',
+        'logs',
+        'transcript_full.jsonl',
+      );
+      await appendFile(
+        multiFile,
+        [userRowObj(8, 'external multi q8'), plannerRowObj(9, 'external multi a8')]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+        'utf8',
+      );
+      await observer.reconcileNow(extMultiId);
+      assert.deepEqual(emitted, [
+        { nativeId: extMultiId, type: 'turn.started', turnId: 'turn-8' },
+        { nativeId: extMultiId, type: 'turn.completed', turnId: 'turn-8' },
+      ]);
+    } finally {
+      observer.clear();
+    }
+  } finally {
+    await rm(profile, { recursive: true, force: true });
   }
 });
 
