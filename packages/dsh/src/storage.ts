@@ -8,15 +8,14 @@ import {
   expandSourceEventSeqs,
   extractFirstUserText,
   extractTitleFromEvent,
-  isConversationEventType,
   isListableHeader,
-  lastTurnFactFromEvent,
   MAX_EVENTS_PER_SESSION,
   parseHeaderJson,
   parseJsonlEvents,
   readJsonlFile,
   readVerifiedColdArchive,
   scanJsonlFiles,
+  summarizeStoredEvents,
   type DshLastTurnFact,
   type DshSessionHeader,
   type DshStoredEvent,
@@ -30,10 +29,12 @@ import {
   hasSqliteMessageEvent,
   queryRows,
   querySqliteLastTurnFact,
+  readSqliteFileIdentity,
   resolveSqliteSegments,
   SQLITE_LAST_TURN_INCREMENTAL_SQL,
   SQLITE_LAST_TURN_SEGMENT_SQL,
   SQLITE_SEGMENTS_SQL,
+  type SqliteFileIdentity,
   type SqliteSegmentSlice,
   type SqlRow,
 } from './storage-sqlite-tail.ts';
@@ -182,44 +183,13 @@ function readSqliteEventsForSession(
   return { events, truncated: false };
 }
 
-function summarizeEventList(events: readonly DshStoredEvent[]): {
-  title?: string;
-  lastEventTime?: number;
-  lastTurn: DshLastTurnFact;
-  hasConversationActivity: boolean;
-} {
-  let explicit: string | undefined;
-  let fallback: string | undefined;
-  let lastEventTime: number | undefined;
-  let lastTurnEvent: DshStoredEvent | undefined;
-  let hasConversationActivity = false;
-  for (const ev of events) {
-    if (lastEventTime === undefined || ev.time > lastEventTime) lastEventTime = ev.time;
-    if (isConversationEventType(ev.type)) hasConversationActivity = true;
-    if (
-      (ev.type === 'turn/start' || ev.type === 'turn/end') &&
-      (!lastTurnEvent || ev.seq >= lastTurnEvent.seq)
-    ) {
-      lastTurnEvent = ev;
-    }
-    const t = extractTitleFromEvent(ev);
-    if (t) explicit = t;
-    if (!fallback) fallback = extractFirstUserText(ev);
-  }
-  return {
-    title: explicit ?? fallback,
-    lastEventTime,
-    lastTurn: lastTurnFactFromEvent(lastTurnEvent),
-    hasConversationActivity,
-  };
-}
-
 function readSqliteSessionSummary(
   db: DatabaseSync,
   sqlitePath: string,
   sessionId: string,
   headSegmentId: number,
   coldArchiveDir: string,
+  fileIdentityBeforeOpen?: SqliteFileIdentity,
 ): {
   title?: string;
   lastEventTime?: number;
@@ -253,6 +223,7 @@ function readSqliteSessionSummary(
     segments,
     coldCodec: EVENT_CODEC_COLD,
     decodeRow: decodeSqliteEventRow,
+    fileIdentityBeforeOpen,
   });
   let lastTurn = tailTurn.lastTurn;
   let needsCold = tailTurn.needsCold;
@@ -316,7 +287,7 @@ function readSqliteSessionSummary(
         headSegmentId,
         segments,
       );
-      const scanned = summarizeEventList(events);
+      const scanned = summarizeStoredEvents(events);
       if (!title) title = scanned.title;
       if (tailTurn.needsCold) lastTurn = scanned.lastTurn;
       if (scanned.hasConversationActivity) hasConversationActivity = true;
@@ -351,6 +322,7 @@ export function listStoredSessions(
   const sqliteOwnedIds = new Set<string>();
 
   const corruptRowIds: string[] = [];
+  const fileBeforeOpen = readSqliteFileIdentity(config.sqlitePath);
   const sqliteOutcome = readZeroWriteSqlite(config.sqlitePath, (db) => {
     const rows = queryRows(
       db,
@@ -379,6 +351,7 @@ export function listStoredSessions(
         header.id,
         row.head_segment_id,
         config.coldArchiveDir,
+        fileBeforeOpen,
       );
       // Exclude unstarted 0-turn / 0-message shell sessions (e.g. aborted session/new leftovers).
       if (!summary.hasConversationActivity) continue;
@@ -456,6 +429,7 @@ export function readStoredSession(
   if (!isValidDshNativeId(nativeId)) return undefined;
 
   let ownedBySqlite = false;
+  const fileBeforeOpen = readSqliteFileIdentity(config.sqlitePath);
   const sqliteOutcome = readZeroWriteSqlite(config.sqlitePath, (db) => {
     const row = queryRows(
       db,
@@ -492,7 +466,7 @@ export function readStoredSession(
       row.head_segment_id,
       segments,
     );
-    const scanned = summarizeEventList(events);
+    const scanned = summarizeStoredEvents(events);
     if (!scanned.hasConversationActivity && !truncated) return undefined;
     let { lastEventTime, lastTurn } = scanned;
     let maxPersistedTurnNumber = lastTurn.turnNumber;
@@ -504,6 +478,7 @@ export function readStoredSession(
         segments,
         coldCodec: EVENT_CODEC_COLD,
         decodeRow: decodeSqliteEventRow,
+        fileIdentityBeforeOpen: fileBeforeOpen,
       });
       if (!tail.needsCold && tail.lastTurn.seq !== undefined) lastTurn = tail.lastTurn;
       const totalTurnStarts = countSqliteTurnStarts(db, segments);

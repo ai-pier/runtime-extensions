@@ -15,7 +15,11 @@ import {
   SQLITE_LAST_TURN_SEGMENT_SQL,
   SQLITE_SEGMENTS_SQL,
 } from '../src/storage.ts';
-import { querySqliteLastTurnFact, resolveSqliteSegments } from '../src/storage-sqlite-tail.ts';
+import {
+  querySqliteLastTurnFact,
+  readSqliteFileIdentity,
+  resolveSqliteSegments,
+} from '../src/storage-sqlite-tail.ts';
 
 const mockScript = fileURLToPath(new URL('./mock-dsh-acp.mjs', import.meta.url));
 
@@ -1440,6 +1444,163 @@ test('R3/P1-2: atomic SQLite replacement at same path (different inode, identica
     const afterRead = await adapter.read(sessionId);
     assert.equal(afterRead.session.activity?.state, 'idle');
     assert.equal(afterRead.lastFailure, undefined);
+  } finally {
+    await adapter.close!();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('R4/TOCTOU: atomic DB replacement between open(oldDb) and tail-cache write never poisons new inode cache', async () => {
+  clearSqliteTailCacheForTests();
+  const root = await mkdtemp(join(tmpdir(), 'dsh-r4-toctou-'));
+  const dshHome = join(root, 'dsh-home');
+  const segmentsDir = join(dshHome, 'sessions', '.segments');
+  const workspace = join(root, 'project');
+  await mkdir(segmentsDir, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+
+  const sqlitePath = join(segmentsDir, 'sessions.sqlite');
+  const replacementPath = join(segmentsDir, 'sessions.sqlite.next');
+  const sessionId = 'dsh-r4-toctou-session';
+  const fixedSegmentUuid = '11111111-2222-4333-8444-555555555555';
+  const t0 = Date.UTC(2026, 11, 29, 15, 0, 0);
+
+  const buildDb = (targetPath: string, tailReason: Record<string, unknown>) => {
+    const db = new DatabaseSync(targetPath);
+    try {
+      db.exec(`
+        CREATE TABLE segments (
+          segment_id INTEGER PRIMARY KEY,
+          segment_uuid TEXT NOT NULL UNIQUE,
+          parent_id INTEGER REFERENCES segments(segment_id),
+          base_seq INTEGER NOT NULL CHECK(base_seq >= 0)
+        ) STRICT;
+        CREATE TABLE segment_paths (
+          segment_id INTEGER NOT NULL REFERENCES segments(segment_id),
+          member_id INTEGER NOT NULL REFERENCES segments(segment_id),
+          end_seq INTEGER NOT NULL CHECK(end_seq >= 0),
+          PRIMARY KEY(segment_id, member_id)
+        ) STRICT, WITHOUT ROWID;
+        CREATE TRIGGER segments_index_paths AFTER INSERT ON segments BEGIN
+          INSERT INTO segment_paths VALUES (NEW.segment_id, NEW.segment_id, 9007199254740991);
+        END;
+        CREATE TABLE sessions (
+          session_key INTEGER PRIMARY KEY,
+          session_id TEXT NOT NULL UNIQUE,
+          header TEXT NOT NULL,
+          head_segment_id INTEGER NOT NULL UNIQUE REFERENCES segments(segment_id),
+          inherited_count INTEGER NOT NULL CHECK(inherited_count >= 0),
+          last_opened_at INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+        CREATE TABLE events (
+          event_no INTEGER PRIMARY KEY,
+          segment_id INTEGER NOT NULL REFERENCES segments(segment_id),
+          seq INTEGER NOT NULL CHECK(seq >= 0),
+          type TEXT NOT NULL,
+          time INTEGER NOT NULL,
+          surface_op TEXT,
+          source_seqs TEXT,
+          ignorable INTEGER CHECK(ignorable IS NULL OR ignorable = 1),
+          codec INTEGER NOT NULL CHECK(codec >= 0),
+          data ANY NOT NULL,
+          UNIQUE(segment_id, seq)
+        ) STRICT;
+      `);
+      db.prepare(
+        'INSERT INTO segments (segment_id, segment_uuid, parent_id, base_seq) VALUES (1, ?, NULL, 0)',
+      ).run(fixedSegmentUuid);
+      db.prepare(
+        'INSERT INTO sessions (session_id, header, head_segment_id, inherited_count) VALUES (?, ?, 1, 0)',
+      ).run(
+        sessionId,
+        JSON.stringify({ version: 4, id: sessionId, createdAt: t0, cwd: workspace }),
+      );
+      db.exec('BEGIN');
+      const ins = db.prepare(
+        'INSERT INTO events (segment_id, seq, type, time, surface_op, source_seqs, ignorable, codec, data) VALUES (1, ?, ?, ?, NULL, NULL, NULL, 0, ?)',
+      );
+      ins.run(0, 'turn/start', t0 + 1, JSON.stringify({ turn: 1 }));
+      ins.run(
+        1,
+        'user/message',
+        t0 + 2,
+        JSON.stringify({
+          id: 'u1',
+          role: 'user',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'TOCTOU race' }],
+        }),
+      );
+      const pad = JSON.stringify({ kind: 'pad' });
+      for (let seq = 2; seq <= 50_021; seq++) {
+        ins.run(seq, 'meta/noop', t0 + seq, pad);
+      }
+      ins.run(50_022, 'turn/start', t0 + 60_000, JSON.stringify({ turn: 2 }));
+      ins.run(50_023, 'turn/end', t0 + 60_010, JSON.stringify({ turn: 2, reason: tailReason }));
+      db.exec('COMMIT');
+    } finally {
+      db.close();
+    }
+  };
+
+  buildDb(sqlitePath, {
+    kind: 'error',
+    error: { code: 'new_error', message: 'Old inode failure' },
+  });
+
+  // 1. Capture file identity BEFORE opening old DB, and keep old DB handle open.
+  const fileBeforeOpen = readSqliteFileIdentity(sqlitePath);
+  assert.ok(fileBeforeOpen);
+  const oldDb = new DatabaseSync(sqlitePath, { readOnly: true });
+  try {
+    const oldSegments = resolveSqliteSegments(oldDb, 1);
+
+    // 2. While oldDb is open and BEFORE querySqliteLastTurnFact writes to cache,
+    //    atomically replace sqlitePath with a new inode carrying identical segmentUuid & maxSeq=50023
+    //    but terminal turn changed to completed (idle).
+    buildDb(replacementPath, { kind: 'completed' });
+    await rename(replacementPath, sqlitePath);
+
+    // 3. Old connection completes its tail scan and attempts to save to cache.
+    //    Before/after identity mismatch MUST prevent poisoning the new inode's cache entry.
+    const oldResult = querySqliteLastTurnFact({
+      db: oldDb,
+      sqlitePath,
+      sessionId,
+      segments: oldSegments,
+      coldCodec: 254,
+      decodeRow: (row) =>
+        typeof row.seq === 'number' && typeof row.type === 'string' && typeof row.time === 'number'
+          ? {
+              seq: row.seq,
+              type: row.type,
+              time: row.time,
+              data: typeof row.data === 'string' ? (JSON.parse(row.data) as unknown) : row.data,
+            }
+          : undefined,
+      fileIdentityBeforeOpen: fileBeforeOpen,
+    });
+    assert.equal(oldResult.lastTurn.activity.state, 'failed');
+  } finally {
+    oldDb.close();
+  }
+
+  // 4. First list() and read() after atomic replacement MUST immediately see `idle` (zero cache poisoning).
+  const adapter = createDshAdapter({
+    executable: process.execPath,
+    args: [mockScript],
+    profile: dshHome,
+  });
+  try {
+    const listed = await adapter.list();
+    assert.equal(
+      listed.find((s) => s.nativeId === sessionId)?.activity?.state,
+      'idle',
+      'list() immediately after concurrent atomic replace must return idle without stale cache poisoning',
+    );
+    const detail = await adapter.read(sessionId);
+    assert.equal(detail.session.activity?.state, 'idle');
+    assert.equal(detail.lastFailure, undefined);
   } finally {
     await adapter.close!();
     await rm(root, { recursive: true, force: true });

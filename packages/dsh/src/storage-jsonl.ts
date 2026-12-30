@@ -257,6 +257,38 @@ export function extractFirstUserText(event: DshStoredEvent): string | undefined 
   return joined ? joined.slice(0, 160) : undefined;
 }
 
+export function summarizeStoredEvents(events: readonly DshStoredEvent[]): {
+  title?: string;
+  lastEventTime?: number;
+  lastTurn: DshLastTurnFact;
+  hasConversationActivity: boolean;
+} {
+  let explicit: string | undefined;
+  let fallback: string | undefined;
+  let lastEventTime: number | undefined;
+  let lastTurnEvent: DshStoredEvent | undefined;
+  let hasConversationActivity = false;
+  for (const ev of events) {
+    if (lastEventTime === undefined || ev.time > lastEventTime) lastEventTime = ev.time;
+    if (isConversationEventType(ev.type)) hasConversationActivity = true;
+    if (
+      (ev.type === 'turn/start' || ev.type === 'turn/end') &&
+      (!lastTurnEvent || ev.seq >= lastTurnEvent.seq)
+    ) {
+      lastTurnEvent = ev;
+    }
+    const t = extractTitleFromEvent(ev);
+    if (t) explicit = t;
+    if (!fallback) fallback = extractFirstUserText(ev);
+  }
+  return {
+    title: explicit ?? fallback,
+    lastEventTime,
+    lastTurn: lastTurnFactFromEvent(lastTurnEvent),
+    hasConversationActivity,
+  };
+}
+
 export function parseJsonlEvents(text: string): {
   header?: DshSessionHeader;
   events: DshStoredEvent[];

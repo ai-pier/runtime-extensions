@@ -46,7 +46,7 @@ WHERE segment_id = ? AND seq > ? AND seq < ? AND type IN ('turn/start', 'turn/en
 ORDER BY seq DESC
 LIMIT 1`;
 
-interface SqliteFileIdentity {
+export interface SqliteFileIdentity {
   readonly dev: bigint;
   readonly ino: bigint;
   readonly size: bigint;
@@ -65,7 +65,7 @@ interface CachedTailEntry {
   readonly needsCold: boolean;
 }
 
-function readSqliteFileIdentity(sqlitePath: string): SqliteFileIdentity | undefined {
+export function readSqliteFileIdentity(sqlitePath: string): SqliteFileIdentity | undefined {
   let mainStat;
   try {
     mainStat = statSync(sqlitePath, { bigint: true });
@@ -185,11 +185,14 @@ export function querySqliteLastTurnFact(params: {
   segments: readonly SqliteSegmentSlice[];
   coldCodec: number;
   decodeRow: (row: SqlRow) => DshStoredEvent | undefined;
+  /** File identity captured BEFORE opening `db` to prevent TOCTOU cache poisoning on atomic DB replace. */
+  fileIdentityBeforeOpen?: SqliteFileIdentity;
 }): { lastTurn: DshLastTurnFact; needsCold: boolean; scannedIncrementalOnly?: boolean } {
   const { db, sqlitePath, sessionId, segments, coldCodec, decodeRow } = params;
   const head = segments.at(-1);
   if (!head) return { lastTurn: { activity: { state: 'idle' } }, needsCold: false };
 
+  const fileBefore = params.fileIdentityBeforeOpen ?? readSqliteFileIdentity(sqlitePath);
   const headMaxRow = queryRows(
     db,
     'SELECT MAX(seq) AS max_seq FROM events WHERE segment_id = ? AND seq < ?',
@@ -197,19 +200,39 @@ export function querySqliteLastTurnFact(params: {
   )[0];
   const headMaxSeq = typeof headMaxRow?.max_seq === 'number' ? headMaxRow.max_seq : -1;
 
-  const file = readSqliteFileIdentity(sqlitePath);
   const cacheKey = `${sqlitePath}\0${sessionId}`;
-  const cached = file ? getCachedTail(cacheKey) : undefined;
+  const cached = fileBefore ? getCachedTail(cacheKey) : undefined;
   const sameInodeAndHead =
-    file !== undefined &&
+    fileBefore !== undefined &&
     cached !== undefined &&
-    cached.file.dev === file.dev &&
-    cached.file.ino === file.ino &&
+    cached.file.dev === fileBefore.dev &&
+    cached.file.ino === fileBefore.ino &&
     cached.headSegmentId === head.segmentId &&
     cached.headSegmentUuid === head.segmentUuid &&
     cached.segmentCount === segments.length;
 
-  if (sameInodeAndHead && headMaxSeq === cached.maxSeq && isSameFileVersion(cached.file, file)) {
+  const save = (lastTurn: DshLastTurnFact, needsCold: boolean) => {
+    const fileAfter = readSqliteFileIdentity(sqlitePath);
+    if (!fileBefore || !fileAfter || !isSameFileVersion(fileBefore, fileAfter)) {
+      tailCache.delete(cacheKey);
+      return;
+    }
+    setCachedTail(cacheKey, {
+      file: fileBefore,
+      headSegmentId: head.segmentId,
+      headSegmentUuid: head.segmentUuid,
+      segmentCount: segments.length,
+      maxSeq: headMaxSeq,
+      lastTurn,
+      needsCold,
+    });
+  };
+
+  if (
+    sameInodeAndHead &&
+    headMaxSeq === cached.maxSeq &&
+    isSameFileVersion(cached.file, fileBefore)
+  ) {
     return {
       lastTurn: cached.lastTurn,
       needsCold: cached.needsCold,
@@ -230,34 +253,15 @@ export function querySqliteLastTurnFact(params: {
         [head.segmentId, cached.maxSeq, head.endSeq, coldCodec],
       )[0];
       if (!coldDelta) {
-        setCachedTail(cacheKey, { ...cached, file, maxSeq: headMaxSeq });
+        save(cached.lastTurn, false);
         return { lastTurn: cached.lastTurn, needsCold: false, scannedIncrementalOnly: true };
       }
     } else if (deltaRow.codec !== coldCodec) {
       const updated = lastTurnFactFromEvent(decodeRow(deltaRow));
-      setCachedTail(cacheKey, {
-        ...cached,
-        file,
-        maxSeq: headMaxSeq,
-        lastTurn: updated,
-        needsCold: false,
-      });
+      save(updated, false);
       return { lastTurn: updated, needsCold: false, scannedIncrementalOnly: true };
     }
   }
-
-  const save = (lastTurn: DshLastTurnFact, needsCold: boolean) => {
-    if (!file) return;
-    setCachedTail(cacheKey, {
-      file,
-      headSegmentId: head.segmentId,
-      headSegmentUuid: head.segmentUuid,
-      segmentCount: segments.length,
-      maxSeq: headMaxSeq,
-      lastTurn,
-      needsCold,
-    });
-  };
 
   for (let i = segments.length - 1; i >= 0; i--) {
     const seg = segments[i]!;
