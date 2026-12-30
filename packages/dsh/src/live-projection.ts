@@ -17,6 +17,7 @@ import {
   type DshConfigOption,
   type DshPermissionResponse,
 } from './acp-protocol.ts';
+import { activityFromTurnStatus } from './storage-jsonl.ts';
 import { buildTurnRanges, type DshTranscriptSnapshot, type StoredToolBody } from './transcript.ts';
 
 export { applyLiveSessionUpdate, buildApprovalCard } from './live-updates.ts';
@@ -213,6 +214,44 @@ function appendLiveEntries(
   }
 }
 
+/**
+ * Single source of truth for projecting a DSH session's activity state across
+ * both directory listing (`list()`) and merged detail reads (`read()` / `lookup()`).
+ */
+export function projectSessionActivity(options: {
+  live?: LiveSessionState;
+  coldActivity?: Activity;
+  coldUpdatedAt?: string;
+  lastRangeStatus?: TurnSummary['status'];
+}): Activity {
+  const { live, coldActivity, coldUpdatedAt, lastRangeStatus } = options;
+  const activeTurn = live?.activeTurn;
+  const firstApproval = activeTurn?.approvals.values().next().value;
+  if (firstApproval) {
+    return { state: 'waiting-approval', since: firstApproval.createdAt };
+  }
+  if (activeTurn) {
+    return { state: 'running', since: activeTurn.startedAt };
+  }
+  if (lastRangeStatus !== undefined) {
+    return activityFromTurnStatus(lastRangeStatus);
+  }
+  if (coldActivity && coldUpdatedAt && (!live || coldUpdatedAt > live.updatedAt)) {
+    return coldActivity;
+  }
+  const lastLiveTurn = live?.completedTurns.at(-1);
+  if (lastLiveTurn) {
+    return activityFromTurnStatus(lastLiveTurn.status);
+  }
+  if (coldActivity && coldActivity.state !== 'idle') {
+    return coldActivity;
+  }
+  if (live?.lastFailure) {
+    return { state: 'failed' };
+  }
+  return coldActivity ?? { state: 'idle' };
+}
+
 export function mergeColdAndLive(
   nativeId: string,
   cold: DshTranscriptSnapshot | undefined,
@@ -398,20 +437,13 @@ export function mergeColdAndLive(
   const ranges = buildTurnRanges(messages, turnMeta);
   const activeTurn = live?.activeTurn;
   const approvals = activeTurn ? [...activeTurn.approvals.values()].map((a) => a.card) : [];
-  const firstApproval = activeTurn?.approvals.values().next().value;
   const lastRange = ranges.at(-1);
-  const activity: Activity = firstApproval
-    ? { state: 'waiting-approval', since: firstApproval.createdAt }
-    : activeTurn
-      ? { state: 'running', since: activeTurn.startedAt }
-      : lastRange?.status === 'interrupted'
-        ? { state: 'interrupted' }
-        : lastRange?.status === 'failed'
-          ? { state: 'failed' }
-          : lastRange?.status === 'completed'
-            ? { state: 'idle' }
-            : (cold?.session.activity ??
-              (live?.lastFailure ? { state: 'failed' } : { state: 'idle' }));
+  const activity = projectSessionActivity({
+    live,
+    coldActivity: cold?.session.activity,
+    coldUpdatedAt: cold?.session.updatedAt,
+    lastRangeStatus: lastRange?.status,
+  });
 
   const liveCatalog = live?.configOptions
     ? parseDshConfigOptions(live.configOptions, supportsImageInput)

@@ -133,9 +133,8 @@ export function buildPendingApproval(
       optionFor.always = alwaysId;
       choices.push('always');
     }
-    // Some sources only advertise an always-allow grant; expose it as the accept
-    // action rather than dropping the request.
-    if (!onceId && alwaysId) {
+    // Only collapse an always-only grant into `accept` when explicitly opted in.
+    if (!onceId && alwaysId && allowAlwaysAsAccept) {
       optionFor.accept = alwaysId;
       choices.push('accept');
     }

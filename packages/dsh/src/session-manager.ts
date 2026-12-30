@@ -30,6 +30,7 @@ import {
   enqueuePermissionRequest,
   formatPromptBlocks,
   probeDshModelsIsolated,
+  resolveLiveSettingValues,
   settlePromptError,
   settlePromptSuccess,
 } from './live-controls.ts';
@@ -355,23 +356,29 @@ export class DshSessionManager {
   ): Promise<Receipt> {
     this.assertOpen();
     assertSupportedStaticSettings(settings);
+    if (text.length === 0 && images.length === 0) {
+      throw new PierError('invalid_request', '消息内容不能为空。', 400);
+    }
     await this.validateCwd(cwd);
+    if (settings?.model || settings?.effort) {
+      if (!this.cachedCatalogOptions) {
+        await probeDshModelsIsolated(this.config, cwd, (opts) => this.recordCatalogTemplate(opts));
+      }
+      resolveLiveSettingValues(this.cachedCatalogOptions, settings, this.supportsImageInput);
+    }
     const client = await this.ensureClient(cwd);
+    formatPromptBlocks(text, images, client.capabilities.supportsImageInput);
     const createScope = options?.requestId ? { requestId: options.requestId } : undefined;
     const mcpServers = this.mcpServersFor(options?.pierMcp, createScope);
     const created = await client.newSession(cwd, mcpServers);
     const nativeId = assertValidDshNativeId(created.sessionId, 502);
-    if (options?.pierMcp && this.mcp) {
-      this.mcp.remember(nativeId, options.pierMcp, createScope);
-    }
     const session = this.upsertLiveSession(nativeId, cwd, text.trim().slice(0, 160));
     session.activatedOnClient = true;
     session.configOptions = created.configOptions;
     this.recordCatalogTemplate(created.configOptions);
     session.busy = true;
-    this.publish({ nativeId, scope: 'session' });
     try {
-      return await this.runPrompt(
+      const receipt = await this.runPrompt(
         client,
         session,
         text,
@@ -382,6 +389,21 @@ export class DshSessionManager {
         false,
         options?.requestId,
       );
+      if (options?.pierMcp && this.mcp) {
+        this.mcp.remember(nativeId, options.pierMcp, createScope);
+      }
+      this.publish({ nativeId, scope: 'session' });
+      return receipt;
+    } catch (error) {
+      if (!session.activeTurn) {
+        this.sessions.delete(nativeId);
+        await client.closeSession(nativeId).catch((closeError: unknown) => {
+          process.emitWarning(`DSH session/close cleanup failed: ${String(closeError)}`, {
+            code: 'DSH_ACP',
+          });
+        });
+      }
+      throw error;
     } finally {
       session.busy = false;
     }

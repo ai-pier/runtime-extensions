@@ -12,6 +12,7 @@ import {
 } from '@ai-pier/core';
 import { buildTurnRanges, type StoredToolBody, type TurnRange } from './pagination.ts';
 import type { DshStoredSessionData, DshStoredSessionMeta } from './storage.ts';
+import { activityFromTurnStatus, turnStatusFromEndReason } from './storage-jsonl.ts';
 
 export {
   buildHistoryPage,
@@ -138,48 +139,39 @@ function mapTurnEndStatus(
   status: TurnSummary['status'];
   failure?: SessionTurnFailure;
 } {
+  const status = turnStatusFromEndReason(reason);
   const rec = asRecord(reason);
   const kind = typeof rec?.kind === 'string' ? rec.kind : '';
-  switch (kind) {
-    case 'completed':
-    case 'max-tokens':
-    case 'forked':
-      return { status: 'completed' };
-    case 'aborted':
-    case 'interrupted':
-      return { status: 'interrupted' };
-    case 'blocked':
-      return {
-        status: 'failed',
-        failure: classifyTurnFailure({
-          code: 'turn_blocked',
-          text: 'DeepSeek Harness turn was blocked.',
-          observedAt,
-          agent: 'dsh',
-        }),
-      };
-    case 'error': {
-      const err = asRecord(rec?.error);
-      const message =
-        typeof err?.message === 'string' && err.message.trim()
-          ? err.message.trim()
-          : 'DeepSeek Harness turn failed.';
-      const code =
-        typeof err?.code === 'string' && err.code.trim() ? err.code.trim() : 'turn_failed';
-      return {
-        status: 'failed',
-        failure: classifyTurnFailure({
-          code,
-          text: message,
-          detail: err,
-          observedAt,
-          agent: 'dsh',
-        }),
-      };
-    }
-    default:
-      return { status: 'completed' };
+  if (kind === 'blocked') {
+    return {
+      status,
+      failure: classifyTurnFailure({
+        code: 'turn_blocked',
+        text: 'DeepSeek Harness turn was blocked.',
+        observedAt,
+        agent: 'dsh',
+      }),
+    };
   }
+  if (kind === 'error') {
+    const err = asRecord(rec?.error);
+    const message =
+      typeof err?.message === 'string' && err.message.trim()
+        ? err.message.trim()
+        : 'DeepSeek Harness turn failed.';
+    const code = typeof err?.code === 'string' && err.code.trim() ? err.code.trim() : 'turn_failed';
+    return {
+      status,
+      failure: classifyTurnFailure({
+        code,
+        text: message,
+        detail: err,
+        observedAt,
+        agent: 'dsh',
+      }),
+    };
+  }
+  return { status };
 }
 
 export function buildDshTranscript(
@@ -494,12 +486,7 @@ export function buildDshTranscript(
   const updatedAt = isoTime(updatedAtMs) ?? new Date(0).toISOString();
   const recencyAt = isoTime(recencyAtMs) ?? updatedAt;
   const lastRange = ranges.at(-1);
-  const activity: Activity =
-    lastRange?.status === 'failed'
-      ? { state: 'failed' }
-      : lastRange?.status === 'interrupted'
-        ? { state: 'interrupted' }
-        : { state: 'idle' };
+  const activity = activityFromTurnStatus(lastRange?.status);
 
   return {
     session: {
@@ -529,6 +516,6 @@ export function storedMetaToNativeSession(meta: DshStoredSessionMeta): NativeSes
     title: meta.title ?? '',
     cwd: meta.header.cwd ?? '',
     updatedAt,
-    activity: { state: 'idle' },
+    activity: meta.activity ?? { state: 'idle' },
   };
 }

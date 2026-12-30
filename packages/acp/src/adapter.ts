@@ -549,9 +549,15 @@ export function createAcpAdapter(options: AcpAdapterOptions): Adapter {
     async decideApproval(nativeId, key, decision) {
       const { turn, rpc } = find(nativeId);
       const pending = turn?.approvals.get(key);
-      const optionId = pending?.optionFor[decision];
-      if (!turn || !pending || !optionId || !rpc)
+      if (!turn || !pending || !rpc)
         throw new PierError('approval_stale', '原生审批已结束或执行实例已变更。', 409);
+      const optionId = pending.optionFor[decision];
+      if (!optionId)
+        throw new PierError(
+          'approval_choice_unsupported',
+          `当前原生审批不支持 "${decision}" 决策。`,
+          409,
+        );
       rpc.respond!(pending.requestId, { outcome: { outcome: 'selected', optionId } });
       turn.approvals.delete(key);
       publish({ nativeId, scope: 'session' });

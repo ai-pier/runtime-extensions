@@ -66,6 +66,7 @@ export function disconnectAllLiveSessions(
     if (turn.status === 'running') {
       turn.status = turn.cancelling ? 'interrupted' : 'failed';
       turn.completedAt = now;
+      session.updatedAt = now;
       const settledTurnId = turn.turnId;
       if (!turn.cancelling) {
         turn.failure = classifyTurnFailure({
@@ -159,47 +160,73 @@ export function assertSupportedStaticSettings(settings: ReplySettings | undefine
   }
 }
 
-export async function applyLiveSettings(
-  client: DshAcpClient,
-  session: LiveSessionState,
+/**
+ * Validate dynamic model and effort selections against a DSH config option catalog
+ * before issuing `session/new` or `session/set_config_option` mutations.
+ */
+export function resolveLiveSettingValues(
+  configOptions: readonly DshConfigOption[] | undefined,
   settings: ReplySettings | undefined,
-  onCatalogUpdate: (options: DshConfigOption[]) => void,
-): Promise<void> {
+  supportsImages: boolean,
+): { modelWireValue?: string; effortWireValue?: string } {
   assertSupportedStaticSettings(settings);
-  if (!settings || (!settings.model && !settings.effort)) return;
+  if (!settings || (!settings.model && !settings.effort)) return {};
+  const catalog = parseDshConfigOptions(configOptions, supportsImages);
+  let modelWireValue: string | undefined;
   if (settings.model) {
-    const catalog = parseDshConfigOptions(
-      session.configOptions,
-      client.capabilities.supportsImageInput,
-    );
-    const wireValue = catalog.modelValueByKey.get(settings.model);
-    if (!wireValue) {
+    modelWireValue = catalog.modelValueByKey.get(settings.model);
+    if (!modelWireValue) {
       throw new PierError(
         'reply_settings_invalid',
         `DeepSeek Harness 不支持所选模型：${settings.model}`,
         409,
       );
     }
-    const updated = await client.setConfigOption(session.nativeId, 'model', wireValue);
-    session.configOptions = updated.configOptions;
-    onCatalogUpdate(updated.configOptions);
   }
+  let effortWireValue: string | undefined;
   if (settings.effort) {
-    const catalog = parseDshConfigOptions(
-      session.configOptions,
-      client.capabilities.supportsImageInput,
-    );
-    const wireValue =
+    effortWireValue =
       catalog.effortValueByKey.get(settings.effort) ??
       catalog.effortValueByKey.get(settings.effort.toLowerCase());
-    if (wireValue === undefined) {
+    if (effortWireValue === undefined) {
       throw new PierError(
         'reply_settings_invalid',
         `DeepSeek Harness 当前模型不支持所选思考深度：${settings.effort}`,
         409,
       );
     }
-    const updated = await client.setConfigOption(session.nativeId, 'reasoning_effort', wireValue);
+  }
+  return { modelWireValue, effortWireValue };
+}
+
+export async function applyLiveSettings(
+  client: DshAcpClient,
+  session: LiveSessionState,
+  settings: ReplySettings | undefined,
+  onCatalogUpdate: (options: DshConfigOption[]) => void,
+): Promise<void> {
+  const initial = resolveLiveSettingValues(
+    session.configOptions,
+    settings,
+    client.capabilities.supportsImageInput,
+  );
+  if (!settings || (!settings.model && !settings.effort)) return;
+  if (initial.modelWireValue !== undefined) {
+    const updated = await client.setConfigOption(session.nativeId, 'model', initial.modelWireValue);
+    session.configOptions = updated.configOptions;
+    onCatalogUpdate(updated.configOptions);
+  }
+  if (settings.effort) {
+    const resolvedAfterModel = resolveLiveSettingValues(
+      session.configOptions,
+      { effort: settings.effort },
+      client.capabilities.supportsImageInput,
+    );
+    const updated = await client.setConfigOption(
+      session.nativeId,
+      'reasoning_effort',
+      resolvedAfterModel.effortWireValue!,
+    );
     session.configOptions = updated.configOptions;
     onCatalogUpdate(updated.configOptions);
   }
@@ -307,6 +334,7 @@ export function settlePromptError(
   const code = error instanceof PierError ? error.code : 'turn_failed';
   turn.status = turn.cancelling ? 'interrupted' : 'failed';
   turn.completedAt = completedAt;
+  session.updatedAt = completedAt;
   if (!turn.cancelling) {
     turn.failure = classifyTurnFailure({
       code,

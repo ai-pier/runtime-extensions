@@ -19,6 +19,7 @@ import {
   resolveDshConfig,
   type DshAdapterOptions,
 } from './config.ts';
+import { projectSessionActivity } from './live-projection.ts';
 import { DshSessionManager } from './session-manager.ts';
 import { listStoredSessions, readStoredSession } from './storage.ts';
 import {
@@ -147,14 +148,11 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
       }
       for (const live of manager.listLiveSessions()) {
         const existing = byId.get(live.nativeId);
-        const approvals = manager.inspectApprovals(live.nativeId);
-        const activeTurn = live.activeTurn;
-        const activity =
-          approvals.length > 0
-            ? { state: 'waiting-approval' as const, since: live.updatedAt }
-            : activeTurn
-              ? { state: 'running' as const, since: activeTurn.startedAt }
-              : (existing?.activity ?? { state: 'idle' as const });
+        const activity = projectSessionActivity({
+          live,
+          coldActivity: existing?.activity,
+          coldUpdatedAt: existing?.updatedAt,
+        });
         const updatedAt =
           existing && existing.updatedAt > live.updatedAt ? existing.updatedAt : live.updatedAt;
         byId.set(live.nativeId, {

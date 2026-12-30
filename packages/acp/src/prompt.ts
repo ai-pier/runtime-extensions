@@ -135,7 +135,7 @@ export function createPromptHandler({
       const rawId = (frame.params as { sessionId?: string } | undefined)?.sessionId;
       const entry = rawId ? managed.get(rawId) : undefined;
       const turn = entry?.turn;
-      const pending = buildPendingApproval(frame, entry?.info.cwd, label);
+      const pending = buildPendingApproval(frame, entry?.info.cwd, label, { includeAlways: true });
       if (!turn || turn.cancelling || !pending || entry?.rpc !== rpc) {
         rpc.respond!(id, cancelled);
         return;

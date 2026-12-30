@@ -12,7 +12,7 @@ import {
 import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { z } from 'zod';
-import { PierError } from '@ai-pier/core';
+import { PierError, type Activity, type TurnSummary } from '@ai-pier/core';
 import { isValidDshNativeId } from './config.ts';
 import { decompressMultiFrameZstd } from './zstd-frames.ts';
 
@@ -51,8 +51,47 @@ export interface DshStoredSessionMeta {
   readonly eventCount: number;
   readonly lastEventTime?: number;
   readonly title?: string;
+  readonly activity?: Activity;
   readonly filePath?: string;
   readonly revision: string;
+}
+
+export function turnStatusFromEndReason(reason: unknown): TurnSummary['status'] {
+  const kind =
+    reason && typeof reason === 'object' && !Array.isArray(reason)
+      ? (reason as { kind?: unknown }).kind
+      : undefined;
+  switch (kind) {
+    case 'completed':
+    case 'max-tokens':
+    case 'forked':
+      return 'completed';
+    case 'aborted':
+    case 'interrupted':
+      return 'interrupted';
+    case 'blocked':
+    case 'error':
+      return 'failed';
+    default:
+      return 'completed';
+  }
+}
+
+export function activityFromTurnStatus(status: TurnSummary['status'] | undefined): Activity {
+  if (status === 'failed') return { state: 'failed' };
+  if (status === 'interrupted') return { state: 'interrupted' };
+  return { state: 'idle' };
+}
+
+export function activityFromLastTurnEvent(
+  event: Pick<DshStoredEvent, 'type' | 'data'> | undefined,
+): Activity {
+  if (!event || event.type !== 'turn/end') return { state: 'idle' };
+  const reason =
+    event.data && typeof event.data === 'object' && !Array.isArray(event.data)
+      ? (event.data as { reason?: unknown }).reason
+      : undefined;
+  return activityFromTurnStatus(turnStatusFromEndReason(reason));
 }
 
 export interface DshStoredSessionData {
@@ -182,6 +221,7 @@ export function parseJsonlEvents(text: string): {
   events: DshStoredEvent[];
   lastEventTime?: number;
   title?: string;
+  activity: Activity;
 } {
   const lines = text.split('\n');
   const completeCount = Math.max(0, lines.length - 1);
@@ -190,6 +230,7 @@ export function parseJsonlEvents(text: string): {
   let lastEventTime: number | undefined;
   let explicitTitle: string | undefined;
   let fallbackTitle: string | undefined;
+  let lastTurnEvent: DshStoredEvent | undefined;
   let totalBytes = 0;
 
   for (let i = 0; i < completeCount; i++) {
@@ -225,11 +266,18 @@ export function parseJsonlEvents(text: string): {
     };
     events.push(ev);
     lastEventTime = ev.time;
+    if (ev.type === 'turn/start' || ev.type === 'turn/end') lastTurnEvent = ev;
     const title = extractTitleFromEvent(ev);
     if (title) explicitTitle = title;
     if (!fallbackTitle) fallbackTitle = extractFirstUserText(ev);
   }
-  return { header, events, lastEventTime, title: explicitTitle ?? fallbackTitle };
+  return {
+    header,
+    events,
+    lastEventTime,
+    title: explicitTitle ?? fallbackTitle,
+    activity: activityFromLastTurnEvent(lastTurnEvent),
+  };
 }
 
 /**
