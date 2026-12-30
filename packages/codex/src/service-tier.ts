@@ -133,6 +133,9 @@ export function validateCodexNativeServiceTier(
 ): string | undefined {
   const raw = (settings as ReplySettingsWithServiceTier | undefined)?.serviceTier;
   if (raw === undefined) return undefined;
+  if (catalog.controls?.serviceTier === false) {
+    throw new PierError('reply_settings_unavailable', '该会话的这项设置由原生客户端管理。', 409);
+  }
   const normalized = normalizeCodexServiceTierId(raw);
   if (!normalized) {
     throw new PierError('reply_settings_invalid', '原生客户端当前不支持所选速度档位。', 409);
@@ -347,7 +350,9 @@ export async function resolveCodexReplySettings(params: {
   if (!params.isProxy && (settings?.model || settings?.effort || hasRawServiceTier(settings))) {
     const catalog = await params.loadNativeCatalog();
     if (settings?.model || settings?.effort) {
-      validateReplySettings(catalog, settings, params.hasImages);
+      const { serviceTier: _ignoredServiceTier, ...modelAndEffortSettings } =
+        settings as ReplySettingsWithServiceTier;
+      validateReplySettings(catalog, modelAndEffortSettings, params.hasImages);
     }
     validatedNativeServiceTier = validateCodexNativeServiceTier(catalog, settings);
   }
