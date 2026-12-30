@@ -1,7 +1,10 @@
 import { once } from 'node:events';
-import { relative, sep } from 'node:path';
+import { statSync } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
+import { join, relative, sep } from 'node:path';
 import { channel } from 'node:diagnostics_channel';
 import { watch as chokidarWatch, type FSWatcher } from 'chokidar';
+import { LRUCache } from 'lru-cache';
 import type { NativeChange } from '@ai-pier/core';
 import {
   invalidateAnnotationCache,
@@ -31,6 +34,107 @@ export interface ObserveAgyFilesOptions {
   retryDelaysMs?: readonly number[];
   /** Watcher factory override; regression tests inject synthetic watchers. */
   watchFactory?: AgyWatchFactory;
+}
+
+const WATCH_KNOWN_FILES_MAX = 4096;
+
+interface FileMetaSignature {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}
+
+function sameMaterialFileMeta(prev: FileMetaSignature, next: FileMetaSignature): boolean {
+  return (
+    prev.dev === next.dev &&
+    prev.ino === next.ino &&
+    prev.size === next.size &&
+    prev.mtimeNs === next.mtimeNs
+  );
+}
+
+async function seedFlatDirBaseline(
+  dir: string,
+  pattern: RegExp,
+  knownFiles: LRUCache<string, FileMetaSignature>,
+): Promise<void> {
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EACCES') return;
+    throw error;
+  }
+  await Promise.all(
+    entries.map(async (name) => {
+      if (!pattern.test(name)) return;
+      const filePath = join(dir, name);
+      if (knownFiles.peek(filePath)) return;
+      try {
+        const st = await stat(filePath, { bigint: true });
+        if (!st.isFile() || knownFiles.peek(filePath)) return;
+        knownFiles.set(filePath, {
+          dev: st.dev,
+          ino: st.ino,
+          size: st.size,
+          mtimeNs: st.mtimeNs,
+          ctimeNs: st.ctimeNs,
+        });
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EACCES') return;
+        throw error;
+      }
+    }),
+  );
+}
+
+async function seedBrainTranscriptBaseline(
+  profile: string,
+  knownFiles: LRUCache<string, FileMetaSignature>,
+): Promise<void> {
+  const brainDir = join(profile, 'brain');
+  let entries: string[];
+  try {
+    entries = await readdir(brainDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EACCES') return;
+    throw error;
+  }
+  for (let i = 0; i < entries.length; i += 24) {
+    await Promise.all(
+      entries.slice(i, i + 24).map(async (sessionId) => {
+        if (!sessionIdPattern.test(sessionId)) return;
+        const filePath = join(
+          brainDir,
+          sessionId,
+          '.system_generated',
+          'logs',
+          'transcript_full.jsonl',
+        );
+        if (knownFiles.peek(filePath)) return;
+        try {
+          const st = await stat(filePath, { bigint: true });
+          if (!st.isFile() || knownFiles.peek(filePath)) return;
+          knownFiles.set(filePath, {
+            dev: st.dev,
+            ino: st.ino,
+            size: st.size,
+            mtimeNs: st.mtimeNs,
+            ctimeNs: st.ctimeNs,
+          });
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EACCES') return;
+          throw error;
+        }
+      }),
+    );
+  }
 }
 
 function watchErrorCode(error: unknown): string {
@@ -64,9 +168,44 @@ export async function observeAgyFiles(
   let releaseAnnotationWatch: (() => void) | undefined;
   let retryIndex = 0;
   let generation = 0;
+  const knownFiles = new LRUCache<string, FileMetaSignature>({ max: WATCH_KNOWN_FILES_MAX });
 
   const emit = (nativeId: string, scope: NativeChange['scope']) => {
     if (!closed && sessionIdPattern.test(nativeId)) publish({ nativeId, scope });
+  };
+  const shouldEmitFileEvent = (event: string, filePath: string): boolean => {
+    if (event === 'unlink') {
+      knownFiles.delete(filePath);
+      return true;
+    }
+    let st;
+    try {
+      st = statSync(filePath, { bigint: true, throwIfNoEntry: false });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EACCES') {
+        knownFiles.delete(filePath);
+        return true;
+      }
+      throw error;
+    }
+    if (!st) {
+      knownFiles.delete(filePath);
+      return true;
+    }
+    const next: FileMetaSignature = {
+      dev: st.dev,
+      ino: st.ino,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+    };
+    const prev = knownFiles.get(filePath);
+    if (prev && sameMaterialFileMeta(prev, next)) {
+      return false;
+    }
+    knownFiles.set(filePath, next);
+    return true;
   };
   const scheduleSummaryChange = () => {
     if (closed || !options.onSummaryChange || summaryTimer) return;
@@ -99,12 +238,12 @@ export async function observeAgyFiles(
     }
     if (top === 'presence' && second) {
       const match = lockFilePattern.exec(second);
-      if (match) emit(match[1], 'session');
+      if (match && shouldEmitFileEvent(event, filePath)) emit(match[1], 'session');
       return;
     }
     if (top === 'annotations' && second) {
       const match = annotationFilePattern.exec(second);
-      if (match) {
+      if (match && shouldEmitFileEvent(event, filePath)) {
         invalidateAnnotationTitle(profile, match[1], event);
         emit(match[1], 'session');
       }
@@ -112,7 +251,9 @@ export async function observeAgyFiles(
     }
     if (top === 'conversations' && second) {
       const match = dbFilePattern.exec(second);
-      if (match) emit(match[1], event === 'change' ? 'messages' : 'session');
+      if (match && shouldEmitFileEvent(event, filePath)) {
+        emit(match[1], event === 'change' ? 'messages' : 'session');
+      }
       return;
     }
     if (
@@ -122,7 +263,9 @@ export async function observeAgyFiles(
       fourth === 'logs' &&
       fifth === 'transcript_full.jsonl'
     ) {
-      emit(second, event === 'change' ? 'messages' : 'session');
+      if (shouldEmitFileEvent(event, filePath)) {
+        emit(second, event === 'change' ? 'messages' : 'session');
+      }
     }
   }
 
@@ -228,6 +371,12 @@ export async function observeAgyFiles(
     if (!releaseAnnotationWatch) {
       releaseAnnotationWatch = registerAnnotationProfileWatch(profile);
     }
+    await Promise.all([
+      seedFlatDirBaseline(join(profile, 'presence'), lockFilePattern, knownFiles),
+      seedFlatDirBaseline(join(profile, 'annotations'), annotationFilePattern, knownFiles),
+      seedFlatDirBaseline(join(profile, 'conversations'), dbFilePattern, knownFiles),
+      seedBrainTranscriptBaseline(profile, knownFiles),
+    ]);
   }
 
   await startWatch();

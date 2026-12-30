@@ -1,8 +1,10 @@
 import { open, realpath, stat } from 'node:fs/promises';
 import { basename, join, relative, sep } from 'node:path';
+import { LRUCache } from 'lru-cache';
 import { normalizeWaiting, type Activity, type ActivityWaitItem } from '@ai-pier/core';
 import { mtimeNsToMs, summary, type FullThread, type Thread } from './protocol.ts';
 import { CodexNativeGroupResolver } from './native-groups.ts';
+import type { RolloutReconcileIndex } from './rollout-reconcile-index.ts';
 import { heldCodexWriters } from './writer-locks.ts';
 import {
   childThreadWaitItems,
@@ -147,10 +149,13 @@ function freshOpenTurn(t: Thread, fact: TailFact | undefined): fact is TailFact 
   return Number.isFinite(at) && Date.now() - at <= WORKING_FRESH_MS;
 }
 
-export async function rolloutFile(home: string, t: Thread) {
+const TAIL_CACHE_MAX = 2048;
+
+export async function rolloutFile(home: string, t: Thread, resolvedHome?: string) {
   if (!t.path || !/^[\w-]+$/.test(t.id)) return undefined;
   const path = await realpath(t.path);
-  const parts = relative(await realpath(home), path).split(sep);
+  const homeRoot = resolvedHome ?? (await realpath(home));
+  const parts = relative(homeRoot, path).split(sep);
   if (!['sessions', 'archived_sessions'].includes(parts[0])) return undefined;
   const name = basename(path, '.jsonl');
   if (basename(path) !== name + '.jsonl') return undefined;
@@ -164,11 +169,23 @@ export async function rolloutFile(home: string, t: Thread) {
 
 export class ActivityReader {
   private readonly home: string;
-  private readonly cache = new Map<string, { revision: string; scan: TailScan }>();
+  private resolvedHome: string | undefined;
+  private readonly rolloutIndex: RolloutReconcileIndex | undefined;
+  private readonly cache = new LRUCache<string, { revision: string; scan: TailScan }>({
+    max: TAIL_CACHE_MAX,
+  });
   private readonly nativeGroups: CodexNativeGroupResolver;
-  constructor(home: string) {
+  constructor(home: string, rolloutIndex?: RolloutReconcileIndex) {
     this.home = home;
+    this.rolloutIndex = rolloutIndex;
     this.nativeGroups = new CodexNativeGroupResolver(home);
+  }
+
+  private async getResolvedHome(): Promise<string> {
+    if (!this.resolvedHome) {
+      this.resolvedHome = await realpath(this.home);
+    }
+    return this.resolvedHome;
   }
 
   resolveNativeGroups(t: Thread) {
@@ -246,10 +263,17 @@ export class ActivityReader {
 
   private async readTail(t: Thread): Promise<TailScan | undefined> {
     try {
-      const file = await rolloutFile(this.home, t);
+      const homeRoot = await this.getResolvedHome();
+      let file = await rolloutFile(this.home, t, homeRoot);
+      if (!file && !t.path && this.rolloutIndex) {
+        const discovered = await this.rolloutIndex.findPathById(t.id);
+        if (discovered) {
+          file = await rolloutFile(this.home, { ...t, path: discovered }, homeRoot);
+        }
+      }
       if (!file) return;
       const st = await stat(file, { bigint: true });
-      const revision = [st.ino, st.size, st.mtimeNs].join('.');
+      const revision = [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join('.');
       const cached = this.cache.get(file);
       if (cached?.revision === revision) return cached.scan;
       const handle = await open(file, 'r');

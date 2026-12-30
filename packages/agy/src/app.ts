@@ -49,6 +49,12 @@ import {
 } from './store.ts';
 import { groupChildrenByParent, resolveSessionWaitItems } from './wait-tracker.ts';
 import { projectAgySnapshot } from './progress.ts';
+import {
+  attachTailBeforeCursor,
+  readRecentOrFullSnapshot,
+  tryReadRecentTailWindow,
+  withResolvedTailCursor,
+} from './transcript-tail-reader.ts';
 import { observeAgyFiles } from './watch.ts';
 
 import { createAppModelCache, mergeAppModels, resolveAppModelSlug } from './app-models.ts';
@@ -273,13 +279,13 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       healthTracker.probe(),
     ]);
     const isRunning = isNativeSessionRunning(session, writers);
-    const settledSnapshot = hasActivePendingTurn(nativeId, isRunning)
-      ? await snapshotFor(nativeId, { isRunning, bypassCache })
-      : undefined;
-    const [snapshot, waiting] = await Promise.all([
-      settledSnapshot
-        ? Promise.resolve(settledSnapshot)
-        : snapshotFor(nativeId, { isRunning, bypassCache }),
+    const hasPending = hasActivePendingTurn(nativeId, isRunning);
+    const tail = await tryReadRecentTailWindow(profile, nativeId, selection, !hasPending);
+    const snapshot =
+      tail?.snapshot ??
+      (hasPending ? await snapshotFor(nativeId, { isRunning, bypassCache }) : undefined);
+    const [resolvedSnapshot, waiting] = await Promise.all([
+      snapshot ?? snapshotFor(nativeId, { isRunning, bypassCache }),
       waitingForSession(session, undefined, isRunning),
     ]);
     const activity = activityFor(session, writers, waiting);
@@ -291,14 +297,14 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       page,
       observation,
       activity: currentActivity,
-    } = projectAgySnapshot(nativeId, snapshot, activity, selection);
+    } = projectAgySnapshot(nativeId, resolvedSnapshot, activity, selection);
 
     const detail = buildAgyAppDetail({
       session,
       access,
       activity: currentActivity,
-      page,
-      snapshot,
+      page: attachTailBeforeCursor(nativeId, page, tail),
+      snapshot: resolvedSnapshot,
     });
 
     return { detail, ...(observation && { history: observation }) };
@@ -409,7 +415,11 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     async readHistory(nativeId: string, request: HistoryRequest): Promise<NativeHistoryPage> {
       const session = await requireSession(nativeId);
       const snapshot = await snapshotFor(nativeId);
-      return buildHistoryPage({ nativeId: session.nativeId, cwd: session.cwd }, snapshot, request);
+      return buildHistoryPage(
+        { nativeId: session.nativeId, cwd: session.cwd },
+        snapshot,
+        withResolvedTailCursor(nativeId, request, snapshot),
+      );
     },
     async readToolBody(nativeId: string, ref: ToolBodyRef): Promise<NativeToolBody> {
       const session = await requireSession(nativeId);
@@ -427,8 +437,10 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       if (!health?.canSend) {
         throw new PierError('session_read_only', readOnlyReason, 409);
       }
-      const snapshot = await snapshotFor(nativeId);
-      return discoverModels(snapshot.lastReplyModel, readOptions);
+      const snapshot = await readRecentOrFullSnapshot(profile, nativeId, 2, () =>
+        snapshotFor(nativeId),
+      );
+      return discoverModels(snapshot?.lastReplyModel, readOptions);
     },
     async send(
       nativeId: string,
@@ -447,7 +459,10 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       if (!health?.canSend) {
         throw new PierError('session_read_only', readOnlyReason, 409);
       }
-      const snapshot = (await readTranscriptSnapshot(profile, nativeId)) ?? emptySnapshot();
+      const snapshot =
+        (await readRecentOrFullSnapshot(profile, nativeId, 2, () =>
+          readTranscriptSnapshot(profile, nativeId),
+        )) ?? emptySnapshot();
       const hasImages = Boolean(images?.length);
       let model: string | undefined;
       if (!isSteer && settings && (settings.model || settings.effort || settings.permissionMode)) {

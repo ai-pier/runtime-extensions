@@ -20,6 +20,11 @@ import {
 import { agyFullAccessModeId, currentSelection, type AcpSessionUpdate } from './protocol.ts';
 import { projectAgySnapshot } from './progress.ts';
 import {
+  attachTailBeforeCursor,
+  tryReadRecentTailWindow,
+  withResolvedTailCursor,
+} from './transcript-tail-reader.ts';
+import {
   buildAgyProseDetail,
   buildHistoryPage,
   listActiveChildSummaries,
@@ -310,13 +315,19 @@ export function createHistory({
     const bypassCache =
       selection && !('observe' in selection) ? selection.bypassCache === true : false;
     const session = await resolveStoredOrRpcSession(nativeId);
+    const entry = managed.get(nativeId);
+    const tail = await tryReadRecentTailWindow(
+      profile,
+      nativeId,
+      selection,
+      !entry?.forked && !entry?.activeTurn,
+    );
     const writersPromise = checkWriters(profile, [nativeId]);
     const [snapshot, writers, waiting] = await Promise.all([
-      snapshotFor(session, bypassCache),
+      tail ? Promise.resolve(tail.snapshot) : snapshotFor(session, bypassCache),
       writersPromise,
       writersPromise.then((active) => waitingForSession(session, active.has(session.nativeId))),
     ]);
-    const entry = managed.get(nativeId);
     pruneStaleApprovals(entry);
     const hasHistory =
       snapshot.messages.length > 0 ||
@@ -370,7 +381,7 @@ export function createHistory({
       },
       access,
       canFork,
-      ...page,
+      ...attachTailBeforeCursor(nativeId, page, tail),
       ...(snapshot.lastReplyModel && { lastReplyModel: snapshot.lastReplyModel }),
       ...(replySelection && { replySelection }),
       canReview: approvals.length > 0,
@@ -558,7 +569,11 @@ export function createHistory({
     async readHistory(nativeId: string, request: HistoryRequest): Promise<NativeHistoryPage> {
       const session = await resolveStoredOrRpcSession(nativeId);
       const snapshot = await snapshotFor(session);
-      return buildHistoryPage({ nativeId: session.nativeId, cwd: session.cwd }, snapshot, request);
+      return buildHistoryPage(
+        { nativeId: session.nativeId, cwd: session.cwd },
+        snapshot,
+        withResolvedTailCursor(nativeId, request, snapshot),
+      );
     },
     async readToolBody(nativeId: string, ref: ToolBodyRef): Promise<NativeToolBody> {
       const session = await resolveStoredOrRpcSession(nativeId);

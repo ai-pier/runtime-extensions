@@ -244,9 +244,20 @@ export async function mergeReconciledThreads(
   resolveAuthoritative: (nativeId: string) => Promise<Thread | undefined>,
 ): Promise<Thread[]> {
   const uniqueIndexed = await reconcileListedThreads(indexedThreads, resolveAuthoritative);
+  const diskPathById = new Map<string, string>();
+  for (const entry of diskThreads) {
+    if (entry.path && !diskPathById.has(entry.id)) {
+      diskPathById.set(entry.id, entry.path);
+    }
+  }
+  const hydratedIndexed = uniqueIndexed.map((entry) => {
+    if (entry.path) return entry;
+    const diskPath = diskPathById.get(entry.id);
+    return diskPath ? { ...entry, path: diskPath } : entry;
+  });
   const indexedIds = new Set(indexedThreads.map((entry) => entry.id));
   const unindexedDisk = diskThreads.filter((entry) => !indexedIds.has(entry.id));
-  if (unindexedDisk.length === 0) return uniqueIndexed;
+  if (unindexedDisk.length === 0) return hydratedIndexed;
   const uniqueUnindexed = await reconcileListedThreads(unindexedDisk, resolveAuthoritative);
-  return [...uniqueIndexed, ...uniqueUnindexed];
+  return [...hydratedIndexed, ...uniqueUnindexed];
 }

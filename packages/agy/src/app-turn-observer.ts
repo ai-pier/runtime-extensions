@@ -21,6 +21,7 @@ import {
   type TranscriptSnapshot,
 } from './store.ts';
 import type { RawTranscriptRow } from './transcript.ts';
+import { readTranscriptTailWindow } from './transcript-tail-reader.ts';
 
 const BASELINE_CONCURRENCY = 16;
 const INITIAL_TAIL_WINDOW_BYTES = 64 * 1024;
@@ -283,7 +284,10 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
           // Sample transcript FIRST, then session/writer/waiting status so an
           // old IDLE session row can never be paired with a newly written turn.
           const rawSnapshot =
-            (await readTranscriptSnapshot(deps.profile, nativeId)) ?? emptySnapshot();
+            (await readTranscriptTailWindow(deps.profile, nativeId, { recentTurns: 4 }))
+              ?.snapshot ??
+            (await readTranscriptSnapshot(deps.profile, nativeId)) ??
+            emptySnapshot();
           if (deps.isClosed() || !deps.hasListeners()) return;
 
           const session = await deps.lookupSession(nativeId);
