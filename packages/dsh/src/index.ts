@@ -21,9 +21,8 @@ import {
 } from './config.ts';
 import { projectSessionActivity } from './live-projection.ts';
 import { DshSessionManager } from './session-manager.ts';
-import { listStoredSessions, readStoredSession } from './storage.ts';
+import { listStoredSessions, readStoredSessionMeta, readStoredTranscript } from './storage.ts';
 import {
-  buildDshTranscript,
   buildHistoryPage,
   projectTranscriptPage,
   resolveStoredToolBody,
@@ -56,6 +55,7 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
     source: explicitSource,
     requestTimeoutMs,
     interruptTimeoutMs,
+    idleTimeoutMs,
     ...rawOptions
   } = options;
   const resolved = resolveDshConfig({ ...rawOptions, ...(extraEnv ? { env: extraEnv } : {}) }, env);
@@ -64,6 +64,7 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
     ...(explicitSource && { source: explicitSource }),
     ...(requestTimeoutMs !== undefined && { requestTimeoutMs }),
     ...(interruptTimeoutMs !== undefined && { interruptTimeoutMs }),
+    ...(idleTimeoutMs !== undefined && { idleTimeoutMs }),
   };
   const listeners = new Set<(hint: NativeChange) => void>();
   const stopWatchers = new Set<() => Promise<void>>();
@@ -97,15 +98,15 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
 
   const resolveCombined = (nativeId: string, readOptions?: AdapterDetailReadOptions) => {
     assertValidDshNativeId(nativeId);
-    const stored = readStoredSession(config, nativeId);
-    const cold = stored
-      ? buildDshTranscript(stored, { proseOnly: readOptions?.proseOnly })
-      : undefined;
+    const cold = readStoredTranscript(config, nativeId, {
+      proseOnly: readOptions?.proseOnly,
+      bypassCache: readOptions?.bypassCache,
+    });
     const merged = manager.mergeWithLive(nativeId, cold);
     if (!merged) {
       throw new PierError('session_not_found', '没有找到这段 DeepSeek Harness 会话。', 404);
     }
-    return merged;
+    return { merged, cold };
   };
 
   return {
@@ -173,9 +174,9 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
     async locate(nativeId: string): Promise<Pick<NativeSession, 'nativeId' | 'cwd'>> {
       assertOpen();
       assertValidDshNativeId(nativeId);
-      const stored = readStoredSession(config, nativeId);
-      if (stored) {
-        return { nativeId: stored.meta.id, cwd: stored.meta.header.cwd ?? '' };
+      const meta = readStoredSessionMeta(config, nativeId);
+      if (meta) {
+        return { nativeId: meta.id, cwd: meta.header.cwd ?? '' };
       }
       const live = manager.getSession(nativeId);
       if (live) {
@@ -186,13 +187,33 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
 
     async lookup(nativeId: string): Promise<NativeSession> {
       assertOpen();
-      const merged = resolveCombined(nativeId);
-      return { ...merged.snapshot.session, activity: merged.activity };
+      assertValidDshNativeId(nativeId);
+      const meta = readStoredSessionMeta(config, nativeId);
+      const live = manager.getSession(nativeId);
+      if (!meta && !live) {
+        throw new PierError('session_not_found', '没有找到这段 DeepSeek Harness 会话。', 404);
+      }
+      const existing = meta ? storedMetaToNativeSession(meta) : undefined;
+      if (!live) return existing!;
+      const activity = projectSessionActivity({
+        live,
+        coldLastTurn: meta?.lastTurn,
+      });
+      const updatedAt =
+        existing && existing.updatedAt > live.updatedAt ? existing.updatedAt : live.updatedAt;
+      return {
+        nativeId: live.nativeId,
+        title: existing?.title || live.title,
+        cwd: existing?.cwd || live.cwd,
+        updatedAt,
+        recencyAt: live.recencyAt || updatedAt,
+        activity,
+      };
     },
 
     async read(nativeId: string, readOptions?: AdapterDetailReadOptions): Promise<NativeDetail> {
       assertOpen();
-      const merged = resolveCombined(nativeId, readOptions);
+      const { merged } = resolveCombined(nativeId, readOptions);
       const installed = await checkCliInstalled();
       const page = projectTranscriptPage(nativeId, merged.snapshot, readOptions);
       const hasApprovals = merged.approvals.length > 0;
@@ -227,7 +248,7 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
 
     async readHistory(nativeId: string, request: HistoryRequest): Promise<NativeHistoryPage> {
       assertOpen();
-      const merged = resolveCombined(nativeId);
+      const { merged } = resolveCombined(nativeId);
       return buildHistoryPage(
         { nativeId: merged.snapshot.session.nativeId, cwd: merged.snapshot.session.cwd },
         merged.snapshot,
@@ -237,7 +258,7 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
 
     async readToolBody(nativeId: string, ref: ToolBodyRef): Promise<NativeToolBody> {
       assertOpen();
-      const merged = resolveCombined(nativeId);
+      const { merged } = resolveCombined(nativeId);
       return resolveStoredToolBody(
         { nativeId: merged.snapshot.session.nativeId, cwd: merged.snapshot.session.cwd },
         merged.snapshot,
@@ -252,7 +273,7 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
 
     async replyModels(nativeId: string) {
       assertOpen();
-      const merged = resolveCombined(nativeId);
+      const { merged } = resolveCombined(nativeId);
       return manager.replyModels(
         nativeId,
         merged.snapshot.session.cwd,
@@ -267,11 +288,9 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
 
     async send(nativeId, text, images = [], settings, context) {
       assertOpen();
-      const merged = resolveCombined(nativeId);
-      const stored = readStoredSession(config, nativeId);
-      const coldTranscript = stored ? buildDshTranscript(stored) : undefined;
-      const coldTurnCount = coldTranscript ? coldTranscript.ranges.length : 0;
-      const persistedMaxTurnNumber = coldTranscript ? coldTranscript.maxPersistedTurnNumber : 0;
+      const { merged, cold } = resolveCombined(nativeId);
+      const coldTurnCount = cold ? cold.ranges.length : 0;
+      const persistedMaxTurnNumber = cold ? cold.maxPersistedTurnNumber : 0;
       return manager.send(
         nativeId,
         merged.snapshot.session.cwd,
@@ -282,7 +301,7 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
         context,
         coldTurnCount,
         persistedMaxTurnNumber,
-        Boolean(stored),
+        Boolean(cold),
       );
     },
 

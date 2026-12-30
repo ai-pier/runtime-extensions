@@ -196,6 +196,13 @@ export class DshAcpClient {
     } catch (error) {
       const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
       if (code === 'ENOENT') throw cliNotInstalledError();
+      if (code === 'EACCES' || code === 'EPERM') {
+        throw new PierError(
+          'dsh_unavailable',
+          'DeepSeek Harness 可执行文件缺少执行权限，请检查权限配置。',
+          503,
+        );
+      }
       throw new PierError('dsh_unavailable', '无法启动 DeepSeek Harness ACP 服务。', 503);
     }
 
@@ -223,6 +230,22 @@ export class DshAcpClient {
     }).catch((error: unknown) => {
       const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
       if (code === 'ENOENT') throw cliNotInstalledError();
+      if (code === 'EACCES' || code === 'EPERM') {
+        throw new PierError(
+          'dsh_unavailable',
+          'DeepSeek Harness 可执行文件缺少执行权限，请检查权限配置。',
+          503,
+        );
+      }
+      const msg = error instanceof Error ? error.message : '';
+      if (msg.startsWith('startup_exit:')) {
+        const detail = msg.slice('startup_exit:'.length);
+        throw new PierError(
+          'dsh_unavailable',
+          `DeepSeek Harness ACP 启动异常退出（${detail}），请检查本机 dsh 安装与登录状态。`,
+          503,
+        );
+      }
       throw new PierError('dsh_unavailable', '无法启动 DeepSeek Harness ACP 服务。', 503);
     });
 

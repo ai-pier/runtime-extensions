@@ -48,9 +48,26 @@ export function formatPromptBlocks(
   return blocks;
 }
 
+function formatSafeDisconnectReason(reason: string | undefined): string {
+  if (!reason) return 'DeepSeek Harness ACP 连接已断开，重新发送消息将自动恢复会话。';
+  if (reason.startsWith('exit_code:')) {
+    const code = reason.slice('exit_code:'.length);
+    return `DeepSeek Harness ACP 子进程已退出（退出码 ${code}），重新发送消息将自动恢复会话。`;
+  }
+  if (reason.startsWith('signal:')) {
+    const sig = reason.slice('signal:'.length);
+    return `DeepSeek Harness ACP 子进程因信号 ${sig} 终止，重新发送消息将自动恢复会话。`;
+  }
+  if (reason === 'stdout_stream_error' || reason === 'stdin_stream_error') {
+    return 'DeepSeek Harness ACP 通信通道异常中断，重新发送消息将自动恢复会话。';
+  }
+  return 'DeepSeek Harness ACP 连接已断开，重新发送消息将自动恢复会话。';
+}
+
 export function disconnectAllLiveSessions(
   sessions: Iterable<LiveSessionState>,
   publish: (change: NativeChange) => void,
+  reason?: string,
 ): void {
   const nowMs = Date.now();
   const now = new Date(nowMs).toISOString();
@@ -75,7 +92,7 @@ export function disconnectAllLiveSessions(
       if (!turn.cancelling) {
         turn.failure = classifyTurnFailure({
           code: 'dsh_disconnected',
-          text: 'DeepSeek Harness ACP 连接已断开。',
+          text: formatSafeDisconnectReason(reason),
           observedAt: now,
           agent: 'dsh',
         });
@@ -216,6 +233,12 @@ export function currentEffortWireValue(
  * Validate dynamic model and effort selections against a DSH config option catalog
  * before issuing `session/new` or `session/set_config_option` mutations.
  */
+function formatAllowedChoices(items: readonly string[]): string {
+  if (items.length === 0) return '';
+  const shown = items.slice(0, 8).join(', ');
+  return items.length > 8 ? `（可选：${shown} 等 ${items.length} 项）` : `（可选：${shown}）`;
+}
+
 export function resolveLiveSettingValues(
   configOptions: readonly DshConfigOption[] | undefined,
   settings: ReplySettings | undefined,
@@ -228,9 +251,10 @@ export function resolveLiveSettingValues(
   if (settings.model) {
     modelWireValue = catalog.modelValueByKey.get(settings.model);
     if (!modelWireValue) {
+      const allowed = formatAllowedChoices(catalog.replyModels.models.map((m) => m.id));
       throw new PierError(
         'reply_settings_invalid',
-        `DeepSeek Harness 不支持所选模型：${settings.model}`,
+        `DeepSeek Harness 不支持所选模型：${settings.model}${allowed}`,
         409,
       );
     }
@@ -241,11 +265,12 @@ export function resolveLiveSettingValues(
       catalog.effortValueByKey.get(settings.effort) ??
       catalog.effortValueByKey.get(settings.effort.toLowerCase());
     if (effortWireValue === undefined) {
-      throw new PierError(
-        'reply_settings_invalid',
-        `DeepSeek Harness 当前模型不支持所选思考深度：${settings.effort}`,
-        409,
-      );
+      const effortIds = catalog.replyModels.models[0]?.efforts.map((e) => e.id) ?? [];
+      const message =
+        effortIds.length === 0
+          ? 'DeepSeek Harness 当前模型不支持配置思考深度。'
+          : `DeepSeek Harness 当前模型不支持所选思考深度：${settings.effort}${formatAllowedChoices(effortIds)}`;
+      throw new PierError('reply_settings_invalid', message, 409);
     }
   }
   return { modelWireValue, effortWireValue };
