@@ -14,6 +14,11 @@ import {
 } from '../../prose-stream.ts';
 import { extractUserInput, type RawTranscriptRow } from './transcript.ts';
 import { peekCachedTranscriptSnapshot } from './transcript-reader.ts';
+import {
+  advanceTurnBoundary,
+  INITIAL_TURN_BOUNDARY_STATE,
+  type TurnBoundaryState,
+} from './transcript-turn-boundary.ts';
 
 export type { InternalDetailReadOptions, ProseTranscriptResult };
 export type ReadAgyProseOptions = ProseWindowOptions;
@@ -24,15 +29,27 @@ export type ReadAgyProseOptions = ProseWindowOptions;
  */
 function mayContainAgyProse(prefix: string, userOnly: boolean): boolean {
   if (prefix.includes('USER_INPUT') || prefix.includes('USER_EXPLICIT')) return true;
-  if (!userOnly && prefix.includes('PLANNER_RESPONSE')) return true;
+  if (!userOnly) {
+    // Preserve all rows that affect the shared turn-boundary state machine
+    // (PLANNER_RESPONSE / GENERIC / SYSTEM_MESSAGE) so `afterFinal` never drifts.
+    if (
+      prefix.includes('PLANNER_RESPONSE') ||
+      prefix.includes('GENERIC') ||
+      prefix.includes('SYSTEM_MESSAGE')
+    ) {
+      return true;
+    }
+    return true;
+  }
   if (/"type"\s*:\s*"GENERIC"/.test(prefix)) return false;
-  if (userOnly && /"type"\s*:\s*"PLANNER_RESPONSE"/.test(prefix)) return false;
+  if (/"type"\s*:\s*"PLANNER_RESPONSE"/.test(prefix)) return false;
   return true;
 }
 
 function createAgyScanner(userOnly: boolean) {
   let currentTurnId = 'turn-0';
   let turnOrder = 0;
+  let boundaryState: TurnBoundaryState = INITIAL_TURN_BOUNDARY_STATE;
 
   return (line: Buffer, lineOffset: number, out: IndexedProseMessage[]): void => {
     let parsed: unknown;
@@ -44,12 +61,14 @@ function createAgyScanner(userOnly: boolean) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
     const row = parsed as RawTranscriptRow;
     const type = typeof row.type === 'string' ? row.type : '';
-    const source = typeof row.source === 'string' ? row.source : '';
     const hasStep = typeof row.step_index === 'number';
     const stepTag = hasStep ? `step-${row.step_index}` : `offset-${lineOffset}`;
     const at = typeof row.created_at === 'string' ? normalizeTimestamp(row.created_at) : undefined;
 
-    if (type === 'USER_INPUT' || source === 'USER_EXPLICIT') {
+    const decision = advanceTurnBoundary(boundaryState, row);
+    boundaryState = decision.next;
+
+    if (decision.boundary === 'user') {
       currentTurnId = hasStep ? `turn-${row.step_index}` : `turn-offset-${lineOffset}`;
       turnOrder += 1;
       const { text } = extractUserInput(typeof row.content === 'string' ? row.content : '');
@@ -69,6 +88,13 @@ function createAgyScanner(userOnly: boolean) {
       });
       return;
     }
+
+    if (decision.boundary === 'system-wakeup') {
+      currentTurnId = hasStep ? `turn-${row.step_index}` : `turn-offset-${lineOffset}`;
+      turnOrder += 1;
+      return;
+    }
+
     if (
       !userOnly &&
       type === 'PLANNER_RESPONSE' &&

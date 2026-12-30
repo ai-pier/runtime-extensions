@@ -37,6 +37,13 @@ export function closeActiveStream(turn: ActiveTurn) {
   }
 }
 
+function isSystemWakeupRange(
+  messages: readonly Message[],
+  range: TranscriptSnapshot['ranges'][number],
+): boolean {
+  return messages[range.start]?.nativeType === 'systemWakeup';
+}
+
 function rangeMatchesSubmittedUser(
   messages: readonly Message[],
   range: TranscriptSnapshot['ranges'][number],
@@ -146,7 +153,15 @@ export function reconcileSubmittedTurns(
       }
     }
     if (!turn.segments.length) continue;
-    const endMsgIdx = ranges[maxEndTurnIdx].end;
+    let segmentEndTurnIdx = maxEndTurnIdx;
+    const upperTurnIdx = nextTurnIdx !== undefined ? nextTurnIdx - 1 : ranges.length - 1;
+    while (
+      segmentEndTurnIdx + 1 <= upperTurnIdx &&
+      isSystemWakeupRange(messages, ranges[segmentEndTurnIdx + 1])
+    ) {
+      segmentEndTurnIdx++;
+    }
+    const endMsgIdx = ranges[segmentEndTurnIdx].end;
 
     let diskCursor = startRange.start;
     for (const seg of turn.segments) {

@@ -1,24 +1,33 @@
 import { LRUCache } from 'lru-cache';
 import type { Activity, NativeTransition } from '@ai-pier/core';
 import {
+  hasRangeSettledFinalAnswer,
   hasRangeTerminalEvidence,
+  hasTrailingSettledFinalAnswer,
+  hasWaiting,
   isActivityBlockingTerminal,
   isNativeStatusActive,
   isPendingTurnId,
   isSessionBlockingTerminal,
   mapTerminalRangeStatus,
   parseTurnNumber,
+  type TerminalContext,
   type TerminalTurnTransitionType,
 } from './app-turn-evidence.ts';
 import type { StoredSession, TranscriptSnapshot, TurnRange } from './store.ts';
 
 export {
+  hasRangeSettledFinalAnswer,
   hasRangeTerminalEvidence,
+  hasTrailingSettledFinalAnswer,
+  hasWaiting,
   isActivityBlockingTerminal,
   isNativeStatusActive,
+  isPendingTurnId,
   isSessionBlockingTerminal,
   mapTerminalRangeStatus,
   parseTurnNumber,
+  type TerminalContext,
   type TerminalTurnTransitionType,
 };
 
@@ -73,7 +82,7 @@ export interface ReconcileTurnInput {
   nativeId: string;
   session: Pick<StoredSession, 'nativeId' | 'nativeStatus' | 'notFullyIdle' | 'updatedAt'>;
   writers: ReadonlySet<string>;
-  activity: Pick<Activity, 'state'>;
+  activity: Pick<Activity, 'state' | 'waiting'>;
   snapshot: Pick<TranscriptSnapshot, 'bytes' | 'messages' | 'ranges'>;
   hasPendingTurn: boolean;
   isFullTranscript?: boolean;
@@ -414,7 +423,14 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
 
   function reconcile(input: ReconcileTurnInput): NativeTransition[] {
     const state = touchState(input.nativeId);
-    const blocking = isSessionBlockingTerminal(input);
+    const hasSettledFinalAnswer = hasTrailingSettledFinalAnswer(input.snapshot);
+    const blocking = isSessionBlockingTerminal({
+      session: input.session,
+      writers: input.writers,
+      activity: input.activity,
+      hasPendingTurn: input.hasPendingTurn,
+      hasSettledFinalAnswer,
+    });
     const diskRanges = input.snapshot.ranges.filter((range) => !isPendingTurnId(range.id));
 
     if (!state.seeded) {
@@ -536,6 +552,16 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     coldStartReady = false;
   }
 
+  function getWatermarkTurnNumber(nativeId: string): number | undefined {
+    const hot = states.get(nativeId);
+    if (hot?.seeded) return hot.watermarkTurnNumber;
+    const cold = coldWatermarks.peek(nativeId);
+    if (cold) return cold.watermarkTurnNumber;
+    const evicted = evictedColdBaselines.get(nativeId);
+    if (evicted) return evicted.watermarkTurnNumber;
+    return undefined;
+  }
+
   return {
     isColdStartReady: () => coldStartReady,
     isSeeded: (nativeId: string) =>
@@ -543,6 +569,7 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
       coldWatermarks.has(nativeId) ||
       evictedColdBaselines.has(nativeId),
     isBaselineDeferred: (nativeId: string) => deferredBaselines.has(nativeId),
+    getWatermarkTurnNumber,
     seedColdStartWatermarks,
     seedSessionBaseline,
     seedEmptyBaseline,

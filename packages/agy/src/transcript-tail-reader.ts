@@ -21,6 +21,11 @@ import {
   readHandleRangeIntoSink,
   type LineParseSink,
 } from './transcript-stream.ts';
+import {
+  findProvedTurnBoundaries,
+  INITIAL_TURN_BOUNDARY_STATE,
+  type TurnBoundaryState,
+} from './transcript-turn-boundary.ts';
 
 /** Progressive reverse-window sizes from EOF (64 KiB -> 256 KiB -> 1 MiB -> 4 MiB -> 16 MiB). */
 export const AGY_TAIL_WINDOW_STEPS = [
@@ -98,10 +103,6 @@ export function getAgyTailCacheStats(): {
 
 function fileRevisionOf(info: BigIntStats): string {
   return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
-}
-
-function isUserInputRow(row: RawTranscriptRow): boolean {
-  return row.type === 'USER_INPUT' || row.source === 'USER_EXPLICIT';
 }
 
 function enqueueTailRead<T>(filePath: string, task: () => Promise<T>): Promise<T> {
@@ -244,25 +245,28 @@ async function readColdTailWindow(
 
     const windowBuf = rawBuf.subarray(sliceInBuf);
     const parsed = parseWindowLines(windowBuf, alignedStart);
-    const userPositions: number[] = [];
-    for (let i = 0; i < parsed.lines.length; i++) {
-      if (isUserInputRow(parsed.lines[i].row)) userPositions.push(i);
-    }
-
     const reachedHead = alignedStart === 0;
-    if (!reachedHead && userPositions.length < requestedTurns) {
+    const windowRows = parsed.lines.map((entry) => entry.row);
+    const boundaries = findProvedTurnBoundaries(windowRows, reachedHead);
+
+    if (!reachedHead && boundaries.length < requestedTurns) {
       continue;
     }
 
     let firstLineIdx = 0;
-    if (!reachedHead && userPositions.length >= requestedTurns) {
-      firstLineIdx = userPositions[userPositions.length - requestedTurns];
+    let initialBoundaryState: TurnBoundaryState = INITIAL_TURN_BOUNDARY_STATE;
+    let selectedBoundaryIdx = 0;
+    if (!reachedHead && boundaries.length >= requestedTurns) {
+      selectedBoundaryIdx = boundaries.length - requestedTurns;
+      firstLineIdx = boundaries[selectedBoundaryIdx].lineIndex;
+      initialBoundaryState = boundaries[selectedBoundaryIdx].beforeState;
     }
     const selectedLines = parsed.lines.slice(firstLineIdx);
+    const selectedBoundaries = boundaries.slice(selectedBoundaryIdx);
     if (
       !reachedHead &&
-      selectedLines.some(
-        (entry) => isUserInputRow(entry.row) && typeof entry.row.step_index !== 'number',
+      selectedBoundaries.some(
+        (boundary) => typeof parsed.lines[boundary.lineIndex].row.step_index !== 'number',
       )
     ) {
       // Without explicit step_index, truncated tail turn IDs would not match full-file turn IDs.
@@ -272,10 +276,7 @@ async function readColdTailWindow(
     const hasEarlier = windowStartOffset > 0;
     const coveredTurns = reachedHead
       ? Number.POSITIVE_INFINITY
-      : Math.max(
-          requestedTurns,
-          userPositions.length - (firstLineIdx > 0 ? userPositions.indexOf(firstLineIdx) : 0),
-        );
+      : Math.max(requestedTurns, selectedBoundaries.length);
 
     const crcStartInRaw = windowStartOffset - rawStart;
     const tailCrc32 =
@@ -283,7 +284,7 @@ async function readColdTailWindow(
         ? crc32(rawBuf.subarray(crcStartInRaw), 0) >>> 0
         : 0;
 
-    const projection = createIncrementalProjection(nativeId, errors.revision);
+    const projection = createIncrementalProjection(nativeId, errors.revision, initialBoundaryState);
     if (selectedLines.length > 0) {
       appendRowsToIncrementalProjection(
         projection,

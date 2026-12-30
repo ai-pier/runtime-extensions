@@ -9,6 +9,18 @@ import type {
 } from '@ai-pier/adapter-acp/core';
 import type { NativeErrorStep } from './native-errors.ts';
 import { projectRowSegment, type RawTranscriptRow, type SnapshotReuseIndex } from './transcript.ts';
+import {
+  estimateMessageBytes,
+  estimateSnapshotMemoryBytes,
+  estimateToolBodyBytes,
+} from './transcript-memory.ts';
+import {
+  advanceTurnBoundary,
+  INITIAL_TURN_BOUNDARY_STATE,
+  type TurnBoundaryState,
+} from './transcript-turn-boundary.ts';
+
+export { estimateSnapshotMemoryBytes };
 
 /**
  * Cached per-turn range revision. The revision hash covers the turn's status
@@ -97,10 +109,6 @@ export function buildTurnRangesCached(
   return ranges;
 }
 
-function isUserInputRow(row: RawTranscriptRow): boolean {
-  return row.type === 'USER_INPUT' || row.source === 'USER_EXPLICIT';
-}
-
 function isPlannerWithToolCalls(row: RawTranscriptRow): boolean {
   return (
     row.type === 'PLANNER_RESPONSE' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0
@@ -148,86 +156,17 @@ export interface IncrementalProjectionState {
   tailHashByStatus: Map<TurnSummary['status'], Hash>;
   /** Unclosed trailing rows (at most one `PLANNER_RESPONSE(calls>0)` plus its `GENERIC` outputs). */
   tailOpenRows: RawTranscriptRow[];
+  /** Shared turn-boundary state machine persisted across incremental batches. */
+  boundaryState: TurnBoundaryState;
   /** Incrementally tracked V8 heap estimate (bytes) for frozen messages, tool bodies, and images. */
   estimatedBytes: number;
   reuse: SnapshotReuseIndex;
 }
 
-function estimateStringBytes(value: string | undefined): number {
-  return value ? value.length : 0;
-}
-
-function estimateUnknownBytes(value: unknown, depth = 0): number {
-  if (value === undefined || value === null) return 0;
-  if (typeof value === 'string') return estimateStringBytes(value);
-  if (typeof value === 'number' || typeof value === 'boolean') return 8;
-  if (depth >= 4) return 64;
-  if (Array.isArray(value)) {
-    let total = 32;
-    for (const item of value) total += estimateUnknownBytes(item, depth + 1);
-    return total;
-  }
-  if (typeof value === 'object') {
-    let total = 64;
-    for (const [k, v] of Object.entries(value)) {
-      total += estimateStringBytes(k) + estimateUnknownBytes(v, depth + 1);
-    }
-    return total;
-  }
-  return 0;
-}
-
-function estimateToolBodyFields(body: StoredToolBody['body']): number {
-  let bytes = 0;
-  if (body.command) {
-    bytes += 64 + estimateStringBytes(body.command.text) + estimateStringBytes(body.command.title);
-  }
-  if (body.input !== undefined) bytes += estimateUnknownBytes(body.input);
-  if (body.output !== undefined) bytes += estimateUnknownBytes(body.output);
-  if (body.changes) {
-    for (const change of body.changes) {
-      bytes += 96 + estimateStringBytes(change.path) + estimateStringBytes(change.diff);
-    }
-  }
-  return bytes;
-}
-
-function estimateMessageBytes(message: Message, hasExternalToolBody: boolean): number {
-  let bytes = 256 + estimateStringBytes(message.text);
-  if (message.presentation) {
-    if (message.presentation.kind === 'tool') {
-      bytes += estimateStringBytes(message.presentation.name);
-      // When the full payload is stored in `toolBodies`, both objects share the same
-      // string references in V8; count the body payload once in `toolBodies`.
-      if (!hasExternalToolBody && !message.presentation.bodyRef) {
-        bytes += estimateToolBodyFields(message.presentation);
-      }
-    } else if (message.presentation.kind === 'notice') {
-      bytes +=
-        estimateStringBytes(message.presentation.title) +
-        estimateUnknownBytes(message.presentation.detail);
-    }
-  }
-  return bytes;
-}
-
-function estimateToolBodyBytes(entry: StoredToolBody): number {
-  return 256 + estimateToolBodyFields(entry.body);
-}
-
-export function estimateSnapshotMemoryBytes(snapshot: TranscriptSnapshot): number {
-  let bytes = 4096 + snapshot.ranges.length * 160;
-  for (const message of snapshot.messages) {
-    bytes += estimateMessageBytes(message, snapshot.toolBodies.has(message.id));
-  }
-  for (const entry of snapshot.toolBodies.values()) bytes += estimateToolBodyBytes(entry);
-  bytes += snapshot.images.size * 256;
-  return bytes;
-}
-
 export function createIncrementalProjection(
   nativeId: string,
   errorsRevision: string,
+  initialBoundaryState: TurnBoundaryState = INITIAL_TURN_BOUNDARY_STATE,
 ): IncrementalProjectionState {
   return {
     nativeId,
@@ -245,6 +184,7 @@ export function createIncrementalProjection(
     tailFrozenImages: new Map(),
     tailHashByStatus: new Map(),
     tailOpenRows: [],
+    boundaryState: initialBoundaryState,
     estimatedBytes: 4096,
     reuse: {
       messages: new Map<string, Message>(),
@@ -293,6 +233,7 @@ function foldRowsIntoTailFrozen(
   nativeErrors: readonly NativeErrorStep[],
   finalErrorCutoffStep?: number,
   closeTrailingRunningTurn = false,
+  initialBoundaryState: TurnBoundaryState = INITIAL_TURN_BOUNDARY_STATE,
 ): void {
   if (rows.length === 0 && finalErrorCutoffStep === undefined && !closeTrailingRunningTurn) return;
 
@@ -305,6 +246,7 @@ function foldRowsIntoTailFrozen(
     initialFocus: state.tailFocus,
     initialFirstStepIndex: state.firstStepIndex,
     initialErrorCursor: state.frozenErrorCursor,
+    initialBoundaryState,
     nativeErrors,
     finalErrorCutoffStep,
     closeTrailingRunningTurn,
@@ -427,7 +369,11 @@ export function appendRowsToIncrementalProjection(
   nativeErrors: readonly NativeErrorStep[],
 ): void {
   for (const row of newRows) {
-    if (isUserInputRow(row)) {
+    const beforeBoundaryState = state.boundaryState;
+    const decision = advanceTurnBoundary(beforeBoundaryState, row);
+    state.boundaryState = decision.next;
+
+    if (decision.boundary !== undefined) {
       const nextStepIndex =
         typeof row.step_index === 'number'
           ? row.step_index
@@ -438,7 +384,7 @@ export function appendRowsToIncrementalProjection(
         nativeErrors,
       );
       state.tailTurnId = `turn-${nextStepIndex}`;
-      foldRowsIntoTailFrozen(state, [row], nativeErrors);
+      foldRowsIntoTailFrozen(state, [row], nativeErrors, undefined, false, beforeBoundaryState);
       continue;
     }
 
@@ -456,7 +402,7 @@ export function appendRowsToIncrementalProjection(
     if (isPlannerWithToolCalls(row)) {
       state.tailOpenRows.push(row);
     } else {
-      foldRowsIntoTailFrozen(state, [row], nativeErrors);
+      foldRowsIntoTailFrozen(state, [row], nativeErrors, undefined, false, beforeBoundaryState);
     }
   }
 }

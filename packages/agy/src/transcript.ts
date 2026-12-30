@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { basename, extname, isAbsolute, normalize } from 'node:path';
-import { type Message, type StepStatus } from '@ai-pier/core';
+import { type Message } from '@ai-pier/core';
 import {
   buildToolPresentation,
   advanceFocus,
@@ -18,8 +18,14 @@ import {
   type CachedTurnRange,
   type TurnMetaEntry,
 } from './transcript-incremental.ts';
+import {
+  advanceTurnBoundary,
+  INITIAL_TURN_BOUNDARY_STATE,
+  stepStatusFromTranscript,
+  type TurnBoundaryState,
+} from './transcript-turn-boundary.ts';
 
-export type { CachedTurnRange, TurnMetaEntry };
+export type { CachedTurnRange, TurnMetaEntry, TurnBoundaryState };
 
 const imageMediaTypes: Readonly<Record<string, string>> = {
   '.png': 'image/png',
@@ -119,30 +125,6 @@ function cleanGenericOutput(raw: string): string {
   return raw.replace(/^Created At:[^\n]*\n(?:Completed At:[^\n]*\n)?/, '').trimEnd();
 }
 
-function stepStatusFromTranscript(
-  status: string | undefined,
-  exitCode?: number,
-  output?: string,
-): StepStatus {
-  const upper = (status ?? '').trim().toUpperCase();
-  if (
-    upper === 'RUNNING' ||
-    upper === 'IN_PROGRESS' ||
-    upper === 'PENDING' ||
-    upper === 'GENERATING' ||
-    upper === 'EXECUTING'
-  ) {
-    return 'running';
-  }
-  if (upper === 'CANCELLED' || upper === 'CANCELED' || upper === 'INTERRUPTED')
-    return 'interrupted';
-  if (upper === 'ERROR' || upper === 'FAILED') return 'failed';
-  if (exitCode !== undefined && exitCode !== 0) return 'failed';
-  if (output && /^Encountered error\b/i.test(output.trim())) return 'failed';
-  if (upper === 'DONE' || upper === 'COMPLETED' || upper === 'SUCCESS') return 'completed';
-  return 'unknown';
-}
-
 export interface RawTranscriptRow {
   step_index?: number;
   source?: string;
@@ -165,6 +147,7 @@ export interface ProjectRowSegmentInput {
   initialFocus?: TurnFocus;
   initialFirstStepIndex?: number;
   initialErrorCursor?: number;
+  initialBoundaryState?: TurnBoundaryState;
   nativeErrors?: readonly NativeErrorStep[];
   finalErrorCutoffStep?: number;
   closeTrailingRunningTurn?: boolean;
@@ -180,6 +163,7 @@ export interface ProjectRowSegmentResult {
   lastReplyModel?: string;
   firstStepIndex?: number;
   errorCursor: number;
+  boundaryState: TurnBoundaryState;
 }
 
 export function projectRowSegment(input: ProjectRowSegmentInput): ProjectRowSegmentResult {
@@ -204,6 +188,7 @@ export function projectRowSegment(input: ProjectRowSegmentInput): ProjectRowSegm
   let firstStepIndex: number | undefined = input.initialFirstStepIndex;
   let focus: TurnFocus | undefined = input.initialFocus;
   let errorCursor = input.initialErrorCursor ?? 0;
+  let boundaryState: TurnBoundaryState = input.initialBoundaryState ?? INITIAL_TURN_BOUNDARY_STATE;
 
   // Native error steps are absent from the JSONL; merge them by step index into
   // the turn they terminated. A later planner step in the same turn restores
@@ -239,8 +224,9 @@ export function projectRowSegment(input: ProjectRowSegmentInput): ProjectRowSegm
     const stepIndex = typeof row.step_index === 'number' ? row.step_index : i;
     if (typeof row.step_index === 'number') emitNativeErrors(row.step_index);
     const type = str(row.type);
-    const source = str(row.source);
-    if (type === 'USER_INPUT' || source === 'USER_EXPLICIT') {
+    const decision = advanceTurnBoundary(boundaryState, row);
+    boundaryState = decision.next;
+    if (decision.boundary === 'user') {
       const prevMeta = turnMeta.get(currentTurnId);
       if (prevMeta?.status === 'running') prevMeta.status = 'completed';
       currentTurnId = `turn-${stepIndex}`;
@@ -311,6 +297,35 @@ export function projectRowSegment(input: ProjectRowSegmentInput): ProjectRowSegm
       continue;
     }
 
+    if (decision.boundary === 'system-wakeup') {
+      const prevMeta = turnMeta.get(currentTurnId);
+      if (prevMeta?.status === 'running') prevMeta.status = 'completed';
+      currentTurnId = `turn-${stepIndex}`;
+      focus = undefined;
+      const at = row.created_at ? normalizeTimestamp(row.created_at) : undefined;
+      turnMeta.set(currentTurnId, { status: 'running', ...(at && { startedAt: at }) });
+      const key = `wakeup:${i}`;
+      const cached = reuse?.messages.get(key);
+      const message: Message =
+        cached ??
+        ({
+          id: `${currentTurnId}/step-${stepIndex}`,
+          turnId: currentTurnId,
+          sourceMessageId: `step-${stepIndex}`,
+          nativeType: 'systemWakeup',
+          role: 'system',
+          text: '',
+          ...(at && { at }),
+          presentation: {
+            kind: 'notice',
+            title: '后台任务唤醒',
+          },
+        } satisfies Message);
+      if (!cached) reuse?.messages.set(key, message);
+      messages.push(message);
+      continue;
+    }
+
     if (type === 'PLANNER_RESPONSE') {
       if (typeof row.model === 'string' && row.model) lastReplyModel = row.model;
       const meta = turnMeta.get(currentTurnId);
@@ -364,6 +379,7 @@ export function projectRowSegment(input: ProjectRowSegmentInput): ProjectRowSegm
         let cursor = localIdx + 1;
         while (cursor < rows.length && str(rows[cursor].type) === 'GENERIC') {
           genericOutputs.push(rows[cursor]);
+          boundaryState = advanceTurnBoundary(boundaryState, rows[cursor]).next;
           cursor++;
         }
         localIdx = cursor - 1;
@@ -545,6 +561,7 @@ export function projectRowSegment(input: ProjectRowSegmentInput): ProjectRowSegm
     lastReplyModel,
     firstStepIndex,
     errorCursor,
+    boundaryState,
   };
 }
 
@@ -555,11 +572,13 @@ export function buildSnapshotFromRows(
   bytes: number,
   reuse?: SnapshotReuseIndex,
   nativeErrors: readonly NativeErrorStep[] = [],
+  initialBoundaryState?: TurnBoundaryState,
 ): TranscriptSnapshot {
   const projected = projectRowSegment({
     nativeId,
     rows,
     nativeErrors,
+    initialBoundaryState,
     finalErrorCutoffStep: Number.POSITIVE_INFINITY,
     reuse,
   });

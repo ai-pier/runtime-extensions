@@ -271,11 +271,9 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     const isRunning = isNativeSessionRunning(session, writers);
     const hasPending = hasActivePendingTurn(nativeId, isRunning);
     const tail = await tryReadRecentTailWindow(profile, nativeId, selection, !hasPending);
-    const snapshot =
-      tail?.snapshot ??
-      (hasPending ? await snapshotFor(nativeId, { isRunning, bypassCache }) : undefined);
+    const resolvedTail = tail ? applyOverlay(nativeId, tail.snapshot, { isRunning }) : undefined;
     const [resolvedSnapshot, waiting] = await Promise.all([
-      snapshot ?? snapshotFor(nativeId, { isRunning, bypassCache }),
+      resolvedTail ?? snapshotFor(nativeId, { isRunning, bypassCache }),
       waitingForSession(session, undefined, isRunning),
     ]);
     const activity = activityFor(session, writers, waiting);

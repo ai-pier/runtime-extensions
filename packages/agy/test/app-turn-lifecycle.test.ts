@@ -939,6 +939,7 @@ test('PierService.observe receives standard NativeTransition contract on create(
         writers: new Set(),
         activity: { state },
         hasPendingTurn: false,
+        hasSettledFinalAnswer: true,
       }),
       true,
     );

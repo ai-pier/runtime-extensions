@@ -6,9 +6,12 @@ import {
   createAppTurnLifecycle,
   extractWatermarkSeedFromSnapshot,
   hasRangeTerminalEvidence,
+  hasTrailingSettledFinalAnswer,
   isNativeStatusActive,
+  isPendingTurnId,
   isSessionBlockingTerminal,
   mapTerminalRangeStatus,
+  parseTurnNumber,
   type SessionWatermarkSeed,
 } from './app-turn-lifecycle.ts';
 import { readNativeErrorSteps } from './native-errors.ts';
@@ -24,6 +27,7 @@ import {
 } from './store.ts';
 import type { RawTranscriptRow } from './transcript.ts';
 import { readTranscriptTailWindow } from './transcript-tail-reader.ts';
+import { findProvedTurnBoundaries } from './transcript-turn-boundary.ts';
 
 const BASELINE_CONCURRENCY = 16;
 const INITIAL_TAIL_WINDOW_BYTES = 64 * 1024;
@@ -42,10 +46,6 @@ interface ParsedWindowResult {
 
 function transcriptFilePath(profile: string, nativeId: string): string {
   return join(profile, 'brain', nativeId, '.system_generated', 'logs', 'transcript_full.jsonl');
-}
-
-function isUserInputRow(row: RawTranscriptRow): boolean {
-  return row.type === 'USER_INPUT' || row.source === 'USER_EXPLICIT';
 }
 
 function parseJsonlWindow(buffer: Buffer, discardLeadingPartialLine: boolean): ParsedWindowResult {
@@ -94,7 +94,7 @@ function parseJsonlWindow(buffer: Buffer, discardLeadingPartialLine: boolean): P
 async function readColdStartTurnWatermark(
   profile: string,
   nativeId: string,
-  initiallyActive: boolean,
+  resolveInitiallyActive: (snapshot: TranscriptSnapshot) => Promise<boolean>,
   onError?: (stage: string, error: unknown) => void,
 ): Promise<ColdStartWatermarkResult> {
   const emptySeed: SessionWatermarkSeed = { watermarkTurnNumber: -1, watermarkRangeCount: 0 };
@@ -156,6 +156,7 @@ async function readColdStartTurnWatermark(
           undefined,
           errors.steps,
         );
+        const initiallyActive = await resolveInitiallyActive(snapshot);
         return {
           kind: 'ok',
           seed: extractWatermarkSeedFromSnapshot(snapshot, true, initiallyActive),
@@ -168,20 +169,24 @@ async function readColdStartTurnWatermark(
         continue;
       }
 
-      const userIndices: number[] = [];
-      for (let i = 0; i < rows.length; i++) {
-        if (isUserInputRow(rows[i])) userIndices.push(i);
-      }
-      if (userIndices.length > 0) {
-        const sliceStart = userIndices[0];
+      const boundaries = findProvedTurnBoundaries(rows, false);
+      if (boundaries.length > 0) {
+        if (boundaries.some((b) => typeof rows[b.lineIndex].step_index !== 'number')) {
+          // Missing step_index on a truncated boundary requires full-file row indices.
+          windowBytes = info.size;
+          continue;
+        }
+        const firstBoundary = boundaries[0];
         const tailSnapshot = buildSnapshotFromRows(
           nativeId,
-          rows.slice(sliceStart),
+          rows.slice(firstBoundary.lineIndex),
           `cold-start-tail:${offset}:${info.size}`,
           readTotal,
           undefined,
           errors.steps,
+          firstBoundary.beforeState,
         );
+        const initiallyActive = await resolveInitiallyActive(tailSnapshot);
         const lastRange = tailSnapshot.ranges.at(-1);
         const lastTerminalType = lastRange ? mapTerminalRangeStatus(lastRange.status) : undefined;
         const lastIsTerminal =
@@ -190,8 +195,8 @@ async function readColdStartTurnWatermark(
           hasRangeTerminalEvidence(lastRange, tailSnapshot.messages, lastTerminalType);
         // When initiallyActive is true, we withhold the trailing turn in
         // pendingColdTail and anchor the finalized watermark to the preceding turn,
-        // so require at least 2 user turns in the window (or expand to offset 0).
-        if ((!initiallyActive && lastIsTerminal) || userIndices.length >= 2) {
+        // so require at least 2 turns in the window (or expand to offset 0).
+        if ((!initiallyActive && lastIsTerminal) || boundaries.length >= 2) {
           return {
             kind: 'ok',
             seed: extractWatermarkSeedFromSnapshot(tailSnapshot, false, initiallyActive),
@@ -292,11 +297,25 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
           const tailResult = await readTranscriptTailWindow(deps.profile, nativeId, {
             recentTurns: 4,
           });
-          const rawSnapshot =
-            tailResult?.snapshot ??
-            (await readTranscriptSnapshot(deps.profile, nativeId)) ??
-            emptySnapshot();
-          const isFullTranscript = !tailResult?.hasEarlier;
+          let rawSnapshot = tailResult?.snapshot;
+          let isFullTranscript = !tailResult?.hasEarlier;
+          if (tailResult?.hasEarlier) {
+            const watermark = lifecycle.getWatermarkTurnNumber(nativeId);
+            const firstDiskRange = tailResult.snapshot.ranges.find(
+              (range) => !isPendingTurnId(range.id),
+            );
+            const firstTurnNum = firstDiskRange ? parseTurnNumber(firstDiskRange.id) : undefined;
+            if (
+              watermark !== undefined &&
+              (firstTurnNum === undefined || firstTurnNum > watermark)
+            ) {
+              rawSnapshot = undefined;
+            }
+          }
+          if (!rawSnapshot) {
+            rawSnapshot = (await readTranscriptSnapshot(deps.profile, nativeId)) ?? emptySnapshot();
+            isFullTranscript = true;
+          }
           if (deps.isClosed() || !deps.hasListeners()) return;
 
           const session = await deps.lookupSession(nativeId);
@@ -307,6 +326,7 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
           const waiting = await deps.waitingForSession(session, undefined, isRunning);
           const activity = deps.activityFor(session, writers, waiting);
           const hasPendingTurn = deps.hasActivePendingTurn(nativeId, isRunning);
+          const hasSettledFinalAnswer = hasTrailingSettledFinalAnswer(snapshot);
 
           if (deps.isClosed() || !deps.hasListeners()) return;
           if (generations.get(nativeId) !== gen || pendingAgain.has(nativeId)) {
@@ -314,11 +334,17 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
             continue;
           }
 
+          let effectiveSession = session;
+          let effectiveWriters = writers;
+          let effectiveActivity = activity;
+          let effectiveHasPendingTurn = hasPendingTurn;
+
           const blocking = isSessionBlockingTerminal({
             session,
             writers,
             activity,
             hasPendingTurn,
+            hasSettledFinalAnswer,
           });
           if (!blocking) {
             const [freshSession, freshWriters] = await Promise.all([
@@ -327,25 +353,32 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
             ]);
             if (deps.isClosed() || !deps.hasListeners()) return;
             if (!freshSession) continue;
-            if (
-              generations.get(nativeId) !== gen ||
-              pendingAgain.has(nativeId) ||
-              freshSession.notFullyIdle === true ||
-              isNativeStatusActive(freshSession.nativeStatus) ||
-              isNativeSessionRunning(freshSession, freshWriters)
-            ) {
+            const freshIsRunning = isNativeSessionRunning(freshSession, freshWriters);
+            const freshWaiting = await deps.waitingForSession(
+              freshSession,
+              undefined,
+              freshIsRunning,
+            );
+            const freshActivity = deps.activityFor(freshSession, freshWriters, freshWaiting);
+            const freshHasPendingTurn = deps.hasActivePendingTurn(nativeId, freshIsRunning);
+            if (deps.isClosed() || !deps.hasListeners()) return;
+            if (generations.get(nativeId) !== gen || pendingAgain.has(nativeId)) {
               pendingAgain.add(nativeId);
               continue;
             }
+            effectiveSession = freshSession;
+            effectiveWriters = freshWriters;
+            effectiveActivity = freshActivity;
+            effectiveHasPendingTurn = freshHasPendingTurn;
           }
 
           const transitions = lifecycle.reconcile({
             nativeId,
-            session,
-            writers,
-            activity,
+            session: effectiveSession,
+            writers: effectiveWriters,
+            activity: effectiveActivity,
             snapshot,
-            hasPendingTurn,
+            hasPendingTurn: effectiveHasPendingTurn,
             isFullTranscript,
           });
           emitTransitions(nativeId, transitions);
@@ -386,14 +419,27 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
 
   async function seedColdStart(sessions: readonly StoredSession[]): Promise<void> {
     const results = await mapWithConcurrency(sessions, BASELINE_CONCURRENCY, (session) => {
-      const initiallyActive =
-        session.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING' ||
-        session.notFullyIdle === true ||
-        isNativeStatusActive(session.nativeStatus);
+      const resolveInitiallyActive = async (snapshot: TranscriptSnapshot): Promise<boolean> => {
+        if (
+          session.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING' ||
+          isNativeStatusActive(session.nativeStatus)
+        ) {
+          return true;
+        }
+        if (session.notFullyIdle !== true) return false;
+        if (
+          session.nativeStatus === 'CASCADE_RUN_STATUS_IDLE' &&
+          hasTrailingSettledFinalAnswer(snapshot)
+        ) {
+          const waiting = await deps.waitingForSession(session, undefined, true);
+          if (waiting.length > 0) return false;
+        }
+        return true;
+      };
       return readColdStartTurnWatermark(
         deps.profile,
         session.nativeId,
-        initiallyActive,
+        resolveInitiallyActive,
         deps.onError,
       );
     });
