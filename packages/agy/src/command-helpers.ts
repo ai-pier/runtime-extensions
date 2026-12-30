@@ -11,11 +11,13 @@ import {
 import {
   acpSessionInitResult,
   agyFullAccessModeId,
+  currentSelection,
   decodeAcp,
   resolveAcpSelection,
   toAcpMcpServers,
   type AcpSessionInitResult,
 } from './protocol.ts';
+import { mergePreservedSettings } from './native-settings.ts';
 import type {
   ActiveTurn,
   ManagedSession,
@@ -440,5 +442,76 @@ export async function resumeManagedAgySession(params: {
     acpCatalog,
     resumed: effectiveResumed,
     preResumeSettings,
+  };
+}
+
+export function restoreSessionSettings(params: {
+  init: AcpSessionInitResult;
+  acp: ReplyModels;
+  catalog: ReplyModels | undefined;
+  settings: ReplySettings | undefined;
+  previous: ReplySettings | undefined;
+  lastReplyModel: string | undefined;
+  currentAfterInit: ReplySettings | undefined;
+  currentModels: () => ReplyModels | undefined;
+  discoverModels: (model?: string) => Promise<ReplyModels>;
+}): { settings?: ReplySettings; options?: ApplySessionSettingsOptions } {
+  const {
+    init,
+    acp,
+    catalog,
+    settings,
+    previous,
+    lastReplyModel,
+    currentAfterInit,
+    currentModels,
+    discoverModels,
+  } = params;
+  const resetDuringInit = Boolean(
+    previous &&
+    (currentAfterInit?.model !== previous.model || currentAfterInit?.effort !== previous.effort),
+  );
+  // recordAcpModels can infer current.model from the old entry even for an empty response.
+  if (
+    !acp.models.length &&
+    !init.models?.currentModelId &&
+    !acp.current?.effort &&
+    !resetDuringInit
+  ) {
+    return { settings };
+  }
+
+  // configOptions alone lists efforts only for the current model. Never reintroduce
+  // a missing model or override a full listing with stale cached variants.
+  const hasFullModels = Boolean(init.models?.availableModels?.length);
+  const known = hasFullModels ? undefined : (catalog ?? currentModels());
+  let models = acp.models;
+  if (known && !models.length) models = known.models;
+  else if (known) {
+    models = models.map((model) => {
+      const cached = known.models.find((m) => m.id === model.id);
+      if (!cached) return model;
+      return model.efforts.length ? { ...model, aliases: cached.aliases } : cached;
+    });
+  }
+  let preserved = previous;
+  if (!previous?.effort && lastReplyModel) {
+    const last = currentSelection(models, lastReplyModel);
+    if (!previous?.model || previous.model === last?.model) preserved = last;
+  }
+  const merged = mergePreservedSettings({ ...acp, models }, settings, preserved, {
+    deferPreservedEffort: true,
+  });
+  return {
+    settings: merged.settings,
+    options: {
+      ...(merged.preservedEffort && { preservedEffort: merged.preservedEffort }),
+      liveCatalogHasFullEfforts: hasFullModels,
+      liveCatalogHasCurrentEfforts: hasAuthoritativeEffortListing(init),
+      ...(known && { fallbackCatalog: known }),
+      ...(!hasFullModels && {
+        discoverFallbackModels: () => discoverModels().catch(() => undefined),
+      }),
+    },
   };
 }

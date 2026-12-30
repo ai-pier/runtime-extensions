@@ -21,6 +21,7 @@ import {
   clearIdleTimer,
   diagnostics,
 } from './session.ts';
+import { invalidatePresence } from './presence-snapshot.ts';
 import { closeActiveStream, resolvePersistedTurnSpan } from './turns.ts';
 
 interface EventContext {
@@ -122,6 +123,7 @@ export function createEventHandler({
         // Ignore stream callback errors.
       }
     }
+    invalidatePresence(profile);
     publish({
       nativeId: entry.nativeId,
       scope: 'messages',

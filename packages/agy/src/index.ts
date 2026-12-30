@@ -16,8 +16,13 @@ import {
   type NativeChange,
   type ReplyModels,
 } from '@ai-pier/core';
-import { autoApproveOptionId } from './approvals.ts';
-import { heldAgyWriters } from './locks.ts';
+import { type AgyWritersChecker } from './locks.ts';
+import { applyAgyPermissionMode } from './permission-mode.ts';
+import {
+  acquirePresenceProfile,
+  invalidatePresence,
+  queryPresenceWriters,
+} from './presence-snapshot.ts';
 import {
   agyFullAccessModeId,
   agyPermissionModes,
@@ -39,7 +44,6 @@ import {
   clearIdleTimer,
   diagnostics,
   createSessionRegistry,
-  validateModeId,
   reconcilePendingApprovals,
 } from './session.ts';
 import { createEventHandler } from './events.ts';
@@ -110,7 +114,10 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     },
   });
   const mcp = options.mcp;
-  const checkWriters = options.checkWriters ?? heldAgyWriters;
+  const releasePresence = acquirePresenceProfile(profile);
+  const checkWriters: AgyWritersChecker = options.checkWriters
+    ? (p, ids) => options.checkWriters!(p, ids)
+    : queryPresenceWriters;
   const watchAgyFiles = options.observeFiles ?? observeAgyFiles;
 
   const observerId = randomUUID();
@@ -393,6 +400,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         }
         const { questions } = entry.activeTurn;
         rpc.notify('session/cancel', { sessionId: nativeId });
+        invalidatePresence(profile);
         if (questions.size) {
           const ids = [...questions.keys()];
           questions.clear();
@@ -449,92 +457,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       transportPool.reapDraining();
     },
     async setPermissionMode(nativeId: string, mode: string) {
-      validateModeId(mode);
-      let entry = managed.get(nativeId);
-      if (!entry) {
-        const session = await history.resolveStoredOrRpcSession(nativeId);
-        entry = registry.getOrCreateManaged(session);
-      }
-      if (mode === agyFullAccessModeId) {
-        entry.preferredMode = agyFullAccessModeId;
-        entry.skipPermissions = true;
-        entry.unloadAfterTurn = false;
-        entry.currentSettings = { ...entry.currentSettings, permissionMode: agyFullAccessModeId };
-        reconcilePendingApprovals(entry);
-        let clearedLiveApprovals = false;
-        for (const [key, pending] of [...entry.pendingApprovals]) {
-          const optionId = autoApproveOptionId(pending);
-          entry.pendingApprovals.delete(key);
-          if (
-            optionId &&
-            pending.rpc.closed !== true &&
-            typeof pending.rpc.respond === 'function'
-          ) {
-            clearedLiveApprovals = true;
-            try {
-              pending.rpc.respond(pending.requestId, {
-                outcome: { outcome: 'selected', optionId },
-              });
-            } catch {
-              // Transport closed mid-response; stale convergence runs on read.
-            }
-          }
-        }
-        if (clearedLiveApprovals || entry.pendingApprovals.size === 0) {
-          entry.staleApprovalAt = undefined;
-        }
-        publish({ nativeId, scope: 'session' });
-        transportPool.reapDraining();
-        return { permissionMode: agyFullAccessModeId };
-      }
-      const liveRpc =
-        entry.rpc && entry.rpc.closed !== true
-          ? entry.rpc
-          : [...entry.pendingApprovals.values()].find((pending) => pending.rpc.closed !== true)
-              ?.rpc;
-      const onBypassTransport = Boolean(entry.rpcBypass && entry.loaded && liveRpc);
-      if (onBypassTransport) {
-        entry.skipPermissions = false;
-        entry.preferredMode = mode;
-        entry.currentSettings = { ...entry.currentSettings, permissionMode: mode };
-        if (!entry.activeTurn && entry.pendingApprovals.size === 0) {
-          await registry.unloadSession(entry);
-        } else {
-          entry.unloadAfterTurn = true;
-        }
-        publish({ nativeId, scope: 'session' });
-        return { permissionMode: mode };
-      }
-      let unloadDeferred = false;
-      if (liveRpc) {
-        const release = transportPool.tryLease(liveRpc);
-        if (release) {
-          try {
-            await liveRpc.request(
-              'session/set_mode',
-              { sessionId: nativeId, modeId: mode },
-              { timeoutMs: 10_000 },
-            );
-          } finally {
-            release();
-          }
-        } else if (entry.loaded) {
-          if (!entry.activeTurn && entry.pendingApprovals.size === 0) {
-            await registry.unloadSession(entry);
-            transportPool.reconcileAuth();
-          } else {
-            unloadDeferred = true;
-          }
-        }
-      }
-      // Remembered even without a live connection: the send path applies it via
-      // session/set_mode (or transport migration for full-access) on the next turn.
-      entry.skipPermissions = false;
-      entry.unloadAfterTurn = unloadDeferred;
-      entry.preferredMode = mode;
-      entry.currentSettings = { ...entry.currentSettings, permissionMode: mode };
-      publish({ nativeId, scope: 'session' });
-      return { permissionMode: mode };
+      return applyAgyPermissionMode({ registry, history, transportPool, publish }, nativeId, mode);
     },
     async observe(listener: (hint: NativeChange) => void) {
       listeners.add(listener);
@@ -608,6 +531,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       managed.clear();
       history.clear();
       forkCapability.reset();
+      releasePresence();
     },
   };
 }

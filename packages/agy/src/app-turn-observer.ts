@@ -12,6 +12,8 @@ import {
   type SessionWatermarkSeed,
 } from './app-turn-lifecycle.ts';
 import { readNativeErrorSteps } from './native-errors.ts';
+import type { CheckWritersOptions } from './locks.ts';
+import { invalidatePresence } from './presence-snapshot.ts';
 import {
   buildSnapshotFromRows,
   mapWithConcurrency,
@@ -215,7 +217,11 @@ export interface AppTurnObserverDeps {
   isClosed: () => boolean;
   publish: (change: NativeChange) => void;
   lookupSession: (nativeId: string) => Promise<StoredSession | undefined>;
-  checkWriters: (profile: string, nativeIds: readonly string[]) => Promise<Set<string>>;
+  checkWriters: (
+    profile: string,
+    nativeIds: readonly string[],
+    options?: CheckWritersOptions,
+  ) => Promise<Set<string>>;
   waitingForSession: (
     session: StoredSession,
     activeChildren?: readonly ActiveChildSummary[],
@@ -317,7 +323,7 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
           if (!blocking) {
             const [freshSession, freshWriters] = await Promise.all([
               deps.lookupSession(nativeId),
-              deps.checkWriters(deps.profile, [nativeId]),
+              deps.checkWriters(deps.profile, [nativeId], { fresh: true }),
             ]);
             if (deps.isClosed() || !deps.hasListeners()) return;
             if (!freshSession) continue;
@@ -437,6 +443,7 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
 
   function notifySubmitted(nativeId: string): void {
     if (deps.isClosed()) return;
+    invalidatePresence(deps.profile);
     deps.publish({ nativeId, scope: 'messages' });
     deps.publish({ nativeId, scope: 'session' });
     if (deps.hasListeners()) {

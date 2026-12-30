@@ -12,7 +12,6 @@ import {
   acpSessionInitResult,
   agyFullAccessModeId,
   buildAcpPromptParams,
-  currentSelection,
   decodeAcp,
   toAcpMcpServers,
   type AcpSessionInitResult,
@@ -23,18 +22,14 @@ import {
   assertSupportedAgySettings,
   bindManagedSession,
   createActiveTurn,
-  hasAuthoritativeEffortListing,
   promptTransition,
+  restoreSessionSettings,
   resumeManagedAgySession,
   trackSubmission,
   type ApplySessionSettingsOptions,
 } from './command-helpers.ts';
 import { readTranscriptSnapshot } from './store.ts';
-import {
-  mergeNativeDefaultForCreate,
-  mergePreservedSettings,
-  readNativeSettingsModel,
-} from './native-settings.ts';
+import { mergeNativeDefaultForCreate, readNativeSettingsModel } from './native-settings.ts';
 import { type AgyRpc } from './transport.ts';
 import { type AgyTransportPool } from './transport-pool.ts';
 
@@ -52,6 +47,9 @@ import {
 import type { ForkCapability } from './fork-capability.ts';
 import type { AgyHistory } from './history.ts';
 import type { createEventHandler } from './events.ts';
+import { type AgyWritersChecker } from './locks.ts';
+import { invalidatePresence } from './presence-snapshot.ts';
+import { executeSteerPrompt } from './command-steer.ts';
 import { resolvePersistedTurnSpan } from './turns.ts';
 
 const admissionMs = 180;
@@ -59,7 +57,7 @@ const admissionMs = 180;
 interface CommandContext {
   options: AgyOptions;
   profile: string;
-  checkWriters: NonNullable<AgyOptions['checkWriters']>;
+  checkWriters: AgyWritersChecker;
   registry: SessionRegistry;
   history: AgyHistory;
   isClosed: () => boolean;
@@ -101,53 +99,17 @@ export function createCommands({
     lastReplyModel: string | undefined,
     currentAfterInit: ReplySettings | undefined,
   ): { settings?: ReplySettings; options?: ApplySessionSettingsOptions } {
-    const resetDuringInit = Boolean(
-      previous &&
-      (currentAfterInit?.model !== previous.model || currentAfterInit?.effort !== previous.effort),
-    );
-    // recordAcpModels can infer current.model from the old entry even for an empty response.
-    if (
-      !acp.models.length &&
-      !init.models?.currentModelId &&
-      !acp.current?.effort &&
-      !resetDuringInit
-    ) {
-      return { settings };
-    }
-
-    // configOptions alone lists efforts only for the current model. Never reintroduce
-    // a missing model or override a full listing with stale cached variants.
-    const hasFullModels = Boolean(init.models?.availableModels?.length);
-    const known = hasFullModels ? undefined : (catalog ?? currentModels());
-    let models = acp.models;
-    if (known && !models.length) models = known.models;
-    else if (known) {
-      models = models.map((model) => {
-        const cached = known.models.find((m) => m.id === model.id);
-        if (!cached) return model;
-        return model.efforts.length ? { ...model, aliases: cached.aliases } : cached;
-      });
-    }
-    let preserved = previous;
-    if (!previous?.effort && lastReplyModel) {
-      const last = currentSelection(models, lastReplyModel);
-      if (!previous?.model || previous.model === last?.model) preserved = last;
-    }
-    const merged = mergePreservedSettings({ ...acp, models }, settings, preserved, {
-      deferPreservedEffort: true,
+    return restoreSessionSettings({
+      init,
+      acp,
+      catalog,
+      settings,
+      previous,
+      lastReplyModel,
+      currentAfterInit,
+      currentModels,
+      discoverModels,
     });
-    return {
-      settings: merged.settings,
-      options: {
-        ...(merged.preservedEffort && { preservedEffort: merged.preservedEffort }),
-        liveCatalogHasFullEfforts: hasFullModels,
-        liveCatalogHasCurrentEfforts: hasAuthoritativeEffortListing(init),
-        ...(known && { fallbackCatalog: known }),
-        ...(!hasFullModels && {
-          discoverFallbackModels: () => discoverModels().catch(() => undefined),
-        }),
-      },
-    };
   }
 
   function watchPrompt(
@@ -181,82 +143,26 @@ export function createCommands({
     images: readonly ReplyImage[],
     requestId: string,
   ): Promise<Receipt> {
-    const { nativeId } = entry;
-    const writers = await checkWriters(profile, [nativeId]);
-    const access = await accessFor(entry, writers);
-    if (entry.activeTurn !== turn || isClosed()) {
-      throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
-    }
-    if (access.mode === 'read-only') {
-      throw new PierError('session_read_only', access.reason, 409);
-    }
-    if (steerTarget(entry) !== turn) {
-      throw new PierError('turn_changed', '该轮次已结束或执行端已变更。', 409);
-    }
-
-    const handoff: NonNullable<ActiveTurn['handoff']> = { bufferedUpdates: [] };
-    turn.handoff = handoff;
-    function replayUpdates() {
-      turn.handoff = undefined;
-      for (const update of handoff.bufferedUpdates) replayUpdate(entry, turn, update);
-    }
-
-    let timer: NodeJS.Timeout | undefined;
-    let prompt: Promise<unknown>;
-    let result: ReturnType<typeof promptTransition> | undefined;
-    try {
-      prompt = turn.rpc.request('session/prompt', buildAcpPromptParams(nativeId, text, images));
-      // Only this prompt's response or the settle window can admit a steer.
-      const response = await Promise.race([
-        prompt.then((raw) => ({ raw })),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, admissionMs).unref();
-        }),
-      ]);
-      if (entry.activeTurn !== turn || turn.rpc.closed || isClosed()) {
-        throw new PierError('agy_disconnected', 'Agy CLI 连接已断开。', 503);
-      }
-      if (response) {
-        const { stopReason } = asObject(response.raw);
-        if (typeof stopReason !== 'string' || !stopReason.length) {
-          throw new PierError('delivery_unknown', 'Agy CLI 未确认引导消息，请核对原会话。', 502);
-        }
-        result = promptTransition(stopReason);
-      }
-    } catch (error) {
-      if (
-        turn.rpc.closed ||
-        entry.rpc !== turn.rpc ||
-        (error instanceof PierError && error.code === 'agy_disconnected')
-      ) {
-        turn.handoff = undefined;
-        await finishPromptTurn(entry, turn, 'turn.failed', error);
-        throw new PierError('delivery_unknown', '未确认引导消息是否送达，请核对原会话。', 502);
-      }
-      replayUpdates();
-      if (handoff.finishPrevious) await handoff.finishPrevious();
-      throw error;
-    } finally {
-      clearTimeout(timer);
-    }
-
-    const updateOffset = turn.liveUpdates.length;
-    turn.promptOwner++;
-    closePromptStream(nativeId, turn);
-    if (requestId && !turn.submittedTurn) trackSubmission(entry, turn);
-    turn.steers.push({ requestId, text, hasImages: images.length > 0, updateOffset });
-    replayUpdates();
-    publish({ nativeId, scope: 'messages', changedTurn: turn.turnId });
-    if (result) {
-      await finishPromptTurn(entry, turn, result);
-    } else {
-      if (!turn.admitted) {
-        turn.admitted = true;
-        turn.admitResolve?.();
-      }
-      watchPrompt(entry, turn, prompt);
-    }
-    return { nativeId, turnId: turn.turnId, ...(requestId && { clientMessageId: requestId }) };
+    return executeSteerPrompt(
+      {
+        profile,
+        admissionMs,
+        checkWriters,
+        accessFor,
+        steerTarget,
+        isClosed,
+        publish,
+        replayUpdate,
+        closePromptStream,
+        finishPromptTurn,
+        watchPrompt,
+      },
+      entry,
+      turn,
+      text,
+      images,
+      requestId,
+    );
   }
 
   async function launchPromptTurn(
@@ -284,6 +190,7 @@ export function createCommands({
     entry.updatedAt = turn.startedAt;
     if (requestId || onStream) trackSubmission(entry, turn);
 
+    invalidatePresence(profile);
     publish({
       nativeId: entry.nativeId,
       scope: 'messages',
@@ -541,7 +448,7 @@ export function createCommands({
       pendingSends.set(nativeId, sendToken);
       try {
         const session = await resolveStoredOrRpcSession(nativeId);
-        const writers = await checkWriters(profile, [nativeId]);
+        const writers = await checkWriters(profile, [nativeId], { fresh: true, strict: true });
         const access = await accessFor(session, writers);
         if (access.mode === 'read-only')
           throw new PierError('session_read_only', access.reason, 409);
@@ -565,7 +472,10 @@ export function createCommands({
         }
 
         // Re-verify writer lock immediately before resuming to avoid racing an interactive terminal.
-        const freshAccess = await accessFor(session, await checkWriters(profile, [nativeId]));
+        const freshAccess = await accessFor(
+          session,
+          await checkWriters(profile, [nativeId], { fresh: true, strict: true }),
+        );
         if (freshAccess.mode === 'read-only') {
           throw new PierError('session_read_only', freshAccess.reason, 409);
         }

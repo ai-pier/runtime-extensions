@@ -1,30 +1,26 @@
-import { execFile } from 'node:child_process';
 import { channel } from 'node:diagnostics_channel';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
+import {
+  listPresenceCandidates,
+  normalizePresenceIds,
+  probeDarwinPresenceLocks,
+  PresenceProbeError,
+  type DarwinPresenceProbeOptions,
+} from './darwin-presence.ts';
 
-const exec = promisify(execFile);
 const diagnostics = channel('ai-pier.agy.observation');
 
-const darwinProbe = String.raw`
-use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK LOCK_SH LOCK_NB);
-use Errno qw(ENOENT EWOULDBLOCK EAGAIN);
-my $directory = shift @ARGV;
-for my $id (@ARGV) {
-  if (!sysopen(my $file, "$directory/$id.lock", O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) {
-    next if $! == ENOENT;
-    die "Could not inspect an Agy presence lock";
-  } else {
-    die "Agy presence lock is not a regular file" unless -f $file;
-    if (!flock($file, LOCK_SH | LOCK_NB)) {
-      die "Could not probe an Agy presence lock" unless $! == EWOULDBLOCK || $! == EAGAIN;
-      print "$id\n";
-    }
-    close $file;
-  }
+export interface CheckWritersOptions {
+  fresh?: boolean;
+  strict?: boolean;
 }
-`;
+
+export type AgyWritersChecker = (
+  profile: string,
+  nativeIds: readonly string[],
+  options?: CheckWritersOptions,
+) => Promise<Set<string>>;
 
 function deviceInodeKey(dev: bigint, ino: bigint) {
   const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & 0xfffff000n);
@@ -37,39 +33,33 @@ function deviceInodeKey(dev: bigint, ino: bigint) {
 }
 
 /**
- * Inspect Agy CLI's BSD flock presence locks (<profile>/presence/<id>.lock).
- * Matches how `agy conversations list` distinguishes active vs idle sessions.
+ * Linux BSD flock probe using `/proc/locks` and batched `stat`.
+ * Preserves the direct 32-way concurrency stat path.
  */
-export async function heldAgyWriters(
+export async function probeLinuxPresenceLocks(
   profile: string,
   nativeIds: readonly string[],
 ): Promise<Set<string>> {
-  const ids = [...new Set(nativeIds.filter((id) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(id)))];
+  const ids = normalizePresenceIds(nativeIds);
   const held = new Set<string>();
   if (!ids.length) return held;
   const directory = join(profile, 'presence');
 
-  if (process.platform === 'darwin') {
-    for (let index = 0; index < ids.length; index += 256) {
-      try {
-        const { stdout } = await exec(
-          '/usr/bin/perl',
-          ['-e', darwinProbe, directory, ...ids.slice(index, index + 256)],
-          { encoding: 'utf8', timeout: 2000 },
-        );
-        for (const id of stdout.split('\n')) if (id) held.add(id);
-      } catch (error) {
-        diagnostics.publish({
-          stage: 'presence-lock',
-          code: (error as NodeJS.ErrnoException).code ?? 'unavailable',
-        });
-      }
-    }
-    return held;
+  let raw: string;
+  try {
+    raw = await readFile('/proc/locks', 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? 'unavailable';
+    diagnostics.publish({
+      stage: 'presence-lock',
+      event: 'error',
+      code,
+      candidateCount: ids.length,
+      heldCount: 0,
+      durationMs: 0,
+    });
+    throw new PresenceProbeError(code, 'Failed to read /proc/locks', { cause: error });
   }
-
-  if (process.platform !== 'linux') return held;
-  const raw = await readFile('/proc/locks', 'utf8').catch(() => '');
   const locks = new Set(
     raw.split('\n').flatMap((line) => {
       const fields = line.trim().split(/\s+/);
@@ -97,6 +87,44 @@ export async function heldAgyWriters(
     );
   }
   return held;
+}
+
+/**
+ * Inspect Agy CLI's BSD flock presence locks (<profile>/presence/<id>.lock) directly without TTL cache.
+ * Matches how `agy conversations list` distinguishes active vs idle sessions.
+ */
+export async function heldAgyWriters(
+  profile: string,
+  nativeIds: readonly string[],
+  options?: DarwinPresenceProbeOptions,
+): Promise<Set<string>> {
+  const ids = normalizePresenceIds(nativeIds);
+  if (!ids.length) return new Set();
+
+  if (process.platform === 'darwin') {
+    try {
+      const { held } = await probeDarwinPresenceLocks(profile, ids, options);
+      return held;
+    } catch {
+      // Structured diagnostics were already published by darwin-presence.
+      return new Set();
+    }
+  }
+
+  if (process.platform !== 'linux') return new Set();
+  try {
+    return await probeLinuxPresenceLocks(profile, ids);
+  } catch (error) {
+    diagnostics.publish({
+      stage: 'presence-lock',
+      event: 'error',
+      code: (error as NodeJS.ErrnoException).code ?? 'unavailable',
+      candidateCount: ids.length,
+      heldCount: 0,
+      durationMs: 0,
+    });
+    return new Set();
+  }
 }
 
 function isPidAlive(pid: number): boolean {
@@ -173,13 +201,16 @@ export async function isAgyAppDaemonAlive(profile: string): Promise<boolean> {
 export async function heldAgyAppWriters(
   profile: string,
   nativeIds: readonly string[],
+  cliWritersChecker?: (profile: string, ids: readonly string[]) => Promise<Set<string>>,
 ): Promise<Set<string>> {
-  const ids = [...new Set(nativeIds.filter((id) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(id)))];
+  const ids = normalizePresenceIds(nativeIds);
   if (!ids.length) return new Set();
   if (await isAgyAppDaemonAlive(profile)) {
     return new Set(ids);
   }
-  const held = await heldAgyWriters(profile, ids);
+  const held = cliWritersChecker
+    ? new Set(await cliWritersChecker(profile, ids))
+    : await heldAgyWriters(profile, ids);
   if (process.platform === 'linux') {
     const lockKeys = await readLinuxAllLockKeys();
     if (lockKeys.size) {
@@ -201,3 +232,5 @@ export async function heldAgyAppWriters(
   }
   return held;
 }
+
+export { listPresenceCandidates };

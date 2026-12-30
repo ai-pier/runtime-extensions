@@ -11,6 +11,7 @@ import {
   invalidateAnnotationTitle,
   registerAnnotationProfileWatch,
 } from './annotation-cache.ts';
+import { invalidatePresence } from './presence-snapshot.ts';
 
 const sessionIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/;
 const lockFilePattern = /^([A-Za-z0-9][A-Za-z0-9_-]{0,95})\.lock$/;
@@ -238,7 +239,10 @@ export async function observeAgyFiles(
     }
     if (top === 'presence' && second) {
       const match = lockFilePattern.exec(second);
-      if (match && shouldEmitFileEvent(event, filePath)) emit(match[1], 'session');
+      if (match) {
+        invalidatePresence(profile);
+        emit(match[1], 'session');
+      }
       return;
     }
     if (top === 'annotations' && second) {
@@ -341,6 +345,7 @@ export async function observeAgyFiles(
       releaseAnnotationWatch?.();
       releaseAnnotationWatch = undefined;
       invalidateAnnotationCache(profile);
+      invalidatePresence(profile);
       report(error, retryIndex + 1);
       generation += 1;
       void watcher.close().catch(() => undefined);
@@ -372,7 +377,6 @@ export async function observeAgyFiles(
       releaseAnnotationWatch = registerAnnotationProfileWatch(profile);
     }
     await Promise.all([
-      seedFlatDirBaseline(join(profile, 'presence'), lockFilePattern, knownFiles),
       seedFlatDirBaseline(join(profile, 'annotations'), annotationFilePattern, knownFiles),
       seedFlatDirBaseline(join(profile, 'conversations'), dbFilePattern, knownFiles),
       seedBrainTranscriptBaseline(profile, knownFiles),

@@ -1,11 +1,9 @@
-import { randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   PierError,
-  nativeIdPattern,
   type Access,
   type ActivityWaitItem,
   type Adapter,
@@ -30,18 +28,17 @@ import {
   defaultBridgeSocketPath,
   type AgyAppBridge,
 } from './app-bridge.ts';
-import { heldAgyAppWriters } from './locks.ts';
+import { type AgyWritersChecker } from './locks.ts';
+import { acquirePresenceProfile, queryAppPresenceWriters } from './presence-snapshot.ts';
 import {
   buildAgyProseDetail,
   buildHistoryPage,
-  formatPromptWithImagePaths,
   listActiveChildSummaries,
   listStoredSessions,
   lookupStoredSession,
   mapWithConcurrency,
   readAgyProseTranscript,
   readStoredImage,
-  readTranscriptSnapshot,
   resolveStoredToolBody,
   type ActiveChildSummary,
   type InternalDetailReadOptions,
@@ -52,32 +49,17 @@ import { projectAgySnapshot } from './progress.ts';
 import {
   attachTailBeforeCursor,
   readRecentOrFullSnapshot,
-  readTranscriptTailWindow,
   tryReadRecentTailWindow,
   withResolvedTailCursor,
 } from './transcript-tail-reader.ts';
 import { observeAgyFiles } from './watch.ts';
-import { createAppModelCache, mergeAppModels, resolveAppModelSlug } from './app-models.ts';
+import { createAppModelCache, mergeAppModels } from './app-models.ts';
 import { type AgyModelReadOptions } from './model-cache.ts';
-import {
-  canonicalPath,
-  cleanupSavedUploads,
-  saveUploadedImages,
-  type SavedUpload,
-} from './app-input.ts';
+import { canonicalPath } from './app-input.ts';
 import { createAppCreationHandlers } from './app-create.ts';
-import {
-  capturePendingTurnAnchor,
-  createAppOverlay,
-  emptySnapshot,
-  isNativeSessionRunning,
-} from './app-overlay.ts';
-import {
-  assertSupportedAppDelivery,
-  buildAgyAppDetail,
-  createSummaryChangeTracker,
-  waitSignatureFor,
-} from './app-detail.ts';
+import { createAppOverlay, isNativeSessionRunning } from './app-overlay.ts';
+import { buildAgyAppDetail, createSummaryChangeTracker, waitSignatureFor } from './app-detail.ts';
+import { executeAppSend } from './app-send.ts';
 import { createAgyAppQuota, type AgyAppQuotaHooks } from './app-quota.ts';
 import { createAppTurnObserver } from './app-turn-observer.ts';
 import { agyAppQuotaAttribution } from './quota-attribution.ts';
@@ -126,7 +108,10 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
   // Bridge availability is probed live on demand so launching Antigravity App after the
   // daemon/broker starts works immediately without a restart.
   const enableCreate = options.allowCreate ?? true;
-  const checkWriters = options.checkWriters ?? heldAgyAppWriters;
+  const releasePresence = acquirePresenceProfile(profile);
+  const checkWriters: AgyWritersChecker = options.checkWriters
+    ? (p, ids) => options.checkWriters!(p, ids)
+    : queryAppPresenceWriters;
   const quota = createAgyAppQuota({
     ...options,
     profile,
@@ -280,7 +265,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       selection && !('observe' in selection) ? selection.bypassCache === true : false;
     const session = await requireSession(nativeId);
     const [writers, health] = await Promise.all([
-      checkWriters(profile, [nativeId]),
+      checkWriters(profile, [nativeId], bypassCache ? { fresh: true } : undefined),
       healthTracker.probe(),
     ]);
     const isRunning = isNativeSessionRunning(session, writers);
@@ -400,7 +385,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       if (readOptions?.proseOnly && readOptions?.bypassCache) {
         const session = await requireSession(nativeId);
         const [writers, health] = await Promise.all([
-          checkWriters(profile, [nativeId]),
+          checkWriters(profile, [nativeId], { fresh: true }),
           healthTracker.probe(),
         ]);
         const isRunning = isNativeSessionRunning(session, writers);
@@ -458,69 +443,28 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         onStream?: (update: NativeStreamUpdate) => void;
       },
     ): Promise<Receipt> {
-      const { isSteer } = assertSupportedAppDelivery(context?.delivery);
-      await requireSession(nativeId);
-      const health = await healthTracker.probe(true);
-      if (!health?.canSend) {
-        throw new PierError('session_read_only', readOnlyReason, 409);
-      }
-      const tailBaseline = await readTranscriptTailWindow(profile, nativeId, { recentTurns: 2 });
-      const snapshot =
-        tailBaseline?.snapshot ??
-        (await readTranscriptSnapshot(profile, nativeId)) ??
-        emptySnapshot();
-      const hasImages = Boolean(images?.length);
-      let model: string | undefined;
-      if (!isSteer && settings && (settings.model || settings.effort || settings.permissionMode)) {
-        const catalog = await discoverModels(snapshot.lastReplyModel);
-        model = resolveAppModelSlug(catalog, settings, hasImages);
-      }
-      let saved: SavedUpload[] = [];
-      if (hasImages) {
-        if (!nativeIdPattern.test(nativeId) || basename(nativeId) !== nativeId) {
-          throw new PierError('invalid_request', '目标会话标识无效。', 400);
-        }
-        saved = await saveUploadedImages(
-          join(profile, 'brain', nativeId, '.user_uploaded'),
-          images!,
-        );
-      }
-      const payloadText = formatPromptWithImagePaths(
+      return executeAppSend(
+        {
+          profile,
+          readOnlyReason,
+          bridge,
+          now: options.now,
+          hasListeners: () => listeners.size > 0,
+          requireSession,
+          probeHealth: (force) => healthTracker.probe(force),
+          discoverModels,
+          enqueuePendingTurn,
+          prepareSendBaseline: (id, snap, isFull) =>
+            turnObserver.prepareSendBaseline(id, snap, isFull),
+          reconcileNow: (id) => turnObserver.reconcileNow(id),
+          notifySubmitted: (id) => turnObserver.notifySubmitted(id),
+        },
+        nativeId,
         text,
-        saved.map((item) => item.path),
+        images,
+        settings,
+        context,
       );
-      if (!isSteer) {
-        turnObserver.prepareSendBaseline(nativeId, snapshot, !tailBaseline?.hasEarlier);
-        if (listeners.size > 0) await turnObserver.reconcileNow(nativeId);
-      }
-      let receipt: { conversationId: string };
-      try {
-        receipt = await bridge.send({
-          conversationId: nativeId,
-          text: payloadText,
-          ...(model && { model }),
-        });
-      } catch (error) {
-        await cleanupSavedUploads(saved);
-        throw error;
-      }
-      const now = new Date((options.now ?? Date.now)()).toISOString();
-      const baseAnchor = capturePendingTurnAnchor(snapshot);
-      enqueuePendingTurn(nativeId, {
-        baseTurnCount: snapshot.ranges.length,
-        baseMessageCount: snapshot.messages.length,
-        ...(baseAnchor && { baseAnchor }),
-        turnId: `pending-${randomUUID().slice(0, 8)}`,
-        ...(context?.requestId && { requestId: context.requestId }),
-        text,
-        uploadedImages: saved,
-        startedAt: now,
-      });
-      turnObserver.notifySubmitted(nativeId);
-      return {
-        nativeId: receipt.conversationId,
-        ...(context?.requestId && { clientMessageId: context.requestId }),
-      };
     },
     async observe(listener: (hint: NativeChange) => void) {
       listeners.add(listener);
@@ -579,6 +523,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       modelCache.clear();
       clear();
       createdSessions.clear();
+      releasePresence();
     },
   };
 

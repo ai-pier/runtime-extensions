@@ -45,9 +45,9 @@ import {
 import { createHistoryRpc } from './history-rpc.ts';
 import { groupChildrenByParent, resolveSessionWaitItems } from './wait-tracker.ts';
 import { agyExecutablePresent } from './cli-presence.ts';
+import { type AgyWritersChecker } from './locks.ts';
 import { resolveAgySessionAccess, type ForkCapability } from './fork-capability.ts';
 import { type AgyRpc } from './transport.ts';
-
 import type { AgyModelReadOptions } from './model-cache.ts';
 import {
   type ManagedSession,
@@ -63,7 +63,7 @@ import { applySubmittedRequestIds } from './turns.ts';
 interface HistoryContext {
   options: AgyOptions;
   profile: string;
-  checkWriters: NonNullable<AgyOptions['checkWriters']>;
+  checkWriters: AgyWritersChecker;
   managed: ReadonlyMap<string, ManagedSession>;
   replayCaptures: Map<string, AcpSessionUpdate[]>;
   isClosed: () => boolean;
@@ -322,7 +322,8 @@ export function createHistory({
       selection,
       !entry?.forked && !entry?.activeTurn,
     );
-    const writersPromise = checkWriters(profile, [nativeId]);
+    const writerOpts = bypassCache ? { fresh: true } : undefined;
+    const writersPromise = checkWriters(profile, [nativeId], writerOpts);
     const [snapshot, writers, waiting] = await Promise.all([
       tail ? Promise.resolve(tail.snapshot) : snapshotFor(session, bypassCache),
       writersPromise,
@@ -548,7 +549,7 @@ export function createHistory({
     async read(nativeId: string, readOptions?: InternalDetailReadOptions) {
       if (readOptions?.proseOnly && readOptions?.bypassCache) {
         const session = await resolveStoredOrRpcSession(nativeId);
-        const writersPromise = checkWriters(profile, [nativeId]);
+        const writersPromise = checkWriters(profile, [nativeId], { fresh: true });
         const [prose, writers, waiting] = await Promise.all([
           readAgyProseTranscript(profile, nativeId, { recentTurns: readOptions.recentTurns }),
           writersPromise,
