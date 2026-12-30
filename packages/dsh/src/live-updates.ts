@@ -23,7 +23,7 @@ interface TurnChunkThrottleState {
   pending: Map<string, PendingTextPublish>;
   timer?: ReturnType<typeof setTimeout>;
   lastPublishedAt: number;
-  wrappedResolve: boolean;
+  restoreApprovalsSet?: () => void;
 }
 
 const turnThrottleStates = new WeakMap<LiveTurnState, TurnChunkThrottleState>();
@@ -78,6 +78,8 @@ export function flushPendingLiveText(
     }
   }
   if (detach) {
+    state.restoreApprovalsSet?.();
+    state.restoreApprovalsSet = undefined;
     if (sessionActiveTurn.get(state.session) === turn) {
       sessionActiveTurn.delete(state.session);
     }
@@ -97,13 +99,26 @@ function getOrCreateThrottleState(
       publish,
       pending: new Map(),
       lastPublishedAt: 0,
-      wrappedResolve: false,
     };
     turnThrottleStates.set(turn, state);
     sessionActiveTurn.set(session, turn);
+    // Intercept `turn.approvals.set` on this exact `LiveTurnState` instance so the
+    // production `enqueuePermissionRequest` path flushes buffered text synchronously
+    // right before publishing an approval notification — with zero cross-session bleed.
+    if (turn.approvals && typeof turn.approvals.set === 'function') {
+      const originalSet = turn.approvals.set;
+      turn.approvals.set = function wrappedApprovalsSet(key, value) {
+        flushPendingLiveText(turn);
+        return originalSet.call(this, key, value);
+      };
+      state.restoreApprovalsSet = () => {
+        if (turn.approvals.set !== originalSet) {
+          turn.approvals.set = originalSet;
+        }
+      };
+    }
     if (typeof turn.resolveCompletion === 'function') {
       const originalResolve = turn.resolveCompletion;
-      state.wrappedResolve = true;
       turn.resolveCompletion = () => {
         flushPendingLiveText(turn, true);
         originalResolve();

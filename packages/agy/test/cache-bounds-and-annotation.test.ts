@@ -249,71 +249,114 @@ test('incremental tail projection is byte-identical to full rebuild and enforces
   }
 });
 
-test('app-turn-lifecycle bounds coldWatermarks with LRU eviction and never replays evicted historical sessions (P1-02)', () => {
-  const lifecycle = createAppTurnLifecycle({ maxColdWatermarks: 8192 });
-  const seedMap = new Map<
-    string,
-    { watermarkTurnNumber: number; watermarkRangeCount: number; watermarkTailId: string }
-  >();
-  for (let i = 0; i < 8193; i++) {
-    seedMap.set(`s-${i}`, {
-      watermarkTurnNumber: 1,
-      watermarkRangeCount: 1,
-      watermarkTailId: 'turn-1',
+test('P1-02: coldWatermarks eviction preserves per-session baseline (0 replay on unchanged, 2/2 on direct turn-7, 2/2 on new external session, prune cleans deleted)', () => {
+  const buildSeedMap = () => {
+    const seedMap = new Map<
+      string,
+      { watermarkTurnNumber: number; watermarkRangeCount: number; watermarkTailId: string }
+    >();
+    for (let i = 0; i < 8193; i++) {
+      seedMap.set(`s-${i}`, {
+        watermarkTurnNumber: 1,
+        watermarkRangeCount: 1,
+        watermarkTailId: 'turn-1',
+      });
+    }
+    return seedMap;
+  };
+  const idleSession = (nativeId: string) => ({
+    nativeId,
+    nativeStatus: 'IDLE',
+    notFullyIdle: false,
+    updatedAt: '2026-12-30T00:00:00Z',
+  });
+
+  // Case 1: 8,193 sessions evict s-0 -> unchanged history emits 0 events.
+  {
+    const lifecycle = createAppTurnLifecycle({ maxColdWatermarks: 8192 });
+    lifecycle.seedColdStartWatermarks(buildSeedMap());
+    assert.equal(lifecycle.coldWatermarkCount(), 8192);
+    assert.equal(lifecycle.evictedColdBaselineCount(), 1);
+    assert.equal(lifecycle.isSeeded('s-0'), true, 'evicted session retains compact baseline');
+
+    const rows1 = [userRowObj(1, 'historical q1'), plannerRowObj(2, 'historical a1')];
+    const snap1 = buildSnapshotFromRows('s-0', rows1, 'rev-1', 200);
+    const unchangedEvents = lifecycle.reconcile({
+      nativeId: 's-0',
+      session: idleSession('s-0'),
+      writers: new Set(),
+      activity: { state: 'idle' },
+      snapshot: snap1,
+      hasPendingTurn: false,
     });
+    assert.deepEqual(unchangedEvents, [], 'untouched evicted session must emit 0 events');
   }
-  lifecycle.seedColdStartWatermarks(seedMap);
-  assert.equal(lifecycle.coldWatermarkCount(), 8192);
-  assert.equal(
-    lifecycle.isSeeded('s-0'),
-    false,
-    'oldest watermark must be evicted by 8193rd session',
-  );
-  assert.equal(lifecycle.isSeeded('s-8192'), true, 'newest watermark must be retained');
-  assert.equal(lifecycle.hasEvictedColdWatermarks(), true);
 
-  // Evicted historical session s-0 with unchanged turn-1 must produce 0 replayed events.
-  const rows1 = [userRowObj(1, 'historical q1'), plannerRowObj(2, 'historical a1')];
-  const snap1 = buildSnapshotFromRows('s-0', rows1, 'rev-1', 200);
-  const unchangedEvents = lifecycle.reconcile({
-    nativeId: 's-0',
-    session: {
-      nativeId: 's-0',
-      nativeStatus: 'IDLE',
-      notFullyIdle: false,
-      updatedAt: '2026-12-30T00:00:00Z',
-    },
-    writers: new Set(),
-    activity: { state: 'idle' },
-    snapshot: snap1,
-    hasPendingTurn: false,
-  });
-  assert.deepEqual(
-    unchangedEvents,
-    [],
-    'evicted historical session must emit 0 turn.started/completed events on unchanged history',
-  );
+  // Case 2: Brand-new lifecycle instance, s-0 evicted, direct append of complete turn-7 BEFORE first observation -> emits 2/2 events (no warm read!).
+  {
+    const lifecycle = createAppTurnLifecycle({ maxColdWatermarks: 8192 });
+    lifecycle.seedColdStartWatermarks(buildSeedMap());
+    assert.equal(lifecycle.coldWatermarkCount(), 8192);
+    assert.equal(lifecycle.evictedColdBaselineCount(), 1);
 
-  // Adding a genuinely new turn-3 to s-0 must emit turn.started -> turn.completed normally.
-  const rows2 = [...rows1, userRowObj(3, 'new q2'), plannerRowObj(4, 'new a2')];
-  const snap2 = buildSnapshotFromRows('s-0', rows2, 'rev-2', 400);
-  const newTurnEvents = lifecycle.reconcile({
-    nativeId: 's-0',
-    session: {
+    const rowsWithTurn7 = [
+      userRowObj(1, 'historical q1'),
+      plannerRowObj(2, 'historical a1'),
+      userRowObj(7, 'new q7'),
+      plannerRowObj(8, 'new a7'),
+    ];
+    const snapWithTurn7 = buildSnapshotFromRows('s-0', rowsWithTurn7, 'rev-7', 400);
+    const events = lifecycle.reconcile({
       nativeId: 's-0',
-      nativeStatus: 'IDLE',
-      notFullyIdle: false,
-      updatedAt: '2026-12-30T00:01:00Z',
-    },
-    writers: new Set(),
-    activity: { state: 'idle' },
-    snapshot: snap2,
-    hasPendingTurn: false,
-  });
-  assert.deepEqual(newTurnEvents, [
-    { type: 'turn.started', turnId: 'turn-3' },
-    { type: 'turn.completed', turnId: 'turn-3' },
-  ]);
+      session: idleSession('s-0'),
+      writers: new Set(),
+      activity: { state: 'idle' },
+      snapshot: snapWithTurn7,
+      hasPendingTurn: false,
+    });
+    assert.deepEqual(
+      events,
+      [
+        { type: 'turn.started', turnId: 'turn-7' },
+        { type: 'turn.completed', turnId: 'turn-7' },
+      ],
+      'evicted session with newly appended turn-7 before first read must emit 2/2 events',
+    );
+  }
+
+  // Case 3: After eviction occurs, a brand-new external native session observed for the first time -> emits 2/2 events.
+  {
+    const lifecycle = createAppTurnLifecycle({ maxColdWatermarks: 8192 });
+    lifecycle.seedColdStartWatermarks(buildSeedMap());
+    assert.equal(lifecycle.evictedColdBaselineCount(), 1);
+
+    const extRows = [
+      userRowObj(1, 'brand new external q1'),
+      plannerRowObj(2, 'brand new external a1'),
+    ];
+    const extSnap = buildSnapshotFromRows('s-external-new', extRows, 'rev-ext', 200);
+    const extEvents = lifecycle.reconcile({
+      nativeId: 's-external-new',
+      session: idleSession('s-external-new'),
+      writers: new Set(),
+      activity: { state: 'idle' },
+      snapshot: extSnap,
+      hasPendingTurn: false,
+    });
+    assert.deepEqual(
+      extEvents,
+      [
+        { type: 'turn.started', turnId: 'turn-1' },
+        { type: 'turn.completed', turnId: 'turn-1' },
+      ],
+      'brand-new external session after eviction must emit 2/2 events on first observation',
+    );
+
+    // Case 4: pruneKnownSessions removes deleted sessions from evictedColdBaselines without dropping bounded coldWatermarks.
+    lifecycle.pruneKnownSessions(new Set(['s-8192', 's-external-new']));
+    assert.equal(lifecycle.evictedColdBaselineCount(), 0);
+    assert.equal(lifecycle.coldWatermarkCount(), 8192);
+  }
 });
 
 test('P1-01: full-byte CRC32 prefix detects 1-byte mid-file overwrite at offset 64000 + append in both transcript-reader and wait-reader', async () => {

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import type { NativeChange } from '@ai-pier/core';
 import {
   disconnectAllLiveSessions,
+  enqueuePermissionRequest,
   settlePromptError,
   settlePromptSuccess,
 } from '../src/live-controls.ts';
@@ -283,4 +284,72 @@ test('P2-2: two independent LiveSessionState instances with the same sessionId n
   settlePromptSuccess(a.session, a.turn, 'end_turn', (c) => eventsA.push(c));
   const lastLiveA = eventsA.findLast((e) => Boolean(e.liveText));
   assert.equal(lastLiveA?.liveText?.text, 'A1A2');
+});
+
+test('P2-2 production enqueuePermissionRequest (3-arg buildApprovalCard) flushes B1 -> B1B2 -> approval strictly without touching same-ID instance A', () => {
+  const sharedId = 'dsh-prod-approval-shared';
+  const a = createActiveSession(sharedId);
+  const b = createActiveSession(sharedId);
+  const eventsA: NativeChange[] = [];
+  const eventsB: NativeChange[] = [];
+  const publishA = (c: NativeChange) => eventsA.push(c);
+  const publishB = (c: NativeChange) => eventsB.push(c);
+
+  for (const [inst, publish, prefix] of [
+    [a, publishA, 'A'],
+    [b, publishB, 'B'],
+  ] as const) {
+    applyLiveSessionUpdate(
+      inst.session,
+      {
+        sessionId: sharedId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: `${prefix}1` },
+        },
+      },
+      `obs-${prefix}`,
+      publish,
+      () => {},
+    );
+    applyLiveSessionUpdate(
+      inst.session,
+      {
+        sessionId: sharedId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: `${prefix}2` },
+        },
+      },
+      `obs-${prefix}`,
+      publish,
+      () => {},
+    );
+  }
+
+  // Exercise the unmodified production enqueuePermissionRequest() path (calls 3-arg buildApprovalCard).
+  void enqueuePermissionRequest(
+    b.session,
+    {
+      sessionId: sharedId,
+      toolCall: { toolCallId: 'call-prod-1', name: 'bash' },
+      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+    },
+    publishB,
+  );
+
+  // Strict ordering on B: B1 -> B1B2 -> approval session notification!
+  assert.equal(eventsB.length, 3, 'expected B1, flushed B1B2, then session approval notification');
+  assert.equal(eventsB[0].liveText?.text, 'B1');
+  assert.equal(eventsB[1].liveText?.text, 'B1B2');
+  assert.equal(eventsB[2].scope, 'session');
+
+  // Instance A (identical sessionId & cwd) must remain completely untouched!
+  assert.equal(eventsA.length, 1);
+  assert.equal(eventsA[0].liveText?.text, 'A1');
+
+  // Settle both cleanly (zero leaked timers / pending approval promises).
+  settlePromptSuccess(b.session, b.turn, 'end_turn', publishB);
+  settlePromptSuccess(a.session, a.turn, 'end_turn', publishA);
+  assert.equal(eventsA.findLast((e) => Boolean(e.liveText))?.liveText?.text, 'A1A2');
 });

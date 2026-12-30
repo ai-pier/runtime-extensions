@@ -403,7 +403,7 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
   ): void {
     bumpGeneration(nativeId);
     if (lifecycle.isSeeded(nativeId)) return;
-    if (lifecycle.isBaselineDeferred(nativeId) || lifecycle.hasEvictedColdWatermarks()) {
+    if (lifecycle.isBaselineDeferred(nativeId)) {
       lifecycle.seedSessionBaseline(nativeId, baseSnapshot);
       return;
     }
@@ -412,6 +412,13 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
       return;
     }
     lifecycle.seedSessionBaseline(nativeId, baseSnapshot);
+  }
+
+  function pruneKnownSessions(
+    existingIds: ReadonlySet<string>,
+    isStillPresentOnDisk?: (nativeId: string) => boolean,
+  ): void {
+    lifecycle.pruneKnownSessions(existingIds, isStillPresentOnDisk);
   }
 
   function prepareCreateBaseline(nativeId: string): void {
@@ -453,6 +460,7 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
     seedColdStart,
     prepareSendBaseline,
     prepareCreateBaseline,
+    pruneKnownSessions,
     notifySubmitted,
     handleObservedFileChange,
     handleSummaryChanged,
