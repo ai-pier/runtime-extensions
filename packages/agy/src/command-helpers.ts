@@ -131,16 +131,41 @@ export function assertSupportedAgySettings(settings: ReplySettings | undefined):
   }
 }
 
+export interface ApplySessionSettingsOptions {
+  /** Preserved effort from the previous session/transcript, validated against the live catalog after any model switch. */
+  preservedEffort?: string;
+  /** True when the initial catalog came from a full `availableModels` listing covering every model's efforts. */
+  liveCatalogHasFullEfforts?: boolean;
+  /** True when the initial catalog authoritatively lists effort options (or their absence) for the current model. */
+  liveCatalogHasCurrentEfforts?: boolean;
+  /** Cached/discovered model catalog used only when live responses omit effort options for a switched model. */
+  fallbackCatalog?: ReplyModels;
+  /** Lazy catalog lookup when a switched model returns no effort options and no cached catalog exists. */
+  discoverFallbackModels?: () => Promise<ReplyModels | undefined>;
+}
+
+export function hasAuthoritativeEffortListing(result: AcpSessionInitResult): boolean {
+  if ((result.models?.availableModels?.length ?? 0) > 0) return true;
+  const options = result.configOptions;
+  if (!Array.isArray(options) || options.length === 0) return false;
+  if (!options.some((opt) => opt.id === 'model' || opt.category === 'model')) return false;
+  const effortOpt = options.find(
+    (opt) => opt.id === 'thought_level' || opt.category === 'thought_level',
+  );
+  return !effortOpt || Boolean(effortOpt.options?.length);
+}
+
 export async function applySessionSettings(
   rpc: AgyRpc,
   entry: ManagedSession,
   catalog: ReplyModels | undefined,
   recordAcpModels: RecordAcpModels,
   settings?: ReplySettings,
+  options?: ApplySessionSettingsOptions,
 ) {
-  if (!settings) return;
+  if (!settings && !options?.preservedEffort) return;
   assertSupportedAgySettings(settings);
-  const resolved = catalog ? resolveAcpSelection(catalog, settings) : settings;
+  const resolved = settings ? (catalog ? resolveAcpSelection(catalog, settings) : settings) : {};
   if (resolved.permissionMode === agyFullAccessModeId) {
     entry.currentSettings = { ...entry.currentSettings, permissionMode: agyFullAccessModeId };
   } else if (
@@ -166,14 +191,26 @@ export async function applySessionSettings(
     }
     entry.currentSettings = { ...entry.currentSettings, permissionMode: resolved.permissionMode };
   }
+
+  let liveCatalog = catalog;
+  let liveHasCurrentEfforts = Boolean(options?.liveCatalogHasCurrentEfforts);
+  const liveHasFullEfforts = Boolean(options?.liveCatalogHasFullEfforts);
   if (resolved.model && resolved.model !== entry.currentSettings?.model) {
+    if (
+      liveHasFullEfforts &&
+      liveCatalog &&
+      !liveCatalog.models.some((m) => m.id === resolved.model)
+    ) {
+      throw new PierError('reply_settings_invalid', '所选模型当前不可用。', 409);
+    }
     const raw = await rpc.request(
       'session/set_config_option',
       { sessionId: entry.nativeId, configId: 'model', value: resolved.model },
       { timeoutMs: 10_000 },
     );
     if (raw && typeof raw === 'object' && ('configOptions' in raw || 'models' in raw)) {
-      const updated = recordAcpModels(raw as AcpSessionInitResult, entry);
+      const response = raw as AcpSessionInitResult;
+      const updated = recordAcpModels(response, entry);
       const actualModel = updated.current?.model ?? entry.currentSettings?.model;
       const expectedModel = catalog
         ? resolveAcpSelection(catalog, { model: resolved.model }).model
@@ -189,28 +226,66 @@ export async function applySessionSettings(
           409,
         );
       }
+      if (hasAuthoritativeEffortListing(response)) {
+        liveCatalog = updated;
+        liveHasCurrentEfforts = true;
+      } else {
+        liveHasCurrentEfforts = liveHasFullEfforts;
+      }
     } else {
-      entry.currentSettings = { ...entry.currentSettings, model: resolved.model };
+      const { effort: _staleEffort, ...rest } = entry.currentSettings ?? {};
+      entry.currentSettings = { ...rest, model: resolved.model };
+      liveHasCurrentEfforts = liveHasFullEfforts;
     }
   }
-  if (resolved.effort && resolved.effort !== entry.currentSettings?.effort) {
+
+  const activeModelId = resolved.model ?? entry.currentSettings?.model;
+  const liveTarget = activeModelId
+    ? liveCatalog?.models.find((item) => item.id === activeModelId)
+    : undefined;
+
+  let targetEffort = resolved.effort;
+  if (targetEffort) {
+    if (
+      liveHasCurrentEfforts &&
+      liveTarget &&
+      !liveTarget.efforts.some((level) => level.id === targetEffort)
+    ) {
+      throw new PierError('reply_settings_invalid', '所选模型不支持该思考深度。', 409);
+    }
+  } else if (options?.preservedEffort) {
+    let effortCatalog: ReplyModels | undefined;
+    if (liveHasCurrentEfforts) {
+      effortCatalog = liveCatalog;
+    } else {
+      effortCatalog = options.fallbackCatalog ?? (await options.discoverFallbackModels?.());
+    }
+    const effortTarget = activeModelId
+      ? effortCatalog?.models.find((item) => item.id === activeModelId)
+      : undefined;
+    if (effortTarget?.efforts.some((level) => level.id === options.preservedEffort)) {
+      targetEffort = options.preservedEffort;
+    }
+  }
+
+  if (targetEffort && targetEffort !== entry.currentSettings?.effort) {
     const raw = await rpc.request(
       'session/set_config_option',
-      { sessionId: entry.nativeId, configId: 'thought_level', value: resolved.effort },
+      { sessionId: entry.nativeId, configId: 'thought_level', value: targetEffort },
       { timeoutMs: 10_000 },
     );
     if (raw && typeof raw === 'object' && ('configOptions' in raw || 'models' in raw)) {
       const updated = recordAcpModels(raw as AcpSessionInitResult, entry);
       const actualEffort = updated.current?.effort ?? entry.currentSettings?.effort;
-      if (actualEffort !== resolved.effort) {
+      if (actualEffort !== targetEffort) {
         throw new PierError(
           'reply_settings_mismatch',
-          `Agy CLI 未确认切换思考深度到 ${resolved.effort}（当前仍为 ${actualEffort ?? 'unknown'}）。`,
+          `Agy CLI 未确认切换思考深度到 ${targetEffort}（当前仍为 ${actualEffort ?? 'unknown'}）。`,
           409,
         );
       }
     } else {
-      entry.currentSettings = { ...entry.currentSettings, effort: resolved.effort };
+      entry.currentSettings = { ...entry.currentSettings, effort: targetEffort };
     }
   }
 }
@@ -229,12 +304,25 @@ export async function applySessionSettingsWithReconnect(params: {
   catalog: ReplyModels | undefined;
   recordAcpModels: RecordAcpModels;
   settings?: ReplySettings;
+  options?: ApplySessionSettingsOptions;
   wasAlreadyLoaded: boolean;
-  reconnect: () => Promise<{ rpc: AgyRpc; catalog?: ReplyModels }>;
+  reconnect: () => Promise<{
+    rpc: AgyRpc;
+    catalog?: ReplyModels;
+    settings?: ReplySettings;
+    options?: ApplySessionSettingsOptions;
+  }>;
 }): Promise<AgyRpc> {
-  const { entry, recordAcpModels, settings, wasAlreadyLoaded, reconnect } = params;
+  const { entry, recordAcpModels, settings, options, wasAlreadyLoaded, reconnect } = params;
   try {
-    await applySessionSettings(params.rpc, entry, params.catalog, recordAcpModels, settings);
+    await applySessionSettings(
+      params.rpc,
+      entry,
+      params.catalog,
+      recordAcpModels,
+      settings,
+      options,
+    );
     return params.rpc;
   } catch (error) {
     const canRetryAfterReconnect =
@@ -248,7 +336,8 @@ export async function applySessionSettingsWithReconnect(params: {
       entry,
       reopened.catalog ?? params.catalog,
       recordAcpModels,
-      settings,
+      reopened.settings ?? settings,
+      reopened.options ?? options,
     );
     return reopened.rpc;
   }
@@ -272,10 +361,15 @@ export async function resumeManagedAgySession(params: {
   rpc: AgyRpc;
   acquired: Awaited<ReturnType<ReturnType<AgyTransportPool['slotFor']>['acquire']>>;
   catalog?: ReplyModels;
+  acpCatalog: ReplyModels;
+  resumed: AcpSessionInitResult;
+  preResumeSettings?: ReplySettings;
 }> {
   const { entry, nativeId, cwd, wantBypass, mcpAccess, mcp, slot, transportPool } = params;
   let acquired = params.acquired;
   let rpc = acquired.rpc;
+  // A config_option_update can arrive before either resume attempt returns.
+  const preResumeSettings = entry.currentSettings ? { ...entry.currentSettings } : undefined;
   if (entry.loaded) await params.unloadSession(entry);
   const prevSkip = entry.skipPermissions;
   const prevRpcBypass = entry.rpcBypass;
@@ -283,6 +377,7 @@ export async function resumeManagedAgySession(params: {
   entry.skipPermissions = wantBypass;
   const mcpServers = toAcpMcpServers(mcpAccess ? mcp!.servers(mcpAccess) : undefined);
   const resumeOn = async (targetRpc: AgyRpc) => {
+    entry.lastConfigOptions = undefined;
     const rawResume = await targetRpc.request(
       'session/resume',
       { sessionId: nativeId, cwd, mcpServers },
@@ -325,10 +420,25 @@ export async function resumeManagedAgySession(params: {
   entry.rpcBypass = wantBypass;
   entry.unloadAfterTurn = false;
   entry.mcpAccess = mcpAccess;
-  const acpCatalog = params.recordAcpModels(resumed, entry);
+  const noticeConfigOptions = entry.lastConfigOptions;
+  entry.lastConfigOptions = undefined;
+  const effectiveResumed: AcpSessionInitResult =
+    !resumed.models?.availableModels?.length &&
+    !resumed.configOptions?.length &&
+    noticeConfigOptions?.length
+      ? { ...resumed, configOptions: noticeConfigOptions }
+      : resumed;
+  const acpCatalog = params.recordAcpModels(effectiveResumed, entry);
   if (!acpCatalog.current?.permissionMode && !entry.skipPermissions && entry.currentSettings) {
     const { permissionMode: _stale, ...rest } = entry.currentSettings;
     entry.currentSettings = rest;
   }
-  return { rpc, acquired, catalog: acpCatalog.models.length ? acpCatalog : undefined };
+  return {
+    rpc,
+    acquired,
+    catalog: acpCatalog.models.length ? acpCatalog : undefined,
+    acpCatalog,
+    resumed: effectiveResumed,
+    preResumeSettings,
+  };
 }

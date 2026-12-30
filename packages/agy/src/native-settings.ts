@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ReplyModel, ReplyModels, ReplySettings } from '@ai-pier/core';
-import { currentSelection } from './protocol.ts';
+import { currentSelection, resolveAcpSelection } from './protocol.ts';
 
 const effortLabelPattern = /\s+\((None|Low|Medium|High|XHigh|Extra|Max)\)$/i;
 
@@ -146,4 +146,50 @@ export function mergeNativeDefaultForCreate(
   }
 
   return settings;
+}
+
+export interface PreservedSettingsResult {
+  settings?: ReplySettings;
+  preservedEffort?: string;
+}
+
+/** Only inherit choices still offered by the session's current model catalog. */
+export function mergePreservedSettings(
+  catalog: ReplyModels | undefined,
+  settings: ReplySettings | undefined,
+  preserved: { model?: string; effort?: string } | undefined,
+  { deferPreservedEffort = false }: { deferPreservedEffort?: boolean } = {},
+): PreservedSettingsResult {
+  if (!catalog) return { settings };
+  const requested = resolveAcpSelection(catalog, settings);
+  if (requested.model && (requested.model !== preserved?.model || requested.effort)) {
+    return { settings: { ...settings, ...requested } };
+  }
+  if (!preserved) return { settings };
+
+  const model = preserved.model ?? catalog.current?.model;
+  const target = catalog.models.find((item) => item.id === model);
+  if (!target) return { settings };
+  if (requested.effort) {
+    return {
+      settings: {
+        ...settings,
+        ...(preserved.model && { model: preserved.model }),
+        effort: requested.effort,
+      },
+    };
+  }
+
+  const nextSettings = preserved.model ? { ...settings, model: preserved.model } : settings;
+  if (!preserved.effort) return { settings: nextSettings };
+  if (deferPreservedEffort) {
+    return { settings: nextSettings, preservedEffort: preserved.effort };
+  }
+  const supported = target.efforts.some((level) => level.id === preserved.effort);
+  return {
+    settings: {
+      ...nextSettings,
+      ...(supported && { effort: preserved.effort }),
+    },
+  };
 }

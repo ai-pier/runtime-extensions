@@ -165,6 +165,11 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     modelCacheAuthFingerprint = current;
   }
 
+  function currentModels() {
+    ensureModelCacheAuthFresh();
+    return modelCache.peek();
+  }
+
   function isTransportBusy(rpc: AgyRpc): boolean {
     for (const entry of managed.values()) {
       if (entry.activeTurn?.rpc === rpc) return true;
@@ -185,8 +190,30 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       modelCache.seed(catalog);
     }
     if (entry && catalog.current) {
+      const modelChanged =
+        Boolean(catalog.current.model) && catalog.current.model !== entry.currentSettings?.model;
+      const currentModel = catalog.current.model ?? entry.currentSettings?.model;
+      const activeEntry = currentModel
+        ? catalog.models.find((item) => item.id === currentModel)
+        : undefined;
+      const hasConfigModel = Boolean(
+        result.configOptions?.some((opt) => opt.id === 'model' || opt.category === 'model'),
+      );
+      const hasCurrentModel = Boolean(result.models?.currentModelId || hasConfigModel);
+      const dropsEffort =
+        modelChanged ||
+        (hasCurrentModel &&
+          !catalog.current.effort &&
+          activeEntry !== undefined &&
+          activeEntry.efforts.length === 0);
+      const base = dropsEffort
+        ? (() => {
+            const { effort: _staleEffort, ...rest } = entry.currentSettings ?? {};
+            return rest;
+          })()
+        : entry.currentSettings;
       entry.currentSettings = {
-        ...entry.currentSettings,
+        ...base,
         ...catalog.current,
         ...(entry.skipPermissions && { permissionMode: agyFullAccessModeId }),
       };
@@ -290,10 +317,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     unloadSession: registry.unloadSession,
     recordAcpModels,
     discoverModels,
-    currentModels: () => {
-      ensureModelCacheAuthFresh();
-      return modelCache.peek();
-    },
+    currentModels,
     publish,
     forkCapability,
   });
@@ -308,6 +332,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     transportPool,
     recordAcpModels,
     discoverModels,
+    currentModels,
     events,
     forkCapability,
   });

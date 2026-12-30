@@ -136,6 +136,7 @@ export interface ManagedSession {
   rpc?: AgyRpc;
   mcpAccess?: PierMcpAccess;
   currentSettings?: ReplySettings;
+  lastConfigOptions?: AcpSessionInitResult['configOptions'];
   activeTurn?: ActiveTurn;
   pendingApprovals: Map<string, ManagedPendingApproval>;
   /** Timestamp of the last approval converged away because its transport died. */

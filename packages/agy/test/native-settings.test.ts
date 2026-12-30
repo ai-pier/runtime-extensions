@@ -4,13 +4,14 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import type { ReplyModels } from '@ai-pier/core';
+import type { ReplyModels, ReplySettings } from '@ai-pier/core';
 import { createAgyAdapter } from '../src/index.ts';
 import {
   applyNativeDefaultCatalog,
   mergeNativeDefaultForCreate,
   resolveNativeSettingsSelection,
 } from '../src/native-settings.ts';
+import type { AcpSessionInitResult } from '../src/protocol.ts';
 import { seedSummaryDb } from './cli-fixture.ts';
 import { mockRpc } from './mock-rpc.ts';
 
@@ -294,10 +295,710 @@ test('createModels reflects live settings.json changes and create() applies nati
     ['thought_level', 'medium'],
   ]);
 
-  // 5. fork() does NOT overwrite the forked session with settings.json.
+  // 5. Fork inherits the source's XHigh even though settings.json now says Helium Medium.
   calls.length = 0;
   await adapter.fork!(created1.nativeId, { text: 'Fork it' });
-  assert.ok(!calls.some((c) => c.method === 'session/set_config_option'));
+  assert.deepEqual(configChanges(calls), [['thought_level', 'xhigh']]);
+});
+
+function configChanges(calls: ReturnType<typeof mockRpc>['calls']) {
+  return calls
+    .filter((c) => c.method === 'session/set_config_option')
+    .map((c) => [c.params.configId, c.params.value]);
+}
+
+const availableModels = [
+  { modelId: 'gemini-4-neon-high', name: 'Gemini Neon (High)' },
+  { modelId: 'gemini-4-neon-medium', name: 'Gemini Neon (Medium)' },
+  { modelId: 'gemini-4-neon-xhigh', name: 'Gemini Neon (XHigh)' },
+  { modelId: 'gemini-helium-medium', name: 'Gemini Helium (Medium)' },
+  { modelId: 'gemini-helium-xhigh', name: 'Gemini Helium (XHigh)' },
+  { modelId: 'gemini-4-carbon-high', name: 'Gemini Carbon (High)' },
+  { modelId: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+];
+
+test('transport rotation preserves XHigh across a mid-resume config update', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-rotate-settings-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const sessionId = randomUUID();
+  const first = mockRpc((method) => {
+    if (method === 'session/new') {
+      return { sessionId, models: { currentModelId: 'gemini-4-neon-xhigh', availableModels } };
+    }
+    if (method === 'session/prompt') return { stopReason: 'end_turn' };
+    throw new Error('Unexpected RPC method: ' + method);
+  });
+  const second = mockRpc((method, _params, emit) => {
+    if (method === 'session/resume') {
+      const configOptions = [
+        {
+          id: 'model',
+          currentValue: 'gemini-4-neon',
+          options: [{ value: 'gemini-4-neon', name: 'Neon' }],
+        },
+        { id: 'thought_level', currentValue: 'high' },
+      ];
+      emit({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId, update: { sessionUpdate: 'config_option_update', configOptions } },
+      });
+      return { sessionId, models: { currentModelId: 'gemini-4-neon-high', availableModels } };
+    }
+    if (method === 'session/set_config_option') return {};
+    if (method === 'session/prompt') return { stopReason: 'end_turn' };
+    throw new Error('Unexpected RPC method: ' + method);
+  });
+  const transports = [first.rpc, second.rpc];
+  const adapter = createAgyAdapter({
+    profile,
+    maxSessionsPerTransport: 1,
+    connectRpc: async () => transports.shift()!,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => adapter.close?.());
+
+  await adapter.create!(profile, 'Start with XHigh');
+  await adapter.send(sessionId, 'Continue');
+  assert.deepEqual(
+    second.calls.map((call) => call.method),
+    ['session/resume', 'session/set_config_option', 'session/prompt'],
+  );
+  assert.deepEqual(configChanges(second.calls), [['thought_level', 'xhigh']]);
+});
+
+test('cold resume and fork restore transcript settings subject to the live catalog and overrides', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-cold-settings-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  await writeFile(
+    join(profile, 'settings.json'),
+    JSON.stringify({ model: 'Gemini Carbon (High)' }),
+  );
+  const neon = randomUUID();
+  const helium = randomUUID();
+  seedSummaryDb(
+    profile,
+    [neon, helium].map((id) => ({
+      id,
+      cwd: profile,
+      title: 'Source',
+      updatedAt: '2026-12-24 06:00:00+00:00',
+    })),
+  );
+  for (const [id, model] of [
+    [neon, 'gemini-4-neon-xhigh'],
+    [helium, 'gemini-helium-xhigh'],
+  ]) {
+    const logs = join(profile, 'brain', id, '.system_generated', 'logs');
+    await mkdir(logs, { recursive: true });
+    const rows = [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'Initial turn' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model, content: 'Reply' },
+    ];
+    await writeFile(
+      join(logs, 'transcript_full.jsonl'),
+      rows.map((row) => JSON.stringify(row)).join('\n') + '\n',
+    );
+  }
+
+  const reset = { currentModelId: 'gemini-4-neon-high', availableModels };
+  async function check(
+    name: string,
+    id: string,
+    expected: string[][],
+    {
+      settings,
+      fork,
+      fullAccess,
+      init = { models: reset },
+    }: {
+      settings?: ReplySettings;
+      fork?: boolean;
+      fullAccess?: boolean;
+      init?: AcpSessionInitResult;
+    } = {},
+  ) {
+    await t.test(name, async (t) => {
+      const { rpc, calls } = mockRpc((method) => {
+        if (method === (fork ? 'session/fork' : 'session/resume')) {
+          return { sessionId: fork ? randomUUID() : id, ...init };
+        }
+        if (method === 'session/set_config_option' || method === 'session/close') return {};
+        if (method === 'session/prompt') return { stopReason: 'end_turn' };
+        throw new Error('Unexpected RPC method: ' + method);
+      });
+      const adapter = createAgyAdapter({
+        profile,
+        rpc,
+        watchFiles: false,
+        listModels: async () => multiCatalog,
+        checkWriters: async () => new Set(),
+      });
+      t.after(() => adapter.close?.());
+      if (fullAccess) await adapter.setPermissionMode!(id, 'full-access');
+      if (fork) await adapter.fork!(id, { settings });
+      else await adapter.send(id, 'Continue', [], settings);
+      assert.deepEqual(configChanges(calls), expected);
+    });
+  }
+
+  const xhigh = [['thought_level', 'xhigh']];
+  const medium = [['thought_level', 'medium']];
+  const switchToHelium = [['model', 'gemini-helium']];
+  const restoreHelium = [...switchToHelium, ...xhigh];
+  await check('Neon XHigh', neon, xhigh);
+  await check('permission-only entry', neon, xhigh, { fullAccess: true });
+  await check('Helium XHigh', helium, restoreHelium);
+  await check('already XHigh', neon, [], {
+    init: { models: { ...reset, currentModelId: 'gemini-4-neon-xhigh' } },
+  });
+  await check('no model information', helium, [], { init: {} });
+  const noHelium = availableModels.filter((m) => !m.modelId.startsWith('gemini-helium'));
+  await check('retired model', helium, [], {
+    init: { models: { ...reset, availableModels: noHelium } },
+  });
+  const noXhigh = availableModels.filter((m) => m.modelId !== 'gemini-helium-xhigh');
+  await check('retired effort', helium, switchToHelium, {
+    init: { models: { ...reset, availableModels: noXhigh } },
+  });
+  await check('same model', neon, xhigh, { settings: { model: 'gemini-4-neon' } });
+  for (const model of ['gemini-4-carbon', 'gemini-pro-orchestrator-neon']) {
+    await check('switch to ' + model, neon, [['model', model]], { settings: { model } });
+  }
+  await check('alias', neon, medium, { settings: { model: 'gemini-4-neon-medium' } });
+  await check('effort only', helium, [...switchToHelium, ...medium], {
+    settings: { effort: 'medium' },
+  });
+  await check('fork inherits Helium XHigh', helium, restoreHelium, { fork: true });
+  await check('fork overrides both', helium, medium, {
+    fork: true,
+    settings: { model: 'gemini-4-neon', effort: 'medium' },
+  });
+  const configOptions = [
+    {
+      id: 'model',
+      currentValue: 'gemini-4-neon',
+      options: multiCatalog.models.map(({ id, name }) => ({ value: id, name })),
+    },
+    {
+      id: 'thought_level',
+      currentValue: 'high',
+      options: multiCatalog.models[0].efforts.map(({ id }) => ({ value: id, name: id })),
+    },
+  ];
+  await check('configOptions only retains aliases', neon, medium, {
+    init: { configOptions },
+    settings: { model: 'gemini-4-neon-medium' },
+  });
+  await check(
+    'configOptions only omits non-current efforts',
+    helium,
+    [...switchToHelium, ...medium],
+    {
+      fork: true,
+      init: { configOptions },
+      settings: { effort: 'medium' },
+    },
+  );
+});
+
+test('configOptions-only resume and fork validate effort against live model-switch options', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-partial-config-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const neon = randomUUID();
+  const helium = randomUUID();
+  seedSummaryDb(
+    profile,
+    [neon, helium].map((id) => ({
+      id,
+      cwd: profile,
+      title: 'Partial',
+      updatedAt: '2026-12-24 06:00:00+00:00',
+    })),
+  );
+  for (const [id, model] of [
+    [neon, 'gemini-4-neon-xhigh'],
+    [helium, 'gemini-helium-xhigh'],
+  ]) {
+    const logs = join(profile, 'brain', id, '.system_generated', 'logs');
+    await mkdir(logs, { recursive: true });
+    await writeFile(
+      join(logs, 'transcript_full.jsonl'),
+      [
+        { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'Initial' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model, content: 'Reply' },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join('\n') + '\n',
+    );
+  }
+
+  const modelOptions = multiCatalog.models.map(({ id, name }) => ({ value: id, name }));
+  const neonConfigOptions = (efforts: string[]) => [
+    { id: 'model', currentValue: 'gemini-4-neon', options: modelOptions },
+    {
+      id: 'thought_level',
+      currentValue: 'high',
+      options: efforts.map((id) => ({ value: id, name: id })),
+    },
+  ];
+  const heliumConfigOptions = (currentEffort: string, efforts: string[]) => [
+    { id: 'model', currentValue: 'gemini-helium', options: modelOptions },
+    {
+      id: 'thought_level',
+      currentValue: currentEffort,
+      options: efforts.map((id) => ({ value: id, name: id })),
+    },
+  ];
+
+  await t.test(
+    'cold empty cache restores Helium XHigh from live switch configOptions',
+    async (t) => {
+      const { rpc, calls } = mockRpc((method, params) => {
+        if (method === 'session/resume') {
+          return {
+            sessionId: helium,
+            configOptions: neonConfigOptions(['low', 'medium', 'high', 'xhigh']),
+          };
+        }
+        if (method === 'session/set_config_option') {
+          if (params.configId === 'model' && params.value === 'gemini-helium') {
+            return { configOptions: heliumConfigOptions('medium', ['medium', 'high', 'xhigh']) };
+          }
+          return {};
+        }
+        if (method === 'session/prompt') return { stopReason: 'end_turn' };
+        throw new Error('Unexpected RPC method: ' + method);
+      });
+      const adapter = createAgyAdapter({
+        profile,
+        rpc,
+        watchFiles: false,
+        checkWriters: async () => new Set(),
+      });
+      t.after(() => adapter.close?.());
+      await adapter.send(helium, 'Continue');
+      assert.deepEqual(configChanges(calls), [
+        ['model', 'gemini-helium'],
+        ['thought_level', 'xhigh'],
+      ]);
+    },
+  );
+
+  await t.test(
+    'stale cache skips retired preserved XHigh when live switch only supports High',
+    async (t) => {
+      for (const fork of [false, true]) {
+        const { rpc, calls } = mockRpc((method, params) => {
+          if (method === (fork ? 'session/fork' : 'session/resume')) {
+            return {
+              sessionId: fork ? randomUUID() : helium,
+              configOptions: neonConfigOptions(['low', 'medium', 'high', 'xhigh']),
+            };
+          }
+          if (method === 'session/set_config_option') {
+            if (params.configId === 'model' && params.value === 'gemini-helium') {
+              return { configOptions: heliumConfigOptions('high', ['medium', 'high']) };
+            }
+            throw new Error('Server rejects unsupported effort');
+          }
+          if (method === 'session/load') {
+            return { sessionId: String(params.sessionId) };
+          }
+          if (method === 'session/prompt' || method === 'session/close') {
+            return { stopReason: 'end_turn' };
+          }
+          throw new Error('Unexpected RPC method: ' + method);
+        });
+        const adapter = createAgyAdapter({
+          profile,
+          rpc,
+          watchFiles: false,
+          listModels: async () => multiCatalog,
+          checkWriters: async () => new Set(),
+        });
+        t.after(() => adapter.close?.());
+        // Prime model cache via createModels
+        await adapter.createModels!(profile);
+        if (fork) await adapter.fork!(helium, {});
+        else await adapter.send(helium, 'Continue');
+        assert.deepEqual(configChanges(calls), [['model', 'gemini-helium']]);
+      }
+    },
+  );
+
+  await t.test(
+    'explicit retired alias is rejected against live configOptions instead of sent',
+    async (t) => {
+      const { rpc, calls } = mockRpc((method) => {
+        if (method === 'session/resume') {
+          return { sessionId: neon, configOptions: neonConfigOptions(['low', 'medium', 'high']) };
+        }
+        if (method === 'session/set_config_option') {
+          throw new Error('Must not send retired effort');
+        }
+        if (method === 'session/prompt') return { stopReason: 'end_turn' };
+        throw new Error('Unexpected RPC method: ' + method);
+      });
+      const adapter = createAgyAdapter({
+        profile,
+        rpc,
+        watchFiles: false,
+        listModels: async () => multiCatalog,
+        checkWriters: async () => new Set(),
+      });
+      t.after(() => adapter.close?.());
+      await assert.rejects(
+        () => adapter.send(neon, 'Use retired alias', [], { model: 'gemini-4-neon-xhigh' }),
+        { code: 'reply_settings_invalid', status: 409 },
+      );
+      assert.deepEqual(configChanges(calls), []);
+    },
+  );
+});
+
+test('restoring a model without efforts clears stale effort so succession create() succeeds', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-no-effort-model-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const orch = randomUUID();
+  seedSummaryDb(profile, [
+    { id: orch, cwd: profile, title: 'Orchestrator', updatedAt: '2026-12-24 06:00:00+00:00' },
+  ]);
+  const logs = join(profile, 'brain', orch, '.system_generated', 'logs');
+  await mkdir(logs, { recursive: true });
+  await writeFile(
+    join(logs, 'transcript_full.jsonl'),
+    [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'Initial' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-pro-orchestrator-neon',
+        content: 'Reply',
+      },
+    ]
+      .map((row) => JSON.stringify(row))
+      .join('\n') + '\n',
+  );
+
+  for (const returnConfigOptions of [true, false]) {
+    await t.test(
+      `set_config_option returns ${returnConfigOptions ? 'configOptions' : 'empty'}`,
+      async (t) => {
+        const { rpc } = mockRpc((method, params) => {
+          if (
+            method === 'session/resume' ||
+            method === 'session/fork' ||
+            method === 'session/new'
+          ) {
+            return {
+              sessionId: method === 'session/resume' ? orch : randomUUID(),
+              models: { currentModelId: 'gemini-4-neon-high', availableModels },
+            };
+          }
+          if (method === 'session/set_config_option') {
+            if (returnConfigOptions && params.configId === 'model') {
+              return {
+                configOptions: [
+                  {
+                    id: 'model',
+                    currentValue: String(params.value),
+                    options: multiCatalog.models.map(({ id, name }) => ({ value: id, name })),
+                  },
+                ],
+              };
+            }
+            return {};
+          }
+          if (method === 'session/load') {
+            return { sessionId: String(params.sessionId) };
+          }
+          if (method === 'session/prompt' || method === 'session/close') {
+            return { stopReason: 'end_turn' };
+          }
+          throw new Error('Unexpected RPC method: ' + method);
+        });
+        const adapter = createAgyAdapter({
+          profile,
+          rpc,
+          watchFiles: false,
+          listModels: async () => multiCatalog,
+          checkWriters: async () => new Set(),
+        });
+        t.after(() => adapter.close?.());
+
+        await adapter.send(orch, 'Continue');
+        const detail = await adapter.read(orch);
+        assert.equal(detail.replySelection?.model, 'gemini-pro-orchestrator-neon');
+        assert.equal(detail.replySelection?.effort, undefined);
+
+        // Inheriting replySelection into create() (as succession does) must pass validation.
+        await adapter.create!(profile, 'Handover', [], detail.replySelection);
+
+        // Zero-prompt fork also drops stale effort.
+        const forked = await adapter.fork!(orch, {});
+        const forkedDetail = await adapter.read(forked.nativeId);
+        assert.equal(forkedDetail.replySelection?.model, 'gemini-pro-orchestrator-neon');
+        assert.equal(forkedDetail.replySelection?.effort, undefined);
+      },
+    );
+  }
+});
+
+test('mid-resume config_option_update with bare session/resume response still restores XHigh', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-bare-resume-notice-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const sessionId = randomUUID();
+  const first = mockRpc((method) => {
+    if (method === 'session/new') {
+      return { sessionId, models: { currentModelId: 'gemini-4-neon-xhigh', availableModels } };
+    }
+    if (method === 'session/prompt') return { stopReason: 'end_turn' };
+    throw new Error('Unexpected RPC method: ' + method);
+  });
+  const second = mockRpc((method, _params, emit) => {
+    if (method === 'session/resume') {
+      emit({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'config_option_update',
+            configOptions: [
+              {
+                id: 'model',
+                currentValue: 'gemini-4-neon',
+                options: [{ value: 'gemini-4-neon', name: 'Neon' }],
+              },
+              { id: 'thought_level', currentValue: 'high' },
+            ],
+          },
+        },
+      });
+      return { sessionId };
+    }
+    if (method === 'session/set_config_option') return {};
+    if (method === 'session/prompt') return { stopReason: 'end_turn' };
+    throw new Error('Unexpected RPC method: ' + method);
+  });
+  const transports = [first.rpc, second.rpc];
+  const adapter = createAgyAdapter({
+    profile,
+    maxSessionsPerTransport: 1,
+    connectRpc: async () => transports.shift()!,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => adapter.close?.());
+
+  await adapter.create!(profile, 'Start with XHigh');
+  await adapter.send(sessionId, 'Continue');
+  assert.deepEqual(configChanges(second.calls), [['thought_level', 'xhigh']]);
+});
+
+test('full availableModels fallback survives a partial model-switch configOptions response', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-partial-switch-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const helium = randomUUID();
+  seedSummaryDb(profile, [
+    { id: helium, cwd: profile, title: 'Helium', updatedAt: '2026-12-24 06:00:00+00:00' },
+  ]);
+  const logs = join(profile, 'brain', helium, '.system_generated', 'logs');
+  await mkdir(logs, { recursive: true });
+  await writeFile(
+    join(logs, 'transcript_full.jsonl'),
+    [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'Initial' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-helium-xhigh',
+        content: 'Reply',
+      },
+    ]
+      .map((row) => JSON.stringify(row))
+      .join('\n') + '\n',
+  );
+
+  for (const fork of [false, true]) {
+    await t.test(fork ? 'fork' : 'send', async (t) => {
+      const { rpc, calls } = mockRpc((method, params) => {
+        if (method === (fork ? 'session/fork' : 'session/resume')) {
+          return {
+            sessionId: fork ? randomUUID() : helium,
+            models: { currentModelId: 'gemini-4-neon-high', availableModels },
+          };
+        }
+        if (method === 'session/set_config_option') {
+          if (params.configId === 'model' && params.value === 'gemini-helium') {
+            return {
+              configOptions: [
+                {
+                  id: 'model',
+                  currentValue: 'gemini-helium',
+                  options: multiCatalog.models.map(({ id, name }) => ({ value: id, name })),
+                },
+                // Live switch response reports currentValue without enumerating effort options.
+                { id: 'thought_level', currentValue: 'high' },
+              ],
+            };
+          }
+          return {};
+        }
+        if (method === 'session/prompt' || method === 'session/close') {
+          return { stopReason: 'end_turn' };
+        }
+        throw new Error('Unexpected RPC method: ' + method);
+      });
+      const adapter = createAgyAdapter({
+        profile,
+        rpc,
+        watchFiles: false,
+        checkWriters: async () => new Set(),
+      });
+      t.after(() => adapter.close?.());
+      if (fork) await adapter.fork!(helium, {});
+      else await adapter.send(helium, 'Continue');
+      assert.deepEqual(configChanges(calls), [
+        ['model', 'gemini-helium'],
+        ['thought_level', 'xhigh'],
+      ]);
+    });
+  }
+});
+
+test('bare session/resume uses live config_option_update options both to skip retired efforts and restore on cold cache', async (t) => {
+  await t.test('stale cache skips retired XHigh when notice only offers High', async (t) => {
+    const profile = await mkdtemp(join(tmpdir(), 'agy-bare-notice-retired-'));
+    t.after(() => rm(profile, { recursive: true, force: true }));
+    const sessionId = randomUUID();
+    const first = mockRpc((method) => {
+      if (method === 'session/new') {
+        return { sessionId, models: { currentModelId: 'gemini-4-neon-xhigh', availableModels } };
+      }
+      if (method === 'session/prompt') return { stopReason: 'end_turn' };
+      throw new Error('Unexpected RPC method: ' + method);
+    });
+    const second = mockRpc((method, _params, emit) => {
+      if (method === 'session/resume') {
+        emit({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: 'config_option_update',
+              configOptions: [
+                {
+                  id: 'model',
+                  currentValue: 'gemini-4-neon',
+                  options: [{ value: 'gemini-4-neon', name: 'Gemini Neon' }],
+                },
+                {
+                  id: 'thought_level',
+                  currentValue: 'high',
+                  options: [{ value: 'high', name: 'High' }],
+                },
+              ],
+            },
+          },
+        });
+        return { sessionId };
+      }
+      if (method === 'session/set_config_option') {
+        throw new Error('Must not send retired XHigh');
+      }
+      if (method === 'session/prompt') return { stopReason: 'end_turn' };
+      throw new Error('Unexpected RPC method: ' + method);
+    });
+    const transports = [first.rpc, second.rpc];
+    const adapter = createAgyAdapter({
+      profile,
+      maxSessionsPerTransport: 1,
+      connectRpc: async () => transports.shift()!,
+      watchFiles: false,
+      checkWriters: async () => new Set(),
+    });
+    t.after(() => adapter.close?.());
+
+    await adapter.create!(profile, 'Start with XHigh');
+    await adapter.send(sessionId, 'Continue');
+    assert.deepEqual(configChanges(second.calls), []);
+    assert.ok(second.calls.some((c) => c.method === 'session/prompt'));
+  });
+
+  await t.test('empty cache restores XHigh when notice explicitly offers XHigh', async (t) => {
+    const profile = await mkdtemp(join(tmpdir(), 'agy-bare-notice-cold-'));
+    t.after(() => rm(profile, { recursive: true, force: true }));
+    const neon = randomUUID();
+    seedSummaryDb(profile, [
+      { id: neon, cwd: profile, title: 'Neon', updatedAt: '2026-12-24 06:00:00+00:00' },
+    ]);
+    const logs = join(profile, 'brain', neon, '.system_generated', 'logs');
+    await mkdir(logs, { recursive: true });
+    await writeFile(
+      join(logs, 'transcript_full.jsonl'),
+      [
+        { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'Initial' },
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          model: 'gemini-4-neon-xhigh',
+          content: 'Reply',
+        },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join('\n') + '\n',
+    );
+    const { rpc, calls } = mockRpc((method, _params, emit) => {
+      if (method === 'session/resume') {
+        emit({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: neon,
+            update: {
+              sessionUpdate: 'config_option_update',
+              configOptions: [
+                {
+                  id: 'model',
+                  currentValue: 'gemini-4-neon',
+                  options: [{ value: 'gemini-4-neon', name: 'Gemini Neon' }],
+                },
+                {
+                  id: 'thought_level',
+                  currentValue: 'high',
+                  options: [
+                    { value: 'high', name: 'High' },
+                    { value: 'xhigh', name: 'XHigh' },
+                  ],
+                },
+              ],
+            },
+          },
+        });
+        return { sessionId: neon };
+      }
+      if (method === 'session/set_config_option') return {};
+      if (method === 'session/prompt') return { stopReason: 'end_turn' };
+      throw new Error('Unexpected RPC method: ' + method);
+    });
+    const adapter = createAgyAdapter({
+      profile,
+      rpc,
+      watchFiles: false,
+      checkWriters: async () => new Set(),
+    });
+    t.after(() => adapter.close?.());
+
+    await adapter.send(neon, 'Continue');
+    assert.deepEqual(configChanges(calls), [['thought_level', 'xhigh']]);
+  });
 });
 
 test('unloaded send and fork validate effort-only overrides against transcript lastReplyModel', async (t) => {
