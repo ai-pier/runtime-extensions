@@ -3,6 +3,11 @@ import { relative, sep } from 'node:path';
 import { channel } from 'node:diagnostics_channel';
 import { watch as chokidarWatch, type FSWatcher } from 'chokidar';
 import type { NativeChange } from '@ai-pier/core';
+import {
+  invalidateAnnotationCache,
+  invalidateAnnotationTitle,
+  registerAnnotationProfileWatch,
+} from './annotation-cache.ts';
 
 const sessionIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/;
 const lockFilePattern = /^([A-Za-z0-9][A-Za-z0-9_-]{0,95})\.lock$/;
@@ -56,6 +61,7 @@ export async function observeAgyFiles(
   let retryTimer: NodeJS.Timeout | undefined;
   let summaryTimer: NodeJS.Timeout | undefined;
   let current: FSWatcher | undefined;
+  let releaseAnnotationWatch: (() => void) | undefined;
   let retryIndex = 0;
   let generation = 0;
 
@@ -98,7 +104,10 @@ export async function observeAgyFiles(
     }
     if (top === 'annotations' && second) {
       const match = annotationFilePattern.exec(second);
-      if (match) emit(match[1], 'session');
+      if (match) {
+        invalidateAnnotationTitle(profile, match[1], event);
+        emit(match[1], 'session');
+      }
       return;
     }
     if (top === 'conversations' && second) {
@@ -186,6 +195,9 @@ export async function observeAgyFiles(
     // Attach before any async readiness work so initialization errors are captured.
     watcher.on('error', (error: unknown) => {
       if (closed || token !== generation) return;
+      releaseAnnotationWatch?.();
+      releaseAnnotationWatch = undefined;
+      invalidateAnnotationCache(profile);
       report(error, retryIndex + 1);
       generation += 1;
       void watcher.close().catch(() => undefined);
@@ -213,6 +225,9 @@ export async function observeAgyFiles(
     }
     // A healthy watcher resets the backoff sequence.
     retryIndex = 0;
+    if (!releaseAnnotationWatch) {
+      releaseAnnotationWatch = registerAnnotationProfileWatch(profile);
+    }
   }
 
   await startWatch();
@@ -220,6 +235,8 @@ export async function observeAgyFiles(
   return () => {
     closed = true;
     generation += 1;
+    releaseAnnotationWatch?.();
+    releaseAnnotationWatch = undefined;
     if (retryTimer) {
       clearTimeout(retryTimer);
       retryTimer = undefined;

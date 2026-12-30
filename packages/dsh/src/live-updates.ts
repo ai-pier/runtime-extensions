@@ -5,7 +5,112 @@ import type {
   DshPermissionRequestParams,
   DshSessionUpdateParams,
 } from './acp-protocol.ts';
-import type { LiveSessionState } from './live-projection.ts';
+import type { LiveAssistantEntry, LiveSessionState, LiveTurnState } from './live-projection.ts';
+
+/** Coalesce bursty `agent_message_chunk` full-text liveText publishes into ~25 fps frames. */
+export const DEFAULT_CHUNK_THROTTLE_MS = 40;
+
+interface PendingTextPublish {
+  nativeId: string;
+  turnId: string;
+  observerId: string;
+  item: LiveAssistantEntry;
+}
+
+interface TurnChunkThrottleState {
+  sessionId: string;
+  publish: (change: NativeChange) => void;
+  pending: Map<string, PendingTextPublish>;
+  timer?: ReturnType<typeof setTimeout>;
+  lastPublishedAt: number;
+  wrappedResolve: boolean;
+}
+
+const turnThrottleStates = new WeakMap<LiveTurnState, TurnChunkThrottleState>();
+const activeThrottleBySession = new Map<
+  string,
+  { turn: LiveTurnState; state: TurnChunkThrottleState }
+>();
+
+function emitLiveText(publish: (change: NativeChange) => void, entry: PendingTextPublish): void {
+  publish({
+    nativeId: entry.nativeId,
+    scope: 'messages',
+    changedTurn: entry.turnId,
+    liveText: {
+      turnId: entry.turnId,
+      itemId: entry.item.id,
+      observerId: entry.observerId,
+      fromStart: true,
+      text: entry.item.text,
+      ...(entry.item.phase && { phase: entry.item.phase }),
+    },
+  });
+}
+
+/**
+ * Flush pending throttled `agent_message_chunk` frames queued for `turn` and cancel
+ * its pending timer. Called automatically before non-text events, approval cards,
+ * and turn completion/error/disconnect settlement.
+ */
+export function flushPendingLiveText(turn: LiveTurnState | undefined, detach = false): void {
+  if (!turn) return;
+  const state = turnThrottleStates.get(turn);
+  if (!state) return;
+  if (state.timer !== undefined) {
+    clearTimeout(state.timer);
+    state.timer = undefined;
+  }
+  if (state.pending.size > 0) {
+    const entries = [...state.pending.values()];
+    state.pending.clear();
+    state.lastPublishedAt = Date.now();
+    for (const entry of entries) {
+      emitLiveText(state.publish, entry);
+    }
+  }
+  if (detach) {
+    const active = activeThrottleBySession.get(state.sessionId);
+    if (active?.turn === turn) activeThrottleBySession.delete(state.sessionId);
+    turnThrottleStates.delete(turn);
+  }
+}
+
+function flushSessionPendingLiveText(sessionId: string): void {
+  const active = activeThrottleBySession.get(sessionId);
+  if (active) flushPendingLiveText(active.turn);
+}
+
+function getOrCreateThrottleState(
+  sessionId: string,
+  turn: LiveTurnState,
+  publish: (change: NativeChange) => void,
+): TurnChunkThrottleState {
+  let state = turnThrottleStates.get(turn);
+  if (!state) {
+    state = {
+      sessionId,
+      publish,
+      pending: new Map(),
+      lastPublishedAt: 0,
+      wrappedResolve: false,
+    };
+    turnThrottleStates.set(turn, state);
+    activeThrottleBySession.set(sessionId, { turn, state });
+    if (typeof turn.resolveCompletion === 'function') {
+      const originalResolve = turn.resolveCompletion;
+      state.wrappedResolve = true;
+      turn.resolveCompletion = () => {
+        flushPendingLiveText(turn, true);
+        originalResolve();
+      };
+    }
+  } else {
+    state.publish = publish;
+    activeThrottleBySession.set(sessionId, { turn, state });
+  }
+  return state;
+}
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -39,6 +144,7 @@ export function buildApprovalCard(
   cwd: string,
   toolNameHint?: string,
 ): { card: Approval; optionFor: Partial<Record<Decision, string>> } {
+  flushSessionPendingLiveText(params.sessionId);
   const onceId = pickPermissionOption(params.options, ['allow_once'], /allow|accept|approve/i);
   const declineId = pickPermissionOption(
     params.options,
@@ -91,11 +197,16 @@ export function applyLiveSessionUpdate(
   observerId: string,
   publish: (change: NativeChange) => void,
   onCatalogUpdate: (options: DshConfigOption[]) => void,
+  throttleMs = DEFAULT_CHUNK_THROTTLE_MS,
 ): void {
   const update = params.update;
   const kind = update.sessionUpdate;
   const now = new Date().toISOString();
   session.updatedAt = now;
+
+  if (kind !== 'agent_message_chunk' && session.activeTurn) {
+    flushPendingLiveText(session.activeTurn);
+  }
 
   if (kind === 'config_option_update' && Array.isArray(update.configOptions)) {
     const parsed: DshConfigOption[] = [];
@@ -154,19 +265,34 @@ export function applyLiveSessionUpdate(
     // Stream exclusively through turn-anchored liveText (same contract as Codex):
     // turn-anchored items retire cleanly both via native messageId match mid-turn
     // and via canonical turnId terminal status once the turn settles.
-    publish({
+    const pendingEntry: PendingTextPublish = {
       nativeId: session.nativeId,
-      scope: 'messages',
-      changedTurn: activeTurnId,
-      liveText: {
-        turnId: activeTurnId,
-        itemId: item.id,
-        observerId,
-        fromStart: true,
-        text: item.text,
-        ...(item.phase && { phase: item.phase }),
-      },
-    });
+      turnId: activeTurnId,
+      observerId,
+      item,
+    };
+    if (throttleMs <= 0) {
+      emitLiveText(publish, pendingEntry);
+      return;
+    }
+    const throttle = getOrCreateThrottleState(session.nativeId, turn, publish);
+    const nowMs = Date.now();
+    const elapsed = nowMs - throttle.lastPublishedAt;
+    if (throttle.timer === undefined && throttle.pending.size === 0 && elapsed >= throttleMs) {
+      throttle.lastPublishedAt = nowMs;
+      emitLiveText(publish, pendingEntry);
+      return;
+    }
+    throttle.pending.set(item.id, pendingEntry);
+    if (throttle.timer === undefined) {
+      const delay = Math.max(1, throttleMs - elapsed);
+      const timer = setTimeout(() => {
+        throttle.timer = undefined;
+        flushPendingLiveText(turn);
+      }, delay);
+      timer.unref?.();
+      throttle.timer = timer;
+    }
     return;
   }
 

@@ -1,4 +1,4 @@
-import { readFile, realpath } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { statSync, type BigIntStats } from 'node:fs';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -10,6 +10,12 @@ import {
   normalizeTimestamp,
   type TranscriptSnapshot,
 } from '@ai-pier/adapter-acp/core';
+import {
+  getAnnotationCacheStats,
+  invalidateAnnotationCache,
+  readCachedAnnotationTitle,
+  readCachedAnnotationTitles,
+} from './annotation-cache.ts';
 import { readRegularFile } from './local-file.ts';
 
 export { alignActiveTurnRanges } from './progress.ts';
@@ -59,7 +65,9 @@ export {
   type ProseTranscriptResult,
 } from './transcript-prose-reader.ts';
 export function parseWorkspaceCwd(raw: unknown): string {
-  if (typeof raw !== 'string' || !raw.trim()) return '';
+  if (typeof raw !== 'string') return '';
+  if (raw === '' || raw === '[]') return '';
+  if (!raw.trim()) return '';
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return '';
@@ -86,19 +94,14 @@ export function parseWorkspaceCwd(raw: unknown): string {
   return '';
 }
 
-async function readAnnotationTitle(profile: string, nativeId: string): Promise<string | undefined> {
-  try {
-    const raw = await readFile(join(profile, 'annotations', nativeId + '.pbtxt'), 'utf8');
-    const match = /^\s*title\s*:\s*"((?:\\.|[^"\\])*)"/m.exec(raw);
-    if (!match) return undefined;
-    try {
-      return JSON.parse('"' + match[1] + '"') as string;
-    } catch {
-      return match[1];
-    }
-  } catch {
-    return undefined;
-  }
+export { getAnnotationCacheStats, invalidateAnnotationCache };
+
+async function readAnnotationTitle(
+  profile: string,
+  nativeId: string,
+  directorySynced = false,
+): Promise<string | undefined> {
+  return readCachedAnnotationTitle(profile, nativeId, { directorySynced });
 }
 
 /** Annotation reads are small but there can be hundreds of sessions; cap concurrent opens to avoid EMFILE. */
@@ -136,6 +139,22 @@ interface ChildSummaryIndex {
   byParent: Map<string, ChildIndexBucket>;
 }
 
+interface StoredSessionBase {
+  nativeId: string;
+  fallbackTitle: string;
+  cwd: string;
+  updatedAt: string;
+  nativeStatus?: string;
+  notFullyIdle: boolean;
+}
+
+interface StoredSessionIndex {
+  dataVersion: number;
+  appDataDir: string;
+  rows: StoredSessionBase[];
+  ids: string[];
+}
+
 interface SummaryDbEntry {
   db: DatabaseSync;
   dataVersionStmt: StatementSync;
@@ -146,6 +165,7 @@ interface SummaryDbEntry {
   columnsVersion?: number;
   columns?: Set<string>;
   childIndex?: ChildSummaryIndex;
+  sessionIndex?: StoredSessionIndex;
 }
 
 /**
@@ -433,11 +453,19 @@ export async function listChildSummaryState(
   };
 }
 
-export async function listStoredSessions(profile: string): Promise<StoredSession[] | undefined> {
-  const dbPath = join(profile, 'conversation_summaries.db');
-  const rows = withSummaryDb(dbPath, (entry) => {
-    if (hasAppDataDirColumn(entry)) {
-      return entry.db
+function loadStoredSessionIndex(entry: SummaryDbEntry, profile: string): StoredSessionIndex {
+  const dataVersion = readDataVersion(entry);
+  const appDataDir = basename(profile);
+  if (
+    entry.sessionIndex &&
+    entry.sessionIndex.dataVersion === dataVersion &&
+    dataVersion >= 0 &&
+    entry.sessionIndex.appDataDir === appDataDir
+  ) {
+    return entry.sessionIndex;
+  }
+  const rawRows = hasAppDataDirColumn(entry)
+    ? (entry.db
         .prepare(
           `SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle
            FROM conversation_summaries
@@ -446,31 +474,50 @@ export async function listStoredSessions(profile: string): Promise<StoredSession
              AND (app_data_dir = '' OR app_data_dir IS NULL OR app_data_dir = ?)
            ORDER BY last_modified_time DESC`,
         )
-        .all(basename(profile)) as unknown as SummaryRow[];
-    }
-    return entry.db
-      .prepare(
-        `SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle
-         FROM conversation_summaries
-         WHERE (parent_conversation_id = '' OR parent_conversation_id IS NULL)
-           AND COALESCE(killed, 0) = 0
-         ORDER BY last_modified_time DESC`,
-      )
-      .all() as unknown as SummaryRow[];
-  });
-  if (!rows) return undefined;
+        .all(appDataDir) as unknown as SummaryRow[])
+    : (entry.db
+        .prepare(
+          `SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, not_fully_idle
+           FROM conversation_summaries
+           WHERE (parent_conversation_id = '' OR parent_conversation_id IS NULL)
+             AND COALESCE(killed, 0) = 0
+           ORDER BY last_modified_time DESC`,
+        )
+        .all() as unknown as SummaryRow[]);
 
-  return mapWithConcurrency(rows, ANNOTATION_READ_CONCURRENCY, async (row) => {
-    const annotated = await readAnnotationTitle(profile, row.conversation_id);
-    return {
+  const rows: StoredSessionBase[] = new Array(rawRows.length);
+  const ids: string[] = new Array(rawRows.length);
+  for (let i = 0; i < rawRows.length; i++) {
+    const row = rawRows[i];
+    ids[i] = row.conversation_id;
+    rows[i] = {
       nativeId: row.conversation_id,
-      title: (annotated || row.title || row.preview || '').trim(),
+      fallbackTitle: (row.title || row.preview || '').trim(),
       cwd: parseWorkspaceCwd(row.workspace_uris),
       updatedAt: normalizeTimestamp(row.last_modified_time),
       nativeStatus: row.status || undefined,
       notFullyIdle: Boolean(row.not_fully_idle),
     };
-  });
+  }
+  const index: StoredSessionIndex = { dataVersion, appDataDir, rows, ids };
+  entry.sessionIndex = index;
+  return index;
+}
+
+export async function listStoredSessions(profile: string): Promise<StoredSession[] | undefined> {
+  const dbPath = join(profile, 'conversation_summaries.db');
+  const index = withSummaryDb(dbPath, (entry) => loadStoredSessionIndex(entry, profile));
+  if (!index) return undefined;
+
+  const titles = await readCachedAnnotationTitles(profile, index.ids, ANNOTATION_READ_CONCURRENCY);
+  return index.rows.map((row, i) => ({
+    nativeId: row.nativeId,
+    title: (titles[i] || row.fallbackTitle).trim(),
+    cwd: row.cwd,
+    updatedAt: row.updatedAt,
+    nativeStatus: row.nativeStatus,
+    notFullyIdle: row.notFullyIdle,
+  }));
 }
 
 export async function lookupStoredSession(

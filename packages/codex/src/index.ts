@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { LRUCache } from 'lru-cache';
 import { z } from 'zod';
 import { PierError, nativeProviderId } from '@ai-pier/core';
 import type {
@@ -71,6 +72,7 @@ import { decode, fullThread, item, summary, thread, turn } from './protocol.ts';
 import type { FullThread, Thread as CodexThreadHeader } from './protocol.ts';
 import {
   hasOutstandingApprovals,
+  hasOutstandingApprovalsForThread,
   liveApproval,
   observeApprovals,
   reportApprovalDiagnostic,
@@ -97,10 +99,12 @@ import {
   answerAsync,
   asyncCards,
   hasOutstandingInputs,
+  hasOutstandingInputsForThread,
   liveQuestions,
   observeInputs,
 } from './questions.ts';
 import { prepareForkRollout, runWithForkRolloutCleanup } from './fork-rollout.ts';
+import { createThreadIdleReaper } from './thread-idle-reaper.ts';
 
 export type { CodexRpc } from './transport.ts';
 export type { CodexThreadHeader, NativeContextOptions, NativeRoute };
@@ -129,6 +133,8 @@ export interface CodexOptions {
   controlSocketProbeCooldownMs?: number;
   /** Interval for polling whether retired proxy app-servers have drained to idle before closing (default 1000ms). */
   proxyDrainIntervalMs?: number;
+  /** Idle delay before unsubscribing an idle managed Codex thread to release its MCP subprocesses (default 240000ms). Set <= 0 to disable. */
+  idleThreadUnsubscribeMs?: number;
 }
 
 const DEFAULT_DISK_RECONCILE_BUDGET_MS = 8_000;
@@ -428,8 +434,8 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   };
   const activity = new ActivityReader(config.home);
   const legacy = new LegacyHistory(config.home);
-  const rememberedPermissions = new Map<string, string>();
-  const rememberedServiceTiers = new Map<string, PendingServiceTierRecord>();
+  const rememberedPermissions = new LRUCache<string, string>({ max: 512 });
+  const rememberedServiceTiers = new LRUCache<string, PendingServiceTierRecord>({ max: 512 });
   const rememberThreadServiceTier = (
     nativeId: string,
     requested: string | undefined,
@@ -556,7 +562,42 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   const joined = new Map<string, symbol>();
   // Codex acknowledges steers before they enter history. Share that receipt across readers
   // of this adapter until the original turn finishes, without retaining any answer text.
-  const queuedAnswers = new Map<string, Set<string>>();
+  const queuedAnswers = new LRUCache<string, Set<string>>({ max: 512 });
+  const threadIdleReaper = createThreadIdleReaper({
+    idleMs: options.idleThreadUnsubscribeMs,
+    async checkBeforeUnsubscribe(threadId, rpc) {
+      if (
+        adapterClosed ||
+        hasActiveBorrows(rpc) ||
+        hasOutstandingApprovalsForThread(rpc, threadId) ||
+        hasOutstandingInputsForThread(rpc, threadId) ||
+        joined.has(threadId) ||
+        mediaReads.has(threadId)
+      ) {
+        return 'defer';
+      }
+      try {
+        const header = await readThread(rpc, threadId, thread, false);
+        if (header.status.type === 'notLoaded') return 'already-unloaded';
+        if (
+          !IDLE_THREAD_STATUSES.has(header.status.type) ||
+          (header.status.activeFlags?.length ?? 0) > 0
+        ) {
+          return 'defer';
+        }
+        return 'unsubscribe';
+      } catch (error) {
+        if (error instanceof PierError && error.code === 'session_not_found') {
+          return 'already-unloaded';
+        }
+        throw error;
+      }
+    },
+    onUnsubscribed(threadId) {
+      controlSubscriptions.delete(threadId);
+      joined.delete(threadId);
+    },
+  });
   const livePlans = new Map<string, LivePlanUpdate & { ended: boolean }>();
   const livePlanKey = (threadId: string, turnId: string) => `${threadId}\0${turnId}`;
   const planCallbacks: ChangesCallbacks = {
@@ -567,6 +608,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       livePlans.set(key, { ...update, ended: false });
     },
     onTurnStarted(threadId, turnId) {
+      threadIdleReaper.markActive(threadId);
       for (const [key, entry] of livePlans) {
         if (entry.threadId === threadId && entry.ended && entry.turnId !== turnId) {
           livePlans.delete(key);
@@ -576,8 +618,10 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     onTurnEnded(threadId, turnId) {
       const entry = livePlans.get(livePlanKey(threadId, turnId));
       if (entry) entry.ended = true;
+      threadIdleReaper.markIdle(threadId);
     },
     onThreadReset(threadId) {
+      threadIdleReaper.forget(threadId);
       for (const [key, entry] of livePlans) {
         if (entry.threadId === threadId) livePlans.delete(key);
       }
@@ -667,8 +711,10 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   }
   const publish = (hint: NativeChange) => {
     const event = hint.transition;
-    if (event?.type.startsWith('turn.') && event.type !== 'turn.started')
+    if (event?.type.startsWith('turn.') && event.type !== 'turn.started') {
       queuedAnswers.delete(event.turnId);
+      threadIdleReaper.markIdle(hint.nativeId);
+    }
     for (const listener of listeners) listener(hint);
   };
   function closePeer() {
@@ -748,6 +794,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         return;
       }
       swapped = true;
+      threadIdleReaper.forgetRpc(oldRpc);
       nextConn = Promise.resolve(nextRpc);
       connection = nextConn;
       const closing = Promise.resolve()
@@ -1326,6 +1373,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         target.isProxy ? undefined : quota.scope(),
       );
       if (observedRpc === rpc) controlSubscriptions.add(nativeId);
+      threadIdleReaper.track(nativeId, rpc, { active: true });
       const firstInput = observeFirstInput(rpc, nativeId);
       const imageUrls = images.map((i) => 'data:' + i.mediaType + ';base64,' + i.data);
       let acceptedTurn: string | undefined;
@@ -1384,6 +1432,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           502,
         );
       } finally {
+        if (!acceptedTurn) threadIdleReaper.markIdle(nativeId);
         firstInput.close();
       }
     },
@@ -1491,6 +1540,9 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
           target.isProxy ? undefined : quota.scope(),
         );
         if (observedRpc === target.rpc) controlSubscriptions.add(nextId);
+        threadIdleReaper.track(nextId, target.rpc, {
+          active: Boolean(text?.trim() || images.length),
+        });
         return nextId;
       });
 
@@ -1893,6 +1945,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
             409,
           );
         const method = 'turn/steer';
+        threadIdleReaper.markActive(nativeId, rpc);
         const result = decode(
           z.object({ turnId: z.literal(route.turnId) }),
           await rpc.request(method, { ...params, expectedTurnId: route.turnId }),
@@ -1988,8 +2041,10 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         );
         if (target.proxyEntry) proxyPool.rememberThread(nativeId, target.proxyEntry);
         if (observedRpc === rpc) controlSubscriptions.add(nativeId);
+        threadIdleReaper.track(nativeId, rpc, { active: true });
       }
       const method = 'turn/start';
+      threadIdleReaper.markActive(nativeId, rpc);
       const result = decode(
         z.object({ turn: z.object({ id: z.string() }) }),
         await rpc.request(method, {
@@ -2019,6 +2074,10 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     },
     async close() {
       adapterClosed = true;
+      threadIdleReaper.clear();
+      rememberedPermissions.clear();
+      rememberedServiceTiers.clear();
+      queuedAnswers.clear();
       inFlightDiskWalk = undefined;
       diskReconcileCooldownUntil = 0;
       nextControlSocketProbeAt = 0;

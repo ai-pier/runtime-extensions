@@ -1,8 +1,10 @@
+import { LRUCache } from 'lru-cache';
 import type { Activity, Message, NativeTransition } from '@ai-pier/core';
 import { isNativeSessionRunning } from './app-overlay.ts';
 import type { StoredSession, TranscriptSnapshot, TurnRange } from './store.ts';
 
 export const MAX_TRACKED_LIFECYCLE_SESSIONS = 2048;
+export const MAX_COLD_WATERMARK_SESSIONS = 8192;
 
 const BLOCKING_NATIVE_STATUS_PATTERN =
   /(?:RUNNING|WAITING|APPROVAL|INPUT|PENDING|IN_PROGRESS|GENERATING|EXECUTING)/;
@@ -65,6 +67,7 @@ export interface ReconcileTurnInput {
 
 export interface AppTurnLifecycleOptions {
   maxSessions?: number;
+  maxColdWatermarks?: number;
 }
 
 function isPendingTurnId(turnId: string): boolean {
@@ -272,14 +275,15 @@ function toWatermarkSeed(state: SessionLifecycleState): SessionWatermarkSeed {
 
 export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
   const maxSessions = options.maxSessions ?? MAX_TRACKED_LIFECYCLE_SESSIONS;
+  const maxColdWatermarks = Math.max(1, options.maxColdWatermarks ?? MAX_COLD_WATERMARK_SESSIONS);
   /** Bounded hot LRU of active lifecycle states. */
   const states = new Map<string, SessionLifecycleState>();
   /**
-   * Unbounded-by-LRU lightweight watermark catalog for existing cold-start sessions.
-   * Never evicted by `maxSessions` or transient summary omissions so existing
-   * sessions never degrade into empty new sessions and replay history; cleared on clear().
+   * Bounded LRU watermark catalog for cold-start sessions. Large enough to cover
+   * realistic multi-thousand-session profiles without evicting hot sessions, while
+   * preventing unbounded memory growth over long-lived broker uptimes.
    */
-  const coldWatermarks = new Map<string, SessionWatermarkSeed>();
+  const coldWatermarks = new LRUCache<string, SessionWatermarkSeed>({ max: maxColdWatermarks });
   /** Existing sessions whose cold-start transcript was unreadable/corrupt (deferred). */
   const deferredBaselines = new Set<string>();
   let coldStartReady = false;
@@ -520,5 +524,6 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     reconcile,
     clear,
     trackedSessionCount: () => states.size,
+    coldWatermarkCount: () => coldWatermarks.size,
   };
 }
