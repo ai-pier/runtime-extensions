@@ -5,12 +5,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { NativeChange } from '@ai-pier/core';
+import { paginateSnapshot } from '@ai-pier/adapter-acp/core';
+import { capturePendingTurnAnchor, createAppOverlay } from '../src/app-overlay.ts';
+import { buildHistoryPage } from '../src/store.ts';
 import {
   AGY_TRANSCRIPT_CACHE_MAX_BYTES,
   getAgyTranscriptCacheStats,
   readTranscriptSnapshot,
 } from '../src/transcript-reader.ts';
 import {
+  attachTailBeforeCursor,
   AGY_TAIL_CACHE_MAX_BYTES,
   buildTailBeforeCursor,
   getAgyTailCacheStats,
@@ -283,5 +287,195 @@ test('cold reverse tail-window reads last 1-2 turns from EOF, keeps compact <2 M
   assert.equal(
     resolvedCursor,
     `${nativeId}.${encodeURIComponent(matchingFullRange.id)}.${matchingFullRange.previousRevision}`,
+  );
+});
+
+test('Wave3 P1-2: warm tail append and shrunk recentTurns emit resolvable tail cursor without 409 history_changed', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-wave3-p1-2-cursor-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const nativeId = '11111111-1111-1111-1111-111111111111';
+  const dir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
+  await mkdir(dir, { recursive: true });
+  const file = join(dir, 'transcript_full.jsonl');
+
+  const payload = 'x'.repeat(16 * 1024);
+  const lines: string[] = [];
+  let step = 0;
+  for (let turn = 0; turn < 140; turn++) {
+    lines.push(userRow(step++, `turn-${turn}-q`));
+    lines.push(
+      plannerRow(step++, `turn-${turn}-t`, {
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo ok' } }],
+      }),
+    );
+    lines.push(genericRow(step++, payload));
+    lines.push(plannerRow(step++, `turn-${turn}-a`));
+  }
+  await writeFile(file, lines.join('\n') + '\n', 'utf8');
+
+  // 1. Cold tail read of recent 4 turns.
+  const cold = await readTranscriptTailWindow(profile, nativeId, { recentTurns: 4 });
+  assert.ok(cold && cold.hasEarlier);
+  assert.equal(cold.snapshot.ranges.length, 4);
+
+  // 2. Append 1 new turn -> warm incremental cache now holds 5 turns.
+  await appendFile(
+    file,
+    [userRow(step++, 'turn-140-q'), plannerRow(step++, 'turn-140-a')].join('\n') + '\n',
+    'utf8',
+  );
+  const warm = await readTranscriptTailWindow(profile, nativeId, { recentTurns: 4 });
+  assert.ok(warm && warm.hasEarlier);
+  assert.equal(warm.snapshot.ranges.length, 5);
+
+  // 3. paginateSnapshot(recentTurns=4) generates a local `before` cursor (start=1 > 0);
+  // attachTailBeforeCursor MUST overwrite it with a tail cursor that resolves against fullSnapshot.
+  const rawPage = paginateSnapshot(nativeId, warm.snapshot, 4);
+  assert.ok(
+    rawPage.history?.before,
+    'paginateSnapshot must produce local before cursor when start > 0',
+  );
+  const attached = attachTailBeforeCursor(nativeId, rawPage, warm);
+  assert.ok(attached.history?.before?.includes('.tail:'));
+
+  const fullSnap = await readTranscriptSnapshot(profile, nativeId);
+  assert.ok(fullSnap);
+  const resolved = resolveTailBeforeCursor(nativeId, attached.history!.before, fullSnap);
+  const earlierPage = buildHistoryPage({ nativeId, cwd: profile }, fullSnap, {
+    turns: 4,
+    before: resolved!,
+  });
+  assert.equal(earlierPage.turns?.length, 4);
+  assert.equal(earlierPage.messages.at(-1)?.text, 'turn-136-a');
+
+  // 4. Shrinking recentTurns (e.g., 2) on the same warm window also produces a valid tail cursor.
+  const shrunkPage = attachTailBeforeCursor(
+    nativeId,
+    paginateSnapshot(nativeId, warm.snapshot, 2),
+    warm,
+  );
+  const resolvedShrunk = resolveTailBeforeCursor(nativeId, shrunkPage.history!.before, fullSnap);
+  const earlierShrunk = buildHistoryPage({ nativeId, cwd: profile }, fullSnap, {
+    turns: 2,
+    before: resolvedShrunk!,
+  });
+  assert.equal(earlierShrunk.turns?.length, 2);
+  assert.equal(earlierShrunk.messages.at(-1)?.text, 'turn-138-a');
+});
+
+test('Wave3 P1-3: tail-window send baseline uses stable native anchor and never hijacks historical duplicate text', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-wave3-p1-3-anchor-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const nativeId = '22222222-2222-2222-2222-222222222222';
+  const dir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
+  await mkdir(dir, { recursive: true });
+  const file = join(dir, 'transcript_full.jsonl');
+
+  const payload = 'q'.repeat(16 * 1024);
+  const lines: string[] = [];
+  let step = 0;
+  for (let turn = 0; turn < 140; turn++) {
+    const prompt = turn === 5 || turn === 137 || turn === 139 ? '继续' : `turn-${turn}-q`;
+    lines.push(userRow(step++, prompt));
+    lines.push(
+      plannerRow(step++, `turn-${turn}-t`, {
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo ok' } }],
+      }),
+    );
+    lines.push(genericRow(step++, payload));
+    lines.push(plannerRow(step++, `turn-${turn}-a`));
+  }
+  await writeFile(file, lines.join('\n') + '\n', 'utf8');
+
+  const sendTail = await readTranscriptTailWindow(profile, nativeId, { recentTurns: 2 });
+  assert.ok(sendTail && sendTail.hasEarlier);
+  assert.equal(sendTail.snapshot.ranges.length, 2);
+
+  const overlay = createAppOverlay(profile);
+  const reqId = 'req-new-continue-001';
+  overlay.enqueuePendingTurn(nativeId, {
+    baseTurnCount: sendTail.snapshot.ranges.length,
+    baseMessageCount: sendTail.snapshot.messages.length,
+    baseAnchor: capturePendingTurnAnchor(sendTail.snapshot),
+    turnId: 'pending-test-1',
+    requestId: reqId,
+    text: '继续',
+    uploadedImages: [],
+    startedAt: '2026-12-30T06:00:00.000Z',
+  });
+
+  // Before new prompt lands on disk, neither 4-turn tail nor full 140-turn snapshot may hijack historical "继续".
+  const fourTurnTail = await readTranscriptTailWindow(profile, nativeId, { recentTurns: 4 });
+  assert.ok(fourTurnTail);
+  const overlaidTail = overlay.applyOverlay(nativeId, fourTurnTail.snapshot, { isRunning: true });
+  assert.equal(overlay.hasActivePendingTurn(nativeId, true), true);
+  assert.equal(
+    overlaidTail.messages.filter((m) => m.sourceMessageId === reqId).every((m) => m.provisional),
+    true,
+  );
+
+  const fullSnap = await readTranscriptSnapshot(profile, nativeId);
+  assert.ok(fullSnap);
+  const overlaidFull = overlay.applyOverlay(nativeId, fullSnap, { isRunning: true });
+  assert.equal(overlay.hasActivePendingTurn(nativeId, true), true);
+  assert.equal(
+    overlaidFull.messages.filter((m) => m.sourceMessageId === reqId).every((m) => m.provisional),
+    true,
+  );
+
+  // Append the real new "继续" -> settles cleanly onto ONLY the new message.
+  const newUserStep = step++;
+  await appendFile(
+    file,
+    [userRow(newUserStep, '继续'), plannerRow(step++, 'new-answer')].join('\n') + '\n',
+    'utf8',
+  );
+  const afterTail = await readTranscriptTailWindow(profile, nativeId, { recentTurns: 4 });
+  assert.ok(afterTail);
+  const settled = overlay.applyOverlay(nativeId, afterTail.snapshot, { isRunning: false });
+  assert.equal(overlay.hasActivePendingTurn(nativeId, false), false);
+  const stamped = settled.messages.filter((m) => m.sourceMessageId === reqId);
+  assert.equal(stamped.length, 1);
+  assert.equal(stamped[0]?.id, `turn-${newUserStep}/step-${newUserStep}`);
+});
+
+test('Wave3 P1-4: cold tail window throws source_unavailable on corrupt middle JSONL record while tolerating trailing partial flush', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-wave3-p1-4-corrupt-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const nativeId = '33333333-3333-3333-3333-333333333333';
+  const dir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
+  await mkdir(dir, { recursive: true });
+  const file = join(dir, 'transcript_full.jsonl');
+
+  const payload = 'k'.repeat(16 * 1024);
+  const lines: string[] = [];
+  let step = 0;
+  for (let turn = 0; turn < 140; turn++) {
+    lines.push(userRow(step++, `turn-${turn}-q`));
+    lines.push(
+      plannerRow(step++, `turn-${turn}-t`, {
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo ok' } }],
+      }),
+    );
+    lines.push(genericRow(step++, payload));
+    lines.push(plannerRow(step++, `turn-${turn}-a`));
+  }
+
+  // Case A: trailing unterminated partial fragment at EOF is tolerated cleanly.
+  await writeFile(file, lines.join('\n') + '\n{"type":"USER_INPUT","partial', 'utf8');
+  const partialOk = await readTranscriptTailWindow(profile, nativeId, { recentTurns: 2 });
+  assert.ok(partialOk);
+  assert.equal(partialOk.snapshot.ranges.length, 2);
+
+  // Case B: corrupt record in the middle of the tail window followed by a valid record MUST reject with source_unavailable.
+  const corruptLines = [...lines];
+  corruptLines.splice(corruptLines.length - 1, 0, '{corrupt jsonl record');
+  await writeFile(file, corruptLines.join('\n') + '\n', 'utf8');
+  await assert.rejects(
+    () => readTranscriptTailWindow(profile, nativeId, { recentTurns: 2 }),
+    (err: unknown) =>
+      err instanceof Error &&
+      'code' in err &&
+      (err as { code?: unknown }).code === 'source_unavailable',
   );
 });

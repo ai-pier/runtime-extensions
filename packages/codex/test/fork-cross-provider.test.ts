@@ -847,6 +847,80 @@ test('P1-3: rewrites every session_meta record and enforces strict compacted his
     { code: 'codex_identity', status: 502 },
   );
 
+  // Legitimate Codex native fork lineage: child -> parent -> grandparent session_meta chain.
+  const forkedLineage = [
+    {
+      type: 'session_meta',
+      payload: {
+        id: 't-grandchild',
+        forked_from_id: 't-parent',
+        model_provider: 'openai',
+        source: 'vscode',
+      },
+    },
+    {
+      type: 'session_meta',
+      payload: {
+        id: 't-parent',
+        forked_from_id: 't-root',
+        model_provider: 'openai',
+        source: 'vscode',
+      },
+    },
+    {
+      type: 'session_meta',
+      payload: { id: 't-root', model_provider: 'openai', source: 'vscode' },
+    },
+    {
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: 'continue from fork' }],
+      },
+    },
+  ]
+    .map((l) => JSON.stringify(l))
+    .join('\n');
+  const sanitizedForked = sanitizeCrossProviderRollout(forkedLineage, {
+    threadId: 't-grandchild',
+    targetModelProvider: 'proxy-b',
+  })
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as { type: string; payload: Record<string, unknown> });
+  assert.equal(sanitizedForked.length, 4);
+  for (let i = 0; i < 3; i++) {
+    assert.equal(sanitizedForked[i].type, 'session_meta');
+    assert.equal(sanitizedForked[i].payload.model_provider, 'proxy-b');
+  }
+  assert.equal(sanitizedForked[0].payload.id, 't-grandchild');
+  assert.equal(sanitizedForked[0].payload.forked_from_id, 't-parent');
+  assert.equal(sanitizedForked[1].payload.id, 't-parent');
+  assert.equal(sanitizedForked[2].payload.id, 't-root');
+
+  // Unlinked foreign session_meta inside a forked rollout must still fail closed.
+  const brokenForkedLineage = [
+    {
+      type: 'session_meta',
+      payload: { id: 't-child', forked_from_id: 't-parent', model_provider: 'openai' },
+    },
+    {
+      type: 'session_meta',
+      payload: { id: 't-unrelated', model_provider: 'openai' },
+    },
+  ]
+    .map((l) => JSON.stringify(l))
+    .join('\n');
+  assert.throws(
+    () =>
+      sanitizeCrossProviderRollout(brokenForkedLineage, {
+        threadId: 't-child',
+        targetModelProvider: 'proxy-b',
+      }),
+    { code: 'codex_identity', status: 502 },
+  );
+
   // Non-array replacement_history -> fail closed
   const badHistory = [
     { type: 'session_meta', payload: { id: 't1', model_provider: 'proxy-a' } },

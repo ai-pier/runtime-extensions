@@ -123,7 +123,12 @@ export interface CompatibleOptions {
   checkWritable?(): Promise<string | undefined>;
 }
 
-export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapter {
+export interface ClaudeCompatibleAdapter extends Adapter {
+  /** True while this adapter instance holds an in-flight turn or retained process for `nativeId`. */
+  hasActiveSessionState(nativeId: string): boolean;
+}
+
+export function createClaudeCompatibleAdapter(options: CompatibleOptions): ClaudeCompatibleAdapter {
   const quota = createClaudeQuotaEvents(options.quotaScope, options.quotaAccountInfo);
   const { agent, executable, mcp, providers, permissionMode, inventory: readInventory } = options;
   if (!isAbsolute(options.profile))
@@ -250,6 +255,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Adapt
   }
   return {
     agent,
+    hasActiveSessionState: (nativeId) => inFlight.has(nativeId) || writers.hasRetained(nativeId),
     async nativeSessionRef(nativeId) {
       return { family: 'claude', storage: await canonicalStoragePath(profile), nativeId };
     },

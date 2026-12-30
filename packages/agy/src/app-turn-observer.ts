@@ -283,11 +283,14 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
 
           // Sample transcript FIRST, then session/writer/waiting status so an
           // old IDLE session row can never be paired with a newly written turn.
+          const tailResult = await readTranscriptTailWindow(deps.profile, nativeId, {
+            recentTurns: 4,
+          });
           const rawSnapshot =
-            (await readTranscriptTailWindow(deps.profile, nativeId, { recentTurns: 4 }))
-              ?.snapshot ??
+            tailResult?.snapshot ??
             (await readTranscriptSnapshot(deps.profile, nativeId)) ??
             emptySnapshot();
+          const isFullTranscript = !tailResult?.hasEarlier;
           if (deps.isClosed() || !deps.hasListeners()) return;
 
           const session = await deps.lookupSession(nativeId);
@@ -337,6 +340,7 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
             activity,
             snapshot,
             hasPendingTurn,
+            isFullTranscript,
           });
           emitTransitions(nativeId, transitions);
         } while (pendingAgain.has(nativeId) && !deps.isClosed() && deps.hasListeners());
@@ -404,18 +408,19 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
   function prepareSendBaseline(
     nativeId: string,
     baseSnapshot: Pick<TranscriptSnapshot, 'messages' | 'ranges'>,
+    isFullTranscript = true,
   ): void {
     bumpGeneration(nativeId);
     if (lifecycle.isSeeded(nativeId)) return;
     if (lifecycle.isBaselineDeferred(nativeId)) {
-      lifecycle.seedSessionBaseline(nativeId, baseSnapshot);
+      lifecycle.seedSessionBaseline(nativeId, baseSnapshot, isFullTranscript);
       return;
     }
     if (baselineSeeded) {
       lifecycle.seedEmptyBaseline(nativeId);
       return;
     }
-    lifecycle.seedSessionBaseline(nativeId, baseSnapshot);
+    lifecycle.seedSessionBaseline(nativeId, baseSnapshot, isFullTranscript);
   }
 
   function pruneKnownSessions(

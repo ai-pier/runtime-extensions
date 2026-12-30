@@ -12,6 +12,7 @@ import {
   type TranscriptSnapshot,
   type TurnRange,
 } from './store.ts';
+import { parseTurnNumber } from './app-turn-evidence.ts';
 import type { SavedUpload } from './app-input.ts';
 
 export const DEFAULT_MAX_PENDING_TURNS = 32;
@@ -19,9 +20,19 @@ export const DEFAULT_ACTIVE_PENDING_TTL_MS = 10 * 60_000;
 export const DEFAULT_IDLE_PENDING_GRACE_MS = 60_000;
 const MAX_TRACKED_RANGES = 512;
 
+export interface PendingTurnAnchor {
+  /** Last native `range.id` present at send time (snapshot-invariant across tail & full reads). */
+  lastTurnId: string;
+  /** Last native user-input group key present at send time (for same-turn inline inputs). */
+  lastGroupKey?: string;
+  /** Monotonic turn number parsed from `lastTurnId`, used if a later tail window advances past it. */
+  lastTurnNumber?: number;
+}
+
 export interface PendingTurn {
   baseTurnCount: number;
   baseMessageCount?: number;
+  baseAnchor?: PendingTurnAnchor;
   turnId: string;
   requestId?: string;
   text: string;
@@ -34,6 +45,7 @@ export interface PendingTurn {
 export interface EnqueuePendingTurnInput {
   baseTurnCount: number;
   baseMessageCount?: number;
+  baseAnchor?: PendingTurnAnchor;
   turnId: string;
   requestId?: string;
   text: string;
@@ -133,7 +145,47 @@ function collectUserInputGroups(
   return groups;
 }
 
-function isEligibleGroupForPending(group: UserInputGroup, pending: PendingTurn): boolean {
+export function capturePendingTurnAnchor(
+  snapshot: Pick<TranscriptSnapshot, 'messages' | 'ranges'>,
+): PendingTurnAnchor | undefined {
+  const lastRange = snapshot.ranges.at(-1);
+  if (!lastRange) return undefined;
+  const groups = collectUserInputGroups(snapshot.messages, snapshot.ranges);
+  const lastGroupKey = groups.at(-1)?.key;
+  const lastTurnNumber = parseTurnNumber(lastRange.id);
+  return {
+    lastTurnId: lastRange.id,
+    ...(lastGroupKey !== undefined && { lastGroupKey }),
+    ...(lastTurnNumber !== undefined && { lastTurnNumber }),
+  };
+}
+
+function isEligibleGroupForPending(
+  group: UserInputGroup,
+  groupIndex: number,
+  groups: readonly UserInputGroup[],
+  ranges: readonly TurnRange[],
+  pending: PendingTurn,
+): boolean {
+  if (pending.baseAnchor) {
+    const anchor = pending.baseAnchor;
+    const anchorRangeIdx = ranges.findIndex((range) => range.id === anchor.lastTurnId);
+    if (anchorRangeIdx >= 0) {
+      if (group.rangeIndex > anchorRangeIdx) return true;
+      if (group.rangeIndex < anchorRangeIdx) return false;
+      if (anchor.lastGroupKey !== undefined) {
+        const anchorGroupIdx = groups.findIndex((item) => item.key === anchor.lastGroupKey);
+        if (anchorGroupIdx >= 0) return groupIndex > anchorGroupIdx;
+      }
+      return !group.isFirstInRange;
+    }
+    const range = ranges[group.rangeIndex];
+    const turnNumber = range ? parseTurnNumber(range.id) : undefined;
+    if (turnNumber !== undefined && anchor.lastTurnNumber !== undefined) {
+      return turnNumber > anchor.lastTurnNumber;
+    }
+    return false;
+  }
   const minRangeIdx = Math.max(0, pending.baseTurnCount);
   if (group.rangeIndex >= minRangeIdx) return true;
   if (pending.baseTurnCount > 0 && group.rangeIndex === pending.baseTurnCount - 1) {
@@ -363,9 +415,10 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
       const remaining: PendingTurn[] = [];
       for (const pending of activePending) {
         let matched: UserInputGroup | undefined;
-        for (const group of groups) {
+        for (let groupIndex = 0; groupIndex < groups.length; groupIndex++) {
+          const group = groups[groupIndex];
           if (claimedInputs.has(group.key)) continue;
-          if (!isEligibleGroupForPending(group, pending)) continue;
+          if (!isEligibleGroupForPending(group, groupIndex, groups, ranges, pending)) continue;
           if (groupMatchesPendingTurn(messages, group, pending)) {
             matched = group;
             break;

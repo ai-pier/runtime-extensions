@@ -52,11 +52,11 @@ import { projectAgySnapshot } from './progress.ts';
 import {
   attachTailBeforeCursor,
   readRecentOrFullSnapshot,
+  readTranscriptTailWindow,
   tryReadRecentTailWindow,
   withResolvedTailCursor,
 } from './transcript-tail-reader.ts';
 import { observeAgyFiles } from './watch.ts';
-
 import { createAppModelCache, mergeAppModels, resolveAppModelSlug } from './app-models.ts';
 import { type AgyModelReadOptions } from './model-cache.ts';
 import {
@@ -66,7 +66,12 @@ import {
   type SavedUpload,
 } from './app-input.ts';
 import { createAppCreationHandlers } from './app-create.ts';
-import { createAppOverlay, emptySnapshot, isNativeSessionRunning } from './app-overlay.ts';
+import {
+  capturePendingTurnAnchor,
+  createAppOverlay,
+  emptySnapshot,
+  isNativeSessionRunning,
+} from './app-overlay.ts';
 import {
   assertSupportedAppDelivery,
   buildAgyAppDetail,
@@ -459,10 +464,11 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       if (!health?.canSend) {
         throw new PierError('session_read_only', readOnlyReason, 409);
       }
+      const tailBaseline = await readTranscriptTailWindow(profile, nativeId, { recentTurns: 2 });
       const snapshot =
-        (await readRecentOrFullSnapshot(profile, nativeId, 2, () =>
-          readTranscriptSnapshot(profile, nativeId),
-        )) ?? emptySnapshot();
+        tailBaseline?.snapshot ??
+        (await readTranscriptSnapshot(profile, nativeId)) ??
+        emptySnapshot();
       const hasImages = Boolean(images?.length);
       let model: string | undefined;
       if (!isSteer && settings && (settings.model || settings.effort || settings.permissionMode)) {
@@ -483,14 +489,9 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         text,
         saved.map((item) => item.path),
       );
-      // Preserve any authoritative cold-start watermark and flush unconsumed prior
-      // desktop turns BEFORE calling bridge.send() so S2 -> C2 -> S4 -> C4 stays
-      // strictly ordered even if bridge.send() flushes slowly or quickly.
       if (!isSteer) {
-        turnObserver.prepareSendBaseline(nativeId, snapshot);
-        if (listeners.size > 0) {
-          await turnObserver.reconcileNow(nativeId);
-        }
+        turnObserver.prepareSendBaseline(nativeId, snapshot, !tailBaseline?.hasEarlier);
+        if (listeners.size > 0) await turnObserver.reconcileNow(nativeId);
       }
       let receipt: { conversationId: string };
       try {
@@ -504,9 +505,11 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         throw error;
       }
       const now = new Date((options.now ?? Date.now)()).toISOString();
+      const baseAnchor = capturePendingTurnAnchor(snapshot);
       enqueuePendingTurn(nativeId, {
         baseTurnCount: snapshot.ranges.length,
         baseMessageCount: snapshot.messages.length,
+        ...(baseAnchor && { baseAnchor }),
         turnId: `pending-${randomUUID().slice(0, 8)}`,
         ...(context?.requestId && { requestId: context.requestId }),
         text,

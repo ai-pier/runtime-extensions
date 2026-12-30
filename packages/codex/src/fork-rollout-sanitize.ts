@@ -432,6 +432,7 @@ export function sanitizeCrossProviderRollout(
     }
   }
 
+  const allowedSessionIds = new Set<string>([options.threadId]);
   const outputLines: string[] = [];
   for (let i = 0; i < records.length; i++) {
     const { lineNumber, record: rec } = records[i];
@@ -444,8 +445,13 @@ export function sanitizeCrossProviderRollout(
           502,
         );
       }
-      if (rec.payload.id !== undefined && rec.payload.id !== options.threadId) {
+      const metaId = nonEmptyString(rec.payload.id);
+      if (rec.payload.id !== undefined && (!metaId || !allowedSessionIds.has(metaId))) {
         throw new PierError('codex_identity', 'Codex rollout 会话标识与原会话不一致。', 502);
+      }
+      const forkedFromId = nonEmptyString(rec.payload.forked_from_id);
+      if (forkedFromId) {
+        allowedSessionIds.add(forkedFromId);
       }
       outputLines.push(
         JSON.stringify({

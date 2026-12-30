@@ -15,9 +15,9 @@ import {
   type IncrementalProjectionState,
 } from './transcript-incremental.ts';
 import {
+  corruptHistory,
   EMPTY_BUFFER,
-  finishPendingLine,
-  ingestBuffer,
+  parseTranscriptRecord,
   readHandleRangeIntoSink,
   type LineParseSink,
 } from './transcript-stream.ts';
@@ -178,14 +178,15 @@ function parseWindowLines(
         : rawLine.length;
     const text = rawLine.subarray(0, trimmedLen).toString('utf8').trim();
     if (text) {
-      try {
-        const parsed: unknown = JSON.parse(text);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          badLine = false;
-          lines.push({ offset: baseOffset + start, row: parsed as RawTranscriptRow });
-        }
-      } catch {
+      if (badLine) throw corruptHistory();
+      const record = parseTranscriptRecord(text);
+      if (record === undefined) {
         badLine = true;
+      } else {
+        badLine = false;
+        if (record) {
+          lines.push({ offset: baseOffset + start, row: record });
+        }
       }
     }
     start = nl + 1;
@@ -195,17 +196,17 @@ function parseWindowLines(
     const tailSlice = buf.subarray(start);
     const tailText = tailSlice.toString('utf8').trim();
     if (tailText) {
-      try {
-        const parsed: unknown = JSON.parse(tailText);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          badLine = false;
-          lines.push({ offset: baseOffset + start, row: parsed as RawTranscriptRow });
-        } else {
-          pendingBytes = Buffer.from(tailSlice);
-        }
-      } catch {
+      if (badLine) throw corruptHistory();
+      const record = parseTranscriptRecord(tailText);
+      if (record === undefined) {
         // Tolerate unterminated trailing JSON fragment being flushed by writer.
+        badLine = false;
         pendingBytes = Buffer.from(tailSlice);
+      } else {
+        badLine = false;
+        if (record) {
+          lines.push({ offset: baseOffset + start, row: record });
+        }
       }
     }
   }
@@ -258,6 +259,15 @@ async function readColdTailWindow(
       firstLineIdx = userPositions[userPositions.length - requestedTurns];
     }
     const selectedLines = parsed.lines.slice(firstLineIdx);
+    if (
+      !reachedHead &&
+      selectedLines.some(
+        (entry) => isUserInputRow(entry.row) && typeof entry.row.step_index !== 'number',
+      )
+    ) {
+      // Without explicit step_index, truncated tail turn IDs would not match full-file turn IDs.
+      return undefined;
+    }
     const windowStartOffset = selectedLines.length > 0 ? selectedLines[0].offset : alignedStart;
     const hasEarlier = windowStartOffset > 0;
     const coveredTurns = reachedHead
@@ -419,9 +429,9 @@ export async function readTranscriptTailWindow(
       }
 
       if (!canAppend || !intact || !state) {
+        tailStates.delete(filePath);
         const cold = await readColdTailWindow(handle, info, nativeId, requestedTurns, errors);
         if (!cold) {
-          tailStates.delete(filePath);
           return undefined;
         }
         state = cold;
@@ -434,13 +444,19 @@ export async function readTranscriptTailWindow(
           onRows: (batch) =>
             appendRowsToIncrementalProjection(activeState.projection, batch, errors.steps),
         };
-        const result = await readHandleRangeIntoSink(
-          handle,
-          activeState.size,
-          bytes,
-          sink,
-          activeState.tailCrc32,
-        );
+        let result;
+        try {
+          result = await readHandleRangeIntoSink(
+            handle,
+            activeState.size,
+            bytes,
+            sink,
+            activeState.tailCrc32,
+          );
+        } catch (error) {
+          tailStates.delete(filePath);
+          throw error;
+        }
         if (!result.complete) {
           tailStates.delete(filePath);
           return undefined;
@@ -532,7 +548,7 @@ export function attachTailBeforeCursor(
   page: TranscriptPage,
   tail: Pick<TranscriptTailSnapshot, 'hasEarlier' | 'windowStartOffset'> | undefined,
 ): TranscriptPage {
-  if (!tail?.hasEarlier || page.history?.before || !page.turns?.length) return page;
+  if (!tail?.hasEarlier || !page.turns?.length) return page;
   return {
     ...page,
     history: {

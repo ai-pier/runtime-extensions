@@ -21,7 +21,7 @@ export interface StreamReadResult {
   checksum: number;
 }
 
-function corruptHistory(): PierError {
+export function corruptHistory(): PierError {
   return new PierError('source_unavailable', 'Agy CLI 会话历史包含无法解析的记录。', 502);
 }
 
@@ -29,7 +29,7 @@ function corruptHistory(): PierError {
  * Decode one line. Returns `undefined` for invalid JSON (a torn flush), `null`
  * for valid JSON that is not a record object, and the row otherwise.
  */
-function parseRecord(line: string): RawTranscriptRow | null | undefined {
+export function parseTranscriptRecord(line: string): RawTranscriptRow | null | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -64,7 +64,7 @@ function ingestCompleteLine(sink: LineParseSink, rawBuf: Buffer): void {
   const line = lineBuf.toString('utf8');
   if (!line.trim()) return;
   if (sink.badLine) throw corruptHistory();
-  const record = parseRecord(line);
+  const record = parseTranscriptRecord(line);
   if (record === undefined) {
     sink.badLine = true;
     return;
@@ -129,7 +129,7 @@ export function finishPendingLine(sink: LineParseSink): void {
   const tail = sink.pendingBytes.toString('utf8');
   if (tail.trim()) {
     if (sink.badLine) throw corruptHistory();
-    const record = parseRecord(stripCr(tail));
+    const record = parseTranscriptRecord(stripCr(tail));
     if (record === undefined) {
       // The owner may still be flushing the final line or a split UTF-8 codepoint.
       sink.badLine = false;

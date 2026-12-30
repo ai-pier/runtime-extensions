@@ -76,6 +76,7 @@ export interface ReconcileTurnInput {
   activity: Pick<Activity, 'state'>;
   snapshot: Pick<TranscriptSnapshot, 'bytes' | 'messages' | 'ranges'>;
   hasPendingTurn: boolean;
+  isFullTranscript?: boolean;
 }
 
 export interface AppTurnLifecycleOptions {
@@ -373,12 +374,13 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
   function seedSessionBaseline(
     nativeId: string,
     baseSnapshot: Pick<TranscriptSnapshot, 'messages' | 'ranges'>,
+    isFullTranscript = true,
   ): void {
     const state = touchState(nativeId);
     if (state.seeded) return;
     const wasDeferred = deferredBaselines.delete(nativeId);
     evictedColdBaselines.delete(nativeId);
-    const seed = extractWatermarkSeedFromSnapshot(baseSnapshot, true);
+    const seed = extractWatermarkSeedFromSnapshot(baseSnapshot, isFullTranscript);
     applySeed(state, seed);
     if (wasDeferred || coldWatermarks.has(nativeId)) {
       coldWatermarks.set(nativeId, toWatermarkSeed(state));
@@ -425,7 +427,11 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
         deferredBaselines.delete(input.nativeId);
         // Transcript was unreadable/corrupt at cold start: conservatively absorb all
         // existing history on the first healthy read (0 replay) and persist durably.
-        const seed = extractWatermarkSeedFromSnapshot(input.snapshot, true, blocking);
+        const seed = extractWatermarkSeedFromSnapshot(
+          input.snapshot,
+          input.isFullTranscript !== false,
+          blocking,
+        );
         applySeed(state, seed);
         coldWatermarks.set(input.nativeId, toWatermarkSeed(state));
         return [];

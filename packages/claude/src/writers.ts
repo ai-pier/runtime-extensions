@@ -579,6 +579,10 @@ export function createWriters({
     return registrations?.length === 1 && registrations[0].pid === writer.pid;
   }
 
+  function hasRetained(nativeId: string): boolean {
+    return retained.has(nativeId);
+  }
+
   return {
     create,
     fork,
@@ -589,6 +593,7 @@ export function createWriters({
     activeTurn,
     activeSettings,
     ownsIdle,
+    hasRetained,
     close,
   };
 }
