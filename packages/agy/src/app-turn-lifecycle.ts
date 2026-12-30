@@ -1,16 +1,29 @@
 import { LRUCache } from 'lru-cache';
-import type { Activity, Message, NativeTransition } from '@ai-pier/core';
-import { isNativeSessionRunning } from './app-overlay.ts';
+import type { Activity, NativeTransition } from '@ai-pier/core';
+import {
+  hasRangeTerminalEvidence,
+  isActivityBlockingTerminal,
+  isNativeStatusActive,
+  isPendingTurnId,
+  isSessionBlockingTerminal,
+  mapTerminalRangeStatus,
+  parseTurnNumber,
+  type TerminalTurnTransitionType,
+} from './app-turn-evidence.ts';
 import type { StoredSession, TranscriptSnapshot, TurnRange } from './store.ts';
+
+export {
+  hasRangeTerminalEvidence,
+  isActivityBlockingTerminal,
+  isNativeStatusActive,
+  isSessionBlockingTerminal,
+  mapTerminalRangeStatus,
+  parseTurnNumber,
+  type TerminalTurnTransitionType,
+};
 
 export const MAX_TRACKED_LIFECYCLE_SESSIONS = 2048;
 export const MAX_COLD_WATERMARK_SESSIONS = 8192;
-
-const BLOCKING_NATIVE_STATUS_PATTERN =
-  /(?:RUNNING|WAITING|APPROVAL|INPUT|PENDING|IN_PROGRESS|GENERATING|EXECUTING)/;
-const TURN_NUMBER_PATTERN = /^turn-(\d+)$/;
-
-export type TerminalTurnTransitionType = 'turn.completed' | 'turn.failed' | 'turn.interrupted';
 
 /**
  * Snapshot of the trailing turn when a session was active (RUNNING / WAITING /
@@ -70,73 +83,6 @@ export interface AppTurnLifecycleOptions {
   maxColdWatermarks?: number;
 }
 
-function isPendingTurnId(turnId: string): boolean {
-  return turnId.startsWith('pending-');
-}
-
-export function parseTurnNumber(turnId: string): number | undefined {
-  const match = TURN_NUMBER_PATTERN.exec(turnId);
-  if (!match) return undefined;
-  const value = Number(match[1]);
-  return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-}
-
-export function isNativeStatusActive(nativeStatus?: string): boolean {
-  if (!nativeStatus) return false;
-  return BLOCKING_NATIVE_STATUS_PATTERN.test(nativeStatus.toUpperCase());
-}
-
-export function isActivityBlockingTerminal(activity: Pick<Activity, 'state'>): boolean {
-  return (
-    activity.state === 'running' ||
-    activity.state === 'waiting-approval' ||
-    activity.state === 'waiting-input'
-  );
-}
-
-export function isSessionBlockingTerminal(input: {
-  session: Pick<StoredSession, 'nativeId' | 'nativeStatus' | 'notFullyIdle'>;
-  writers: ReadonlySet<string>;
-  activity: Pick<Activity, 'state'>;
-  hasPendingTurn: boolean;
-}): boolean {
-  if (input.hasPendingTurn) return true;
-  if (isActivityBlockingTerminal(input.activity)) return true;
-  if (input.session.notFullyIdle === true) return true;
-  if (isNativeSessionRunning(input.session, input.writers)) return true;
-  if (isNativeStatusActive(input.session.nativeStatus)) return true;
-  return false;
-}
-
-export function mapTerminalRangeStatus(
-  status: TurnRange['status'] | string,
-): TerminalTurnTransitionType | undefined {
-  if (status === 'completed') return 'turn.completed';
-  if (status === 'failed') return 'turn.failed';
-  if (status === 'interrupted') return 'turn.interrupted';
-  return undefined;
-}
-
-export function hasRangeTerminalEvidence(
-  range: TurnRange,
-  messages: readonly Message[],
-  type: TerminalTurnTransitionType,
-): boolean {
-  let hasNonUserOutput = false;
-  for (let i = range.start; i < range.end && i < messages.length; i++) {
-    const message = messages[i];
-    if (!message || message.provisional) continue;
-    if (message.presentation?.kind === 'tool' && message.presentation.status === 'running') {
-      return false;
-    }
-    if (message.role !== 'user') {
-      hasNonUserOutput = true;
-    }
-  }
-  if (type === 'turn.failed' || type === 'turn.interrupted') return true;
-  return hasNonUserOutput || range.completedAt !== undefined;
-}
-
 /**
  * Derive an authoritative historical watermark seed from parsed native ranges.
  * When `initiallyActive` is true and the trailing turn already looks terminal on
@@ -162,7 +108,9 @@ export function extractWatermarkSeedFromSnapshot(
     const terminalType = mapTerminalRangeStatus(range.status);
     const isTerminal =
       terminalType !== undefined &&
-      hasRangeTerminalEvidence(range, snapshot.messages, terminalType);
+      hasRangeTerminalEvidence(range, snapshot.messages, terminalType, {
+        isTrailing: isTrailingOverall,
+      });
     if (isTrailingOverall && !isTerminal) {
       break;
     }
@@ -551,7 +499,10 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
       if (!canEmitTerminal) continue;
 
       const terminalType = mapTerminalRangeStatus(range.status);
-      if (!terminalType || !hasRangeTerminalEvidence(range, messages, terminalType)) {
+      if (
+        !terminalType ||
+        !hasRangeTerminalEvidence(range, messages, terminalType, { isTrailing: isLast })
+      ) {
         continue;
       }
 

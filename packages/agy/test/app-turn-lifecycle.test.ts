@@ -1983,3 +1983,155 @@ test('R4 P1-2: deferred baseline stays deferred across 0-byte truncation during 
     { type: 'turn.completed', turnId: 'turn-2' },
   ]);
 });
+
+test('append-only RUNNING background tool followed by final_answer emits turn.completed, while trailing running tool still blocks', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-app-lifecycle-bg-tool-'));
+  const profile = join(root, 'antigravity');
+  const work = join(root, 'work');
+  const nativeId = randomUUID();
+  const logsDir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
+  const transcriptPath = join(logsDir, 'transcript_full.jsonl');
+  await mkdir(logsDir, { recursive: true });
+  await mkdir(work, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const writeDb = (status: string, notFullyIdle: number, updatedAt: string) =>
+    seedAppDb(profile, [
+      {
+        id: nativeId,
+        cwd: work,
+        title: 'Background Task Chat',
+        updatedAt,
+        status,
+        notFullyIdle,
+        appDataDir: basename(profile),
+      },
+    ]);
+
+  writeDb('CASCADE_RUN_STATUS_IDLE', 0, '2026-12-30 03:00:00+00:00');
+  await writeFile(
+    transcriptPath,
+    [
+      userRow(0, 'Seed request', '2026-12-30T03:00:00Z'),
+      modelRow(1, 'Seed reply', '2026-12-30T03:00:02Z'),
+    ].join('\n') + '\n',
+  );
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set([nativeId]),
+  });
+  t.after(() => adapter.close?.());
+
+  const transitions: NativeTransition[] = [];
+  const stop = await adapter.observe!((change) => {
+    if (change.nativeId === nativeId && change.transition) transitions.push(change.transition);
+  });
+  t.after(stop);
+
+  // Step 1: Turn 2 launches a backgrounded run_command whose append-only GENERIC row stays status="RUNNING",
+  // plus commentary text alongside another tool call. Must stay non-terminal even if DB appears IDLE.
+  await appendFile(
+    transcriptPath,
+    [
+      userRow(2, 'Run long check', '2026-12-30T03:01:00Z'),
+      JSON.stringify({
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-30T03:01:01Z',
+        content: 'Launching background command...',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo bg' } }],
+      }),
+      JSON.stringify({
+        step_index: 4,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: '2026-12-30T03:01:02Z',
+        content: 'Tool is running as a background task with id bg-1',
+      }),
+    ].join('\n') + '\n',
+  );
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(
+    transitions,
+    [{ type: 'turn.started', turnId: 'turn-2' }],
+    'trailing RUNNING background tool + commentary must NOT prematurely emit turn.completed',
+  );
+
+  // Step 2: Background task completes and the agent writes final_answer (tool_calls: []).
+  // The earlier GENERIC row remains status="RUNNING" forever in append-only JSONL, yet
+  // the subsequent final_answer proves turn-2 settled -> MUST emit turn.completed!
+  await appendFile(
+    transcriptPath,
+    [modelRow(5, 'All checks finished cleanly.', '2026-12-30T03:01:10Z')].join('\n') + '\n',
+  );
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(transitions, [
+    { type: 'turn.started', turnId: 'turn-2' },
+    { type: 'turn.completed', turnId: 'turn-2' },
+  ]);
+
+  // Step 3: Turn 6 has final_answer followed by ANOTHER RUNNING background tool at the tail
+  // -> must still block turn.completed until a new final_answer closes it!
+  await appendFile(
+    transcriptPath,
+    [
+      userRow(6, 'Second check', '2026-12-30T03:02:00Z'),
+      modelRow(7, 'Intermediate note', '2026-12-30T03:02:01Z'),
+      JSON.stringify({
+        step_index: 8,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-30T03:02:02Z',
+        content: '',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo bg2' } }],
+      }),
+      JSON.stringify({
+        step_index: 9,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: '2026-12-30T03:02:03Z',
+        content: 'Tool is running as a background task with id bg-2',
+      }),
+    ].join('\n') + '\n',
+  );
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(
+    transitions.slice(2),
+    [{ type: 'turn.started', turnId: 'turn-6' }],
+    'a new RUNNING tool after an earlier final_answer must re-block turn.completed',
+  );
+
+  // Step 4: User interrupts turn-6 with a brand-new USER_INPUT (turn-10) before turn-6 produces a final answer.
+  // turn-6 is now superseded (!isLast) and permanently closed -> emits turn.completed(turn-6) (zero orphaned turn.started),
+  // while turn-10 (user-only, trailing) emits only turn.started(turn-10)!
+  await appendFile(
+    transcriptPath,
+    [userRow(10, 'Switch direction now', '2026-12-30T03:02:10Z')].join('\n') + '\n',
+  );
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(transitions.slice(2), [
+    { type: 'turn.started', turnId: 'turn-6' },
+    { type: 'turn.completed', turnId: 'turn-6' },
+    { type: 'turn.started', turnId: 'turn-10' },
+  ]);
+
+  // Step 5: turn-10 finishes cleanly.
+  await appendFile(
+    transcriptPath,
+    [modelRow(11, 'Switched direction cleanly.', '2026-12-30T03:02:12Z')].join('\n') + '\n',
+  );
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  assert.deepEqual(transitions.slice(2), [
+    { type: 'turn.started', turnId: 'turn-6' },
+    { type: 'turn.completed', turnId: 'turn-6' },
+    { type: 'turn.started', turnId: 'turn-10' },
+    { type: 'turn.completed', turnId: 'turn-10' },
+  ]);
+});
