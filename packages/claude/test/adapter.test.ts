@@ -225,7 +225,7 @@ test('fresh adapter reads the native SDK branch and guards the exact session bef
   const detail = await adapter().read(nativeId);
   assert.equal(detail.session.cwd, dir);
   assert.equal(detail.lastReplyModel, 'fixture/previous-model');
-  assert.equal(detail.replySelection, undefined);
+  assert.deepEqual(detail.replySelection, { model: 'fixture/previous-model' });
   assert.deepEqual(
     detail.messages.map((m) => m.text),
     ['原生问题', '可显示的思考摘要', '', '原生回答', 'Read'],

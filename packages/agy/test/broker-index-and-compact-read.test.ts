@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { open, appendFile, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -29,7 +29,17 @@ import {
   getAgyTailCacheStats,
   readTranscriptTailWindow,
 } from '../src/transcript-tail-reader.ts';
-import { clearAgyTurnIndexCache, getAgyTurnIndexStats } from '../src/transcript-turn-index.ts';
+import {
+  clearAgyTurnIndexCache,
+  getAgyTurnIndexStats,
+  getOrBuildTurnIndex,
+  TURN_INDEX_MAX_LINE_BYTES,
+} from '../src/transcript-turn-index.ts';
+import {
+  streamFullWatermarkRecord,
+  WATERMARK_MAX_OPEN_ROWS,
+  WATERMARK_STREAM_MAX_LINE_BYTES,
+} from '../src/app-turn-watermark-stream.ts';
 import { clearObservedTurnInventoryCache } from '../src/transcript-observed-inventory.ts';
 import type { StoredSession } from '../src/store.ts';
 import { seedAppDb } from './app-fixture.ts';
@@ -584,5 +594,124 @@ test('applyToolBodyMode preserves short commands verbatim and compacts >1024B UT
     assert.equal(compact[1].presentation.command?.title, 'Echo UTF-8');
     assert.ok(compact[1].text.endsWith('…'));
     assert.equal(toolBodies.get('turn-0/long')?.body.command?.text, longUtf8Cmd);
+  }
+});
+
+test('P1-3: watermark full-stream scan and turn index assemble multi-chunk lines in O(n) and bound oversized lines & openRows', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-agy-stream-budget-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  clearAgyTurnIndexCache();
+
+  // 1. Valid multi-chunk line (~600 KiB spanning 3 x 256 KiB chunks) parses cleanly in both stream & index
+  const multiChunkFile = join(dir, 'multi-chunk.jsonl');
+  const multiChunkContent =
+    [userRow(0, 'Multi-chunk user turn'), plannerRow(1, 'A'.repeat(600 * 1024))].join('\n') + '\n';
+  await writeFile(multiChunkFile, multiChunkContent, 'utf8');
+  const multiHandle = await open(multiChunkFile, 'r');
+  try {
+    const info = await multiHandle.stat({ bigint: true });
+    let maxReserved = 0;
+    const streamed = await streamFullWatermarkRecord(
+      multiHandle,
+      dir,
+      'multi-chunk',
+      info,
+      'err-0',
+      [],
+      false,
+      async (bytes) => {
+        if (bytes > maxReserved) maxReserved = bytes;
+      },
+    );
+    assert.equal(streamed.kind, 'ok');
+    assert.ok(maxReserved >= 256 * 1024);
+    const idx = await getOrBuildTurnIndex(dir, 'multi-chunk', multiChunkFile, multiHandle, info);
+    assert.ok(idx);
+    assert.equal(idx.turns.length, 1);
+  } finally {
+    await multiHandle.close();
+  }
+
+  // 2. Oversized > 2 MiB single line triggers controlled budget_exceeded in stream and bounded abort in turn index
+  const oversizedFile = join(dir, 'oversized-line.jsonl');
+  const oversizedLine = plannerRow(1, 'B'.repeat(WATERMARK_STREAM_MAX_LINE_BYTES + 64 * 1024));
+  assert.ok(Buffer.byteLength(oversizedLine, 'utf8') > TURN_INDEX_MAX_LINE_BYTES);
+  await writeFile(oversizedFile, `${userRow(0, 'Oversized turn')}\n${oversizedLine}\n`, 'utf8');
+  const oversizedHandle = await open(oversizedFile, 'r');
+  try {
+    const info = await oversizedHandle.stat({ bigint: true });
+    const streamed = await streamFullWatermarkRecord(
+      oversizedHandle,
+      dir,
+      'oversized-line',
+      info,
+      'err-0',
+      [],
+      false,
+    );
+    assert.equal(streamed.kind, 'budget_exceeded');
+    if (streamed.kind === 'budget_exceeded') {
+      assert.equal(streamed.reason, 'line_limit');
+    }
+    const idx = await getOrBuildTurnIndex(
+      dir,
+      'oversized-line',
+      oversizedFile,
+      oversizedHandle,
+      info,
+    );
+    assert.equal(
+      idx,
+      undefined,
+      'Oversized line must abort index cleanly instead of unbounded buffering',
+    );
+  } finally {
+    await oversizedHandle.close();
+  }
+
+  // 3. Excessive consecutive GENERIC rows after a planner tool call trigger bounded open_rows_limit
+  const openRowsFile = join(dir, 'open-rows.jsonl');
+  const lines = [
+    userRow(0, 'Run many generic steps'),
+    JSON.stringify({
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-30T02:00:01Z',
+      model: 'gemini-4-neon-high',
+      tool_calls: [{ id: 'c-1', name: 'run_command', arguments_json: '{}' }],
+    }),
+  ];
+  for (let i = 0; i < WATERMARK_MAX_OPEN_ROWS + 5; i++) {
+    lines.push(
+      JSON.stringify({
+        step_index: 2 + i,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-30T02:00:02Z',
+        content: `generic-${i}`,
+      }),
+    );
+  }
+  await writeFile(openRowsFile, lines.join('\n') + '\n', 'utf8');
+  const openHandle = await open(openRowsFile, 'r');
+  try {
+    const info = await openHandle.stat({ bigint: true });
+    const streamed = await streamFullWatermarkRecord(
+      openHandle,
+      dir,
+      'open-rows',
+      info,
+      'err-0',
+      [],
+      false,
+    );
+    assert.equal(streamed.kind, 'budget_exceeded');
+    if (streamed.kind === 'budget_exceeded') {
+      assert.equal(streamed.reason, 'open_rows_limit');
+    }
+  } finally {
+    await openHandle.close();
   }
 });

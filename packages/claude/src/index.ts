@@ -32,7 +32,7 @@ import {
 } from './activity.ts';
 import { createProfileReader } from './profile-reader.ts';
 import { trackTurns } from './turn-tracker.ts';
-import { providerResolver } from './provider.ts';
+import { providerResolver, readPersistedClaudeModel } from './provider.ts';
 import { createWriters } from './writers.ts';
 import { createReplyModelReader, type ReplyModelReadOptions } from './reply-models.ts';
 import { createPermissionReader } from './permissions.ts';
@@ -370,7 +370,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Claud
       const inMemory = currentReplySelection(nativeId);
       const persistedModel = inMemory?.model
         ? undefined
-        : (await history.read(nativeId, 1).catch(() => undefined))?.lastReplyModel;
+        : await readPersistedClaudeModel(history.read, nativeId);
       const selection = currentReplySelection(nativeId, persistedModel);
       const selectedModel = selection?.model;
       const selectedEffort = selection?.effort;

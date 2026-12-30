@@ -33,7 +33,11 @@ import type { trackTurns } from './turn-tracker.ts';
 import type { createClaudeQuotaEvents } from './quota-events.ts';
 import type { createReplyModelReader } from './reply-models.ts';
 import { validatePermissionMode, type createPermissionReader } from './permissions.ts';
-import { resolveClaudeProxySettings, type providerResolver } from './provider.ts';
+import {
+  readPersistedClaudeModel,
+  resolveClaudeProxySettings,
+  type providerResolver,
+} from './provider.ts';
 
 interface Dependencies {
   options: CompatibleOptions;
@@ -383,7 +387,7 @@ export function createWriters({
     const priorSelection = rememberedSettings.get(nativeId);
     let priorModel = priorFields?.model ?? priorSelection?.model;
     if (!priorModel && !settings?.model) {
-      priorModel = (await history.read(nativeId, 1).catch(() => undefined))?.lastReplyModel;
+      priorModel = await readPersistedClaudeModel(history.read, nativeId);
     }
     const priorEffort = priorFields?.effort ?? priorSelection?.effort;
     const inheritedModel = settings?.model ?? priorModel;
@@ -578,10 +582,6 @@ export function createWriters({
     return registrations?.length === 1 && registrations[0].pid === writer.pid;
   }
 
-  function hasRetained(nativeId: string): boolean {
-    return retained.has(nativeId);
-  }
-
   return {
     create,
     fork,
@@ -592,7 +592,7 @@ export function createWriters({
     activeTurn,
     activeSettings,
     ownsIdle,
-    hasRetained,
+    hasRetained: (nativeId: string): boolean => retained.has(nativeId),
     close,
   };
 }

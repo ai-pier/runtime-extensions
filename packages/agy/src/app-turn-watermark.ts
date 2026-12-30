@@ -449,6 +449,7 @@ export async function readColdStartTurnWatermarkBounded(
       errors.revision,
       errors.steps,
       mightNeedPendingColdTail,
+      (bytes) => lease!.resize(bytes),
     );
     if (streamed.kind === 'corrupt') {
       onError?.(
@@ -456,6 +457,15 @@ export async function readColdStartTurnWatermarkBounded(
         streamed.error ?? new Error('Corrupt cold-start transcript'),
       );
       return { kind: 'deferred', code: 'corrupt_transcript' };
+    }
+    if (streamed.kind === 'budget_exceeded') {
+      onError?.(
+        'turn-lifecycle-baseline-budget',
+        new Error(
+          `Cold-start stream scan exceeded ${streamed.reason} budget (${streamed.bytes} bytes)`,
+        ),
+      );
+      return { kind: 'deferred', code: streamed.reason };
     }
     const initiallyActive = await resolveInitiallyActive(
       streamed.record.trailingTurn?.hasSettledFinalAnswer === true,

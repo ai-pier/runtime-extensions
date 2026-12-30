@@ -20,10 +20,12 @@ import {
   type TurnBoundaryState,
 } from './transcript-turn-boundary.ts';
 import { captureBoundarySamples } from './transcript-turn-index.ts';
-import { EMPTY_BUFFER } from './transcript-stream.ts';
 
 export const WATERMARK_PARSER_VERSION = 1;
 export const WATERMARK_STREAM_CHUNK_BYTES = 256 * 1024;
+export const WATERMARK_STREAM_MAX_LINE_BYTES = 2 * 1024 * 1024;
+export const WATERMARK_MAX_OPEN_ROWS = 64;
+export const WATERMARK_MAX_OPEN_ROW_BYTES = 2 * 1024 * 1024;
 
 export interface PersistedTurnFacts {
   id: string;
@@ -229,7 +231,12 @@ export async function streamFullWatermarkRecord(
   errorsRevision: string,
   nativeErrors: readonly NativeErrorStep[],
   trackTrailingRevision: boolean,
-): Promise<{ kind: 'ok'; record: PersistedWatermarkRecord } | { kind: 'corrupt'; error: unknown }> {
+  reserveBytes?: (bytes: number) => Promise<void>,
+): Promise<
+  | { kind: 'ok'; record: PersistedWatermarkRecord }
+  | { kind: 'corrupt'; error: unknown }
+  | { kind: 'budget_exceeded'; reason: 'line_limit' | 'open_rows_limit'; bytes: number }
+> {
   const size = Number(info.size);
   const chunkSize = Math.min(WATERMARK_STREAM_CHUNK_BYTES, size);
   const readBuf = Buffer.allocUnsafe(chunkSize);
@@ -244,6 +251,17 @@ export async function streamFullWatermarkRecord(
     | undefined;
   let currentAcc = createTurnAccumulator(currentTurnId);
   let openRows: RawTranscriptRow[] = [];
+  let openRowBytes = 0;
+  let reservedBytes = chunkSize;
+
+  const syncBudget = async (bufferedBytes: number) => {
+    if (!reserveBytes) return;
+    const target = chunkSize + bufferedBytes;
+    if (target !== reservedBytes) {
+      reservedBytes = target;
+      await reserveBytes(target);
+    }
+  };
 
   let prefixRangeCount = 0;
   let prefixHighestTurnNumber = -1;
@@ -338,6 +356,7 @@ export async function streamFullWatermarkRecord(
     }
     const batch = openRows;
     openRows = [];
+    openRowBytes = 0;
     projectBatch(
       batch,
       INITIAL_TURN_BOUNDARY_STATE,
@@ -368,7 +387,12 @@ export async function streamFullWatermarkRecord(
     currentMeta = undefined;
   };
 
-  const processLine = (rawLine: Buffer): { ok: true } | { ok: false; error: unknown } => {
+  const processLine = (
+    rawLine: Buffer,
+  ):
+    | { ok: true }
+    | { ok: false; kind: 'corrupt'; error: unknown }
+    | { ok: false; kind: 'budget_exceeded'; reason: 'open_rows_limit'; bytes: number } => {
     const trimmedEnd =
       rawLine.length > 0 && rawLine[rawLine.length - 1] === 0x0d
         ? rawLine.length - 1
@@ -379,10 +403,10 @@ export async function streamFullWatermarkRecord(
     try {
       parsed = JSON.parse(text);
     } catch (error) {
-      return { ok: false, error };
+      return { ok: false, kind: 'corrupt', error };
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { ok: false, error: new SyntaxError('Non-object JSONL record') };
+      return { ok: false, kind: 'corrupt', error: new SyntaxError('Non-object JSONL record') };
     }
     const row = parsed as RawTranscriptRow;
     const beforeState = boundaryState;
@@ -400,38 +424,111 @@ export async function streamFullWatermarkRecord(
     }
 
     if (row.type === 'GENERIC' && openRows.length > 0) {
+      const nextOpenBytes = openRowBytes + rawLine.length;
+      if (
+        openRows.length >= WATERMARK_MAX_OPEN_ROWS ||
+        nextOpenBytes > WATERMARK_MAX_OPEN_ROW_BYTES
+      ) {
+        openRows = [];
+        openRowBytes = 0;
+        return {
+          ok: false,
+          kind: 'budget_exceeded',
+          reason: 'open_rows_limit',
+          bytes: nextOpenBytes,
+        };
+      }
       openRows.push(row);
+      openRowBytes = nextOpenBytes;
       return { ok: true };
     }
 
     if (openRows.length > 0) flushOpen();
-    if (isPlannerWithToolCalls(row)) openRows.push(row);
-    else projectBatch([row], beforeState);
+    if (isPlannerWithToolCalls(row)) {
+      if (rawLine.length > WATERMARK_MAX_OPEN_ROW_BYTES) {
+        return {
+          ok: false,
+          kind: 'budget_exceeded',
+          reason: 'open_rows_limit',
+          bytes: rawLine.length,
+        };
+      }
+      openRows.push(row);
+      openRowBytes = rawLine.length;
+    } else {
+      projectBatch([row], beforeState);
+    }
     return { ok: true };
   };
 
   let pos = 0;
-  let carry = EMPTY_BUFFER;
+  let carryChunks: Buffer[] = [];
+  let carryBytes = 0;
   while (pos < size) {
     const toRead = Math.min(chunkSize, size - pos);
     const { bytesRead } = await handle.read(readBuf, 0, toRead, pos);
     if (bytesRead === 0) break;
     pos += bytesRead;
     const slice = readBuf.subarray(0, bytesRead);
-    const work = carry.length > 0 ? Buffer.concat([carry, slice]) : slice;
     let cursor = 0;
-    while (cursor < work.length) {
-      const nl = work.indexOf(0x0a, cursor);
+    while (cursor < slice.length) {
+      const nl = slice.indexOf(0x0a, cursor);
       if (nl === -1) break;
-      const res = processLine(work.subarray(cursor, nl));
-      if (!res.ok) return { kind: 'corrupt', error: res.error };
+      const segLen = nl - cursor;
+      let lineBuf: Buffer;
+      if (carryChunks.length > 0) {
+        const totalBytes = carryBytes + segLen;
+        if (totalBytes > WATERMARK_STREAM_MAX_LINE_BYTES) {
+          carryChunks = [];
+          carryBytes = 0;
+          return { kind: 'budget_exceeded', reason: 'line_limit', bytes: totalBytes };
+        }
+        lineBuf =
+          segLen > 0
+            ? Buffer.concat([...carryChunks, slice.subarray(cursor, nl)], totalBytes)
+            : Buffer.concat(carryChunks, totalBytes);
+        carryChunks = [];
+        carryBytes = 0;
+      } else {
+        if (segLen > WATERMARK_STREAM_MAX_LINE_BYTES) {
+          return { kind: 'budget_exceeded', reason: 'line_limit', bytes: segLen };
+        }
+        lineBuf = slice.subarray(cursor, nl);
+      }
+      const res = processLine(lineBuf);
+      if (!res.ok) {
+        carryChunks = [];
+        carryBytes = 0;
+        return res.kind === 'corrupt'
+          ? { kind: 'corrupt', error: res.error }
+          : { kind: 'budget_exceeded', reason: res.reason, bytes: res.bytes };
+      }
       cursor = nl + 1;
     }
-    carry = cursor < work.length ? Buffer.from(work.subarray(cursor)) : EMPTY_BUFFER;
+    if (cursor < slice.length) {
+      const tailLen = slice.length - cursor;
+      const nextCarryBytes = carryBytes + tailLen;
+      if (nextCarryBytes > WATERMARK_STREAM_MAX_LINE_BYTES) {
+        carryChunks = [];
+        carryBytes = 0;
+        return { kind: 'budget_exceeded', reason: 'line_limit', bytes: nextCarryBytes };
+      }
+      carryChunks.push(Buffer.from(slice.subarray(cursor)));
+      carryBytes = nextCarryBytes;
+    }
+    await syncBudget(carryBytes + openRowBytes);
   }
-  if (carry.length > 0) {
-    const res = processLine(carry);
-    if (!res.ok) return { kind: 'corrupt', error: res.error };
+  if (carryBytes > 0) {
+    const finalLine =
+      carryChunks.length === 1 ? carryChunks[0] : Buffer.concat(carryChunks, carryBytes);
+    carryChunks = [];
+    carryBytes = 0;
+    const res = processLine(finalLine);
+    if (!res.ok) {
+      return res.kind === 'corrupt'
+        ? { kind: 'corrupt', error: res.error }
+        : { kind: 'budget_exceeded', reason: res.reason, bytes: res.bytes };
+    }
   }
 
   flushOpen(Number.POSITIVE_INFINITY, false);

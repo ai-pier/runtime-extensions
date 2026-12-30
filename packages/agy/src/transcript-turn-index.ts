@@ -16,6 +16,7 @@ const diagnostics = channel('ai-pier.agy.turn-index');
 
 export const TURN_INDEX_VERSION = 1;
 export const TURN_INDEX_SCAN_CHUNK_BYTES = 256 * 1024;
+export const TURN_INDEX_MAX_LINE_BYTES = 2 * 1024 * 1024;
 export const TURN_INDEX_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 const TURN_INDEX_CACHE_TTL_MS = 15 * 60_000;
 const FINGERPRINT_SAMPLE_BYTES = 64;
@@ -274,7 +275,8 @@ async function scanRangeIntoIndex(
   const readBuf = Buffer.allocUnsafe(chunkSize);
   let pos = startOffset;
   let completeOffset = startOffset;
-  let carry = EMPTY_BUFFER;
+  let carryChunks: Buffer[] = [];
+  let carryBytes = 0;
   let carryStartOffset = startOffset;
 
   while (pos < endOffset) {
@@ -284,17 +286,35 @@ async function scanRangeIntoIndex(
     const chunkStart = pos;
     pos += bytesRead;
     const slice = readBuf.subarray(0, bytesRead);
-    const carryLen = carry.length;
-    const work = carryLen > 0 ? Buffer.concat([carry, slice]) : slice;
-    const workBaseOffset = carryLen > 0 ? carryStartOffset : chunkStart;
     let cursor = 0;
 
-    while (cursor < work.length) {
-      const nl = work.indexOf(0x0a, cursor);
+    while (cursor < slice.length) {
+      const nl = slice.indexOf(0x0a, cursor);
       if (nl === -1) break;
-      const lineStartOffset = workBaseOffset + cursor;
-      const lineEndOffset = workBaseOffset + nl + 1;
-      const trimmed = trimLineSlice(work.subarray(cursor, nl));
+      const segLen = nl - cursor;
+      const lineStartOffset = carryChunks.length > 0 ? carryStartOffset : chunkStart + cursor;
+      const lineEndOffset = chunkStart + nl + 1;
+      let rawLine: Buffer;
+      if (carryChunks.length > 0) {
+        const totalBytes = carryBytes + segLen;
+        if (totalBytes > TURN_INDEX_MAX_LINE_BYTES) {
+          diagnostics.publish({ stage: 'scan-line-limit', code: 'line_too_large' });
+          return { completeOffset, aborted: true };
+        }
+        rawLine =
+          segLen > 0
+            ? Buffer.concat([...carryChunks, slice.subarray(cursor, nl)], totalBytes)
+            : Buffer.concat(carryChunks, totalBytes);
+        carryChunks = [];
+        carryBytes = 0;
+      } else {
+        if (segLen > TURN_INDEX_MAX_LINE_BYTES) {
+          diagnostics.publish({ stage: 'scan-line-limit', code: 'line_too_large' });
+          return { completeOffset, aborted: true };
+        }
+        rawLine = slice.subarray(cursor, nl);
+      }
+      const trimmed = trimLineSlice(rawLine);
       if (trimmed.length > 0) {
         if (isFastSkippableGenericLine(trimmed, state.firstStepIndex !== undefined)) {
           state.rowCount += 1;
@@ -313,11 +333,17 @@ async function scanRangeIntoIndex(
       completeOffset = lineEndOffset;
     }
 
-    if (cursor < work.length) {
-      carry = Buffer.from(work.subarray(cursor));
-      carryStartOffset = workBaseOffset + cursor;
+    if (cursor < slice.length) {
+      const tailLen = slice.length - cursor;
+      const nextCarryBytes = carryBytes + tailLen;
+      if (nextCarryBytes > TURN_INDEX_MAX_LINE_BYTES) {
+        diagnostics.publish({ stage: 'scan-line-limit', code: 'line_too_large' });
+        return { completeOffset, aborted: true };
+      }
+      if (carryChunks.length === 0) carryStartOffset = chunkStart + cursor;
+      carryChunks.push(Buffer.from(slice.subarray(cursor)));
+      carryBytes = nextCarryBytes;
     } else {
-      carry = EMPTY_BUFFER;
       carryStartOffset = pos;
     }
   }

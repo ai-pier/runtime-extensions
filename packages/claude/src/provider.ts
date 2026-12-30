@@ -198,3 +198,22 @@ export function providerResolver(env: NodeJS.ProcessEnv, providers?: SessionProv
     };
   };
 }
+
+export async function readPersistedClaudeModel(
+  read: (nativeId: string, recentTurns?: number) => Promise<{ lastReplyModel?: string }>,
+  nativeId: string,
+): Promise<string | undefined> {
+  try {
+    const detail = await read(nativeId, 1);
+    return detail.lastReplyModel;
+  } catch (error) {
+    if (error instanceof PierError) throw error;
+    const wrapped = new PierError(
+      'source_unavailable',
+      '无法读取会话历史模型配置，已中止操作以防止静默切换模型。',
+      503,
+    );
+    wrapped.cause = error;
+    throw wrapped;
+  }
+}
