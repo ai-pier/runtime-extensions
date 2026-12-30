@@ -7,6 +7,7 @@ import {
 } from '@ai-pier/core';
 import type { ClaudeHistoryReadOptions } from './history.ts';
 import type { HistoryRequest, HistoryRequests, HistoryWorkerMessage } from './history-worker.ts';
+import type { ClaudeWaitFile } from './wait-reader.ts';
 
 /** Native error codes are diagnostic identities; never copy error text, paths or credentials. */
 export function readerFailureCode(error: unknown): string {
@@ -188,6 +189,8 @@ export function createProfileReader(profile: string, options: ProfileReaderOptio
     openTurn: (id: string) => request('openTurn', id),
     terminals: (id: string, baselineBytes: number) => request('terminals', id, baselineBytes),
     image: (id: string, key: string) => request('image', id, key),
+    readWaits: (files: readonly ClaudeWaitFile[], nowMs?: number) =>
+      request('readWaits', files, nowMs),
     async close() {
       closed = true;
       clearRestartTimer();

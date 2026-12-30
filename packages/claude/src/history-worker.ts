@@ -2,6 +2,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { channel } from 'node:diagnostics_channel';
 import {
   PierError,
+  type ActivityWaitItem,
   type HistoryObservationRequest,
   type HistoryRequest as PageRequest,
 } from '@ai-pier/core';
@@ -15,6 +16,7 @@ import {
   readClaudeTerminals,
   type ClaudeHistoryReadOptions,
 } from './history.ts';
+import { readWaitItemsBatch, type ClaudeWaitFile } from './wait-reader.ts';
 
 type ErrorInfo = { code: string; message: string; status: number };
 export type HistoryRequests = {
@@ -47,6 +49,10 @@ export type HistoryRequests = {
     value: Awaited<ReturnType<typeof readClaudeTerminals>>;
   };
   image: { args: [id: string, key: string]; value: Awaited<ReturnType<typeof readClaudeImage>> };
+  readWaits: {
+    args: [files: readonly ClaudeWaitFile[], nowMs?: number];
+    value: Record<string, ActivityWaitItem[]>;
+  };
 };
 export type HistoryRequest = {
   [K in keyof HistoryRequests]: { requestId: number; method: K; args: HistoryRequests[K]['args'] };
@@ -83,6 +89,7 @@ const methods = {
   openTurn: (id: string) => readClaudeOpenTurn(profile, id),
   terminals: (id: string, baselineBytes: number) => readClaudeTerminals(profile, id, baselineBytes),
   image: (id: string, key: string) => readClaudeImage(profile, id, key),
+  readWaits: (files: readonly ClaudeWaitFile[], nowMs?: number) => readWaitItemsBatch(files, nowMs),
 };
 port.on('message', async (request: HistoryRequest) => {
   const { requestId } = request;
@@ -109,6 +116,9 @@ port.on('message', async (request: HistoryRequest) => {
         break;
       case 'image':
         value = await methods.image(...request.args);
+        break;
+      case 'readWaits':
+        value = await methods.readWaits(...request.args);
         break;
     }
     port.postMessage({ requestId, ok: true, value } satisfies HistoryReply);

@@ -573,3 +573,182 @@ test('wait-reader isolates malformed lines with diagnostics by default and rejec
   );
   assert.deepEqual(await readWaitItems(await waitFileFor(partialFile)), []);
 });
+
+test('wait-reader scans multi-chunk >6 MiB single lines in O(L) without breaking incremental appends', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-claude-bigline-wait-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  clearClaudeWaitCache();
+
+  const file = join(dir, 'bigline.jsonl');
+  const hugeLine = JSON.stringify({
+    type: 'user',
+    timestamp: at,
+    message: { role: 'user', content: 'x'.repeat(6 * 1024 * 1024 + 512) },
+  });
+  const startRow = JSON.stringify({
+    type: 'system',
+    subtype: 'task_started',
+    timestamp: at,
+    task_id: 'task-after-huge',
+    task_type: 'local_bash',
+    description: 'Post huge line job',
+  });
+  await writeFile(file, `${hugeLine}\n${startRow}\n`);
+
+  const open = await readWaitItems(await waitFileFor(file));
+  assert.deepEqual(
+    open.map((w) => w.id),
+    ['task-after-huge'],
+  );
+
+  const closeRow = JSON.stringify({
+    type: 'system',
+    subtype: 'task_notification',
+    timestamp: later,
+    task_id: 'task-after-huge',
+    status: 'completed',
+  });
+  await appendFile(file, `${closeRow}\n`);
+  assert.deepEqual(await readWaitItems(await waitFileFor(file)), []);
+  assert.equal(getClaudeWaitCacheStats().incrementalReads, 1);
+});
+
+test('compatible adapter readWaitItems shares worker cache, isolates vanished files, and supports custom XML prompt tags while rejecting empty stubs', async (t) => {
+  const { work, nativeId, file, adapter } = await setupAdapterSession(
+    t,
+    'pier-claude-parity-compat-',
+  );
+  const project = join(file, '..');
+  const tagId = randomUUID();
+  const stubId = randomUUID();
+  const spaceTitleId = randomUUID();
+  const tagFile = join(project, `${tagId}.jsonl`);
+  const stubFile = join(project, `${stubId}.jsonl`);
+  const spaceTitleFile = join(project, `${spaceTitleId}.jsonl`);
+
+  const baseRows = [
+    {
+      type: 'user',
+      uuid: randomUUID(),
+      parentUuid: null,
+      timestamp: at,
+      cwd: work,
+      sessionId: nativeId,
+      message: { role: 'user', content: 'Primary wait session' },
+    },
+    {
+      type: 'assistant',
+      uuid: randomUUID(),
+      parentUuid: null,
+      timestamp: at,
+      cwd: work,
+      sessionId: nativeId,
+      message: {
+        role: 'assistant',
+        model: 'fixture-model',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_batch_wait',
+            name: 'Agent',
+            input: { description: 'Batch wait check', run_in_background: true },
+          },
+        ],
+      },
+    },
+  ];
+  await writeFile(file, baseRows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+  // Session starting with a custom XML prompt tag (skipped by SDK getSessionInfo regex)
+  await writeFile(
+    tagFile,
+    [
+      {
+        type: 'user',
+        uuid: randomUUID(),
+        parentUuid: null,
+        timestamp: at,
+        cwd: work,
+        sessionId: tagId,
+        message: { role: 'user', content: '<custom-context>Execute scoped task</custom-context>' },
+      },
+      {
+        type: 'assistant',
+        uuid: randomUUID(),
+        parentUuid: null,
+        timestamp: later,
+        cwd: work,
+        sessionId: tagId,
+        message: {
+          role: 'assistant',
+          model: 'fixture-model',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: 'Done.' }],
+        },
+      },
+    ]
+      .map((r) => JSON.stringify(r))
+      .join('\n') + '\n',
+  );
+
+  // Empty stub with only file-history-snapshot + local-command-caveat must remain 404
+  await writeFile(
+    stubFile,
+    [
+      { type: 'file-history-snapshot', messageId: randomUUID(), snapshot: {} },
+      {
+        type: 'user',
+        uuid: randomUUID(),
+        parentUuid: null,
+        timestamp: at,
+        cwd: work,
+        sessionId: stubId,
+        message: {
+          role: 'user',
+          content: '<local-command-caveat>Caveat only</local-command-caveat>',
+        },
+      },
+    ]
+      .map((r) => JSON.stringify(r))
+      .join('\n') + '\n',
+  );
+
+  // Title whose 120th code point is a space must be trimmed cleanly
+  const promptWithSpaceAt120 = 'a'.repeat(119) + ' trailing words after boundary';
+  await writeFile(
+    spaceTitleFile,
+    JSON.stringify({
+      type: 'user',
+      uuid: randomUUID(),
+      parentUuid: null,
+      timestamp: at,
+      cwd: work,
+      sessionId: spaceTitleId,
+      message: { role: 'user', content: promptWithSpaceAt120 },
+    }) + '\n',
+  );
+
+  const waitFile = await waitFileFor(file);
+  const vanishedFile: ClaudeWaitFile = {
+    path: join(project, `${randomUUID()}.jsonl`),
+    dev: 0n,
+    ino: 0n,
+    size: 1n,
+    revision: '0:0:1:0:0',
+  };
+  const batch = await adapter.readWaitItems([waitFile, vanishedFile]);
+  assert.equal(batch.get(file)?.[0]?.id, 'toolu_batch_wait');
+  assert.equal(batch.has(vanishedFile.path), false);
+
+  const tagLookup = await adapter.lookup(tagId);
+  assert.equal(tagLookup.title, '<custom-context>Execute scoped task</custom-context>');
+  const tagDetail = await adapter.read(tagId);
+  assert.equal(tagDetail.session.title, tagLookup.title);
+
+  await assert.rejects(() => adapter.lookup(stubId), { code: 'session_not_found' });
+  await assert.rejects(() => adapter.read(stubId), { code: 'session_not_found' });
+
+  const spaceLookup = await adapter.lookup(spaceTitleId);
+  assert.equal(spaceLookup.title, 'a'.repeat(119));
+  assert.equal(spaceLookup.title.endsWith(' '), false);
+});

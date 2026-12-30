@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readdir, stat } from 'node:fs/promises';
+import { open, readdir, stat, type FileHandle } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { LRUCache } from 'lru-cache';
@@ -9,6 +9,9 @@ import { transcriptEntries } from './json-lines.ts';
 import { classifyMessage } from './synthetic-messages.ts';
 
 const NATIVE_START_INITIAL_CHUNK_BYTES = 64 * 1024;
+const FALLBACK_TAIL_CHUNK_BYTES = 64 * 1024;
+const MAX_SIDECAR_BYTES = 64 * 1024;
+const MAX_CUSTOM_TITLE_CODE_POINTS = 200;
 export const SUMMARY_CACHE_MAX = 4096;
 const CATALOG_CACHE_MAX = 16;
 
@@ -209,6 +212,73 @@ export function sdkInfoMatchesFile(
   return info.lastModified === truncatedMs || info.lastModified === roundedMs;
 }
 
+export function clipClaudePromptTitle(prompt: string): string {
+  return Array.from(prompt.replace(/\s+/g, ' ').trim()).slice(0, 120).join('').trim();
+}
+
+export function extractClaudeUserPromptTitle(row: Record<string, unknown>): string | undefined {
+  if (row.type !== 'user') return undefined;
+  const prompt = classifyMessage({ ...row, type: 'user' }).title;
+  if (!prompt) return undefined;
+  const clipped = clipClaudePromptTitle(prompt);
+  return clipped || undefined;
+}
+
+function sanitizeCustomTitle(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return Array.from(cleaned).slice(0, MAX_CUSTOM_TITLE_CODE_POINTS).join('').trim();
+}
+
+function asJsonRecord(line: string): Record<string, unknown> | undefined {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed[0] !== '{') return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
+async function readRangeBytes(handle: FileHandle, offset: number, length: number): Promise<Buffer> {
+  if (length <= 0) return Buffer.alloc(0);
+  const buffer = Buffer.allocUnsafe(length);
+  let total = 0;
+  while (total < length) {
+    const { bytesRead } = await handle.read(buffer, total, length - total, offset + total);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+  }
+  return buffer.subarray(0, total);
+}
+
+async function readSidecarObject(
+  sidecarPath: string,
+): Promise<Record<string, unknown> | undefined> {
+  let handle: FileHandle;
+  try {
+    handle = await open(sidecarPath, 'r');
+  } catch (error) {
+    if (isAbsentError(error)) return undefined;
+    throw error;
+  }
+  try {
+    const info = await handle.stat({ bigint: true });
+    if (!info.isFile() || info.size === 0n || info.size > BigInt(MAX_SIDECAR_BYTES))
+      return undefined;
+    return asJsonRecord((await readRangeBytes(handle, 0, Number(info.size))).toString('utf8'));
+  } finally {
+    await handle.close();
+  }
+}
+
 async function nativeStart(path: string, id: string) {
   // Inline images can put the first complete user record past the SDK's metadata window.
   const maxBytes = Math.ceil((replyImageLimits.totalBytes * 4) / 3) + 256 * 1024;
@@ -223,12 +293,156 @@ async function nativeStart(path: string, id: string) {
     if (row.sessionId !== id || row.isSidechain === true) continue;
     if (!cwd && typeof row.cwd === 'string' && row.cwd) cwd = row.cwd;
     if (!title && row.type === 'user') {
-      const prompt = classifyMessage(row).title;
-      if (prompt) title = Array.from(prompt.replace(/\s+/g, ' ')).slice(0, 120).join('');
+      const prompt = extractClaudeUserPromptTitle(row);
+      if (prompt) title = prompt;
     }
     if (cwd && title) break;
   }
   return { cwd, title };
+}
+
+/**
+ * Fallback summary builder for transcripts that the SDK's `getSessionInfo()` skips
+ * (for example, legitimate user prompts starting with custom XML prompt tags).
+ * Rejects sidechains, archived sessions without newer user turns, and empty stubs
+ * lacking any substantive title, prompt, media, or summary metadata.
+ */
+export async function fallbackSessionSummary(
+  id: string,
+  file: SnapshotTranscriptFile,
+): Promise<{ session: NativeSession; customTitle?: string } | undefined> {
+  const maxBytes = Math.ceil((replyImageLimits.totalBytes * 4) / 3) + 256 * 1024;
+  let seenFirstObject = false;
+  let firstLineIsSidechain = false;
+  let cwd: string | undefined;
+  let firstPrompt: string | undefined;
+  let headCustomTitle: string | undefined;
+  let headAiTitle: string | undefined;
+  let hasLastPrompt = false;
+  let hasSummary = false;
+  let latestUserPromptMs = -Infinity;
+
+  for await (const { entry: row } of transcriptEntries(
+    file.path,
+    maxBytes,
+    0,
+    NATIVE_START_INITIAL_CHUNK_BYTES,
+  )) {
+    if (!seenFirstObject) {
+      seenFirstObject = true;
+      if (row.isSidechain === true) {
+        firstLineIsSidechain = true;
+        break;
+      }
+    }
+    if (typeof row.sessionId === 'string' && row.sessionId !== id) continue;
+    if (row.isSidechain === true) continue;
+    if (!cwd && typeof row.cwd === 'string' && row.cwd) cwd = row.cwd;
+    if (row.type === 'custom-title' && typeof row.customTitle === 'string') {
+      const cleaned = sanitizeCustomTitle(row.customTitle);
+      if (cleaned) headCustomTitle = cleaned;
+    } else if (row.type === 'ai-title' && typeof row.aiTitle === 'string') {
+      const cleaned = sanitizeCustomTitle(row.aiTitle);
+      if (cleaned) headAiTitle = cleaned;
+    } else if (
+      row.type === 'last-prompt' &&
+      typeof row.lastPrompt === 'string' &&
+      row.lastPrompt.trim()
+    ) {
+      hasLastPrompt = true;
+    } else if (row.type === 'summary' && typeof row.summary === 'string' && row.summary.trim()) {
+      hasSummary = true;
+    }
+    if (row.type === 'user') {
+      const prompt = extractClaudeUserPromptTitle(row);
+      if (prompt) {
+        if (!firstPrompt) firstPrompt = prompt;
+        if (typeof row.timestamp === 'string') {
+          const ts = Date.parse(row.timestamp);
+          if (!Number.isNaN(ts) && ts > latestUserPromptMs) latestUserPromptMs = ts;
+        }
+      }
+    }
+  }
+  if (!seenFirstObject || firstLineIsSidechain) return undefined;
+
+  let tailCustomTitle: string | undefined;
+  let tailAiTitle: string | undefined;
+  const fileSize = Number(file.size);
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(file.path, 'r');
+    const tailStart = Math.max(0, fileSize - FALLBACK_TAIL_CHUNK_BYTES);
+    const tailRaw = await readRangeBytes(handle, tailStart, fileSize - tailStart);
+    const tailLines = tailRaw.toString('utf8').split('\n');
+    if (tailStart > 0) tailLines.shift();
+    for (const rawLine of tailLines) {
+      const row = asJsonRecord(rawLine);
+      if (!row) continue;
+      if (typeof row.sessionId === 'string' && row.sessionId !== id) continue;
+      if (row.isSidechain === true) continue;
+      if (!cwd && typeof row.cwd === 'string' && row.cwd) cwd = row.cwd;
+      if (row.type === 'custom-title' && typeof row.customTitle === 'string') {
+        const cleaned = sanitizeCustomTitle(row.customTitle);
+        if (cleaned) tailCustomTitle = cleaned;
+      } else if (row.type === 'ai-title' && typeof row.aiTitle === 'string') {
+        const cleaned = sanitizeCustomTitle(row.aiTitle);
+        if (cleaned) tailAiTitle = cleaned;
+      } else if (
+        row.type === 'last-prompt' &&
+        typeof row.lastPrompt === 'string' &&
+        row.lastPrompt.trim()
+      ) {
+        hasLastPrompt = true;
+      } else if (row.type === 'summary' && typeof row.summary === 'string' && row.summary.trim()) {
+        hasSummary = true;
+      }
+      if (row.type === 'user' && typeof row.timestamp === 'string') {
+        const prompt = extractClaudeUserPromptTitle(row);
+        if (prompt) {
+          if (!firstPrompt) firstPrompt = prompt;
+          const ts = Date.parse(row.timestamp);
+          if (!Number.isNaN(ts) && ts > latestUserPromptMs) latestUserPromptMs = ts;
+        }
+      }
+    }
+  } catch (error) {
+    if (isAbsentError(error)) return undefined;
+    throw error;
+  } finally {
+    await handle?.close();
+  }
+
+  const sidecarDir = join(dirname(file.path), id);
+  const [customTitleSidecar, archivedSidecar] = await Promise.all([
+    readSidecarObject(join(sidecarDir, 'custom-title.json')),
+    readSidecarObject(join(sidecarDir, 'archived.json')),
+  ]);
+
+  if (archivedSidecar?.archived === true) {
+    const archivedAtMs =
+      typeof archivedSidecar.at === 'string' ? Date.parse(archivedSidecar.at) : NaN;
+    if (Number.isNaN(archivedAtMs) || !(latestUserPromptMs > archivedAtMs)) return undefined;
+  }
+
+  const sidecarCustomTitle =
+    typeof customTitleSidecar?.customTitle === 'string'
+      ? sanitizeCustomTitle(customTitleSidecar.customTitle) || undefined
+      : undefined;
+  const customTitle =
+    tailCustomTitle || sidecarCustomTitle || headCustomTitle || tailAiTitle || headAiTitle;
+  const hasSubstantiveSummary = Boolean(customTitle || firstPrompt || hasLastPrompt || hasSummary);
+  if (!hasSubstantiveSummary) return undefined;
+
+  return {
+    ...(customTitle && { customTitle }),
+    session: {
+      nativeId: id,
+      title: customTitle || firstPrompt || '未命名会话',
+      cwd: cwd || '',
+      updatedAt: new Date(Number((file.mtimeNs + 500_000n) / 1_000_000n)).toISOString(),
+    },
+  };
 }
 
 export async function completeSummary(

@@ -38,12 +38,17 @@ import { createReplyModelReader, type ReplyModelReadOptions } from './reply-mode
 import { createPermissionReader } from './permissions.ts';
 import type { InternalDetailReadOptions } from '../../prose-stream.ts';
 import type { ClaudeHistoryReadOptions } from './history.ts';
+import type { ClaudeWaitFile } from './wait-reader.ts';
 import { LRUCache } from 'lru-cache';
 
 /** One remembered permission mode per native session; only cold sessions evict. */
 const REMEMBERED_PERMISSION_LIMIT = 4_096;
+/** Keep each worker RPC bounded so cold scans across hundreds of transcripts never hit 30s timeout. */
+const WAIT_RPC_CHUNK_SIZE = 64;
 
 export { readRegistration, type Inventory, type Registration } from './activity.ts';
+export { clipClaudePromptTitle, extractClaudeUserPromptTitle } from './summary-cache.ts';
+export type { ClaudeWaitFile } from './wait-reader.ts';
 export {
   CLAUDE_CLI_INSTALL_COMMAND,
   DEFAULT_CLAUDE_EXECUTABLE,
@@ -126,6 +131,11 @@ export interface CompatibleOptions {
 export interface ClaudeCompatibleAdapter extends Adapter {
   /** True while this adapter instance holds an in-flight turn or retained process for `nativeId`. */
   hasActiveSessionState(nativeId: string): boolean;
+  /** Batch wait-state scan sharing the history worker's incremental LRU cache. */
+  readWaitItems(
+    files: readonly ClaudeWaitFile[],
+    nowMs?: number,
+  ): Promise<Map<string, ActivityWaitItem[]>>;
 }
 
 export function createClaudeCompatibleAdapter(options: CompatibleOptions): ClaudeCompatibleAdapter {
@@ -256,6 +266,18 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Claud
   return {
     agent,
     hasActiveSessionState: (nativeId) => inFlight.has(nativeId) || writers.hasRetained(nativeId),
+    async readWaitItems(files, nowMs) {
+      const waits = new Map<string, ActivityWaitItem[]>();
+      if (files.length === 0) return waits;
+      for (let i = 0; i < files.length; i += WAIT_RPC_CHUNK_SIZE) {
+        const chunk = files.slice(i, i + WAIT_RPC_CHUNK_SIZE);
+        const batch = await history.readWaits(chunk, nowMs);
+        for (const [path, items] of Object.entries(batch)) {
+          if (items.length > 0) waits.set(path, items);
+        }
+      }
+      return waits;
+    },
     async nativeSessionRef(nativeId) {
       return { family: 'claude', storage: await canonicalStoragePath(profile), nativeId };
     },

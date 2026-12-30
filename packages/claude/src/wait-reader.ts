@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { open, type FileHandle } from 'node:fs/promises';
 import { LRUCache } from 'lru-cache';
@@ -53,8 +54,8 @@ export interface ReadWaitItemsOptions {
 
 const diagnostics = channel('ai-pier.claude.history');
 const READ_CHUNK_BYTES = 2 * 1024 * 1024;
+const WAIT_BATCH_CONCURRENCY = 16;
 export const WAIT_CACHE_MAX = 4096;
-const EMPTY_BUFFER = Buffer.alloc(0);
 
 // Exact ASCII needles covering every state-mutating branch in `wait-tracker.ts`.
 const B_UNICODE_ESCAPE = Buffer.from('\\u');
@@ -187,6 +188,7 @@ interface ScanRangeResult {
   trailingRow?: ClaudeWaitRow;
   truncated: boolean;
   bytesRead: number;
+  prefix?: PrefixFingerprint;
 }
 
 async function scanFileRange(
@@ -198,16 +200,24 @@ async function scanFileRange(
 ): Promise<ScanRangeResult> {
   const remaining = endOffset - startOffset;
   if (remaining <= 0) {
-    return { completeOffset: startOffset, truncated: false, bytesRead: 0 };
+    return {
+      completeOffset: startOffset,
+      truncated: false,
+      bytesRead: 0,
+      ...(startOffset === 0 && { prefix: { kind: 'empty', completeOffset: 0 } }),
+    };
   }
   const chunkSize = Math.min(READ_CHUNK_BYTES, remaining);
   const readBuf = Buffer.allocUnsafe(chunkSize);
   let pos = startOffset;
   let completeOffset = startOffset;
-  let carry = EMPTY_BUFFER;
+  const carryChunks: Buffer[] = [];
+  let carryBytes = 0;
   let truncated = false;
   let partialSeen = false;
   let totalRead = 0;
+  const hash = startOffset === 0 ? createHash('sha256') : undefined;
+  let hashValid = hash !== undefined;
 
   while (pos < endOffset) {
     const toRead = Math.min(chunkSize, endOffset - pos);
@@ -220,27 +230,67 @@ async function scanFileRange(
     const chunkStartOffset = pos;
     pos += bytesRead;
     const slice = readBuf.subarray(0, bytesRead);
-    const carryLen = carry.length;
-    const work = carryLen > 0 ? Buffer.concat([carry, slice]) : slice;
-    let cursor = 0;
+    const firstNl = slice.indexOf(0x0a);
 
-    while (cursor < work.length) {
-      const nl = work.indexOf(0x0a, cursor);
-      if (nl === -1) break;
-      const outcome = processCompleteLine(work.subarray(cursor, nl), scanner, partialSeen, strict);
+    if (firstNl === -1) {
+      carryChunks.push(Buffer.from(slice));
+      carryBytes += slice.length;
+      continue;
+    }
+
+    let cursor = 0;
+    if (carryBytes > 0) {
+      const lineBuf =
+        firstNl > 0
+          ? Buffer.concat([...carryChunks, slice.subarray(0, firstNl)], carryBytes + firstNl)
+          : carryChunks.length === 1
+            ? carryChunks[0]
+            : Buffer.concat(carryChunks, carryBytes);
+      const outcome = processCompleteLine(lineBuf, scanner, partialSeen, strict);
       partialSeen = outcome.partial;
+      cursor = firstNl + 1;
+      if (!partialSeen) {
+        completeOffset = chunkStartOffset + cursor;
+        if (hashValid && hash) {
+          for (const chunk of carryChunks) hash.update(chunk);
+          hash.update(slice.subarray(0, cursor));
+        }
+      } else {
+        hashValid = false;
+      }
+      carryChunks.length = 0;
+      carryBytes = 0;
+    }
+
+    while (cursor < slice.length) {
+      const nl = slice.indexOf(0x0a, cursor);
+      if (nl === -1) break;
+      const outcome = processCompleteLine(slice.subarray(cursor, nl), scanner, partialSeen, strict);
+      partialSeen = outcome.partial;
+      const lineStart = cursor;
       cursor = nl + 1;
       // In strict mode do not commit an unparseable trailing line into `completeOffset` so an
       // append after it re-evaluates and surfaces `source_unavailable` identically to full scan.
-      if (!partialSeen) completeOffset = chunkStartOffset - carryLen + cursor;
+      if (!partialSeen) {
+        completeOffset = chunkStartOffset + cursor;
+        if (hashValid && hash) hash.update(slice.subarray(lineStart, cursor));
+      } else {
+        hashValid = false;
+      }
     }
 
-    carry = cursor < work.length ? Buffer.from(work.subarray(cursor)) : EMPTY_BUFFER;
+    if (cursor < slice.length) {
+      const rem = Buffer.from(slice.subarray(cursor));
+      carryChunks.push(rem);
+      carryBytes = rem.length;
+    }
   }
 
   let trailingRow: ClaudeWaitRow | undefined;
-  if (carry.length > 0) {
-    const trimmed = trimAsciiSlice(carry);
+  if (carryBytes > 0) {
+    const trailingBuf =
+      carryChunks.length === 1 ? carryChunks[0] : Buffer.concat(carryChunks, carryBytes);
+    const trimmed = trimAsciiSlice(trailingBuf);
     if (trimmed.length > 0) {
       if (strict && partialSeen) {
         throw new PierError('source_unavailable', '原生会话包含无法解析的记录。', 502);
@@ -249,7 +299,14 @@ async function scanFileRange(
     }
   }
 
-  return { completeOffset, trailingRow, truncated, bytesRead: totalRead };
+  const prefix: PrefixFingerprint | undefined =
+    hashValid && hash && !truncated
+      ? completeOffset > 0
+        ? { kind: 'sha256', completeOffset, digest: hash.digest() }
+        : { kind: 'empty', completeOffset: 0 }
+      : undefined;
+
+  return { completeOffset, trailingRow, truncated, bytesRead: totalRead, prefix };
 }
 
 function projectEntries(
@@ -351,9 +408,10 @@ export async function readWaitItems(
       }
 
       const prefix =
-        canAppend && scanned.completeOffset === cached.completeOffset
+        scanned.prefix ??
+        (canAppend && scanned.completeOffset === cached.completeOffset
           ? cached.prefix
-          : await capturePrefixFingerprint(handle, scanned.completeOffset);
+          : await capturePrefixFingerprint(handle, scanned.completeOffset));
       const after = await handle.stat({ bigint: true });
       if (!prefix || fileRevisionOf(after) !== revision) {
         return activeClaudeWaitItems(entries, nowMs);
@@ -375,4 +433,54 @@ export async function readWaitItems(
       await handle.close();
     }
   });
+}
+
+function isAbsentWaitError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    'code' in error &&
+    (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+  );
+}
+
+/**
+ * Batch wait-state reader sharing the worker's `WAIT_CACHE_MAX` LRU cache.
+ * Per-file absence or read failures are isolated so one vanished transcript
+ * never fails a catalog listing.
+ */
+export async function readWaitItemsBatch(
+  files: readonly ClaudeWaitFile[],
+  nowMs: number = Date.now(),
+): Promise<Record<string, ActivityWaitItem[]>> {
+  const result: Record<string, ActivityWaitItem[]> = {};
+  for (let i = 0; i < files.length; i += WAIT_BATCH_CONCURRENCY) {
+    const chunk = files.slice(i, i + WAIT_BATCH_CONCURRENCY);
+    const itemsList = await Promise.all(
+      chunk.map(async (file) => {
+        try {
+          const items = await readWaitItems(file, nowMs);
+          return { path: file.path, items };
+        } catch (error) {
+          if (isAbsentWaitError(error)) {
+            diagnostics.publish({ stage: 'wait-scan', code: 'transcript_vanished' });
+            return { path: file.path, items: [] as ActivityWaitItem[] };
+          }
+          diagnostics.publish({
+            stage: 'wait-scan',
+            code:
+              error instanceof PierError
+                ? error.code
+                : error instanceof Error
+                  ? error.name
+                  : 'unknown',
+          });
+          return { path: file.path, items: [] as ActivityWaitItem[] };
+        }
+      }),
+    );
+    for (const { path, items } of itemsList) {
+      if (items.length > 0) result[path] = items;
+    }
+  }
+  return result;
 }

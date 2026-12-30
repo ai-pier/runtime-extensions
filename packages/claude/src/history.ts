@@ -26,6 +26,7 @@ import {
   catalogStats,
   completeSummary,
   customTitleFileRevision,
+  fallbackSessionSummary,
   isAbsentError as absent,
   scanProjectsSnapshot,
   sdkInfoMatchesFile,
@@ -295,10 +296,19 @@ async function summary(id: string, file: TranscriptFile): Promise<NativeSession>
   }
   summaryStats.misses += 1;
   const info = await getSessionInfo(id);
-  if (!info) throw missing();
-  if (info.sessionId !== id)
-    throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
-  const { session } = await completeSummary(info, file.path);
+  let session: NativeSession;
+  let customTitle: string | undefined;
+  if (!info) {
+    const fallback = await fallbackSessionSummary(id, file);
+    if (!fallback) throw missing();
+    session = fallback.session;
+    customTitle = fallback.customTitle;
+  } else {
+    if (info.sessionId !== id)
+      throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+    session = (await completeSummary(info, file.path)).session;
+    customTitle = info.customTitle;
+  }
   const [current, afterCustomTitleRev] = await Promise.all([
     fileAt(file.path),
     customTitleFileRevision(file.path, id),
@@ -306,12 +316,12 @@ async function summary(id: string, file: TranscriptFile): Promise<NativeSession>
   if (
     current?.revision === file.revision &&
     afterCustomTitleRev === customTitleRevision &&
-    sdkInfoMatchesFile(info, file)
+    (!info || sdkInfoMatchesFile(info, file))
   ) {
     summaryCache.set(file.path, {
       id,
       revision: file.revision,
-      customTitle: info.customTitle,
+      customTitle,
       customTitleRevision,
       session,
     });
