@@ -17,6 +17,7 @@ import {
   type DshConfigOption,
   type DshPermissionResponse,
 } from './acp-protocol.ts';
+import { activityFromTurnStatus, type DshLastTurnFact } from './storage-jsonl.ts';
 import { buildTurnRanges, type DshTranscriptSnapshot, type StoredToolBody } from './transcript.ts';
 
 export { applyLiveSessionUpdate, buildApprovalCard } from './live-updates.ts';
@@ -89,6 +90,10 @@ export interface LiveSessionState {
   configOptions?: DshConfigOption[];
   staleApproval?: { at: string };
   lastFailure?: SessionTurnFailure;
+  /** Event timestamp (ms) of the latest in-memory turn lifecycle transition (never bumped by session/title). */
+  lastTurnTimeMs?: number;
+  /** Terminal status of the latest in-memory turn (survives completedTurns pruning). */
+  lastTerminalStatus?: 'completed' | 'failed' | 'interrupted';
   activeTurn?: LiveTurnState;
   completedTurns: LiveTurnState[];
 }
@@ -211,6 +216,40 @@ function appendLiveEntries(
       });
     }
   }
+}
+
+/**
+ * Single source of truth for projecting a DSH session's activity state across
+ * both directory listing (`list()`) and merged detail reads (`read()` / `lookup()`).
+ * Uses turn-level facts exclusively so non-turn metadata updates (e.g. `session/title`)
+ * and empty-message turns never cause drift between `list()` and `read()`.
+ */
+export function projectSessionActivity(options: {
+  live?: LiveSessionState;
+  coldLastTurn?: DshLastTurnFact;
+}): Activity {
+  const { live, coldLastTurn } = options;
+  const activeTurn = live?.activeTurn;
+  const firstApproval = activeTurn?.approvals.values().next().value;
+  if (firstApproval) {
+    return { state: 'waiting-approval', since: firstApproval.createdAt };
+  }
+  if (activeTurn) {
+    return { state: 'running', since: activeTurn.startedAt };
+  }
+  if (live?.lastTurnTimeMs !== undefined) {
+    if (coldLastTurn?.timeMs !== undefined && coldLastTurn.timeMs > live.lastTurnTimeMs) {
+      return coldLastTurn.activity;
+    }
+    const liveStatus = live.lastTerminalStatus ?? live.completedTurns.at(-1)?.status;
+    if (liveStatus !== undefined) {
+      return activityFromTurnStatus(liveStatus);
+    }
+    if (live.lastFailure) {
+      return { state: 'failed' };
+    }
+  }
+  return coldLastTurn?.activity ?? { state: 'idle' };
 }
 
 export function mergeColdAndLive(
@@ -398,29 +437,17 @@ export function mergeColdAndLive(
   const ranges = buildTurnRanges(messages, turnMeta);
   const activeTurn = live?.activeTurn;
   const approvals = activeTurn ? [...activeTurn.approvals.values()].map((a) => a.card) : [];
-  const firstApproval = activeTurn?.approvals.values().next().value;
-  const lastRange = ranges.at(-1);
-  const activity: Activity = firstApproval
-    ? { state: 'waiting-approval', since: firstApproval.createdAt }
-    : activeTurn
-      ? { state: 'running', since: activeTurn.startedAt }
-      : lastRange?.status === 'interrupted'
-        ? { state: 'interrupted' }
-        : lastRange?.status === 'failed'
-          ? { state: 'failed' }
-          : lastRange?.status === 'completed'
-            ? { state: 'idle' }
-            : (cold?.session.activity ??
-              (live?.lastFailure ? { state: 'failed' } : { state: 'idle' }));
+  const activity = projectSessionActivity({
+    live,
+    coldLastTurn: cold?.lastTurn,
+  });
 
   const liveCatalog = live?.configOptions
     ? parseDshConfigOptions(live.configOptions, supportsImageInput)
     : undefined;
   const replySelection = liveCatalog?.replyModels.current ?? cold?.replySelection;
   const lastFailure =
-    !activeTurn && lastRange?.status === 'completed'
-      ? undefined
-      : (live?.lastFailure ?? cold?.lastFailure);
+    activity.state === 'failed' ? (live?.lastFailure ?? cold?.lastFailure) : undefined;
 
   const updatedAt =
     live && (!cold || live.updatedAt > cold.session.updatedAt)

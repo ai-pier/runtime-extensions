@@ -56,6 +56,10 @@ function requestClient(method, params) {
 const sessions = new Map();
 
 function makeConfigOptions(state) {
+  const narrowReasoner =
+    process.env.MOCK_DSH_NARROW_REASONER_EFFORTS === '1' &&
+    state.modelValue === JSON.stringify(['deepseek-official', 'deepseek-reasoner']);
+  const dynamicNarrow = Boolean(state.dynamicNarrow);
   return [
     {
       id: 'model',
@@ -88,12 +92,18 @@ function makeConfigOptions(state) {
       category: 'thought_level',
       type: 'select',
       currentValue: state.effortValue,
-      options: [
-        { value: '', name: 'Provider default' },
-        { value: 'low', name: 'Low' },
-        { value: 'medium', name: 'Medium' },
-        { value: 'high', name: 'High' },
-      ],
+      options:
+        narrowReasoner || dynamicNarrow
+          ? [
+              { value: '', name: 'Provider default' },
+              { value: 'low', name: 'Low' },
+            ]
+          : [
+              { value: '', name: 'Provider default' },
+              { value: 'low', name: 'Low' },
+              { value: 'medium', name: 'Medium' },
+              { value: 'high', name: 'High' },
+            ],
     },
   ];
 }
@@ -466,11 +476,13 @@ rl.on('line', (line) => {
     }
     const sessionId =
       process.env.MOCK_DSH_BAD_SESSION_ID || `dsh-live-${randomUUID().slice(0, 12)}`;
+    const isMainHome = dshHome && !dshHome.includes('pier-dsh-probe-');
     const state = {
       id: sessionId,
       cwd: params.cwd,
       modelValue: JSON.stringify(['deepseek-official', 'deepseek-v4-flash']),
       effortValue: 'medium',
+      dynamicNarrow: Boolean(isMainHome && process.env.MOCK_DSH_DYNAMIC_NARROW_MAIN === '1'),
       inflight: undefined,
     };
     sessions.set(sessionId, state);
@@ -478,6 +490,69 @@ rl.on('line', (line) => {
       const segDir = join(dshHome, 'sessions', '.segments');
       mkdirSync(segDir, { recursive: true });
       writeFileSync(join(segDir, `${sessionId}.marker`), sessionId, 'utf8');
+    }
+    if (isMainHome && process.env.MOCK_DSH_PERSIST_EMPTY_SQLITE === '1') {
+      const segDir = join(dshHome, 'sessions', '.segments');
+      mkdirSync(segDir, { recursive: true });
+      const sqlitePath = join(segDir, 'sessions.sqlite');
+      const db = new DatabaseSync(sqlitePath);
+      try {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS segments (
+            segment_id INTEGER PRIMARY KEY,
+            segment_uuid TEXT NOT NULL UNIQUE,
+            parent_id INTEGER REFERENCES segments(segment_id),
+            base_seq INTEGER NOT NULL CHECK(base_seq >= 0)
+          ) STRICT;
+          CREATE TABLE IF NOT EXISTS segment_paths (
+            segment_id INTEGER NOT NULL REFERENCES segments(segment_id),
+            member_id INTEGER NOT NULL REFERENCES segments(segment_id),
+            end_seq INTEGER NOT NULL CHECK(end_seq >= 0),
+            PRIMARY KEY(segment_id, member_id)
+          ) STRICT, WITHOUT ROWID;
+          CREATE TRIGGER IF NOT EXISTS segments_index_paths AFTER INSERT ON segments BEGIN
+            INSERT INTO segment_paths VALUES (NEW.segment_id, NEW.segment_id, 9007199254740991);
+            INSERT INTO segment_paths SELECT NEW.segment_id, NEW.parent_id, NEW.base_seq WHERE NEW.parent_id IS NOT NULL;
+            INSERT INTO segment_paths SELECT NEW.segment_id, member_id, end_seq
+              FROM segment_paths WHERE segment_id = NEW.parent_id AND member_id != NEW.parent_id;
+          END;
+          CREATE TABLE IF NOT EXISTS sessions (
+            session_key INTEGER PRIMARY KEY,
+            session_id TEXT NOT NULL UNIQUE,
+            header TEXT NOT NULL,
+            head_segment_id INTEGER NOT NULL UNIQUE REFERENCES segments(segment_id),
+            inherited_count INTEGER NOT NULL CHECK(inherited_count >= 0),
+            last_opened_at INTEGER NOT NULL DEFAULT 0
+          ) STRICT;
+          CREATE TABLE IF NOT EXISTS events (
+            event_no INTEGER PRIMARY KEY,
+            segment_id INTEGER NOT NULL REFERENCES segments(segment_id),
+            seq INTEGER NOT NULL CHECK(seq >= 0),
+            type TEXT NOT NULL,
+            time INTEGER NOT NULL,
+            surface_op TEXT,
+            source_seqs TEXT,
+            ignorable INTEGER CHECK(ignorable IS NULL OR ignorable = 1),
+            codec INTEGER NOT NULL CHECK(codec >= 0),
+            data ANY NOT NULL,
+            UNIQUE(segment_id, seq)
+          ) STRICT;
+        `);
+        const nextSeg =
+          (db.prepare('SELECT COALESCE(MAX(segment_id), 0) AS m FROM segments').get()?.m ?? 0) + 1;
+        db.prepare(
+          'INSERT INTO segments (segment_id, segment_uuid, parent_id, base_seq) VALUES (?, ?, NULL, 0)',
+        ).run(nextSeg, randomUUID());
+        db.prepare(
+          'INSERT INTO sessions (session_id, header, head_segment_id, inherited_count) VALUES (?, ?, ?, 0)',
+        ).run(
+          sessionId,
+          JSON.stringify({ version: 4, id: sessionId, createdAt: Date.now(), cwd: params.cwd }),
+          nextSeg,
+        );
+      } finally {
+        db.close();
+      }
     }
     recorded.newSessions.push({ sessionId, cwd: params.cwd, mcpServers: params.mcpServers ?? [] });
     flushRecord();
@@ -532,6 +607,14 @@ rl.on('line', (line) => {
     }
     if (params.configId === 'model') {
       state.modelValue = params.value;
+      if (
+        process.env.MOCK_DSH_NARROW_REASONER_EFFORTS === '1' &&
+        params.value === JSON.stringify(['deepseek-official', 'deepseek-reasoner']) &&
+        state.effortValue === 'high'
+      ) {
+        // Simulate upstream automatically downgrading unsupported effort when switching model.
+        state.effortValue = 'low';
+      }
     } else if (params.configId === 'reasoning_effort') {
       state.effortValue = params.value;
     } else {

@@ -12,7 +12,7 @@ import {
 import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { z } from 'zod';
-import { PierError } from '@ai-pier/core';
+import { PierError, type Activity, type TurnSummary } from '@ai-pier/core';
 import { isValidDshNativeId } from './config.ts';
 import { decompressMultiFrameZstd } from './zstd-frames.ts';
 
@@ -44,6 +44,14 @@ export interface DshStoredEvent {
   readonly ignorable?: boolean;
 }
 
+export interface DshLastTurnFact {
+  readonly activity: Activity;
+  readonly timeMs?: number;
+  readonly seq?: number;
+  readonly turnNumber?: number;
+  readonly endReason?: unknown;
+}
+
 export interface DshStoredSessionMeta {
   readonly id: string;
   readonly header: DshSessionHeader;
@@ -51,8 +59,80 @@ export interface DshStoredSessionMeta {
   readonly eventCount: number;
   readonly lastEventTime?: number;
   readonly title?: string;
+  readonly activity?: Activity;
+  readonly lastTurn?: DshLastTurnFact;
+  readonly maxPersistedTurnNumber?: number;
+  readonly hasConversationActivity?: boolean;
   readonly filePath?: string;
   readonly revision: string;
+}
+
+export function turnStatusFromEndReason(reason: unknown): TurnSummary['status'] {
+  const kind =
+    reason && typeof reason === 'object' && !Array.isArray(reason)
+      ? (reason as { kind?: unknown }).kind
+      : undefined;
+  switch (kind) {
+    case 'completed':
+    case 'max-tokens':
+    case 'forked':
+      return 'completed';
+    case 'aborted':
+    case 'interrupted':
+      return 'interrupted';
+    case 'blocked':
+    case 'error':
+      return 'failed';
+    default:
+      return 'completed';
+  }
+}
+
+export function activityFromTurnStatus(status: TurnSummary['status'] | undefined): Activity {
+  if (status === 'failed') return { state: 'failed' };
+  if (status === 'interrupted') return { state: 'interrupted' };
+  return { state: 'idle' };
+}
+
+export function activityFromLastTurnEvent(
+  event: Pick<DshStoredEvent, 'type' | 'data'> | undefined,
+): Activity {
+  if (!event || event.type !== 'turn/end') return { state: 'idle' };
+  const reason =
+    event.data && typeof event.data === 'object' && !Array.isArray(event.data)
+      ? (event.data as { reason?: unknown }).reason
+      : undefined;
+  return activityFromTurnStatus(turnStatusFromEndReason(reason));
+}
+
+export function lastTurnFactFromEvent(
+  event: Pick<DshStoredEvent, 'seq' | 'type' | 'time' | 'data'> | undefined,
+): DshLastTurnFact {
+  if (!event) return { activity: { state: 'idle' } };
+  const rec =
+    event.data && typeof event.data === 'object' && !Array.isArray(event.data)
+      ? (event.data as { turn?: unknown; reason?: unknown })
+      : undefined;
+  const turnNumber =
+    typeof rec?.turn === 'number' && Number.isInteger(rec.turn) && rec.turn > 0
+      ? rec.turn
+      : undefined;
+  return {
+    activity: activityFromLastTurnEvent(event),
+    timeMs: event.time,
+    seq: event.seq,
+    ...(turnNumber !== undefined && { turnNumber }),
+    ...(event.type === 'turn/end' && rec?.reason !== undefined && { endReason: rec.reason }),
+  };
+}
+
+export function isConversationEventType(type: string): boolean {
+  return (
+    type === 'turn/start' ||
+    type === 'turn/end' ||
+    type === 'user/message' ||
+    type === 'assistant/message'
+  );
 }
 
 export interface DshStoredSessionData {
@@ -177,11 +257,46 @@ export function extractFirstUserText(event: DshStoredEvent): string | undefined 
   return joined ? joined.slice(0, 160) : undefined;
 }
 
+export function summarizeStoredEvents(events: readonly DshStoredEvent[]): {
+  title?: string;
+  lastEventTime?: number;
+  lastTurn: DshLastTurnFact;
+  hasConversationActivity: boolean;
+} {
+  let explicit: string | undefined;
+  let fallback: string | undefined;
+  let lastEventTime: number | undefined;
+  let lastTurnEvent: DshStoredEvent | undefined;
+  let hasConversationActivity = false;
+  for (const ev of events) {
+    if (lastEventTime === undefined || ev.time > lastEventTime) lastEventTime = ev.time;
+    if (isConversationEventType(ev.type)) hasConversationActivity = true;
+    if (
+      (ev.type === 'turn/start' || ev.type === 'turn/end') &&
+      (!lastTurnEvent || ev.seq >= lastTurnEvent.seq)
+    ) {
+      lastTurnEvent = ev;
+    }
+    const t = extractTitleFromEvent(ev);
+    if (t) explicit = t;
+    if (!fallback) fallback = extractFirstUserText(ev);
+  }
+  return {
+    title: explicit ?? fallback,
+    lastEventTime,
+    lastTurn: lastTurnFactFromEvent(lastTurnEvent),
+    hasConversationActivity,
+  };
+}
+
 export function parseJsonlEvents(text: string): {
   header?: DshSessionHeader;
   events: DshStoredEvent[];
   lastEventTime?: number;
   title?: string;
+  activity: Activity;
+  lastTurn: DshLastTurnFact;
+  hasConversationActivity: boolean;
 } {
   const lines = text.split('\n');
   const completeCount = Math.max(0, lines.length - 1);
@@ -190,6 +305,8 @@ export function parseJsonlEvents(text: string): {
   let lastEventTime: number | undefined;
   let explicitTitle: string | undefined;
   let fallbackTitle: string | undefined;
+  let lastTurnEvent: DshStoredEvent | undefined;
+  let hasConversationActivity = false;
   let totalBytes = 0;
 
   for (let i = 0; i < completeCount; i++) {
@@ -224,12 +341,28 @@ export function parseJsonlEvents(text: string): {
       ...(parsed.data.ignorable && { ignorable: true }),
     };
     events.push(ev);
-    lastEventTime = ev.time;
+    if (lastEventTime === undefined || ev.time > lastEventTime) lastEventTime = ev.time;
+    if (isConversationEventType(ev.type)) hasConversationActivity = true;
+    if (
+      (ev.type === 'turn/start' || ev.type === 'turn/end') &&
+      (!lastTurnEvent || ev.seq >= lastTurnEvent.seq)
+    ) {
+      lastTurnEvent = ev;
+    }
     const title = extractTitleFromEvent(ev);
     if (title) explicitTitle = title;
     if (!fallbackTitle) fallbackTitle = extractFirstUserText(ev);
   }
-  return { header, events, lastEventTime, title: explicitTitle ?? fallbackTitle };
+  const lastTurn = lastTurnFactFromEvent(lastTurnEvent);
+  return {
+    header,
+    events,
+    lastEventTime,
+    title: explicitTitle ?? fallbackTitle,
+    activity: lastTurn.activity,
+    lastTurn,
+    hasConversationActivity,
+  };
 }
 
 /**

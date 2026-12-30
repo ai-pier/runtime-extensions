@@ -264,7 +264,7 @@ test('approval outcomes and cancellation settle every request while preserving l
   }
   const receipt = await adapter.create!(dir, 'approve');
   const [first, second] = await approvals();
-  assert.deepEqual(first.choices, ['decline']);
+  assert.deepEqual(first.choices, ['always', 'decline']);
   assert.deepEqual(second.choices, ['accept', 'decline']);
   assert.ok(changes.some((change) => change.scope === 'session' && change.nativeId === mapped));
   assert.equal((await adapter.read(mapped)).session.activity?.state, 'waiting-approval');

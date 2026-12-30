@@ -191,6 +191,37 @@ for await (const line of createInterface({ input: process.stdin })) {
         if (text === 'approve') {
           permission('first', 'always');
           permission('second', 'once', { name: null, title: null, kind: null, locations: null });
+        } else if (text === 'approve-tri-state') {
+          pending.add('tri');
+          send({
+            id: 'tri',
+            method: 'session/request_permission',
+            params: {
+              sessionId: activeSessionId,
+              toolCall: { toolCallId: 'tri', kind: 'execute', title: 'echo tri' },
+              options: [
+                { kind: 'allow_once', optionId: 'tri-once', name: 'Allow once' },
+                { kind: 'allow_always', optionId: 'tri-always', name: 'Allow always' },
+                { kind: 'reject_once', optionId: 'tri-deny', name: 'Deny' },
+              ],
+            },
+          });
+        } else if (text === 'approve-once-only') {
+          permission('once-only', 'once');
+        } else if (text === 'approve-always-config-only') {
+          pending.add('always-cfg');
+          send({
+            id: 'always-cfg',
+            method: 'session/request_permission',
+            params: {
+              sessionId: activeSessionId,
+              toolCall: { toolCallId: 'always-cfg', kind: 'execute', title: 'echo cfg' },
+              options: [
+                { kind: 'allow_always_config', optionId: 'cfg-always', name: 'Always allow' },
+                { kind: 'reject_once', optionId: 'cfg-deny', name: 'Deny' },
+              ],
+            },
+          });
         } else if (text === 'progress-hold') {
           emit(
             {

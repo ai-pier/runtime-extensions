@@ -1,7 +1,7 @@
-import type { DatabaseSync, SQLInputValue, SQLOutputValue } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { zstdDecompressSync } from 'node:zlib';
 import { z } from 'zod';
-import { PierError } from '@ai-pier/core';
+import { PierError, type Activity } from '@ai-pier/core';
 import { isValidDshNativeId, type DshConfig } from './config.ts';
 import {
   coldArchiveRowSchema,
@@ -15,14 +15,44 @@ import {
   readJsonlFile,
   readVerifiedColdArchive,
   scanJsonlFiles,
+  summarizeStoredEvents,
+  type DshLastTurnFact,
   type DshSessionHeader,
   type DshStoredEvent,
   type DshStoredSessionData,
   type DshStoredSessionMeta,
 } from './storage-jsonl.ts';
 import { readZeroWriteSqlite } from './storage-sqlite-open.ts';
+import {
+  clearSqliteTailCacheForTests,
+  countSqliteTurnStarts,
+  hasSqliteMessageEvent,
+  queryRows,
+  querySqliteLastTurnFact,
+  readSqliteFileIdentity,
+  resolveSqliteSegments,
+  SQLITE_LAST_TURN_INCREMENTAL_SQL,
+  SQLITE_LAST_TURN_SEGMENT_SQL,
+  SQLITE_SEGMENTS_SQL,
+  type SqliteFileIdentity,
+  type SqliteSegmentSlice,
+  type SqlRow,
+} from './storage-sqlite-tail.ts';
 
-export type { DshSessionHeader, DshStoredEvent, DshStoredSessionData, DshStoredSessionMeta };
+export {
+  clearSqliteTailCacheForTests,
+  SQLITE_LAST_TURN_INCREMENTAL_SQL,
+  SQLITE_LAST_TURN_SEGMENT_SQL,
+  SQLITE_SEGMENTS_SQL,
+};
+
+export type {
+  DshLastTurnFact,
+  DshSessionHeader,
+  DshStoredEvent,
+  DshStoredSessionData,
+  DshStoredSessionMeta,
+};
 
 const EVENT_CODEC_JSON = 0;
 const EVENT_CODEC_ZSTD = 1;
@@ -39,12 +69,6 @@ const sqliteEventRowSchema = z.object({
   codec: z.number().int(),
   data: z.union([z.string(), z.instanceof(Uint8Array)]),
 });
-
-type SqlRow = Record<string, SQLOutputValue>;
-
-function queryRows(db: DatabaseSync, sql: string, params: readonly SQLInputValue[] = []): SqlRow[] {
-  return db.prepare(sql).all(...params) as SqlRow[];
-}
 
 function decodeSqliteEventRow(rawRow: SqlRow): DshStoredEvent | undefined {
   const parsed = sqliteEventRowSchema.safeParse(rawRow);
@@ -91,32 +115,9 @@ function readSqliteEventsForSession(
   coldArchiveDir: string,
   sessionId: string,
   headSegmentId: number,
-): DshStoredEvent[] {
-  const hasSegmentPaths =
-    queryRows(
-      db,
-      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'segment_paths'",
-    ).length > 0;
-  const segments: Array<{ segmentId: number; endSeq: number }> = [];
-  if (hasSegmentPaths) {
-    const rows = queryRows(
-      db,
-      `SELECT m.member_id AS segment_id, m.end_seq AS end_seq
-       FROM segment_paths m
-       JOIN segments s ON s.segment_id = m.member_id
-       WHERE m.segment_id = ?
-       ORDER BY s.base_seq ASC, m.member_id ASC`,
-      [headSegmentId],
-    );
-    for (const row of rows) {
-      if (typeof row.segment_id === 'number' && typeof row.end_seq === 'number') {
-        segments.push({ segmentId: row.segment_id, endSeq: row.end_seq });
-      }
-    }
-  }
-  if (segments.length === 0) {
-    segments.push({ segmentId: headSegmentId, endSeq: Number.MAX_SAFE_INTEGER });
-  }
+  precomputedSegments?: readonly SqliteSegmentSlice[],
+): { events: DshStoredEvent[]; truncated: boolean } {
+  const segments = precomputedSegments ?? resolveSqliteSegments(db, headSegmentId);
 
   const hasColdTable =
     queryRows(
@@ -157,88 +158,139 @@ function readSqliteEventsForSession(
       }
       const archived = readVerifiedColdArchive(coldArchiveDir, coldParsed.data, sessionId);
       for (const ev of archived) {
-        if (ev.seq < seg.endSeq) events.push(ev);
-        if (events.length >= MAX_EVENTS_PER_SESSION) return events;
+        if (ev.seq < seg.endSeq) {
+          if (events.length >= MAX_EVENTS_PER_SESSION) {
+            events.sort((a, b) => a.seq - b.seq);
+            return { events, truncated: true };
+          }
+          events.push(ev);
+        }
       }
       continue;
     }
     for (const row of rows) {
       const ev = decodeSqliteEventRow(row);
-      if (ev) events.push(ev);
-      if (events.length >= MAX_EVENTS_PER_SESSION) return events;
+      if (ev) {
+        if (events.length >= MAX_EVENTS_PER_SESSION) {
+          events.sort((a, b) => a.seq - b.seq);
+          return { events, truncated: true };
+        }
+        events.push(ev);
+      }
     }
   }
   events.sort((a, b) => a.seq - b.seq);
-  return events;
+  return { events, truncated: false };
 }
 
 function readSqliteSessionSummary(
   db: DatabaseSync,
+  sqlitePath: string,
   sessionId: string,
   headSegmentId: number,
   coldArchiveDir: string,
-): { title?: string; lastEventTime?: number; eventCount: number } {
-  const hasSegmentPaths =
-    queryRows(
+  fileIdentityBeforeOpen?: SqliteFileIdentity,
+): {
+  title?: string;
+  lastEventTime?: number;
+  eventCount: number;
+  activity: Activity;
+  lastTurn: DshLastTurnFact;
+  hasConversationActivity: boolean;
+} {
+  const segments = resolveSqliteSegments(db, headSegmentId);
+  let eventCount = 0;
+  let lastEventTime: number | undefined;
+  for (const seg of segments) {
+    const agg = queryRows(
       db,
-      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'segment_paths'",
-    ).length > 0;
-  const aggSql = hasSegmentPaths
-    ? `SELECT COUNT(*) AS cnt, MAX(e.time) AS last_time
-       FROM segment_paths p
-       JOIN events e ON e.segment_id = p.member_id AND e.seq < p.end_seq
-       WHERE p.segment_id = ?`
-    : `SELECT COUNT(*) AS cnt, MAX(time) AS last_time FROM events WHERE segment_id = ?`;
-  const agg = queryRows(db, aggSql, [headSegmentId])[0];
-  const eventCount = typeof agg?.cnt === 'number' ? agg.cnt : 0;
-  const lastEventTime = typeof agg?.last_time === 'number' ? agg.last_time : undefined;
+      'SELECT COUNT(*) AS cnt, MAX(time) AS last_time FROM events WHERE segment_id = ? AND seq < ?',
+      [seg.segmentId, seg.endSeq],
+    )[0];
+    if (typeof agg?.cnt === 'number') eventCount += agg.cnt;
+    if (
+      typeof agg?.last_time === 'number' &&
+      (lastEventTime === undefined || agg.last_time > lastEventTime)
+    ) {
+      lastEventTime = agg.last_time;
+    }
+  }
 
-  const titleSql = hasSegmentPaths
-    ? `SELECT e.seq, e.type, e.time, e.surface_op, e.source_seqs, e.ignorable, e.codec, e.data
-       FROM segment_paths p
-       JOIN events e ON e.segment_id = p.member_id AND e.seq < p.end_seq
-       WHERE p.segment_id = ? AND e.type = 'session/title'
-       ORDER BY e.seq DESC LIMIT 1`
-    : `SELECT seq, type, time, surface_op, source_seqs, ignorable, codec, data
-       FROM events WHERE segment_id = ? AND type = 'session/title'
-       ORDER BY seq DESC LIMIT 1`;
-  const titleRow = queryRows(db, titleSql, [headSegmentId])[0];
-  if (titleRow) {
+  const tailTurn = querySqliteLastTurnFact({
+    db,
+    sqlitePath,
+    sessionId,
+    segments,
+    coldCodec: EVENT_CODEC_COLD,
+    decodeRow: decodeSqliteEventRow,
+    fileIdentityBeforeOpen,
+  });
+  let lastTurn = tailTurn.lastTurn;
+  let needsCold = tailTurn.needsCold;
+  let hasConversationActivity = lastTurn.seq !== undefined || tailTurn.needsCold;
+
+  let title: string | undefined;
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const seg = segments[i]!;
+    const titleRow = queryRows(
+      db,
+      `SELECT seq, type, time, surface_op, source_seqs, ignorable, codec, data
+       FROM events
+       WHERE segment_id = ? AND seq < ? AND type = 'session/title'
+       ORDER BY seq DESC
+       LIMIT 1`,
+      [seg.segmentId, seg.endSeq],
+    )[0];
+    if (!titleRow) continue;
+    if (titleRow.codec === EVENT_CODEC_COLD) {
+      needsCold = true;
+      break;
+    }
     const ev = decodeSqliteEventRow(titleRow);
-    const title = ev && extractTitleFromEvent(ev);
-    if (title) return { title, lastEventTime, eventCount };
+    title = ev && extractTitleFromEvent(ev);
+    if (title) break;
   }
 
-  const userSql = hasSegmentPaths
-    ? `SELECT e.seq, e.type, e.time, e.surface_op, e.source_seqs, e.ignorable, e.codec, e.data
-       FROM segment_paths p
-       JOIN events e ON e.segment_id = p.member_id AND e.seq < p.end_seq
-       WHERE p.segment_id = ? AND e.type = 'user/message'
-       ORDER BY e.seq ASC LIMIT 5`
-    : `SELECT seq, type, time, surface_op, source_seqs, ignorable, codec, data
-       FROM events WHERE segment_id = ? AND type = 'user/message'
-       ORDER BY seq ASC LIMIT 5`;
-  const userRows = queryRows(db, userSql, [headSegmentId]);
-  for (const row of userRows) {
-    const ev = decodeSqliteEventRow(row);
-    const text = ev && extractFirstUserText(ev);
-    if (text) return { title: text, lastEventTime, eventCount };
-  }
-
-  if (
-    eventCount > 0 &&
-    (titleRow?.codec === EVENT_CODEC_COLD || userRows.some((r) => r.codec === EVENT_CODEC_COLD))
-  ) {
-    try {
-      const events = readSqliteEventsForSession(db, coldArchiveDir, sessionId, headSegmentId);
-      let explicit: string | undefined;
-      let fallback: string | undefined;
-      for (const ev of events) {
-        const t = extractTitleFromEvent(ev);
-        if (t) explicit = t;
-        if (!fallback) fallback = extractFirstUserText(ev);
+  if (!title) {
+    for (const seg of segments) {
+      const userRows = queryRows(
+        db,
+        `SELECT seq, type, time, surface_op, source_seqs, ignorable, codec, data
+         FROM events
+         WHERE segment_id = ? AND seq < ? AND type = 'user/message'
+         ORDER BY seq ASC
+         LIMIT 5`,
+        [seg.segmentId, seg.endSeq],
+      );
+      if (userRows.length > 0) hasConversationActivity = true;
+      if (userRows.some((r) => r.codec === EVENT_CODEC_COLD)) {
+        needsCold = true;
       }
-      return { title: explicit ?? fallback, lastEventTime, eventCount };
+      for (const row of userRows) {
+        const ev = decodeSqliteEventRow(row);
+        const text = ev && extractFirstUserText(ev);
+        if (text) {
+          title = text;
+          break;
+        }
+      }
+      if (title) break;
+    }
+  }
+
+  if (eventCount > 0 && needsCold) {
+    try {
+      const { events } = readSqliteEventsForSession(
+        db,
+        coldArchiveDir,
+        sessionId,
+        headSegmentId,
+        segments,
+      );
+      const scanned = summarizeStoredEvents(events);
+      if (!title) title = scanned.title;
+      if (tailTurn.needsCold) lastTurn = scanned.lastTurn;
+      if (scanned.hasConversationActivity) hasConversationActivity = true;
     } catch (error) {
       // Listing still exposes the session row; reading it surfaces the exact archive integrity failure.
       process.emitWarning(`DSH cold archive summary skipped for ${sessionId}: ${String(error)}`, {
@@ -246,7 +298,18 @@ function readSqliteSessionSummary(
       });
     }
   }
-  return { lastEventTime, eventCount };
+
+  if (!hasConversationActivity && eventCount > 0) {
+    hasConversationActivity = hasSqliteMessageEvent(db, segments);
+  }
+  return {
+    title,
+    lastEventTime,
+    eventCount,
+    activity: lastTurn.activity,
+    lastTurn,
+    hasConversationActivity,
+  };
 }
 
 export function listStoredSessions(
@@ -259,6 +322,7 @@ export function listStoredSessions(
   const sqliteOwnedIds = new Set<string>();
 
   const corruptRowIds: string[] = [];
+  const fileBeforeOpen = readSqliteFileIdentity(config.sqlitePath);
   const sqliteOutcome = readZeroWriteSqlite(config.sqlitePath, (db) => {
     const rows = queryRows(
       db,
@@ -283,10 +347,14 @@ export function listStoredSessions(
       if (!isListableHeader(header)) continue;
       const summary = readSqliteSessionSummary(
         db,
+        config.sqlitePath,
         header.id,
         row.head_segment_id,
         config.coldArchiveDir,
+        fileBeforeOpen,
       );
+      // Exclude unstarted 0-turn / 0-message shell sessions (e.g. aborted session/new leftovers).
+      if (!summary.hasConversationActivity) continue;
       items.push({
         id: header.id,
         header,
@@ -294,6 +362,9 @@ export function listStoredSessions(
         eventCount: summary.eventCount,
         lastEventTime: summary.lastEventTime,
         title: summary.title,
+        activity: summary.activity,
+        lastTurn: summary.lastTurn,
+        hasConversationActivity: summary.hasConversationActivity,
         revision: `sqlite:${summary.eventCount}:${summary.lastEventTime ?? header.createdAt}`,
       });
     }
@@ -331,6 +402,7 @@ export function listStoredSessions(
     if (!text) continue;
     const parsed = parseJsonlEvents(text);
     if (!parsed.header || !isListableHeader(parsed.header)) continue;
+    if (!parsed.hasConversationActivity) continue;
     if (sqliteOwnedIds.has(parsed.header.id) || byId.has(parsed.header.id)) continue;
     byId.set(parsed.header.id, {
       id: parsed.header.id,
@@ -339,6 +411,9 @@ export function listStoredSessions(
       eventCount: parsed.events.length,
       lastEventTime: parsed.lastEventTime,
       title: parsed.title,
+      activity: parsed.activity,
+      lastTurn: parsed.lastTurn,
+      hasConversationActivity: parsed.hasConversationActivity,
       filePath: file.filePath,
       revision: `jsonl:${file.size}:${Math.trunc(file.mtimeMs)}:${parsed.events.length}`,
     });
@@ -354,6 +429,7 @@ export function readStoredSession(
   if (!isValidDshNativeId(nativeId)) return undefined;
 
   let ownedBySqlite = false;
+  const fileBeforeOpen = readSqliteFileIdentity(config.sqlitePath);
   const sqliteOutcome = readZeroWriteSqlite(config.sqlitePath, (db) => {
     const row = queryRows(
       db,
@@ -382,20 +458,51 @@ export function readStoredSession(
       );
     }
     if (!isListableHeader(header)) return undefined;
-    const events = readSqliteEventsForSession(
+    const segments = resolveSqliteSegments(db, row.head_segment_id);
+    const { events, truncated } = readSqliteEventsForSession(
       db,
       config.coldArchiveDir,
       header.id,
       row.head_segment_id,
+      segments,
     );
-    let explicitTitle: string | undefined;
-    let fallbackTitle: string | undefined;
-    let lastEventTime: number | undefined;
-    for (const ev of events) {
-      lastEventTime = ev.time;
-      const t = extractTitleFromEvent(ev);
-      if (t) explicitTitle = t;
-      if (!fallbackTitle) fallbackTitle = extractFirstUserText(ev);
+    const scanned = summarizeStoredEvents(events);
+    if (!scanned.hasConversationActivity && !truncated) return undefined;
+    let { lastEventTime, lastTurn } = scanned;
+    let maxPersistedTurnNumber = lastTurn.turnNumber;
+    if (truncated) {
+      const tail = querySqliteLastTurnFact({
+        db,
+        sqlitePath: config.sqlitePath,
+        sessionId: header.id,
+        segments,
+        coldCodec: EVENT_CODEC_COLD,
+        decodeRow: decodeSqliteEventRow,
+        fileIdentityBeforeOpen: fileBeforeOpen,
+      });
+      if (!tail.needsCold && tail.lastTurn.seq !== undefined) lastTurn = tail.lastTurn;
+      const totalTurnStarts = countSqliteTurnStarts(db, segments);
+      maxPersistedTurnNumber = Math.max(
+        maxPersistedTurnNumber ?? 0,
+        lastTurn.turnNumber ?? 0,
+        totalTurnStarts,
+      );
+      if (!scanned.hasConversationActivity && lastTurn.seq === undefined && totalTurnStarts === 0) {
+        if (!hasSqliteMessageEvent(db, segments)) return undefined;
+      }
+      for (const seg of segments) {
+        const agg = queryRows(
+          db,
+          'SELECT MAX(time) AS last_time FROM events WHERE segment_id = ? AND seq < ?',
+          [seg.segmentId, seg.endSeq],
+        )[0];
+        if (
+          typeof agg?.last_time === 'number' &&
+          (lastEventTime === undefined || agg.last_time > lastEventTime)
+        ) {
+          lastEventTime = agg.last_time;
+        }
+      }
     }
     return {
       meta: {
@@ -404,7 +511,11 @@ export function readStoredSession(
         backend: 'sqlite' as const,
         eventCount: events.length,
         lastEventTime,
-        title: explicitTitle ?? fallbackTitle,
+        title: scanned.title,
+        activity: lastTurn.activity,
+        lastTurn,
+        ...(maxPersistedTurnNumber !== undefined && { maxPersistedTurnNumber }),
+        hasConversationActivity: true,
         revision: `sqlite:${events.length}:${lastEventTime ?? header.createdAt}`,
       },
       events,
@@ -424,7 +535,12 @@ export function readStoredSession(
     const text = readJsonlFile(file.filePath, file.compressed);
     if (!text) continue;
     const parsed = parseJsonlEvents(text);
-    if (!parsed.header || parsed.header.id !== nativeId || !isListableHeader(parsed.header)) {
+    if (
+      !parsed.header ||
+      parsed.header.id !== nativeId ||
+      !isListableHeader(parsed.header) ||
+      !parsed.hasConversationActivity
+    ) {
       continue;
     }
     return {
@@ -435,6 +551,9 @@ export function readStoredSession(
         eventCount: parsed.events.length,
         lastEventTime: parsed.lastEventTime,
         title: parsed.title,
+        activity: parsed.activity,
+        lastTurn: parsed.lastTurn,
+        hasConversationActivity: parsed.hasConversationActivity,
         filePath: file.filePath,
         revision: `jsonl:${file.size}:${Math.trunc(file.mtimeMs)}:${parsed.events.length}`,
       },
@@ -448,7 +567,7 @@ export function fingerprintStoredSessions(config: DshConfig): Map<string, string
   const result = new Map<string, string>();
   const issues: PierError[] = [];
   for (const meta of listStoredSessions(config, (err) => issues.push(err))) {
-    result.set(meta.id, `${meta.revision}:${meta.title ?? ''}`);
+    result.set(meta.id, `${meta.revision}:${meta.title ?? ''}:${meta.activity?.state ?? 'idle'}`);
   }
   return result;
 }

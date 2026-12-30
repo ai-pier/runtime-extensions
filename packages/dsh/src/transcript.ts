@@ -11,7 +11,8 @@ import {
   type TurnSummary,
 } from '@ai-pier/core';
 import { buildTurnRanges, type StoredToolBody, type TurnRange } from './pagination.ts';
-import type { DshStoredSessionData, DshStoredSessionMeta } from './storage.ts';
+import type { DshLastTurnFact, DshStoredSessionData, DshStoredSessionMeta } from './storage.ts';
+import { lastTurnFactFromEvent, turnStatusFromEndReason } from './storage-jsonl.ts';
 
 export {
   buildHistoryPage,
@@ -33,6 +34,7 @@ export interface DshTranscriptSnapshot {
   readonly lastReplyModel?: string;
   readonly replySelection?: ReplySettings;
   readonly lastFailure?: SessionTurnFailure;
+  readonly lastTurn?: DshLastTurnFact;
   readonly revision: string;
 }
 
@@ -138,48 +140,39 @@ function mapTurnEndStatus(
   status: TurnSummary['status'];
   failure?: SessionTurnFailure;
 } {
+  const status = turnStatusFromEndReason(reason);
   const rec = asRecord(reason);
   const kind = typeof rec?.kind === 'string' ? rec.kind : '';
-  switch (kind) {
-    case 'completed':
-    case 'max-tokens':
-    case 'forked':
-      return { status: 'completed' };
-    case 'aborted':
-    case 'interrupted':
-      return { status: 'interrupted' };
-    case 'blocked':
-      return {
-        status: 'failed',
-        failure: classifyTurnFailure({
-          code: 'turn_blocked',
-          text: 'DeepSeek Harness turn was blocked.',
-          observedAt,
-          agent: 'dsh',
-        }),
-      };
-    case 'error': {
-      const err = asRecord(rec?.error);
-      const message =
-        typeof err?.message === 'string' && err.message.trim()
-          ? err.message.trim()
-          : 'DeepSeek Harness turn failed.';
-      const code =
-        typeof err?.code === 'string' && err.code.trim() ? err.code.trim() : 'turn_failed';
-      return {
-        status: 'failed',
-        failure: classifyTurnFailure({
-          code,
-          text: message,
-          detail: err,
-          observedAt,
-          agent: 'dsh',
-        }),
-      };
-    }
-    default:
-      return { status: 'completed' };
+  if (kind === 'blocked') {
+    return {
+      status,
+      failure: classifyTurnFailure({
+        code: 'turn_blocked',
+        text: 'DeepSeek Harness turn was blocked.',
+        observedAt,
+        agent: 'dsh',
+      }),
+    };
   }
+  if (kind === 'error') {
+    const err = asRecord(rec?.error);
+    const message =
+      typeof err?.message === 'string' && err.message.trim()
+        ? err.message.trim()
+        : 'DeepSeek Harness turn failed.';
+    const code = typeof err?.code === 'string' && err.code.trim() ? err.code.trim() : 'turn_failed';
+    return {
+      status,
+      failure: classifyTurnFailure({
+        code,
+        text: message,
+        detail: err,
+        observedAt,
+        agent: 'dsh',
+      }),
+    };
+  }
+  return { status };
 }
 
 export function buildDshTranscript(
@@ -203,8 +196,9 @@ export function buildDshTranscript(
   let lastReplyModel: string | undefined;
   let replySelection: ReplySettings | undefined;
   let lastFailure: SessionTurnFailure | undefined;
+  let lastTurnEvent: DshStoredSessionData['events'][number] | undefined;
   let recencyAtMs: number | undefined;
-  let updatedAtMs = meta.header.createdAt;
+  let updatedAtMs = Math.max(meta.header.createdAt, meta.lastEventTime ?? meta.header.createdAt);
 
   const ensureTurn = (turnId: string, timeMs: number): MutableTurnMeta => {
     let entry = turnMeta.get(turnId);
@@ -249,6 +243,8 @@ export function buildDshTranscript(
         maxPersistedTurnNumber = Math.max(maxPersistedTurnNumber, turnNo);
         currentTurnId = `turn-${turnNo}`;
         ensureTurn(currentTurnId, event.time);
+        if (!lastTurnEvent || event.seq >= lastTurnEvent.seq) lastTurnEvent = event;
+        lastFailure = undefined;
         recencyAtMs = event.time;
         break;
       }
@@ -257,6 +253,7 @@ export function buildDshTranscript(
         if (turnNo !== undefined) maxPersistedTurnNumber = Math.max(maxPersistedTurnNumber, turnNo);
         const turnId = turnNo !== undefined ? `turn-${turnNo}` : currentTurnId;
         const entry = ensureTurn(turnId, event.time);
+        if (!lastTurnEvent || event.seq >= lastTurnEvent.seq) lastTurnEvent = event;
         const mapped = mapTurnEndStatus(rec?.reason, at);
         entry.status = mapped.status;
         entry.completedAt = at;
@@ -264,7 +261,7 @@ export function buildDshTranscript(
           entry.durationMs = event.time - entry.startedAtMs;
         }
         if (mapped.failure) lastFailure = mapped.failure;
-        else if (mapped.status === 'completed') lastFailure = undefined;
+        else lastFailure = undefined;
         break;
       }
       case 'user/message': {
@@ -493,13 +490,25 @@ export function buildDshTranscript(
   const ranges = buildTurnRanges(messages, turnMeta);
   const updatedAt = isoTime(updatedAtMs) ?? new Date(0).toISOString();
   const recencyAt = isoTime(recencyAtMs) ?? updatedAt;
-  const lastRange = ranges.at(-1);
-  const activity: Activity =
-    lastRange?.status === 'failed'
-      ? { state: 'failed' }
-      : lastRange?.status === 'interrupted'
-        ? { state: 'interrupted' }
-        : { state: 'idle' };
+  const scannedLastTurn = lastTurnFactFromEvent(lastTurnEvent);
+  const usedTruncatedTail =
+    meta.lastTurn?.seq !== undefined &&
+    (scannedLastTurn.seq === undefined || meta.lastTurn.seq > scannedLastTurn.seq);
+  const lastTurn = usedTruncatedTail ? meta.lastTurn! : scannedLastTurn;
+  const activity = lastTurn.activity;
+  if (usedTruncatedTail) {
+    lastFailure =
+      activity.state === 'failed'
+        ? mapTurnEndStatus(lastTurn.endReason, isoTime(lastTurn.timeMs)).failure
+        : undefined;
+  } else if (activity.state !== 'failed') {
+    lastFailure = undefined;
+  }
+  maxPersistedTurnNumber = Math.max(
+    maxPersistedTurnNumber,
+    meta.maxPersistedTurnNumber ?? 0,
+    lastTurn.turnNumber ?? 0,
+  );
 
   return {
     session: {
@@ -517,18 +526,19 @@ export function buildDshTranscript(
     ...(lastReplyModel && { lastReplyModel }),
     ...(replySelection && { replySelection }),
     ...(lastFailure && { lastFailure }),
+    lastTurn,
     revision: meta.revision,
   };
 }
 
 export function storedMetaToNativeSession(meta: DshStoredSessionMeta): NativeSession {
-  const updatedAt =
-    isoTime(meta.lastEventTime ?? meta.header.createdAt) ?? new Date(0).toISOString();
+  const updatedAtMs = Math.max(meta.header.createdAt, meta.lastEventTime ?? meta.header.createdAt);
+  const updatedAt = isoTime(updatedAtMs) ?? new Date(0).toISOString();
   return {
     nativeId: meta.id,
     title: meta.title ?? '',
     cwd: meta.header.cwd ?? '',
     updatedAt,
-    activity: { state: 'idle' },
+    activity: meta.lastTurn?.activity ?? meta.activity ?? { state: 'idle' },
   };
 }
