@@ -97,6 +97,7 @@ function readJsonlMetaCached(file: DiscoveredJsonlFile): {
           backend: 'jsonl',
           eventCount: parsed.events.length,
           lastEventTime: parsed.lastEventTime,
+          ...(parsed.recencyAtMs !== undefined && { recencyAtMs: parsed.recencyAtMs }),
           title: parsed.title,
           activity: parsed.activity,
           lastTurn: parsed.lastTurn,
@@ -165,6 +166,7 @@ export function listStoredSessions(
           backend: 'sqlite',
           eventCount: summary.eventCount,
           lastEventTime: summary.lastEventTime,
+          ...(summary.recencyAtMs !== undefined && { recencyAtMs: summary.recencyAtMs }),
           title: summary.title,
           activity: summary.activity,
           lastTurn: summary.lastTurn,
@@ -286,6 +288,7 @@ export function readStoredSessionMeta(
         backend: 'sqlite' as const,
         eventCount: summary.eventCount,
         lastEventTime: summary.lastEventTime,
+        ...(summary.recencyAtMs !== undefined && { recencyAtMs: summary.recencyAtMs }),
         title: summary.title,
         activity: summary.activity,
         lastTurn: summary.lastTurn,
@@ -319,13 +322,14 @@ function readStoredSessionInternal(
   const fileBeforeOpen = readSqliteFileIdentity(config.sqlitePath);
   const sqliteIdKey = fileBeforeOpen ? formatSqliteIdentityKey(fileBeforeOpen) : undefined;
   const sqliteKey = sessionCacheKey('sqlite', config.sqlitePath, nativeId);
-  const cachedSqlite = getCachedSessionEntry(sqliteKey, sqliteIdKey, bypassCache);
+  const cachedSqlite = getCachedSessionEntry(sqliteKey, sqliteIdKey, bypassCache, proseOnly);
   if (cachedSqlite) {
     return { data: cachedSqlite.data, cachedEntry: cachedSqlite };
   }
 
   let ownedBySqlite = false;
   let usedColdArchive = false;
+  let wasTruncated = false;
   const sqliteOutcome = readZeroWriteSqlite(config.sqlitePath, (db) => {
     const row = queryRows(
       db,
@@ -368,10 +372,26 @@ function readStoredSessionInternal(
       { proseOnly },
     );
     usedColdArchive = coldUsed;
+    wasTruncated = truncated;
     const scanned = summarizeStoredEvents(events);
     if (!scanned.hasConversationActivity && !truncated) return undefined;
     let { lastEventTime, lastTurn } = scanned;
     let maxPersistedTurnNumber = lastTurn.turnNumber;
+    if (truncated || proseOnly) {
+      for (const seg of segments) {
+        const agg = queryRows(
+          db,
+          'SELECT MAX(time) AS last_time FROM events WHERE segment_id = ? AND seq < ?',
+          [seg.segmentId, seg.endSeq],
+        )[0];
+        if (
+          typeof agg?.last_time === 'number' &&
+          (lastEventTime === undefined || agg.last_time > lastEventTime)
+        ) {
+          lastEventTime = agg.last_time;
+        }
+      }
+    }
     if (truncated) {
       const tail = querySqliteLastTurnFact({
         db,
@@ -392,19 +412,6 @@ function readStoredSessionInternal(
       if (!scanned.hasConversationActivity && lastTurn.seq === undefined && totalTurnStarts === 0) {
         if (!hasSqliteMessageEvent(db, segments)) return undefined;
       }
-      for (const seg of segments) {
-        const agg = queryRows(
-          db,
-          'SELECT MAX(time) AS last_time FROM events WHERE segment_id = ? AND seq < ?',
-          [seg.segmentId, seg.endSeq],
-        )[0];
-        if (
-          typeof agg?.last_time === 'number' &&
-          (lastEventTime === undefined || agg.last_time > lastEventTime)
-        ) {
-          lastEventTime = agg.last_time;
-        }
-      }
     }
     return {
       meta: {
@@ -413,6 +420,7 @@ function readStoredSessionInternal(
         backend: 'sqlite' as const,
         eventCount: events.length,
         lastEventTime,
+        ...(scanned.recencyAtMs !== undefined && { recencyAtMs: scanned.recencyAtMs }),
         title: scanned.title,
         activity: lastTurn.activity,
         lastTurn,
@@ -432,7 +440,13 @@ function readStoredSessionInternal(
     if (!proseOnly && !bypassCache && !usedColdArchive) {
       const fileAfterOpen = readSqliteFileIdentity(config.sqlitePath);
       const afterKey = fileAfterOpen ? formatSqliteIdentityKey(fileAfterOpen) : undefined;
-      cachedEntry = setCachedSessionEntry(sqliteKey, sqliteIdKey, afterKey, sqliteOutcome.value);
+      cachedEntry = setCachedSessionEntry(
+        sqliteKey,
+        sqliteIdKey,
+        afterKey,
+        sqliteOutcome.value,
+        wasTruncated,
+      );
     }
     return { data: sqliteOutcome.value, cachedEntry };
   }
@@ -447,7 +461,7 @@ function readStoredSessionInternal(
       continue;
     }
     const jsonlKey = sessionCacheKey('jsonl', file.filePath, nativeId);
-    const cachedJsonl = getCachedSessionEntry(jsonlKey, idBeforeKey, bypassCache);
+    const cachedJsonl = getCachedSessionEntry(jsonlKey, idBeforeKey, bypassCache, proseOnly);
     if (cachedJsonl) {
       return { data: cachedJsonl.data, cachedEntry: cachedJsonl };
     }
@@ -462,6 +476,7 @@ function readStoredSessionInternal(
             backend: 'jsonl',
             eventCount: parsed.events.length,
             lastEventTime: parsed.lastEventTime,
+            ...(parsed.recencyAtMs !== undefined && { recencyAtMs: parsed.recencyAtMs }),
             title: parsed.title,
             activity: parsed.activity,
             lastTurn: parsed.lastTurn,
@@ -482,7 +497,13 @@ function readStoredSessionInternal(
     if (!proseOnly && !bypassCache) {
       const idAfter = readFileStatIdentity(file.filePath);
       const idAfterKey = idAfter ? formatFileIdentityKey(idAfter) : undefined;
-      cachedEntry = setCachedSessionEntry(jsonlKey, idBeforeKey, idAfterKey, data);
+      cachedEntry = setCachedSessionEntry(
+        jsonlKey,
+        idBeforeKey,
+        idAfterKey,
+        data,
+        parsed.truncated,
+      );
     }
     return { data, cachedEntry };
   }

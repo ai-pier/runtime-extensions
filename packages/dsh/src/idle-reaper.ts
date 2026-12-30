@@ -67,6 +67,34 @@ export class DshIdleReaper {
 }
 
 /**
+ * Tracks all in-flight quiescent ACP client reap tasks across generations so `close()`
+ * awaits every draining subprocess and late callbacks from retired clients are ignored.
+ */
+export class ReapingClientTracker {
+  private readonly clients = new WeakSet<DshAcpClient>();
+  private readonly inFlight = new Set<Promise<void>>();
+
+  track(client: DshAcpClient, task: Promise<void>): Promise<void> {
+    this.clients.add(client);
+    const tracked = task.finally(() => {
+      this.inFlight.delete(tracked);
+    });
+    this.inFlight.add(tracked);
+    return tracked;
+  }
+
+  isReaping(client: DshAcpClient): boolean {
+    return this.clients.has(client);
+  }
+
+  async waitAll(): Promise<void> {
+    while (this.inFlight.size > 0) {
+      await Promise.allSettled([...this.inFlight]);
+    }
+  }
+}
+
+/**
  * Gracefully close all activated sessions on a quiescent ACP client and terminate its subprocess,
  * marking sessions inactive so future sends transparently reconnect and resume.
  */

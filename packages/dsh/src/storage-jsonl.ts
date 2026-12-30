@@ -58,6 +58,7 @@ export interface DshStoredSessionMeta {
   readonly backend: 'sqlite' | 'jsonl';
   readonly eventCount: number;
   readonly lastEventTime?: number;
+  readonly recencyAtMs?: number;
   readonly title?: string;
   readonly activity?: Activity;
   readonly lastTurn?: DshLastTurnFact;
@@ -257,19 +258,33 @@ export function extractFirstUserText(event: DshStoredEvent): string | undefined 
   return joined ? joined.slice(0, 160) : undefined;
 }
 
+export function isUserSourceEvent(event: DshStoredEvent): boolean {
+  if (event.type !== 'user/message' || !event.data || typeof event.data !== 'object') return false;
+  const source = (event.data as { source?: { kind?: unknown } }).source;
+  const kind = typeof source?.kind === 'string' ? source.kind : 'user';
+  return kind === 'user';
+}
+
 export function summarizeStoredEvents(events: readonly DshStoredEvent[]): {
   title?: string;
   lastEventTime?: number;
+  recencyAtMs?: number;
   lastTurn: DshLastTurnFact;
   hasConversationActivity: boolean;
 } {
   let explicit: string | undefined;
   let fallback: string | undefined;
   let lastEventTime: number | undefined;
+  let recencyAtMs: number | undefined;
   let lastTurnEvent: DshStoredEvent | undefined;
   let hasConversationActivity = false;
   for (const ev of events) {
     if (lastEventTime === undefined || ev.time > lastEventTime) lastEventTime = ev.time;
+    if (ev.type === 'turn/start') {
+      recencyAtMs = ev.time;
+    } else if (isUserSourceEvent(ev) && (recencyAtMs === undefined || ev.time > recencyAtMs)) {
+      recencyAtMs = ev.time;
+    }
     if (isConversationEventType(ev.type)) hasConversationActivity = true;
     if (
       (ev.type === 'turn/start' || ev.type === 'turn/end') &&
@@ -284,6 +299,7 @@ export function summarizeStoredEvents(events: readonly DshStoredEvent[]): {
   return {
     title: explicit ?? fallback,
     lastEventTime,
+    recencyAtMs,
     lastTurn: lastTurnFactFromEvent(lastTurnEvent),
     hasConversationActivity,
   };
@@ -293,27 +309,34 @@ export function parseJsonlEvents(text: string): {
   header?: DshSessionHeader;
   events: DshStoredEvent[];
   lastEventTime?: number;
+  recencyAtMs?: number;
   title?: string;
   activity: Activity;
   lastTurn: DshLastTurnFact;
   hasConversationActivity: boolean;
+  truncated: boolean;
 } {
   const lines = text.split('\n');
   const completeCount = Math.max(0, lines.length - 1);
   let header: DshSessionHeader | undefined;
   const events: DshStoredEvent[] = [];
   let lastEventTime: number | undefined;
+  let recencyAtMs: number | undefined;
   let explicitTitle: string | undefined;
   let fallbackTitle: string | undefined;
   let lastTurnEvent: DshStoredEvent | undefined;
   let hasConversationActivity = false;
   let totalBytes = 0;
+  let truncated = false;
 
   for (let i = 0; i < completeCount; i++) {
     const line = lines[i]?.trim();
     if (!line) continue;
     totalBytes += Buffer.byteLength(line);
-    if (totalBytes > MAX_READ_BYTES || events.length >= MAX_EVENTS_PER_SESSION) break;
+    if (totalBytes > MAX_READ_BYTES || events.length >= MAX_EVENTS_PER_SESSION) {
+      truncated = true;
+      break;
+    }
     if (header === undefined) {
       header = parseHeaderJson(line);
       if (header) continue;
@@ -342,6 +365,11 @@ export function parseJsonlEvents(text: string): {
     };
     events.push(ev);
     if (lastEventTime === undefined || ev.time > lastEventTime) lastEventTime = ev.time;
+    if (ev.type === 'turn/start') {
+      recencyAtMs = ev.time;
+    } else if (isUserSourceEvent(ev) && (recencyAtMs === undefined || ev.time > recencyAtMs)) {
+      recencyAtMs = ev.time;
+    }
     if (isConversationEventType(ev.type)) hasConversationActivity = true;
     if (
       (ev.type === 'turn/start' || ev.type === 'turn/end') &&
@@ -358,10 +386,12 @@ export function parseJsonlEvents(text: string): {
     header,
     events,
     lastEventTime,
+    recencyAtMs,
     title: explicitTitle ?? fallbackTitle,
     activity: lastTurn.activity,
     lastTurn,
     hasConversationActivity,
+    truncated,
   };
 }
 

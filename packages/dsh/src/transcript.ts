@@ -534,11 +534,13 @@ export function buildDshTranscript(
 export function storedMetaToNativeSession(meta: DshStoredSessionMeta): NativeSession {
   const updatedAtMs = Math.max(meta.header.createdAt, meta.lastEventTime ?? meta.header.createdAt);
   const updatedAt = isoTime(updatedAtMs) ?? new Date(0).toISOString();
+  const recencyAt = isoTime(meta.recencyAtMs) ?? updatedAt;
   return {
     nativeId: meta.id,
     title: meta.title ?? '',
     cwd: meta.header.cwd ?? '',
     updatedAt,
+    recencyAt,
     activity: meta.lastTurn?.activity ?? meta.activity ?? { state: 'idle' },
   };
 }

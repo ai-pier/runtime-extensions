@@ -26,6 +26,7 @@ export interface CachedSqliteListEntry {
 export interface CachedSessionEntry {
   readonly identityKey: string;
   readonly data: DshStoredSessionData;
+  readonly truncated: boolean;
   transcript?: DshTranscriptSnapshot;
 }
 
@@ -216,10 +217,15 @@ export function getCachedSessionEntry(
   key: string,
   identityKey: string | undefined,
   bypassCache: boolean,
+  requireUntruncated = false,
 ): CachedSessionEntry | undefined {
   if (!identityKey) return undefined;
   const hit = bypassCache ? sessionDataCache.peek(key) : sessionDataCache.get(key);
   if (hit && hit.identityKey === identityKey) {
+    if (requireUntruncated && hit.truncated) {
+      sessionDataMisses++;
+      return undefined;
+    }
     sessionDataHits++;
     return hit;
   }
@@ -232,6 +238,7 @@ export function setCachedSessionEntry(
   identityBeforeKey: string | undefined,
   identityAfterKey: string | undefined,
   data: DshStoredSessionData,
+  truncated: boolean,
   transcript?: DshTranscriptSnapshot,
 ): CachedSessionEntry | undefined {
   if (!identityBeforeKey || !identityAfterKey || identityBeforeKey !== identityAfterKey) {
@@ -241,6 +248,7 @@ export function setCachedSessionEntry(
   const entry: CachedSessionEntry = {
     identityKey: identityBeforeKey,
     data,
+    truncated,
     ...(transcript && { transcript }),
   };
   sessionDataCache.set(key, entry);

@@ -258,6 +258,19 @@ export function applyLiveSessionUpdate(
   const activeTurnId = turn.turnId;
 
   if (kind === 'agent_thought_chunk') {
+    const existingThrottle = turnThrottleStates.get(turn);
+    if (existingThrottle && existingThrottle.pending.size > 0) {
+      if (existingThrottle.timer !== undefined) {
+        clearTimeout(existingThrottle.timer);
+        existingThrottle.timer = undefined;
+      }
+      const pendingEntries = [...existingThrottle.pending.values()];
+      existingThrottle.pending.clear();
+      existingThrottle.lastPublishedAt = Date.now();
+      for (const entry of pendingEntries) {
+        emitLiveText(existingThrottle.publish, entry);
+      }
+    }
     const content = asRecord(update.content);
     const text = typeof content?.text === 'string' ? content.text : '';
     if (!text) return;

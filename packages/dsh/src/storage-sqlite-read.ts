@@ -7,6 +7,7 @@ import {
   expandSourceEventSeqs,
   extractFirstUserText,
   extractTitleFromEvent,
+  isUserSourceEvent,
   MAX_EVENTS_PER_SESSION,
   readVerifiedColdArchive,
   summarizeStoredEvents,
@@ -172,6 +173,7 @@ export function readSqliteSessionSummary(
 ): {
   title?: string;
   lastEventTime?: number;
+  recencyAtMs?: number;
   eventCount: number;
   activity: Activity;
   lastTurn: DshLastTurnFact;
@@ -258,6 +260,49 @@ export function readSqliteSessionSummary(
     }
   }
 
+  let recencyAtMs: number | undefined;
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const seg = segments[i]!;
+    const turnStartRow = queryRows(
+      db,
+      `SELECT time FROM events
+       WHERE segment_id = ? AND seq < ? AND type = 'turn/start'
+       ORDER BY seq DESC
+       LIMIT 1`,
+      [seg.segmentId, seg.endSeq],
+    )[0];
+    if (typeof turnStartRow?.time === 'number') {
+      recencyAtMs = turnStartRow.time;
+      break;
+    }
+  }
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const seg = segments[i]!;
+    const latestUserRows = queryRows(
+      db,
+      `SELECT seq, type, time, surface_op, source_seqs, ignorable, codec, data
+       FROM events
+       WHERE segment_id = ? AND seq < ? AND type = 'user/message'
+       ORDER BY seq DESC
+       LIMIT 5`,
+      [seg.segmentId, seg.endSeq],
+    );
+    let foundUser = false;
+    for (const row of latestUserRows) {
+      if (row.codec === EVENT_CODEC_COLD) {
+        needsCold = true;
+        break;
+      }
+      const ev = decodeSqliteEventRow(row);
+      if (ev && isUserSourceEvent(ev)) {
+        if (recencyAtMs === undefined || ev.time > recencyAtMs) recencyAtMs = ev.time;
+        foundUser = true;
+        break;
+      }
+    }
+    if (foundUser) break;
+  }
+
   let usedColdArchive = false;
   if (eventCount > 0 && needsCold) {
     usedColdArchive = true;
@@ -272,6 +317,7 @@ export function readSqliteSessionSummary(
       const scanned = summarizeStoredEvents(events);
       if (!title) title = scanned.title;
       if (tailTurn.needsCold) lastTurn = scanned.lastTurn;
+      if (scanned.recencyAtMs !== undefined) recencyAtMs = scanned.recencyAtMs;
       if (scanned.hasConversationActivity) hasConversationActivity = true;
     } catch (error) {
       // Listing still exposes the session row; reading it surfaces the exact archive integrity failure.
@@ -287,6 +333,7 @@ export function readSqliteSessionSummary(
   return {
     title,
     lastEventTime,
+    recencyAtMs,
     eventCount,
     activity: lastTurn.activity,
     lastTurn,

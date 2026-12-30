@@ -77,7 +77,7 @@ export function readSqliteFileIdentity(sqlitePath: string): SqliteFileIdentity |
   let walSig = 'none';
   try {
     const walStat = statSync(`${sqlitePath}-wal`, { bigint: true });
-    walSig = `${walStat.dev}:${walStat.ino}:${walStat.size}:${walStat.mtimeNs}`;
+    walSig = `${walStat.dev}:${walStat.ino}:${walStat.size}:${walStat.mtimeNs}:${walStat.ctimeNs}`;
   } catch (error) {
     const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
     if (code !== 'ENOENT' && code !== 'EACCES') throw error;

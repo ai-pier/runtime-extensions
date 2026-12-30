@@ -201,12 +201,16 @@ export function createDshAdapter(options: CreateDshAdapterOptions = {}): DshAdap
       });
       const updatedAt =
         existing && existing.updatedAt > live.updatedAt ? existing.updatedAt : live.updatedAt;
+      const recencyAt =
+        existing?.recencyAt && existing.recencyAt > live.recencyAt
+          ? existing.recencyAt
+          : live.recencyAt || updatedAt;
       return {
         nativeId: live.nativeId,
         title: existing?.title || live.title,
         cwd: existing?.cwd || live.cwd,
         updatedAt,
-        recencyAt: live.recencyAt || updatedAt,
+        recencyAt,
         activity,
       };
     },
