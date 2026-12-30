@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { basename, extname, isAbsolute, normalize } from 'node:path';
-import { type Message, type StepStatus, type TurnSummary } from '@ai-pier/core';
+import { type Message, type StepStatus } from '@ai-pier/core';
 import {
   buildToolPresentation,
   advanceFocus,
@@ -11,9 +11,15 @@ import {
   type StoredImage,
   type StoredToolBody,
   type TranscriptSnapshot,
-  type TurnRange,
 } from '@ai-pier/adapter-acp/core';
 import { nativeErrorMessage, type NativeErrorStep } from './native-errors.ts';
+import {
+  buildTurnRangesCached,
+  type CachedTurnRange,
+  type TurnMetaEntry,
+} from './transcript-incremental.ts';
+
+export type { CachedTurnRange, TurnMetaEntry };
 
 const imageMediaTypes: Readonly<Record<string, string>> = {
   '.png': 'image/png',
@@ -34,92 +40,6 @@ export interface SnapshotReuseIndex {
   messages: Map<string, Message>;
   bodies: Map<string, StoredToolBody>;
   ranges?: Map<string, CachedTurnRange>;
-}
-
-/**
- * Cached per-turn range revision. The revision hash covers the turn's status
- * and every message; stable (identity-equal) message groups reuse it without
- * re-serializing the whole history on each append.
- */
-export interface CachedTurnRange {
-  revision: string;
-  status: TurnSummary['status'];
-  startedAt?: string;
-  completedAt?: string;
-  messages: Message[];
-}
-
-type TurnMetaEntry = {
-  status: TurnSummary['status'];
-  startedAt?: string;
-  completedAt?: string;
-};
-
-/**
- * Incremental equivalent of the shared `buildTurnRanges` hash chain. The hash
- * contract (domain prefix, per-line JSON, base64url, prefix chaining) must
- * stay byte-identical; the transcript equality tests guard against drift.
- * Only turns whose message identities or metadata changed are re-hashed.
- */
-function buildTurnRangesCached(
-  messages: readonly Message[],
-  turnMeta: ReadonlyMap<string, TurnMetaEntry>,
-  cache?: Map<string, CachedTurnRange>,
-): TurnRange[] {
-  const ranges: TurnRange[] = [];
-  const prefix = createHash('sha256');
-  let start = 0;
-  while (start < messages.length) {
-    const first = messages[start];
-    const id = first.turnId ?? `prefix:${first.id}`;
-    const meta = turnMeta.get(id);
-    const status = meta?.status ?? 'completed';
-    let end = start;
-    while (end < messages.length && (messages[end].turnId ?? `prefix:${messages[end].id}`) === id) {
-      end++;
-    }
-    const group = messages.slice(start, end);
-    const startedAt = meta?.startedAt;
-    const completedAt = meta?.completedAt;
-    const cached = cache?.get(id);
-    const unchanged =
-      cached !== undefined &&
-      cached.status === status &&
-      cached.startedAt === startedAt &&
-      cached.completedAt === completedAt &&
-      cached.messages.length === group.length &&
-      cached.messages.every((message, index) => message === group[index]);
-
-    let revision: string;
-    if (unchanged && cached) {
-      revision = cached.revision;
-    } else {
-      const hash = createHash('sha256').update(JSON.stringify([id, status]) + '\n');
-      for (const message of group) hash.update(JSON.stringify(message) + '\n');
-      revision = hash.digest('base64url');
-      cache?.set(id, {
-        revision,
-        status,
-        ...(startedAt && { startedAt }),
-        ...(completedAt && { completedAt }),
-        messages: group,
-      });
-    }
-
-    ranges.push({
-      id,
-      start,
-      end,
-      status,
-      ...(startedAt && { startedAt }),
-      ...(completedAt && { completedAt }),
-      revision,
-      previousRevision: prefix.copy().digest('base64url'),
-    });
-    prefix.update(revision);
-    start = end;
-  }
-  return ranges;
 }
 
 function str(value: unknown): string {
@@ -236,26 +156,54 @@ export interface RawTranscriptRow {
   tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }>;
 }
 
-export function buildSnapshotFromRows(
-  nativeId: string,
-  rows: readonly RawTranscriptRow[],
-  revision: string,
-  bytes: number,
-  reuse?: SnapshotReuseIndex,
-  nativeErrors: readonly NativeErrorStep[] = [],
-): TranscriptSnapshot {
+export interface ProjectRowSegmentInput {
+  nativeId: string;
+  rows: readonly RawTranscriptRow[];
+  rowOffset?: number;
+  initialTurnId?: string;
+  initialTurnMeta?: TurnMetaEntry;
+  initialFocus?: TurnFocus;
+  initialFirstStepIndex?: number;
+  initialErrorCursor?: number;
+  nativeErrors?: readonly NativeErrorStep[];
+  finalErrorCutoffStep?: number;
+  closeTrailingRunningTurn?: boolean;
+  reuse?: SnapshotReuseIndex;
+}
+
+export interface ProjectRowSegmentResult {
+  messages: Message[];
+  turnMeta: Map<string, TurnMetaEntry>;
+  toolBodies: Map<string, StoredToolBody>;
+  images: Map<string, StoredImage>;
+  focus?: TurnFocus;
+  lastReplyModel?: string;
+  firstStepIndex?: number;
+  errorCursor: number;
+}
+
+export function projectRowSegment(input: ProjectRowSegmentInput): ProjectRowSegmentResult {
+  const {
+    nativeId,
+    rows,
+    rowOffset = 0,
+    reuse,
+    nativeErrors = [],
+    finalErrorCutoffStep,
+    closeTrailingRunningTurn = false,
+  } = input;
   const messages: Message[] = [];
   const toolBodies = new Map<string, StoredToolBody>();
   const images = new Map<string, StoredImage>();
-  const turnMeta = new Map<
-    string,
-    { status: TurnSummary['status']; startedAt?: string; completedAt?: string }
-  >();
-  let currentTurnId = 'turn-0';
+  const turnMeta = new Map<string, TurnMetaEntry>();
+  let currentTurnId = input.initialTurnId ?? 'turn-0';
+  if (input.initialTurnMeta) {
+    turnMeta.set(currentTurnId, { ...input.initialTurnMeta });
+  }
   let lastReplyModel: string | undefined;
-  let firstStepIndex: number | undefined;
-  let focus: TurnFocus | undefined;
-  let errorCursor = 0;
+  let firstStepIndex: number | undefined = input.initialFirstStepIndex;
+  let focus: TurnFocus | undefined = input.initialFocus;
+  let errorCursor = input.initialErrorCursor ?? 0;
 
   // Native error steps are absent from the JSONL; merge them by step index into
   // the turn they terminated. A later planner step in the same turn restores
@@ -282,8 +230,9 @@ export function buildSnapshotFromRows(
     }
   };
 
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
+  for (let localIdx = 0; localIdx < rows.length; localIdx++) {
+    const row = rows[localIdx];
+    const i = rowOffset + localIdx;
     if (firstStepIndex === undefined && typeof row.step_index === 'number') {
       firstStepIndex = row.step_index;
     }
@@ -412,12 +361,12 @@ export function buildSnapshotFromRows(
       if (calls.length > 0) {
         // Gather immediately following GENERIC tool outputs corresponding to this planner step.
         const genericOutputs: RawTranscriptRow[] = [];
-        let cursor = i + 1;
+        let cursor = localIdx + 1;
         while (cursor < rows.length && str(rows[cursor].type) === 'GENERIC') {
           genericOutputs.push(rows[cursor]);
           cursor++;
         }
-        i = cursor - 1;
+        localIdx = cursor - 1;
 
         let batchHasInterrupted = false;
         let batchHasRunning = false;
@@ -578,17 +527,52 @@ export function buildSnapshotFromRows(
       }
     }
   }
-  emitNativeErrors(Number.POSITIVE_INFINITY);
+
+  if (finalErrorCutoffStep !== undefined) {
+    emitNativeErrors(finalErrorCutoffStep);
+  }
+  if (closeTrailingRunningTurn) {
+    const trailingMeta = turnMeta.get(currentTurnId);
+    if (trailingMeta?.status === 'running') trailingMeta.status = 'completed';
+  }
+
+  return {
+    messages,
+    turnMeta,
+    toolBodies,
+    images,
+    focus,
+    lastReplyModel,
+    firstStepIndex,
+    errorCursor,
+  };
+}
+
+export function buildSnapshotFromRows(
+  nativeId: string,
+  rows: readonly RawTranscriptRow[],
+  revision: string,
+  bytes: number,
+  reuse?: SnapshotReuseIndex,
+  nativeErrors: readonly NativeErrorStep[] = [],
+): TranscriptSnapshot {
+  const projected = projectRowSegment({
+    nativeId,
+    rows,
+    nativeErrors,
+    finalErrorCutoffStep: Number.POSITIVE_INFINITY,
+    reuse,
+  });
 
   return {
     revision,
     bytes,
-    ...(focus && { focus }),
-    messages,
-    ranges: buildTurnRangesCached(messages, turnMeta, reuse?.ranges),
-    toolBodies,
-    images,
-    lastReplyModel,
-    ...(firstStepIndex !== undefined && { firstStepIndex }),
+    ...(projected.focus && { focus: projected.focus }),
+    messages: projected.messages,
+    ranges: buildTurnRangesCached(projected.messages, projected.turnMeta, reuse?.ranges),
+    toolBodies: projected.toolBodies,
+    images: projected.images,
+    lastReplyModel: projected.lastReplyModel,
+    ...(projected.firstStepIndex !== undefined && { firstStepIndex: projected.firstStepIndex }),
   };
 }

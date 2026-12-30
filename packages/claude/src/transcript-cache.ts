@@ -39,25 +39,39 @@ interface ParsedTranscriptCache {
   ctimeNs: bigint;
   /** Exact byte offset immediately after the last complete LF-terminated JSON line. */
   completeOffset: number;
+  /** Estimated V8 heap footprint in bytes for LRU accounting. */
+  estimatedBytes: number;
   /** Prefix fingerprint up to completeOffset to prove the file was purely appended. */
   prefix: PrefixFingerprint;
   segments: ParsedSegment[];
 }
 
+export const CLAUDE_PARSED_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+export const CLAUDE_MAX_CACHEABLE_RAW_BYTES = 48 * 1024 * 1024;
+const CLAUDE_HEAP_EXPANSION_FACTOR = 2.5;
+
+function estimateParsedMemoryBytes(rawBytes: number): number {
+  return Math.max(4096, Math.ceil(rawBytes * CLAUDE_HEAP_EXPANSION_FACTOR));
+}
+
 // Keep parsed segments only for a small handful of actively read transcripts with a
-// bounded idle TTL so live streaming sessions update incrementally in milliseconds
-// without pinning large transcripts in memory indefinitely.
+// strict memory ceiling and bounded idle TTL so live streaming sessions update
+// incrementally without pinning huge transcripts in the broker heap.
 const parsedCache = new LRUCache<string, ParsedTranscriptCache>({
   max: 4,
+  maxSize: CLAUDE_PARSED_CACHE_MAX_BYTES,
+  sizeCalculation: (entry) => entry.estimatedBytes,
   ttl: 90_000,
 });
 
 export function getClaudeParsedCacheStats(): {
   size: number;
+  calculatedSize: number;
   has: (path: string) => boolean;
 } {
   return {
     size: parsedCache.size,
+    calculatedSize: parsedCache.calculatedSize,
     has: (path: string) => parsedCache.peek(path) !== undefined,
   };
 }
@@ -162,6 +176,9 @@ async function loadSegments(
   bypassCache = false,
 ): Promise<readonly ParsedSegment[]> {
   const fileSize = Number(file.size);
+  const isOversized =
+    fileSize > CLAUDE_MAX_CACHEABLE_RAW_BYTES ||
+    estimateParsedMemoryBytes(fileSize) > CLAUDE_PARSED_CACHE_MAX_BYTES;
   const cached = bypassCache ? parsedCache.peek(file.path) : parsedCache.get(file.path);
   let baseSegments: ParsedSegment[] | undefined;
   let startOffset = 0;
@@ -172,6 +189,7 @@ async function loadSegments(
       file.mtimeNs === cached.mtimeNs &&
       file.ctimeNs === cached.ctimeNs
     ) {
+      if (isOversized && !bypassCache) parsedCache.delete(file.path);
       if (fileSize === cached.completeOffset) return cached.segments;
       if (cached.completeOffset > 0 && fileSize > cached.completeOffset) {
         baseSegments = cloneSegments(cached.segments);
@@ -199,6 +217,12 @@ async function loadSegments(
     }
   }
 
+  // Evict any prior cache entry as soon as the file crosses the size ceiling,
+  // even when newly appended bytes have no trailing LF (`completeRecords.length === 0`).
+  if (isOversized && !bypassCache) {
+    parsedCache.delete(file.path);
+  }
+
   const completeRecords: TranscriptRecord[] = [];
   const trailingRecords: TranscriptRecord[] = [];
   let completeOffset = startOffset;
@@ -220,29 +244,35 @@ async function loadSegments(
       if (!bypassCache) parsedCache.delete(file.path);
       throw error;
     }
-    if (!bypassCache) {
-      const handle = await open(file.path, 'r');
-      try {
-        const before = await handle.stat({ bigint: true });
-        if (sameRevision(before, file)) {
-          const prefix = await capturePrefixFingerprint(handle, completeOffset);
-          const after = await handle.stat({ bigint: true });
-          if (prefix && sameRevision(after, file)) {
-            parsedCache.set(file.path, {
-              id,
-              dev: file.dev,
-              ino: file.ino,
-              size: file.size,
-              mtimeNs: file.mtimeNs,
-              ctimeNs: file.ctimeNs,
-              completeOffset,
-              prefix,
-              segments,
-            });
+    if (!bypassCache && !isOversized) {
+      const estimatedBytes = estimateParsedMemoryBytes(completeOffset);
+      if (estimatedBytes > CLAUDE_PARSED_CACHE_MAX_BYTES) {
+        parsedCache.delete(file.path);
+      } else {
+        const handle = await open(file.path, 'r');
+        try {
+          const before = await handle.stat({ bigint: true });
+          if (sameRevision(before, file)) {
+            const prefix = await capturePrefixFingerprint(handle, completeOffset);
+            const after = await handle.stat({ bigint: true });
+            if (prefix && sameRevision(after, file)) {
+              parsedCache.set(file.path, {
+                id,
+                dev: file.dev,
+                ino: file.ino,
+                size: file.size,
+                mtimeNs: file.mtimeNs,
+                ctimeNs: file.ctimeNs,
+                completeOffset,
+                estimatedBytes,
+                prefix,
+                segments,
+              });
+            }
           }
+        } finally {
+          await handle.close();
         }
-      } finally {
-        await handle.close();
       }
     }
   }

@@ -222,6 +222,15 @@ export function hasOutstandingInputs(rpc: CodexRpc): boolean {
   return (outstanding.get(rpc)?.size ?? 0) > 0;
 }
 
+export function hasOutstandingInputsForThread(rpc: CodexRpc, threadId: string): boolean {
+  const inputs = outstanding.get(rpc);
+  if (!inputs || inputs.size === 0) return false;
+  for (const req of inputs.values()) {
+    if (req.params.threadId === threadId) return true;
+  }
+  return false;
+}
+
 /** A stdio owner receives requests directly. Rejoining it on each read would replay
  * those requests into its own change stream and continuously trigger more reads. */
 export function observeInputs(rpc: CodexRpc) {

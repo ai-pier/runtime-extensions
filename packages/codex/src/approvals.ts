@@ -51,6 +51,15 @@ export function hasOutstandingApprovals(rpc: CodexRpc): boolean {
   return (outstandingApprovals.get(rpc)?.size ?? 0) > 0;
 }
 
+export function hasOutstandingApprovalsForThread(rpc: CodexRpc, threadId: string): boolean {
+  const approvals = outstandingApprovals.get(rpc);
+  if (!approvals || approvals.size === 0) return false;
+  for (const req of approvals.values()) {
+    if (requestThreadId(req) === threadId) return true;
+  }
+  return false;
+}
+
 export function observeApprovals(rpc: CodexRpc) {
   if (rpc.openObserver || !rpc.observe || !rpc.respond || outstandingApprovals.has(rpc)) return;
   const approvals = new Map<string | number, ParsedApprovalRequest>();

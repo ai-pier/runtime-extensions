@@ -5,7 +5,131 @@ import type {
   DshPermissionRequestParams,
   DshSessionUpdateParams,
 } from './acp-protocol.ts';
-import type { LiveSessionState } from './live-projection.ts';
+import type { LiveAssistantEntry, LiveSessionState, LiveTurnState } from './live-projection.ts';
+
+/** Coalesce bursty `agent_message_chunk` full-text liveText publishes into ~25 fps frames. */
+export const DEFAULT_CHUNK_THROTTLE_MS = 40;
+
+interface PendingTextPublish {
+  nativeId: string;
+  turnId: string;
+  observerId: string;
+  item: LiveAssistantEntry;
+}
+
+interface TurnChunkThrottleState {
+  session: LiveSessionState;
+  publish: (change: NativeChange) => void;
+  pending: Map<string, PendingTextPublish>;
+  timer?: ReturnType<typeof setTimeout>;
+  lastPublishedAt: number;
+  restoreApprovalsSet?: () => void;
+}
+
+const turnThrottleStates = new WeakMap<LiveTurnState, TurnChunkThrottleState>();
+const sessionActiveTurn = new WeakMap<LiveSessionState, LiveTurnState>();
+
+function emitLiveText(publish: (change: NativeChange) => void, entry: PendingTextPublish): void {
+  publish({
+    nativeId: entry.nativeId,
+    scope: 'messages',
+    changedTurn: entry.turnId,
+    liveText: {
+      turnId: entry.turnId,
+      itemId: entry.item.id,
+      observerId: entry.observerId,
+      fromStart: true,
+      text: entry.item.text,
+      ...(entry.item.phase && { phase: entry.item.phase }),
+    },
+  });
+}
+
+function isLiveSessionState(value: LiveTurnState | LiveSessionState): value is LiveSessionState {
+  return 'nativeId' in value && 'completedTurns' in value;
+}
+
+/**
+ * Flush pending throttled `agent_message_chunk` frames queued for `target`
+ * (either a `LiveTurnState` or a `LiveSessionState`) and cancel its pending timer.
+ * Bound strictly per object instance via WeakMap with zero shared sessionId maps.
+ */
+export function flushPendingLiveText(
+  target: LiveTurnState | LiveSessionState | undefined,
+  detach = false,
+): void {
+  if (!target) return;
+  const turn = isLiveSessionState(target)
+    ? (target.activeTurn ?? sessionActiveTurn.get(target))
+    : target;
+  if (!turn) return;
+  const state = turnThrottleStates.get(turn);
+  if (!state) return;
+  if (state.timer !== undefined) {
+    clearTimeout(state.timer);
+    state.timer = undefined;
+  }
+  if (state.pending.size > 0) {
+    const entries = [...state.pending.values()];
+    state.pending.clear();
+    state.lastPublishedAt = Date.now();
+    for (const entry of entries) {
+      emitLiveText(state.publish, entry);
+    }
+  }
+  if (detach) {
+    state.restoreApprovalsSet?.();
+    state.restoreApprovalsSet = undefined;
+    if (sessionActiveTurn.get(state.session) === turn) {
+      sessionActiveTurn.delete(state.session);
+    }
+    turnThrottleStates.delete(turn);
+  }
+}
+
+function getOrCreateThrottleState(
+  session: LiveSessionState,
+  turn: LiveTurnState,
+  publish: (change: NativeChange) => void,
+): TurnChunkThrottleState {
+  let state = turnThrottleStates.get(turn);
+  if (!state) {
+    state = {
+      session,
+      publish,
+      pending: new Map(),
+      lastPublishedAt: 0,
+    };
+    turnThrottleStates.set(turn, state);
+    sessionActiveTurn.set(session, turn);
+    // Intercept `turn.approvals.set` on this exact `LiveTurnState` instance so the
+    // production `enqueuePermissionRequest` path flushes buffered text synchronously
+    // right before publishing an approval notification — with zero cross-session bleed.
+    if (turn.approvals && typeof turn.approvals.set === 'function') {
+      const originalSet = turn.approvals.set;
+      turn.approvals.set = function wrappedApprovalsSet(key, value) {
+        flushPendingLiveText(turn);
+        return originalSet.call(this, key, value);
+      };
+      state.restoreApprovalsSet = () => {
+        if (turn.approvals.set !== originalSet) {
+          turn.approvals.set = originalSet;
+        }
+      };
+    }
+    if (typeof turn.resolveCompletion === 'function') {
+      const originalResolve = turn.resolveCompletion;
+      turn.resolveCompletion = () => {
+        flushPendingLiveText(turn, true);
+        originalResolve();
+      };
+    }
+  } else {
+    state.publish = publish;
+    sessionActiveTurn.set(session, turn);
+  }
+  return state;
+}
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -38,7 +162,9 @@ export function buildApprovalCard(
   params: DshPermissionRequestParams,
   cwd: string,
   toolNameHint?: string,
+  session?: LiveSessionState,
 ): { card: Approval; optionFor: Partial<Record<Decision, string>> } {
+  if (session) flushPendingLiveText(session);
   const onceId = pickPermissionOption(params.options, ['allow_once'], /allow|accept|approve/i);
   const declineId = pickPermissionOption(
     params.options,
@@ -91,11 +217,16 @@ export function applyLiveSessionUpdate(
   observerId: string,
   publish: (change: NativeChange) => void,
   onCatalogUpdate: (options: DshConfigOption[]) => void,
+  throttleMs = DEFAULT_CHUNK_THROTTLE_MS,
 ): void {
   const update = params.update;
   const kind = update.sessionUpdate;
   const now = new Date().toISOString();
   session.updatedAt = now;
+
+  if (kind !== 'agent_message_chunk' && session.activeTurn) {
+    flushPendingLiveText(session.activeTurn);
+  }
 
   if (kind === 'config_option_update' && Array.isArray(update.configOptions)) {
     const parsed: DshConfigOption[] = [];
@@ -154,19 +285,34 @@ export function applyLiveSessionUpdate(
     // Stream exclusively through turn-anchored liveText (same contract as Codex):
     // turn-anchored items retire cleanly both via native messageId match mid-turn
     // and via canonical turnId terminal status once the turn settles.
-    publish({
+    const pendingEntry: PendingTextPublish = {
       nativeId: session.nativeId,
-      scope: 'messages',
-      changedTurn: activeTurnId,
-      liveText: {
-        turnId: activeTurnId,
-        itemId: item.id,
-        observerId,
-        fromStart: true,
-        text: item.text,
-        ...(item.phase && { phase: item.phase }),
-      },
-    });
+      turnId: activeTurnId,
+      observerId,
+      item,
+    };
+    if (throttleMs <= 0) {
+      emitLiveText(publish, pendingEntry);
+      return;
+    }
+    const throttle = getOrCreateThrottleState(session, turn, publish);
+    const nowMs = Date.now();
+    const elapsed = nowMs - throttle.lastPublishedAt;
+    if (throttle.timer === undefined && throttle.pending.size === 0 && elapsed >= throttleMs) {
+      throttle.lastPublishedAt = nowMs;
+      emitLiveText(publish, pendingEntry);
+      return;
+    }
+    throttle.pending.set(item.id, pendingEntry);
+    if (throttle.timer === undefined) {
+      const delay = Math.max(1, throttleMs - elapsed);
+      const timer = setTimeout(() => {
+        throttle.timer = undefined;
+        flushPendingLiveText(turn);
+      }, delay);
+      timer.unref?.();
+      throttle.timer = timer;
+    }
     return;
   }
 

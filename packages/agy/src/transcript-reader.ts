@@ -2,33 +2,40 @@ import { type BigIntStats } from 'node:fs';
 import { open, stat as defaultStat, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { LRUCache } from 'lru-cache';
-import { PierError, type Message } from '@ai-pier/core';
-import type { StoredToolBody, TranscriptSnapshot } from '@ai-pier/adapter-acp/core';
+import { PierError } from '@ai-pier/core';
+import type { TranscriptSnapshot } from '@ai-pier/adapter-acp/core';
 import {
   capturePrefixFingerprint,
   verifyPrefixFingerprint,
   type PrefixFingerprint,
 } from './prefix-fingerprint.ts';
+import { buildSnapshotFromRows, type RawTranscriptRow } from './transcript.ts';
 import {
-  buildSnapshotFromRows,
-  type CachedTurnRange,
-  type RawTranscriptRow,
-  type SnapshotReuseIndex,
-} from './transcript.ts';
+  appendRowsToIncrementalProjection,
+  createIncrementalProjection,
+  materializeIncrementalSnapshot,
+  type IncrementalProjectionState,
+} from './transcript-incremental.ts';
 import { readNativeErrorSteps, type NativeErrorSet } from './native-errors.ts';
 
 const READ_CHUNK_BYTES = 2 * 1024 * 1024;
 const CACHE_IDLE_TTL_MS = 5 * 60_000;
 const EMPTY_BUFFER = Buffer.alloc(0);
 
-// `bytes` proxies source-file size; cached DTOs share object identity with the
-// BuildState reuse maps, so the retained heap is far smaller than this proxy.
-// The bound must exceed multiple large real transcripts (~60 MB observed) so
-// switching across sessions does not thrash cold rebuilds.
+export const AGY_TRANSCRIPT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const AGY_HEAP_EXPANSION_FACTOR = 2.5;
+
+function estimateTranscriptMemoryBytes(rawBytes: number): number {
+  return Math.max(4096, Math.ceil(rawBytes * AGY_HEAP_EXPANSION_FACTOR));
+}
+
+// Bound both snapshot and incremental build caches by estimated V8 heap bytes
+// (raw file size * 2.5x object expansion) so large transcripts never pin hundreds
+// of megabytes in the broker process.
 const snapshots = new LRUCache<string, TranscriptSnapshot>({
   max: 32,
-  maxSize: 256 * 1024 * 1024,
-  sizeCalculation: (snapshot) => Math.max(1024, snapshot.bytes),
+  maxSize: AGY_TRANSCRIPT_CACHE_MAX_BYTES,
+  sizeCalculation: (snapshot) => estimateTranscriptMemoryBytes(snapshot.bytes),
   ttl: CACHE_IDLE_TTL_MS,
   updateAgeOnGet: true,
 });
@@ -58,12 +65,18 @@ export function peekCachedTranscriptSnapshot(
 export function getAgyTranscriptCacheStats(): {
   snapshots: number;
   buildStates: number;
+  snapshotsBytes: number;
+  buildStatesBytes: number;
   hasSnapshot: (filePath: string) => boolean;
+  hasBuildState: (filePath: string) => boolean;
 } {
   return {
     snapshots: snapshots.size,
     buildStates: buildStates.size,
+    snapshotsBytes: snapshots.calculatedSize,
+    buildStatesBytes: buildStates.calculatedSize,
     hasSnapshot: (filePath: string) => snapshots.peek(filePath) !== undefined,
+    hasBuildState: (filePath: string) => buildStates.peek(filePath) !== undefined,
   };
 }
 
@@ -83,15 +96,16 @@ function enqueueFileRead<T>(filePath: string, task: () => Promise<T>): Promise<T
 
 /**
  * Incremental build state per transcript file. The JSONL is append-only and a
- * row's position is stable, so parsed rows are retained and only newly appended
- * bytes are decoded. `messages`/`bodies` memoize constructed DTOs by a source
- * position key, letting unchanged messages keep object identity across
- * revisions (the daemon's digest memo then hashes each stable snapshot once).
+ * row's position is stable, so completed prefix turns are frozen into immutable
+ * projected DTOs and only newly appended bytes + the trailing active turn are
+ * re-projected on each update.
  */
 interface BuildState {
-  rows: RawTranscriptRow[];
+  projection: IncrementalProjectionState;
   /** Byte offset up to which the file has been read. */
   size: number;
+  /** Estimated V8 heap footprint in bytes for LRU accounting. */
+  estimatedBytes: number;
   dev: bigint;
   ino: bigint;
   mtimeNs: bigint;
@@ -101,30 +115,34 @@ interface BuildState {
   pendingBytes: Buffer;
   /** A LF-terminated line failed to parse and a following line appeared. */
   badLine: boolean;
-  messages: Map<string, Message>;
-  bodies: Map<string, StoredToolBody>;
-  ranges: Map<string, CachedTurnRange>;
 }
 
 const buildStates = new LRUCache<string, BuildState>({
   max: 12,
+  maxSize: AGY_TRANSCRIPT_CACHE_MAX_BYTES,
+  sizeCalculation: (state) => state.estimatedBytes,
   ttl: CACHE_IDLE_TTL_MS,
   updateAgeOnGet: true,
 });
 
-function createBuildState(dev: bigint, ino: bigint, mtimeNs: bigint, ctimeNs: bigint): BuildState {
+function createBuildState(
+  nativeId: string,
+  errorsRevision: string,
+  dev: bigint,
+  ino: bigint,
+  mtimeNs: bigint,
+  ctimeNs: bigint,
+): BuildState {
   return {
-    rows: [],
+    projection: createIncrementalProjection(nativeId, errorsRevision),
     size: 0,
+    estimatedBytes: 4096,
     dev,
     ino,
     mtimeNs,
     ctimeNs,
     pendingBytes: EMPTY_BUFFER,
     badLine: false,
-    messages: new Map(),
-    bodies: new Map(),
-    ranges: new Map(),
   };
 }
 
@@ -163,21 +181,27 @@ function isAsciiBlank(buf: Buffer): boolean {
   return true;
 }
 
-function ingestCompleteLine(state: BuildState, rawBuf: Buffer): void {
+interface LineParseSink {
+  pendingBytes: Buffer;
+  badLine: boolean;
+  rows: RawTranscriptRow[];
+}
+
+function ingestCompleteLine(sink: LineParseSink, rawBuf: Buffer): void {
   const len =
     rawBuf.length > 0 && rawBuf[rawBuf.length - 1] === 0x0d ? rawBuf.length - 1 : rawBuf.length;
   const lineBuf = len === rawBuf.length ? rawBuf : rawBuf.subarray(0, len);
   if (isAsciiBlank(lineBuf)) return;
   const line = lineBuf.toString('utf8');
   if (!line.trim()) return;
-  if (state.badLine) throw corruptHistory();
+  if (sink.badLine) throw corruptHistory();
   const record = parseRecord(line);
   if (record === undefined) {
-    state.badLine = true;
+    sink.badLine = true;
     return;
   }
-  state.badLine = false;
-  if (record) state.rows.push(record);
+  sink.badLine = false;
+  if (record) sink.rows.push(record);
 }
 
 /**
@@ -186,34 +210,32 @@ function ingestCompleteLine(state: BuildState, rawBuf: Buffer): void {
  * bytes across chunks preserves split multibyte characters without assembling
  * whole-file strings.
  */
-function ingestBuffer(state: BuildState, chunk: Buffer): void {
+function ingestBuffer(sink: LineParseSink, chunk: Buffer): void {
   if (chunk.length === 0) return;
   let start = 0;
   const firstNl = chunk.indexOf(0x0a, 0);
   if (firstNl === -1) {
-    state.pendingBytes =
-      state.pendingBytes.length > 0
-        ? Buffer.concat([state.pendingBytes, chunk])
-        : Buffer.from(chunk);
+    sink.pendingBytes =
+      sink.pendingBytes.length > 0 ? Buffer.concat([sink.pendingBytes, chunk]) : Buffer.from(chunk);
     return;
   }
-  if (state.pendingBytes.length > 0) {
-    const combined = Buffer.concat([state.pendingBytes, chunk.subarray(0, firstNl)]);
-    state.pendingBytes = EMPTY_BUFFER;
-    ingestCompleteLine(state, combined);
+  if (sink.pendingBytes.length > 0) {
+    const combined = Buffer.concat([sink.pendingBytes, chunk.subarray(0, firstNl)]);
+    sink.pendingBytes = EMPTY_BUFFER;
+    ingestCompleteLine(sink, combined);
   } else {
-    ingestCompleteLine(state, chunk.subarray(0, firstNl));
+    ingestCompleteLine(sink, chunk.subarray(0, firstNl));
   }
   start = firstNl + 1;
 
   while (start < chunk.length) {
     const nl = chunk.indexOf(0x0a, start);
     if (nl === -1) break;
-    ingestCompleteLine(state, chunk.subarray(start, nl));
+    ingestCompleteLine(sink, chunk.subarray(start, nl));
     start = nl + 1;
   }
   if (start < chunk.length) {
-    state.pendingBytes = Buffer.from(chunk.subarray(start));
+    sink.pendingBytes = Buffer.from(chunk.subarray(start));
   }
 }
 
@@ -222,33 +244,33 @@ function ingestBuffer(state: BuildState, chunk: Buffer): void {
  * Mirrors whole-file tolerance: a parse failure is tolerated only while it is
  * the final line; a complete JSON object without a trailing LF is accepted early.
  */
-function finishPendingLine(state: BuildState): void {
-  if (state.pendingBytes.length === 0) return;
-  const tail = state.pendingBytes.toString('utf8');
+function finishPendingLine(sink: LineParseSink): void {
+  if (sink.pendingBytes.length === 0) return;
+  const tail = sink.pendingBytes.toString('utf8');
   if (tail.trim()) {
-    if (state.badLine) throw corruptHistory();
+    if (sink.badLine) throw corruptHistory();
     const record = parseRecord(stripCr(tail));
     if (record === undefined) {
       // The owner may still be flushing the final line or a split UTF-8 codepoint.
-      state.badLine = false;
+      sink.badLine = false;
       return;
     }
-    state.pendingBytes = EMPTY_BUFFER;
-    state.badLine = false;
-    if (record) state.rows.push(record);
+    sink.pendingBytes = EMPTY_BUFFER;
+    sink.badLine = false;
+    if (record) sink.rows.push(record);
     return;
   }
-  state.pendingBytes = EMPTY_BUFFER;
+  sink.pendingBytes = EMPTY_BUFFER;
 }
 
-async function readHandleRangeIntoState(
+async function readHandleRangeIntoSink(
   handle: FileHandle,
   start: number,
   endExclusive: number,
-  state: BuildState,
-): Promise<boolean> {
+  sink: LineParseSink,
+): Promise<{ complete: boolean; endPos: number }> {
   const remaining = endExclusive - start;
-  if (remaining <= 0) return true;
+  if (remaining <= 0) return { complete: true, endPos: start };
   const chunkSize = Math.min(READ_CHUNK_BYTES, remaining);
   const readBuf = Buffer.allocUnsafe(chunkSize);
   let pos = start;
@@ -256,16 +278,14 @@ async function readHandleRangeIntoState(
     const toRead = Math.min(chunkSize, endExclusive - pos);
     const { bytesRead } = await handle.read(readBuf, 0, toRead, pos);
     if (bytesRead === 0) {
-      finishPendingLine(state);
-      state.size = pos;
-      return false;
+      finishPendingLine(sink);
+      return { complete: false, endPos: pos };
     }
     pos += bytesRead;
-    ingestBuffer(state, readBuf.subarray(0, bytesRead));
+    ingestBuffer(sink, readBuf.subarray(0, bytesRead));
   }
-  finishPendingLine(state);
-  state.size = pos;
-  return true;
+  finishPendingLine(sink);
+  return { complete: true, endPos: pos };
 }
 
 async function readRevision(
@@ -297,6 +317,14 @@ async function readRevision(
   if (cached?.revision === revision) return cached;
 
   const bytes = Number(info.size);
+  const estimatedBytes = estimateTranscriptMemoryBytes(bytes);
+  const cacheable = estimatedBytes <= AGY_TRANSCRIPT_CACHE_MAX_BYTES;
+  if (!cacheable) {
+    buildStates.delete(filePath);
+    snapshots.delete(filePath);
+    return readRevisionUncached(filePath, nativeId, info, revision, readTailImpl, errors);
+  }
+
   let state = buildStates.get(filePath);
   const sameSizeModified =
     state !== undefined &&
@@ -307,19 +335,35 @@ async function readRevision(
     state.dev !== info.dev ||
     state.ino !== info.ino ||
     bytes < state.size ||
-    sameSizeModified
+    sameSizeModified ||
+    state.projection.nativeId !== nativeId ||
+    state.projection.errorsRevision !== errors.revision
   ) {
-    state = createBuildState(info.dev, info.ino, info.mtimeNs, info.ctimeNs);
-    buildStates.set(filePath, state);
+    state = createBuildState(
+      nativeId,
+      errors.revision,
+      info.dev,
+      info.ino,
+      info.mtimeNs,
+      info.ctimeNs,
+    );
   }
 
   let readComplete = true;
+  const newRows: RawTranscriptRow[] = [];
   if (bytes > state.size) {
+    const sink: LineParseSink = {
+      pendingBytes: state.pendingBytes,
+      badLine: state.badLine,
+      rows: newRows,
+    };
     try {
       if (readTailImpl) {
         const buffer = await readTailImpl(filePath, state.size, bytes - 1);
-        ingestBuffer(state, buffer);
-        finishPendingLine(state);
+        ingestBuffer(sink, buffer);
+        finishPendingLine(sink);
+        state.pendingBytes = sink.pendingBytes;
+        state.badLine = sink.badLine;
         state.size = bytes;
         state.mtimeNs = info.mtimeNs;
         state.ctimeNs = info.ctimeNs;
@@ -331,15 +375,28 @@ async function readRevision(
             const prefixIntact =
               state.prefix !== undefined && (await verifyPrefixFingerprint(handle, state.prefix));
             if (!prefixIntact) {
-              state = createBuildState(info.dev, info.ino, info.mtimeNs, info.ctimeNs);
-              buildStates.set(filePath, state);
+              state = createBuildState(
+                nativeId,
+                errors.revision,
+                info.dev,
+                info.ino,
+                info.mtimeNs,
+                info.ctimeNs,
+              );
+              sink.pendingBytes = EMPTY_BUFFER;
+              sink.badLine = false;
+              newRows.length = 0;
             }
           }
-          readComplete = await readHandleRangeIntoState(handle, state.size, bytes, state);
+          const result = await readHandleRangeIntoSink(handle, state.size, bytes, sink);
+          readComplete = result.complete;
+          state.pendingBytes = sink.pendingBytes;
+          state.badLine = sink.badLine;
+          state.size = result.endPos;
           if (readComplete) {
             state.mtimeNs = info.mtimeNs;
             state.ctimeNs = info.ctimeNs;
-            state.prefix = await capturePrefixFingerprint(handle, state.size);
+            state.prefix = await capturePrefixFingerprint(handle, state.size, state.prefix);
           }
         } finally {
           await handle.close();
@@ -354,19 +411,10 @@ async function readRevision(
     buildStates.delete(filePath);
   }
 
-  const reuse: SnapshotReuseIndex = {
-    messages: state.messages,
-    bodies: state.bodies,
-    ranges: state.ranges,
-  };
-  const snapshot = buildSnapshotFromRows(
-    nativeId,
-    state.rows,
-    revision,
-    bytes,
-    reuse,
-    errors.steps,
-  );
+  if (newRows.length > 0) {
+    appendRowsToIncrementalProjection(state.projection, newRows, errors.steps);
+  }
+  const snapshot = materializeIncrementalSnapshot(state.projection, revision, bytes, errors.steps);
 
   const current = await statImpl(filePath, { bigint: true }).catch(
     (error: NodeJS.ErrnoException) => {
@@ -378,6 +426,8 @@ async function readRevision(
     ? `${current.dev}:${current.ino}:${current.size}:${current.mtimeNs}:${current.ctimeNs}`
     : undefined;
   if (readComplete && currentFileRevision === fileRevision) {
+    state.estimatedBytes = estimatedBytes;
+    buildStates.set(filePath, state);
     snapshots.set(filePath, snapshot);
   } else {
     // Any concurrent mutation (including a rewrite followed by an append) could
@@ -397,21 +447,24 @@ async function readRevisionUncached(
   errors: NativeErrorSet,
 ): Promise<TranscriptSnapshot> {
   const bytes = Number(info.size);
-  const state = createBuildState(info.dev, info.ino, info.mtimeNs, info.ctimeNs);
+  const sink: LineParseSink = {
+    pendingBytes: EMPTY_BUFFER,
+    badLine: false,
+    rows: [],
+  };
   if (readTailImpl) {
     const buffer = await readTailImpl(filePath, 0, bytes - 1);
-    ingestBuffer(state, buffer);
-    finishPendingLine(state);
-    state.size = bytes;
+    ingestBuffer(sink, buffer);
+    finishPendingLine(sink);
   } else {
     const handle = await open(filePath, 'r');
     try {
-      await readHandleRangeIntoState(handle, 0, bytes, state);
+      await readHandleRangeIntoSink(handle, 0, bytes, sink);
     } finally {
       await handle.close();
     }
   }
-  return buildSnapshotFromRows(nativeId, state.rows, revision, bytes, undefined, errors.steps);
+  return buildSnapshotFromRows(nativeId, sink.rows, revision, bytes, undefined, errors.steps);
 }
 
 export async function readTranscriptSnapshot(

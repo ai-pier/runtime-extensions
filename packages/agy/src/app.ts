@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
@@ -223,6 +224,10 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         if (!stored) continue;
         if (!turnObserver.hasColdStartBaseline()) {
           await turnObserver.seedColdStart(stored);
+        } else {
+          const liveIds = new Set(stored.map((s) => s.nativeId));
+          for (const createdId of createdSessions.keys()) liveIds.add(createdId);
+          turnObserver.pruneKnownSessions(liveIds, (id) => existsSync(join(profile, 'brain', id)));
         }
         const children = await loadActiveChildren();
         const waitByParent = new Map(

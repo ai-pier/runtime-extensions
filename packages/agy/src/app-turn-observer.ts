@@ -414,6 +414,13 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
     lifecycle.seedSessionBaseline(nativeId, baseSnapshot);
   }
 
+  function pruneKnownSessions(
+    existingIds: ReadonlySet<string>,
+    isStillPresentOnDisk?: (nativeId: string) => boolean,
+  ): void {
+    lifecycle.pruneKnownSessions(existingIds, isStillPresentOnDisk);
+  }
+
   function prepareCreateBaseline(nativeId: string): void {
     bumpGeneration(nativeId);
     lifecycle.seedEmptyBaseline(nativeId);
@@ -453,6 +460,7 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
     seedColdStart,
     prepareSendBaseline,
     prepareCreateBaseline,
+    pruneKnownSessions,
     notifySubmitted,
     handleObservedFileChange,
     handleSummaryChanged,

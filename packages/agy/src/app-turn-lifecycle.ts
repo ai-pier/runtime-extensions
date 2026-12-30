@@ -1,8 +1,10 @@
+import { LRUCache } from 'lru-cache';
 import type { Activity, Message, NativeTransition } from '@ai-pier/core';
 import { isNativeSessionRunning } from './app-overlay.ts';
 import type { StoredSession, TranscriptSnapshot, TurnRange } from './store.ts';
 
 export const MAX_TRACKED_LIFECYCLE_SESSIONS = 2048;
+export const MAX_COLD_WATERMARK_SESSIONS = 8192;
 
 const BLOCKING_NATIVE_STATUS_PATTERN =
   /(?:RUNNING|WAITING|APPROVAL|INPUT|PENDING|IN_PROGRESS|GENERATING|EXECUTING)/;
@@ -65,6 +67,7 @@ export interface ReconcileTurnInput {
 
 export interface AppTurnLifecycleOptions {
   maxSessions?: number;
+  maxColdWatermarks?: number;
 }
 
 function isPendingTurnId(turnId: string): boolean {
@@ -76,14 +79,6 @@ export function parseTurnNumber(turnId: string): number | undefined {
   if (!match) return undefined;
   const value = Number(match[1]);
   return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-}
-
-function trimBoundedMap<K, V>(map: Map<K, V>, maxSize: number): void {
-  if (map.size <= maxSize) return;
-  for (const key of map.keys()) {
-    map.delete(key);
-    if (map.size <= maxSize) break;
-  }
 }
 
 export function isNativeStatusActive(nativeStatus?: string): boolean {
@@ -272,14 +267,35 @@ function toWatermarkSeed(state: SessionLifecycleState): SessionWatermarkSeed {
 
 export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
   const maxSessions = options.maxSessions ?? MAX_TRACKED_LIFECYCLE_SESSIONS;
+  const maxColdWatermarks = Math.max(1, options.maxColdWatermarks ?? MAX_COLD_WATERMARK_SESSIONS);
   /** Bounded hot LRU of active lifecycle states. */
   const states = new Map<string, SessionLifecycleState>();
   /**
-   * Unbounded-by-LRU lightweight watermark catalog for existing cold-start sessions.
-   * Never evicted by `maxSessions` or transient summary omissions so existing
-   * sessions never degrade into empty new sessions and replay history; cleared on clear().
+   * Compact scalar baseline retained strictly for sessions evicted from the
+   * bounded `coldWatermarks` LRU. Preserves exact per-session turn boundaries so:
+   * - untouched evicted sessions emit 0 historical replays;
+   * - evicted sessions that gained a new turn before first re-read emit that new turn;
+   * - brand-new external sessions created after cold start are absent from this map
+   *   and still emit their first turn normally.
+   * Pruned whenever `pruneKnownSessions()` observes removed sessions from the catalog.
    */
-  const coldWatermarks = new Map<string, SessionWatermarkSeed>();
+  const evictedColdBaselines = new Map<string, SessionWatermarkSeed>();
+  const coldWatermarks = new LRUCache<string, SessionWatermarkSeed>({
+    max: maxColdWatermarks,
+    dispose: (value, key, reason) => {
+      if (reason === 'evict') {
+        evictedColdBaselines.set(key, {
+          watermarkTurnNumber: value.watermarkTurnNumber,
+          ...(value.watermarkRangeCount !== undefined && {
+            watermarkRangeCount: value.watermarkRangeCount,
+          }),
+          ...(value.watermarkTailId !== undefined && { watermarkTailId: value.watermarkTailId }),
+          ...(value.lastTerminalTurn && { lastTerminalTurn: value.lastTerminalTurn }),
+          ...(value.pendingColdTail && { pendingColdTail: value.pendingColdTail }),
+        });
+      }
+    },
+  });
   /** Existing sessions whose cold-start transcript was unreadable/corrupt (deferred). */
   const deferredBaselines = new Set<string>();
   let coldStartReady = false;
@@ -295,9 +311,31 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     state.seeded = true;
   }
 
+  function hasDurableWatermark(state: SessionLifecycleState): boolean {
+    return (
+      state.watermarkTurnNumber >= 0 ||
+      state.watermarkRangeCount > 0 ||
+      state.watermarkTailId !== undefined ||
+      state.lastTerminalTurn !== undefined ||
+      state.pendingColdTail !== undefined
+    );
+  }
+
   function syncColdWatermark(nativeId: string, state: SessionLifecycleState): void {
-    if (coldWatermarks.has(nativeId)) {
+    if (coldWatermarks.has(nativeId) || hasDurableWatermark(state)) {
+      evictedColdBaselines.delete(nativeId);
       coldWatermarks.set(nativeId, toWatermarkSeed(state));
+    }
+  }
+
+  function trimHotStates(): void {
+    if (states.size <= maxSessions) return;
+    for (const [evictedId, evictedState] of states) {
+      if (evictedState.seeded && hasDurableWatermark(evictedState)) {
+        syncColdWatermark(evictedId, evictedState);
+      }
+      states.delete(evictedId);
+      if (states.size <= maxSessions) break;
     }
   }
 
@@ -318,9 +356,16 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     const durableSeed = coldWatermarks.get(nativeId);
     if (durableSeed) {
       applySeed(state, durableSeed);
+    } else {
+      const evictedSeed = evictedColdBaselines.get(nativeId);
+      if (evictedSeed) {
+        evictedColdBaselines.delete(nativeId);
+        applySeed(state, evictedSeed);
+        coldWatermarks.set(nativeId, evictedSeed);
+      }
     }
     states.set(nativeId, state);
-    trimBoundedMap(states, maxSessions);
+    trimHotStates();
     return state;
   }
 
@@ -354,6 +399,7 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
   ): void {
     for (const [nativeId, seed] of entries) {
       deferredBaselines.delete(nativeId);
+      evictedColdBaselines.delete(nativeId);
       if (!coldWatermarks.has(nativeId)) {
         coldWatermarks.set(nativeId, seed);
       }
@@ -364,7 +410,11 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     }
     if (deferredIds) {
       for (const nativeId of deferredIds) {
-        if (!coldWatermarks.has(nativeId) && !states.get(nativeId)?.seeded) {
+        if (
+          !coldWatermarks.has(nativeId) &&
+          !evictedColdBaselines.has(nativeId) &&
+          !states.get(nativeId)?.seeded
+        ) {
           deferredBaselines.add(nativeId);
         }
       }
@@ -379,6 +429,7 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     const state = touchState(nativeId);
     if (state.seeded) return;
     const wasDeferred = deferredBaselines.delete(nativeId);
+    evictedColdBaselines.delete(nativeId);
     const seed = extractWatermarkSeedFromSnapshot(baseSnapshot, true);
     applySeed(state, seed);
     if (wasDeferred || coldWatermarks.has(nativeId)) {
@@ -390,7 +441,25 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     const state = touchState(nativeId);
     if (state.seeded) return;
     deferredBaselines.delete(nativeId);
+    evictedColdBaselines.delete(nativeId);
     applySeed(state, { watermarkTurnNumber: -1, watermarkRangeCount: 0 });
+  }
+
+  /**
+   * Reclaim compact baselines in `evictedColdBaselines` for sessions that have
+   * been removed. Never drops `coldWatermarks` or `deferredBaselines` so a
+   * transient summary DB omission cannot cause historical turn replays.
+   */
+  function pruneKnownSessions(
+    existingIds: ReadonlySet<string>,
+    isStillPresentOnDisk?: (nativeId: string) => boolean,
+  ): void {
+    if (evictedColdBaselines.size === 0) return;
+    for (const nativeId of evictedColdBaselines.keys()) {
+      if (existingIds.has(nativeId)) continue;
+      if (isStillPresentOnDisk?.(nativeId)) continue;
+      evictedColdBaselines.delete(nativeId);
+    }
   }
 
   function reconcile(input: ReconcileTurnInput): NativeTransition[] {
@@ -505,6 +574,7 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
   function clear(): void {
     states.clear();
     coldWatermarks.clear();
+    evictedColdBaselines.clear();
     deferredBaselines.clear();
     coldStartReady = false;
   }
@@ -512,13 +582,18 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
   return {
     isColdStartReady: () => coldStartReady,
     isSeeded: (nativeId: string) =>
-      states.get(nativeId)?.seeded === true || coldWatermarks.has(nativeId),
+      states.get(nativeId)?.seeded === true ||
+      coldWatermarks.has(nativeId) ||
+      evictedColdBaselines.has(nativeId),
     isBaselineDeferred: (nativeId: string) => deferredBaselines.has(nativeId),
     seedColdStartWatermarks,
     seedSessionBaseline,
     seedEmptyBaseline,
+    pruneKnownSessions,
     reconcile,
     clear,
     trackedSessionCount: () => states.size,
+    coldWatermarkCount: () => coldWatermarks.size,
+    evictedColdBaselineCount: () => evictedColdBaselines.size,
   };
 }
