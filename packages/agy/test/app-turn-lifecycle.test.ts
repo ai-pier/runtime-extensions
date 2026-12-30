@@ -1059,9 +1059,12 @@ test('PierService.observe receives standard NativeTransition contract on create(
   const service = new PierService([{ source: profile, adapter, label: 'Agy App' }], () => true);
   const expectedPublicId = `${service.sourceAgents[0].prefix}.${createdId}`;
   const observed: Array<{ id: string; change: NativeChange }> = [];
-  const stopService = await service.observe((id, change) => {
-    observed.push({ id, change });
-  });
+  const stopService = await service.observe(
+    (id, change) => {
+      observed.push({ id, change });
+    },
+    () => {},
+  );
   t.after(stopService);
 
   const created = await adapter.create!(work, 'hello new session', undefined, undefined, {

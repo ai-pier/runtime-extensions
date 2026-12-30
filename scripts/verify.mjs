@@ -117,9 +117,14 @@ try {
         recursive: true,
         filter: portable,
       });
-  // Quality tests inspect extension build metadata. Core builds below use direct entrypoints.
+  // Quality tests inspect extension build and release metadata. Core builds below use direct entrypoints.
   for (const file of ['build.mjs', 'build-runtime.mjs'])
     await copyFile(join(common, 'scripts', file), join(sandbox, 'scripts', file));
+  await mkdir(join(sandbox, '.github', 'workflows'), { recursive: true });
+  await copyFile(
+    join(common, '.github', 'workflows', 'release.yml'),
+    join(sandbox, '.github', 'workflows', 'release.yml'),
+  );
 
   const workspace = join(sandbox, 'pnpm-workspace.yaml');
   const text = await readFile(workspace, 'utf8');

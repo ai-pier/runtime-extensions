@@ -43,7 +43,7 @@ function makeFakeRpc(options?: {
       observers.add(listener);
       return () => observers.delete(listener);
     },
-    respond() {},
+    async respond() {},
     async request(method: string, params?: Record<string, unknown>) {
       const p = params ?? {};
       requests.push({ method, params: p });
@@ -173,7 +173,7 @@ test('Codex adapter auto-unsubscribes idle managed thread and seamlessly resumes
     await writeFile(rolloutPath, '', 'utf8');
     const fake = makeFakeRpc({ cwd, rolloutPath, initialStatus: 'idle' });
     const mcpCalls: string[] = [];
-    const rememberedAccess = new Map<string, 'read-only' | 'read-write'>();
+    const rememberedAccess = new Map<string, 'read' | 'read-write'>();
     const mcp: SessionMcpProvider = {
       access(nativeId) {
         return rememberedAccess.get(nativeId);
@@ -192,7 +192,7 @@ test('Codex adapter auto-unsubscribes idle managed thread and seamlessly resumes
       rpc: fake.rpc,
       mcp,
       idleThreadUnsubscribeMs: 35,
-      resolveRoute: () => ({ mode: 'reply', cwd }),
+      resolveRoute: () => ({ mode: 'available' }),
     });
     const stopObserve = await adapter.observe!(() => {});
 
@@ -292,7 +292,7 @@ test('P1-03: concurrent lookup borrow, approval, or user-input during async read
           observers.add(listener);
           return () => observers.delete(listener);
         },
-        respond() {},
+        async respond() {},
         async request(method: string, params?: Record<string, unknown>) {
           const p = params ?? {};
           requests.push({ method, params: p });
@@ -342,7 +342,7 @@ test('P1-03: concurrent lookup borrow, approval, or user-input during async read
         home,
         rpc,
         idleThreadUnsubscribeMs: 25,
-        resolveRoute: () => ({ mode: 'reply', cwd }),
+        resolveRoute: () => ({ mode: 'available' }),
       });
 
       try {
@@ -472,14 +472,14 @@ test('P1-04: reaper recovers from turn.started during check, rejected turn/start
           rejectNextTurnStart = false;
           throw new Error('simulated turn/start rejection');
         }
-        return origRequest(method, params);
+        return origRequest(method, params ?? {});
       };
 
       const adapter = createCodexAdapter({
         home,
         rpc: fake.rpc,
         idleThreadUnsubscribeMs: 30,
-        resolveRoute: () => ({ mode: 'reply', cwd }),
+        resolveRoute: () => ({ mode: 'available' }),
       });
       // Deliberately DO NOT call adapter.observe()!
       try {
