@@ -194,13 +194,17 @@ test(
     const writerPid = registrations()[0]?.pid;
     assert.ok(writerPid);
 
-    // 2. Non-queued concurrent send without delivery is still blocked with 409 send_in_progress.
+    // 2. Non-queued concurrent send without delivery is still blocked with 409 send_in_progress,
+    // and the daemon releases the transient claim so the requestId is not poisoned as failed.
     const overlapId = randomUUID();
     await assert.rejects(client.send(publicId, 'overlap', overlapId, { queueIfBusy: false }), {
       status: 409,
       code: 'send_in_progress',
     });
-    assert.equal((await client.operation(overlapId)).state, 'failed');
+    await assert.rejects(client.operation(overlapId), {
+      status: 404,
+      code: 'operation_not_found',
+    });
 
     // 3. Steer through real HTTP Daemon + SendJournal succeeds with 200 (no 409 lock deadlock).
     const steerId = randomUUID();

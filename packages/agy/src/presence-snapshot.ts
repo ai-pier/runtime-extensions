@@ -4,7 +4,8 @@ import { PierError } from '@ai-pier/core';
 import {
   listPresenceCandidates,
   normalizePresenceIds,
-  probePresenceLocksWithPerl,
+  probePresenceLocksWithPerlDetailed,
+  type PerlPresenceProbeOutcome,
 } from './darwin-presence.ts';
 import { heldAgyAppWriters, probeLinuxPresenceLocks, type CheckWritersOptions } from './locks.ts';
 
@@ -15,6 +16,8 @@ const diagnostics = channel('ai-pier.agy.observation');
 export interface PresenceSnapshot {
   candidates: ReadonlySet<string>;
   held: ReadonlySet<string>;
+  failedIds: ReadonlySet<string>;
+  unknownFailure: boolean;
   expiresAt: number;
 }
 
@@ -40,7 +43,26 @@ export interface PresenceSnapshotStoreDeps {
     profile: string,
     candidates: readonly string[],
     signal: AbortSignal,
-  ) => Promise<Set<string>>;
+  ) => Promise<Set<string> | PerlPresenceProbeOutcome>;
+}
+
+function normalizeProbeOutcome(
+  result: Set<string> | PerlPresenceProbeOutcome,
+): PerlPresenceProbeOutcome {
+  if (result instanceof Set) {
+    return { held: result, failedIds: new Set(), unknownFailure: false };
+  }
+  return result;
+}
+
+function assertStrictSnapshotComplete(snap: PresenceSnapshot, requested: readonly string[]): void {
+  if (snap.unknownFailure || requested.some((id) => snap.failedIds.has(id))) {
+    throw new PierError(
+      'presence_lock_unavailable',
+      '无法验证原会话锁状态，已拒绝写入以避免并发冲突。',
+      503,
+    );
+  }
 }
 
 function projectHeld(held: ReadonlySet<string>, requested: readonly string[]): Set<string> {
@@ -55,15 +77,21 @@ async function defaultProbeCandidates(
   profile: string,
   candidates: readonly string[],
   signal: AbortSignal,
-): Promise<Set<string>> {
-  if (!candidates.length) return new Set();
+): Promise<PerlPresenceProbeOutcome> {
+  if (!candidates.length) {
+    return { held: new Set(), failedIds: new Set(), unknownFailure: false };
+  }
   if (process.platform === 'darwin') {
-    return probePresenceLocksWithPerl(join(profile, 'presence'), candidates, { signal });
+    return probePresenceLocksWithPerlDetailed(join(profile, 'presence'), candidates, { signal });
   }
   if (process.platform === 'linux') {
-    return probeLinuxPresenceLocks(profile, candidates);
+    return {
+      held: await probeLinuxPresenceLocks(profile, candidates),
+      failedIds: new Set(),
+      unknownFailure: false,
+    };
   }
-  return new Set();
+  return { held: new Set(), failedIds: new Set(), unknownFailure: false };
 }
 
 export function createPresenceSnapshotStore(deps: PresenceSnapshotStoreDeps = {}) {
@@ -150,8 +178,10 @@ export function createPresenceSnapshotStore(deps: PresenceSnapshotStoreDeps = {}
         });
         try {
           const snap = await state.inFlight.promise;
+          if (strict) assertStrictSnapshotComplete(snap, ids);
           return projectHeld(snap.held, ids);
         } catch (error) {
+          if (error instanceof PierError) throw error;
           if (strict) {
             throw new PierError(
               'presence_lock_unavailable',
@@ -187,6 +217,8 @@ export function createPresenceSnapshotStore(deps: PresenceSnapshotStoreDeps = {}
         state.snapshot = {
           candidates,
           held: new Set(),
+          failedIds: new Set(),
+          unknownFailure: false,
           expiresAt: doneAt + ttlMs,
         };
       }
@@ -236,8 +268,10 @@ export function createPresenceSnapshotStore(deps: PresenceSnapshotStoreDeps = {}
         });
         try {
           const snap = await state.inFlight.promise;
+          if (strict) assertStrictSnapshotComplete(snap, ids);
           return projectHeld(snap.held, ids);
-        } catch {
+        } catch (error) {
+          if (error instanceof PierError) throw error;
           if (strict) {
             throw new PierError(
               'presence_lock_unavailable',
@@ -259,22 +293,27 @@ export function createPresenceSnapshotStore(deps: PresenceSnapshotStoreDeps = {}
     let probePromise!: Promise<PresenceSnapshot>;
     probePromise = (async (): Promise<PresenceSnapshot> => {
       try {
-        const held = await probeCandidates(key, candidateList, abort.signal);
+        const outcome = normalizeProbeOutcome(
+          await probeCandidates(key, candidateList, abort.signal),
+        );
         const finishedAt = now();
         const durationMs = Math.max(0, Math.round(finishedAt - probeStart));
         diagnostics.publish({
           stage: 'presence-lock',
           event: 'probe',
           candidateCount: candidateList.length,
-          heldCount: held.size,
+          heldCount: outcome.held.size,
           durationMs,
         });
         const snapshot: PresenceSnapshot = {
           candidates,
-          held,
+          held: outcome.held,
+          failedIds: outcome.failedIds,
+          unknownFailure: outcome.unknownFailure,
           expiresAt: finishedAt + ttlMs,
         };
-        if (profiles.get(key) === state && state.generation === probeGeneration) {
+        const incomplete = outcome.unknownFailure || outcome.failedIds.size > 0;
+        if (!incomplete && profiles.get(key) === state && state.generation === probeGeneration) {
           state.snapshot = snapshot;
         }
         return snapshot;
@@ -296,8 +335,10 @@ export function createPresenceSnapshotStore(deps: PresenceSnapshotStoreDeps = {}
 
     try {
       const snap = await probePromise;
+      if (strict) assertStrictSnapshotComplete(snap, ids);
       return projectHeld(snap.held, ids);
-    } catch {
+    } catch (error) {
+      if (error instanceof PierError) throw error;
       if (strict) {
         throw new PierError(
           'presence_lock_unavailable',

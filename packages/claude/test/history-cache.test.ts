@@ -583,3 +583,70 @@ test('completeSummary prefers file cwd over stale SDK info and cache capacities 
   assert.equal(res.session.cwd, '/workspace/new-inode');
   assert.equal(res.session.title, 'New title');
 });
+
+test('summaryCache invalidates fallbackSessionSummary immediately when archived.json is added or removed without touching jsonl', async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), 'pier-claude-fallback-archive-'));
+  const priorConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = profile;
+  t.after(async () => {
+    if (priorConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = priorConfigDir;
+    await rm(profile, { recursive: true, force: true });
+  });
+
+  clearClaudeSummaryCache();
+  clearClaudeWaitCache();
+
+  const project = join(profile, 'projects', 'demo');
+  const id = randomUUID();
+  const file = join(project, `${id}.jsonl`);
+  const sidecarDir = join(project, id);
+  const archivedPath = join(sidecarDir, 'archived.json');
+  await mkdir(sidecarDir, { recursive: true });
+
+  // Wrapper-prefixed prompt so SDK getSessionInfo returns undefined and summary() caches via fallbackSessionSummary.
+  const u1 = randomUUID();
+  const a1 = randomUUID();
+  await writeFile(
+    file,
+    [
+      record(
+        id,
+        profile,
+        u1,
+        null,
+        'user',
+        '<pier-matter-context>\nmatter=demo\n</pier-matter-context>\nActual task title',
+      ),
+      record(id, profile, a1, u1, 'assistant', [{ type: 'text', text: 'done' }]),
+    ].join('\n') + '\n',
+  );
+
+  const expectedTitle =
+    '<pier-matter-context> matter=demo </pier-matter-context> Actual task title';
+  const initialFound = await findClaudeSession(profile, id);
+  assert.equal(initialFound.title, expectedTitle);
+  const initialRead = await readClaudeHistory(profile, id);
+  assert.equal(initialRead.session.title, expectedTitle);
+
+  // Create archived.json without modifying .jsonl -> both findClaudeSession and readClaudeHistory MUST fail with 404.
+  await writeFile(
+    archivedPath,
+    JSON.stringify({ archived: true, at: new Date(Date.now() + 60_000).toISOString() }),
+  );
+  await assert.rejects(
+    () => findClaudeSession(profile, id),
+    (err: unknown) =>
+      err instanceof PierError && err.code === 'session_not_found' && err.status === 404,
+  );
+  await assert.rejects(
+    () => readClaudeHistory(profile, id),
+    (err: unknown) =>
+      err instanceof PierError && err.code === 'session_not_found' && err.status === 404,
+  );
+
+  // Removing archived.json restores visibility immediately.
+  await rm(archivedPath);
+  assert.equal((await findClaudeSession(profile, id)).title, expectedTitle);
+  assert.equal((await readClaudeHistory(profile, id)).session.title, expectedTitle);
+});

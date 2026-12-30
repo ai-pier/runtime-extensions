@@ -279,3 +279,46 @@ test('CLI and App adapters share per-profile snapshot and invalidate on local tu
   await new Promise((r) => setTimeout(r, 20));
   invalidatePresence(profile);
 });
+
+test('partial OPEN_ERR/FLOCK_ERR or unknownFailure fails closed on strict write path and is never cached', async () => {
+  let probeCalls = 0;
+  let mode: 'failed-s1' | 'unknown' | 'clean' = 'failed-s1';
+  const store = createPresenceSnapshotStore({
+    ttlMs: 1_500,
+    listCandidates: async () => new Set(['s1', 's2']),
+    probeCandidates: async () => {
+      probeCalls += 1;
+      if (mode === 'failed-s1') {
+        return { held: new Set(['s2']), failedIds: new Set(['s1']), unknownFailure: false };
+      }
+      if (mode === 'unknown') {
+        return { held: new Set(), failedIds: new Set(), unknownFailure: true };
+      }
+      return { held: new Set(['s1']), failedIds: new Set(), unknownFailure: false };
+    },
+  });
+
+  // Strict check on failed target s1 MUST reject with 503 presence_lock_unavailable.
+  await assert.rejects(
+    () => store.query('/tmp/profile-partial', ['s1'], { fresh: true, strict: true }),
+    (error: unknown) => error instanceof PierError && error.code === 'presence_lock_unavailable',
+  );
+  // Strict check on unaffected s2 still succeeds AND did not serve a stale cached incomplete snapshot.
+  const s2Held = await store.query('/tmp/profile-partial', ['s2'], { strict: true });
+  assert.deepEqual([...s2Held], ['s2']);
+  assert.equal(probeCalls, 2, 'incomplete snapshot must NOT be cached');
+
+  // Unknown stderr failure rejects strict check for ANY requested ID and is never cached.
+  mode = 'unknown';
+  await assert.rejects(
+    () => store.query('/tmp/profile-partial', ['s2'], { fresh: true, strict: true }),
+    (error: unknown) => error instanceof PierError && error.code === 'presence_lock_unavailable',
+  );
+  assert.equal(probeCalls, 3);
+
+  // Recovery to clean probe returns true held lock immediately without stale negative caching.
+  mode = 'clean';
+  const recovered = await store.query('/tmp/profile-partial', ['s1'], { strict: true });
+  assert.deepEqual([...recovered], ['s1']);
+  assert.equal(probeCalls, 4);
+});

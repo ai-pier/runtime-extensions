@@ -21,6 +21,7 @@ import {
 } from '@ai-pier/core';
 import { imageFromRows } from './images.ts';
 import {
+  archivedFileRevision,
   catalogCache,
   catalogCacheKey,
   catalogStats,
@@ -28,11 +29,12 @@ import {
   customTitleFileRevision,
   fallbackSessionSummary,
   isAbsentError as absent,
+  lookupCachedSummary,
+  readSummarySidecarRevisions,
   scanProjectsSnapshot,
   sdkInfoMatchesFile,
   sdkProfileMatches,
-  summaryCache,
-  summaryStats,
+  storeSummaryIfUnchanged,
 } from './summary-cache.ts';
 import { convertMessages } from './timeline.ts';
 import { getClaudeParsedCacheStats, readConversationRows } from './transcript-cache.ts';
@@ -173,61 +175,54 @@ export async function listClaudeSessions(profile: string) {
           const customTitleRevision =
             snapshot.customTitleByPath.get(owner.path) ??
             (await customTitleFileRevision(owner.path, info.sessionId));
-          const cachedSummary = summaryCache.get(owner.path);
-          const summaryMatches =
-            cachedSummary !== undefined &&
-            cachedSummary.id === info.sessionId &&
-            cachedSummary.revision === owner.revision &&
-            cachedSummary.customTitleRevision === customTitleRevision &&
-            cachedSummary.session.updatedAt === new Date(info.lastModified).toISOString() &&
-            (cachedSummary.customTitle ?? '') === (info.customTitle ?? '');
-          if (summaryMatches) summaryStats.hits += 1;
-          else summaryStats.misses += 1;
+          const archivedRevision =
+            snapshot.archivedByPath.get(owner.path) ??
+            (await archivedFileRevision(owner.path, info.sessionId));
+          const cachedSession = lookupCachedSummary(owner.path, {
+            id: info.sessionId,
+            revision: owner.revision,
+            customTitleRevision,
+            archivedRevision,
+            updatedAt: new Date(info.lastModified).toISOString(),
+            customTitle: info.customTitle,
+          });
           const [session, waitItems] = await Promise.all([
-            summaryMatches
-              ? cachedSummary.session
-              : completeSummary(info, owner.path)
-                  .then(async ({ session: computed, fromFile }) => {
-                    const [current, afterCustomTitleRev] = await Promise.all([
-                      fileAt(owner.path),
-                      customTitleFileRevision(owner.path, info.sessionId),
-                    ]);
-                    // Only cache fields read directly from `owner.path` (not SDK `info.cwd`/title
-                    // which lack an inode) while confirming the revision stayed intact.
-                    if (
-                      fromFile &&
-                      current?.revision === owner.revision &&
-                      afterCustomTitleRev === customTitleRevision &&
-                      sdkInfoMatchesFile(info, owner) &&
-                      (summaryCache.get(owner.path)?.revision !== owner.revision ||
-                        summaryCache.get(owner.path)?.customTitleRevision !== customTitleRevision)
-                    ) {
-                      summaryCache.set(owner.path, {
-                        id: info.sessionId,
-                        revision: owner.revision,
-                        customTitle: info.customTitle,
-                        customTitleRevision,
-                        session: computed,
-                      });
-                    }
-                    return computed;
-                  })
-                  .catch((error) => {
-                    if (error instanceof PierError && error.code === 'source_unavailable') {
-                      diagnostics.publish({
-                        stage: 'session-scan',
-                        code: error.code,
-                        sessionId: info.sessionId,
-                      });
-                      return {
-                        nativeId: info.sessionId,
-                        title: info.customTitle || '未命名会话',
-                        cwd: info.cwd || '',
-                        updatedAt: new Date(info.lastModified).toISOString(),
-                      };
-                    }
-                    throw error;
-                  }),
+            cachedSession ??
+              completeSummary(info, owner.path)
+                .then(async ({ session: computed, fromFile }) => {
+                  // Only cache fields read directly from `owner.path` (not SDK `info.cwd`/title
+                  // which lack an inode) while confirming the revision stayed intact.
+                  if (fromFile && sdkInfoMatchesFile(info, owner)) {
+                    await storeSummaryIfUnchanged({
+                      path: owner.path,
+                      id: info.sessionId,
+                      revision: owner.revision,
+                      currentRevision: (await fileAt(owner.path))?.revision,
+                      customTitle: info.customTitle,
+                      customTitleRevision,
+                      archivedRevision,
+                      session: computed,
+                      skipIfSameRevision: true,
+                    });
+                  }
+                  return computed;
+                })
+                .catch((error) => {
+                  if (error instanceof PierError && error.code === 'source_unavailable') {
+                    diagnostics.publish({
+                      stage: 'session-scan',
+                      code: error.code,
+                      sessionId: info.sessionId,
+                    });
+                    return {
+                      nativeId: info.sessionId,
+                      title: info.customTitle || '未命名会话',
+                      cwd: info.cwd || '',
+                      updatedAt: new Date(info.lastModified).toISOString(),
+                    };
+                  }
+                  throw error;
+                }),
             readWaitItems(owner).catch((error) => {
               if (absent(error)) throw error;
               diagnostics.publish({
@@ -283,18 +278,17 @@ export async function listClaudeSessions(profile: string) {
 }
 
 async function summary(id: string, file: TranscriptFile): Promise<NativeSession> {
-  const customTitleRevision = await customTitleFileRevision(file.path, id);
-  const cached = summaryCache.get(file.path);
-  if (
-    cached &&
-    cached.id === id &&
-    cached.revision === file.revision &&
-    cached.customTitleRevision === customTitleRevision
-  ) {
-    summaryStats.hits += 1;
-    return cached.session;
-  }
-  summaryStats.misses += 1;
+  const { customTitleRevision, archivedRevision } = await readSummarySidecarRevisions(
+    file.path,
+    id,
+  );
+  const cached = lookupCachedSummary(file.path, {
+    id,
+    revision: file.revision,
+    customTitleRevision,
+    archivedRevision,
+  });
+  if (cached) return cached;
   const info = await getSessionInfo(id);
   let session: NativeSession;
   let customTitle: string | undefined;
@@ -309,20 +303,15 @@ async function summary(id: string, file: TranscriptFile): Promise<NativeSession>
     session = (await completeSummary(info, file.path)).session;
     customTitle = info.customTitle;
   }
-  const [current, afterCustomTitleRev] = await Promise.all([
-    fileAt(file.path),
-    customTitleFileRevision(file.path, id),
-  ]);
-  if (
-    current?.revision === file.revision &&
-    afterCustomTitleRev === customTitleRevision &&
-    (!info || sdkInfoMatchesFile(info, file))
-  ) {
-    summaryCache.set(file.path, {
+  if (!info || sdkInfoMatchesFile(info, file)) {
+    await storeSummaryIfUnchanged({
+      path: file.path,
       id,
       revision: file.revision,
+      currentRevision: (await fileAt(file.path))?.revision,
       customTitle,
       customTitleRevision,
+      archivedRevision,
       session,
     });
   }

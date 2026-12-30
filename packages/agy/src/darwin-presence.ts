@@ -27,19 +27,19 @@ while (defined(my $id = <STDIN>)) {
   my $file;
   if (!sysopen($file, "$directory/$id.lock", O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) {
     next if $! == ENOENT;
-    print STDERR "OPEN_ERR\n";
+    print STDERR "OPEN_ERR $id\n";
     next;
   }
   if (!-f $file) {
     close $file;
-    print STDERR "NOT_FILE\n";
+    print STDERR "NOT_FILE $id\n";
     next;
   }
   if (!flock($file, LOCK_SH | LOCK_NB)) {
     if ($! == EWOULDBLOCK || $! == EAGAIN) {
       print "$id\n";
     } else {
-      print STDERR "FLOCK_ERR\n";
+      print STDERR "FLOCK_ERR $id\n";
     }
   }
   close $file;
@@ -66,8 +66,16 @@ export interface DarwinPresenceProbeOptions {
 
 export interface DarwinPresenceProbeResult {
   held: Set<string>;
+  failedIds: Set<string>;
+  unknownFailure: boolean;
   candidateCount: number;
   probed: boolean;
+}
+
+export interface PerlPresenceProbeOutcome {
+  held: Set<string>;
+  failedIds: Set<string>;
+  unknownFailure: boolean;
 }
 
 export function normalizePresenceIds(nativeIds: readonly string[]): string[] {
@@ -117,16 +125,30 @@ export async function listPresenceCandidates(profile: string): Promise<Set<strin
   }
 }
 
-function publishStderrDiagnostics(stderrText: string, candidateCount: number, durationMs: number) {
-  if (!stderrText) return;
+function parseStderrDiagnostics(
+  stderrText: string,
+  candidateSet: ReadonlySet<string>,
+  durationMs: number,
+): { failedIds: Set<string>; unknownFailure: boolean } {
+  const failedIds = new Set<string>();
+  let unknownFailure = false;
+  if (!stderrText) return { failedIds, unknownFailure };
   const codes = new Set<string>();
   for (const rawLine of stderrText.split('\n')) {
     const token = rawLine.trim();
     if (!token) continue;
-    if (token === 'OPEN_ERR' || token === 'NOT_FILE' || token === 'FLOCK_ERR') {
-      codes.add(token);
+    const match = /^(OPEN_ERR|NOT_FILE|FLOCK_ERR)(?:\s+(\S+))?$/.exec(token);
+    if (match) {
+      codes.add(match[1]);
+      const id = match[2];
+      if (id && candidateSet.has(id)) {
+        failedIds.add(id);
+      } else {
+        unknownFailure = true;
+      }
     } else {
       codes.add('STDERR');
+      unknownFailure = true;
     }
   }
   for (const code of codes) {
@@ -134,24 +156,28 @@ function publishStderrDiagnostics(stderrText: string, candidateCount: number, du
       stage: 'presence-lock',
       event: 'error',
       code,
-      candidateCount,
+      candidateCount: candidateSet.size,
       heldCount: 0,
       durationMs,
     });
   }
+  return { failedIds, unknownFailure };
 }
 
 /**
  * Probe BSD flock presence locks in a single `/usr/bin/perl` invocation by streaming
- * candidate session IDs over stdin (no shell, no argv chunking).
+ * candidate session IDs over stdin (no shell, no argv chunking), returning both held
+ * lock IDs and any per-ID/unknown probe failures so strict callers can fail closed.
  */
-export async function probePresenceLocksWithPerl(
+export async function probePresenceLocksWithPerlDetailed(
   directory: string,
   candidateIds: readonly string[],
   options: DarwinPresenceProbeOptions = {},
-): Promise<Set<string>> {
+): Promise<PerlPresenceProbeOutcome> {
   const candidates = normalizePresenceIds(candidateIds);
-  if (!candidates.length) return new Set();
+  if (!candidates.length) {
+    return { held: new Set(), failedIds: new Set(), unknownFailure: false };
+  }
 
   if (options.signal?.aborted) {
     throw new PresenceProbeError('ABORTED', 'Presence lock probe was aborted');
@@ -166,7 +192,7 @@ export async function probePresenceLocksWithPerl(
     Math.min(MAX_OUTPUT_BYTES_CAP, Math.max(MIN_OUTPUT_BYTES, candidates.length * 128));
   const startedAt = performance.now();
 
-  return new Promise<Set<string>>((resolvePromise, rejectPromise) => {
+  return new Promise<PerlPresenceProbeOutcome>((resolvePromise, rejectPromise) => {
     const child = spawn(perlPath, ['-e', script, directory], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
@@ -275,9 +301,11 @@ export async function probePresenceLocksWithPerl(
       }
 
       const stderrText = Buffer.concat(stderrChunks).toString('utf8');
-      if (stderrText) {
-        publishStderrDiagnostics(stderrText, candidates.length, durationMs);
-      }
+      const { failedIds, unknownFailure } = parseStderrDiagnostics(
+        stderrText,
+        candidateSet,
+        durationMs,
+      );
 
       const stdoutText = Buffer.concat(stdoutChunks).toString('utf8');
       const held = new Set<string>();
@@ -291,11 +319,23 @@ export async function probePresenceLocksWithPerl(
 
       settled = true;
       cleanup();
-      resolvePromise(held);
+      resolvePromise({ held, failedIds, unknownFailure });
     });
 
     child.stdin.end(`${candidates.join('\n')}\n`);
   });
+}
+
+/**
+ * Probe BSD flock presence locks in a single `/usr/bin/perl` invocation by streaming
+ * candidate session IDs over stdin (no shell, no argv chunking).
+ */
+export async function probePresenceLocksWithPerl(
+  directory: string,
+  candidateIds: readonly string[],
+  options: DarwinPresenceProbeOptions = {},
+): Promise<Set<string>> {
+  return (await probePresenceLocksWithPerlDetailed(directory, candidateIds, options)).held;
 }
 
 /**
@@ -307,16 +347,42 @@ export async function probeDarwinPresenceLocks(
   options: DarwinPresenceProbeOptions & { prelistedCandidates?: ReadonlySet<string> } = {},
 ): Promise<DarwinPresenceProbeResult> {
   const ids = normalizePresenceIds(nativeIds);
-  if (!ids.length) return { held: new Set(), candidateCount: 0, probed: false };
+  if (!ids.length) {
+    return {
+      held: new Set(),
+      failedIds: new Set(),
+      unknownFailure: false,
+      candidateCount: 0,
+      probed: false,
+    };
+  }
 
   const candidates = options.prelistedCandidates ?? (await listPresenceCandidates(profile));
-  if (!candidates.size) return { held: new Set(), candidateCount: 0, probed: false };
+  if (!candidates.size) {
+    return {
+      held: new Set(),
+      failedIds: new Set(),
+      unknownFailure: false,
+      candidateCount: 0,
+      probed: false,
+    };
+  }
 
   const intersection = ids.filter((id) => candidates.has(id));
   if (!intersection.length) {
-    return { held: new Set(), candidateCount: candidates.size, probed: false };
+    return {
+      held: new Set(),
+      failedIds: new Set(),
+      unknownFailure: false,
+      candidateCount: candidates.size,
+      probed: false,
+    };
   }
 
-  const held = await probePresenceLocksWithPerl(join(profile, 'presence'), intersection, options);
-  return { held, candidateCount: intersection.length, probed: true };
+  const outcome = await probePresenceLocksWithPerlDetailed(
+    join(profile, 'presence'),
+    intersection,
+    options,
+  );
+  return { ...outcome, candidateCount: intersection.length, probed: true };
 }

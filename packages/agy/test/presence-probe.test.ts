@@ -10,6 +10,7 @@ import {
   normalizePresenceIds,
   probeDarwinPresenceLocks,
   probePresenceLocksWithPerl,
+  probePresenceLocksWithPerlDetailed,
   PresenceProbeError,
 } from '../src/darwin-presence.ts';
 
@@ -305,4 +306,26 @@ test('handles ENOENT race, unreadable directory, timeout, non-zero exit, and abo
       (error: unknown) => error instanceof PresenceProbeError && error.code === 'EACCES',
     );
   }
+
+  // Per-file OPEN_ERR / FLOCK_ERR / unknown stderr are surfaced as failedIds / unknownFailure (never silently treated as unlocked).
+  const detailedOpenErr = await probePresenceLocksWithPerlDetailed(
+    presenceDir,
+    ['kept', 'other-id'],
+    {
+      script: 'print STDERR "OPEN_ERR kept\\n"; print STDERR "FLOCK_ERR other-id\\n";',
+    },
+  );
+  assert.equal(detailedOpenErr.held.size, 0);
+  assert.equal(detailedOpenErr.unknownFailure, false);
+  assert.deepEqual([...detailedOpenErr.failedIds].sort(), ['kept', 'other-id']);
+
+  const detailedOutOfBatch = await probePresenceLocksWithPerlDetailed(presenceDir, ['kept'], {
+    script: 'print STDERR "FLOCK_ERR unexpected-id\\n";',
+  });
+  assert.equal(detailedOutOfBatch.unknownFailure, true);
+
+  const detailedUnknown = await probePresenceLocksWithPerlDetailed(presenceDir, ['kept'], {
+    script: 'print STDERR "unexpected perl warning\\n";',
+  });
+  assert.equal(detailedUnknown.unknownFailure, true);
 });

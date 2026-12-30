@@ -20,6 +20,7 @@ export interface CachedClaudeSummary {
   revision: string;
   customTitle?: string;
   customTitleRevision: string;
+  archivedRevision: string;
   session: NativeSession;
 }
 
@@ -37,6 +38,7 @@ export interface ProjectsSnapshot {
   digest: string;
   filesById: Map<string, SnapshotTranscriptFile[]>;
   customTitleByPath: Map<string, string>;
+  archivedByPath: Map<string, string>;
 }
 
 interface CachedCatalog {
@@ -87,6 +89,10 @@ async function sidecarFileRevision(sidecarPath: string): Promise<string> {
 
 export async function customTitleFileRevision(transcriptPath: string, id: string): Promise<string> {
   return sidecarFileRevision(join(dirname(transcriptPath), id, 'custom-title.json'));
+}
+
+export async function archivedFileRevision(transcriptPath: string, id: string): Promise<string> {
+  return sidecarFileRevision(join(dirname(transcriptPath), id, 'archived.json'));
 }
 
 export function sdkProfileMatches(profile: string): boolean {
@@ -142,6 +148,7 @@ export async function scanProjectsSnapshot(profile: string): Promise<ProjectsSna
 
   const filesById = new Map<string, SnapshotTranscriptFile[]>();
   const customTitleByPath = new Map<string, string>();
+  const archivedByPath = new Map<string, string>();
   const digestRows: string[] = [];
 
   const batchSize = 16;
@@ -191,6 +198,7 @@ export async function scanProjectsSnapshot(profile: string): Promise<ProjectsSna
         if (bucket) bucket.push(row.st);
         else filesById.set(row.id, [row.st]);
         customTitleByPath.set(row.st.path, row.customTitleRev);
+        archivedByPath.set(row.st.path, row.archivedRev);
         digestRows.push(
           `F:${dirName}/${row.id}:${row.st.revision}:${row.customTitleRev}:${row.archivedRev}`,
         );
@@ -199,7 +207,7 @@ export async function scanProjectsSnapshot(profile: string): Promise<ProjectsSna
   }
 
   const digest = createHash('sha256').update(digestRows.join('\n')).digest('hex');
-  return { digest, filesById, customTitleByPath };
+  return { digest, filesById, customTitleByPath, archivedByPath };
 }
 
 export function sdkInfoMatchesFile(
@@ -443,6 +451,84 @@ export async function fallbackSessionSummary(
       updatedAt: new Date(Number((file.mtimeNs + 500_000n) / 1_000_000n)).toISOString(),
     },
   };
+}
+
+export async function readSummarySidecarRevisions(
+  path: string,
+  sessionId: string,
+): Promise<{ customTitleRevision: string; archivedRevision: string }> {
+  const [customTitleRevision, archivedRevision] = await Promise.all([
+    customTitleFileRevision(path, sessionId),
+    archivedFileRevision(path, sessionId),
+  ]);
+  return { customTitleRevision, archivedRevision };
+}
+
+export function lookupCachedSummary(
+  path: string,
+  match: {
+    id: string;
+    revision: string;
+    customTitleRevision: string;
+    archivedRevision: string;
+    updatedAt?: string;
+    customTitle?: string;
+  },
+): NativeSession | undefined {
+  const cached = summaryCache.get(path);
+  const ok =
+    cached !== undefined &&
+    cached.id === match.id &&
+    cached.revision === match.revision &&
+    cached.customTitleRevision === match.customTitleRevision &&
+    cached.archivedRevision === match.archivedRevision &&
+    (match.updatedAt === undefined || cached.session.updatedAt === match.updatedAt) &&
+    (match.updatedAt === undefined || (cached.customTitle ?? '') === (match.customTitle ?? ''));
+  if (ok) {
+    summaryStats.hits += 1;
+    return cached.session;
+  }
+  summaryStats.misses += 1;
+  return undefined;
+}
+
+export async function storeSummaryIfUnchanged(entry: {
+  path: string;
+  id: string;
+  revision: string;
+  currentRevision?: string;
+  customTitle?: string;
+  customTitleRevision: string;
+  archivedRevision: string;
+  session: NativeSession;
+  skipIfSameRevision?: boolean;
+}): Promise<void> {
+  if (entry.currentRevision !== entry.revision) return;
+  const after = await readSummarySidecarRevisions(entry.path, entry.id);
+  if (
+    after.customTitleRevision !== entry.customTitleRevision ||
+    after.archivedRevision !== entry.archivedRevision
+  ) {
+    return;
+  }
+  if (entry.skipIfSameRevision) {
+    const cur = summaryCache.get(entry.path);
+    if (
+      cur?.revision === entry.revision &&
+      cur?.customTitleRevision === entry.customTitleRevision &&
+      cur?.archivedRevision === entry.archivedRevision
+    ) {
+      return;
+    }
+  }
+  summaryCache.set(entry.path, {
+    id: entry.id,
+    revision: entry.revision,
+    customTitle: entry.customTitle,
+    customTitleRevision: entry.customTitleRevision,
+    archivedRevision: entry.archivedRevision,
+    session: entry.session,
+  });
 }
 
 export async function completeSummary(
