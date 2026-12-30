@@ -210,6 +210,14 @@ export function createCodexRpcLifecycle(options: RpcLifecycleOptions): CodexRpcL
     for (const listener of listeners) listener(hint);
   }
 
+  function reportLifecycleDiagnostic(stage: string, error: unknown): void {
+    channel('ai-pier.codex.observation').publish({
+      stage,
+      code: error instanceof PierError ? error.code : 'codex_lifecycle_error',
+      errorName: error instanceof Error ? error.name : typeof error,
+    });
+  }
+
   async function isFallbackRpcIdle(rpc: CodexRpc): Promise<boolean> {
     if (
       hasActiveBorrows(rpc) ||
@@ -230,7 +238,8 @@ export function createCodexRpcLifecycle(options: RpcLifecycleOptions): CodexRpcL
           return false;
         }
       }
-    } catch {
+    } catch (error) {
+      reportLifecycleDiagnostic('fallback-idle-check', error);
       return false;
     }
     return (
@@ -247,7 +256,8 @@ export function createCodexRpcLifecycle(options: RpcLifecycleOptions): CodexRpcL
       let recoveredEndpoint: string | undefined;
       try {
         recoveredEndpoint = await controlSocketEndpoint(config.home);
-      } catch {
+      } catch (error) {
+        reportLifecycleDiagnostic('control-socket-probe', error);
         return;
       }
       if (!recoveredEndpoint || adapterClosed || connection !== oldConn) return;
@@ -262,7 +272,8 @@ export function createCodexRpcLifecycle(options: RpcLifecycleOptions): CodexRpcL
           disconnectedBeforeSwap = true;
           if (nextConn && connection === nextConn) connection = undefined;
         });
-      } catch {
+      } catch (error) {
+        reportLifecycleDiagnostic('control-socket-reattach', error);
         return;
       }
       if (
@@ -275,7 +286,9 @@ export function createCodexRpcLifecycle(options: RpcLifecycleOptions): CodexRpcL
         hasOutstandingApprovals(oldRpc) ||
         hasOutstandingInputs(oldRpc)
       ) {
-        await nextRpc.close?.().catch(() => undefined);
+        await nextRpc.close?.().catch((error) => {
+          reportLifecycleDiagnostic('control-socket-discard-close', error);
+        });
         return;
       }
       swapped = true;
@@ -285,7 +298,9 @@ export function createCodexRpcLifecycle(options: RpcLifecycleOptions): CodexRpcL
       connection = nextConn;
       const closing = Promise.resolve()
         .then(() => oldRpc.close?.())
-        .catch(() => undefined)
+        .catch((error) => {
+          reportLifecycleDiagnostic('fallback-close', error);
+        })
         .finally(() => {
           closingFallbacks.delete(closing);
         });
@@ -525,12 +540,23 @@ export function createCodexRpcLifecycle(options: RpcLifecycleOptions): CodexRpcL
     await proxyPool.close();
     const active = connection;
     connection = undefined;
-    const rpc = options.injectedRpc ?? (active ? await active.catch(() => undefined) : undefined);
+    const rpc =
+      options.injectedRpc ??
+      (active
+        ? await active.catch((error) => {
+            reportLifecycleDiagnostic('close-await-connection', error);
+            return undefined;
+          })
+        : undefined);
     await Promise.all([
       Promise.resolve()
         .then(() => rpc?.close?.())
-        .catch(() => undefined),
-      reattach?.catch(() => undefined),
+        .catch((error) => {
+          reportLifecycleDiagnostic('close-rpc', error);
+        }),
+      reattach?.catch((error) => {
+        reportLifecycleDiagnostic('close-await-reattach', error);
+      }),
       ...closingFallbacks,
     ]);
   }

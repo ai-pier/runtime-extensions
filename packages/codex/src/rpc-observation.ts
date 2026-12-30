@@ -109,7 +109,15 @@ export function createPeerObserver(options: {
     stopPeer?.();
     stopPeer = undefined;
     joined.clear();
-    return active?.then((link) => link.close?.()).catch(() => undefined);
+    return active
+      ?.then((link) => link.close?.())
+      .catch((error) => {
+        channel('ai-pier.codex.observation').publish({
+          stage: 'peer-observer-close',
+          code: error instanceof PierError ? error.code : 'codex_lifecycle_error',
+          errorName: error instanceof Error ? error.name : typeof error,
+        });
+      });
   }
 
   function observeLoaded(control: CodexRpc, metadata: ThreadHeader): void {
