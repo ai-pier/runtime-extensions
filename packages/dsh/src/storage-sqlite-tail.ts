@@ -192,7 +192,7 @@ export function querySqliteLastTurnFact(params: {
   const head = segments.at(-1);
   if (!head) return { lastTurn: { activity: { state: 'idle' } }, needsCold: false };
 
-  const fileBefore = params.fileIdentityBeforeOpen ?? readSqliteFileIdentity(sqlitePath);
+  const fileBefore = params.fileIdentityBeforeOpen;
   const headMaxRow = queryRows(
     db,
     'SELECT MAX(seq) AS max_seq FROM events WHERE segment_id = ? AND seq < ?',
