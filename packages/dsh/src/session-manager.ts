@@ -60,8 +60,6 @@ export class DshSessionManager {
   private defaultCreateCatalogOptions?: DshConfigOption[];
   /** Per-model stripped config options keyed by wire value to isolate model-specific effort sets. */
   private readonly catalogByModelWireValue = new Map<string, DshConfigOption[]>();
-  /** Native IDs whose pre-prompt setup failed after session/new; hidden if empty on disk. */
-  private readonly abortedEmptySessionIds = new Set<string>();
   private closed = false;
 
   constructor(options: {
@@ -96,10 +94,6 @@ export class DshSessionManager {
 
   listLiveSessions(): LiveSessionState[] {
     return [...this.sessions.values()];
-  }
-
-  isAbortedEmptySession(nativeId: string): boolean {
-    return this.abortedEmptySessionIds.has(nativeId);
   }
 
   private assertOpen(): void {
@@ -421,7 +415,6 @@ export class DshSessionManager {
       return receipt;
     } catch (error) {
       if (!session.activeTurn) {
-        this.abortedEmptySessionIds.add(nativeId);
         this.sessions.delete(nativeId);
         await client.closeSession(nativeId).catch((closeError: unknown) => {
           process.emitWarning(`DSH session/close cleanup failed: ${String(closeError)}`, {

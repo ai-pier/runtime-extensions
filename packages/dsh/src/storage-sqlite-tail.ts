@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs';
 import type { DatabaseSync, SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import {
   lastTurnFactFromEvent,
@@ -45,13 +46,61 @@ WHERE segment_id = ? AND seq > ? AND seq < ? AND type IN ('turn/start', 'turn/en
 ORDER BY seq DESC
 LIMIT 1`;
 
+interface SqliteFileIdentity {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly walSig: string;
+}
+
 interface CachedTailEntry {
+  readonly file: SqliteFileIdentity;
   readonly headSegmentId: number;
   readonly headSegmentUuid: string;
   readonly segmentCount: number;
   readonly maxSeq: number;
   readonly lastTurn: DshLastTurnFact;
   readonly needsCold: boolean;
+}
+
+function readSqliteFileIdentity(sqlitePath: string): SqliteFileIdentity | undefined {
+  let mainStat;
+  try {
+    mainStat = statSync(sqlitePath, { bigint: true });
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
+    if (code === 'ENOENT' || code === 'EACCES') return undefined;
+    throw error;
+  }
+  let walSig = 'none';
+  try {
+    const walStat = statSync(`${sqlitePath}-wal`, { bigint: true });
+    walSig = `${walStat.dev}:${walStat.ino}:${walStat.size}:${walStat.mtimeNs}`;
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
+    if (code !== 'ENOENT' && code !== 'EACCES') throw error;
+  }
+  return {
+    dev: mainStat.dev,
+    ino: mainStat.ino,
+    size: mainStat.size,
+    mtimeNs: mainStat.mtimeNs,
+    ctimeNs: mainStat.ctimeNs,
+    walSig,
+  };
+}
+
+function isSameFileVersion(a: SqliteFileIdentity, b: SqliteFileIdentity): boolean {
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeNs === b.mtimeNs &&
+    a.ctimeNs === b.ctimeNs &&
+    a.walSig === b.walSig
+  );
 }
 
 const MAX_TAIL_CACHE_ENTRIES = 256;
@@ -148,15 +197,19 @@ export function querySqliteLastTurnFact(params: {
   )[0];
   const headMaxSeq = typeof headMaxRow?.max_seq === 'number' ? headMaxRow.max_seq : -1;
 
+  const file = readSqliteFileIdentity(sqlitePath);
   const cacheKey = `${sqlitePath}\0${sessionId}`;
-  const cached = getCachedTail(cacheKey);
-  const sameHead =
+  const cached = file ? getCachedTail(cacheKey) : undefined;
+  const sameInodeAndHead =
+    file !== undefined &&
     cached !== undefined &&
+    cached.file.dev === file.dev &&
+    cached.file.ino === file.ino &&
     cached.headSegmentId === head.segmentId &&
     cached.headSegmentUuid === head.segmentUuid &&
     cached.segmentCount === segments.length;
 
-  if (sameHead && headMaxSeq === cached.maxSeq) {
+  if (sameInodeAndHead && headMaxSeq === cached.maxSeq && isSameFileVersion(cached.file, file)) {
     return {
       lastTurn: cached.lastTurn,
       needsCold: cached.needsCold,
@@ -164,7 +217,7 @@ export function querySqliteLastTurnFact(params: {
     };
   }
 
-  if (sameHead && headMaxSeq > cached.maxSeq && !cached.needsCold) {
+  if (sameInodeAndHead && headMaxSeq > cached.maxSeq && !cached.needsCold) {
     const deltaRow = queryRows(db, SQLITE_LAST_TURN_INCREMENTAL_SQL, [
       head.segmentId,
       cached.maxSeq,
@@ -177,13 +230,14 @@ export function querySqliteLastTurnFact(params: {
         [head.segmentId, cached.maxSeq, head.endSeq, coldCodec],
       )[0];
       if (!coldDelta) {
-        setCachedTail(cacheKey, { ...cached, maxSeq: headMaxSeq });
+        setCachedTail(cacheKey, { ...cached, file, maxSeq: headMaxSeq });
         return { lastTurn: cached.lastTurn, needsCold: false, scannedIncrementalOnly: true };
       }
     } else if (deltaRow.codec !== coldCodec) {
       const updated = lastTurnFactFromEvent(decodeRow(deltaRow));
       setCachedTail(cacheKey, {
         ...cached,
+        file,
         maxSeq: headMaxSeq,
         lastTurn: updated,
         needsCold: false,
@@ -191,6 +245,19 @@ export function querySqliteLastTurnFact(params: {
       return { lastTurn: updated, needsCold: false, scannedIncrementalOnly: true };
     }
   }
+
+  const save = (lastTurn: DshLastTurnFact, needsCold: boolean) => {
+    if (!file) return;
+    setCachedTail(cacheKey, {
+      file,
+      headSegmentId: head.segmentId,
+      headSegmentUuid: head.segmentUuid,
+      segmentCount: segments.length,
+      maxSeq: headMaxSeq,
+      lastTurn,
+      needsCold,
+    });
+  };
 
   for (let i = segments.length - 1; i >= 0; i--) {
     const seg = segments[i]!;
@@ -203,48 +270,23 @@ export function querySqliteLastTurnFact(params: {
       )[0];
       if (coldMarker) {
         const result = { lastTurn: { activity: { state: 'idle' as const } }, needsCold: true };
-        setCachedTail(cacheKey, {
-          headSegmentId: head.segmentId,
-          headSegmentUuid: head.segmentUuid,
-          segmentCount: segments.length,
-          maxSeq: headMaxSeq,
-          ...result,
-        });
+        save(result.lastTurn, true);
         return result;
       }
       continue;
     }
     if (row.codec === coldCodec) {
       const result = { lastTurn: { activity: { state: 'idle' as const } }, needsCold: true };
-      setCachedTail(cacheKey, {
-        headSegmentId: head.segmentId,
-        headSegmentUuid: head.segmentUuid,
-        segmentCount: segments.length,
-        maxSeq: headMaxSeq,
-        ...result,
-      });
+      save(result.lastTurn, true);
       return result;
     }
     const lastTurn = lastTurnFactFromEvent(decodeRow(row));
-    setCachedTail(cacheKey, {
-      headSegmentId: head.segmentId,
-      headSegmentUuid: head.segmentUuid,
-      segmentCount: segments.length,
-      maxSeq: headMaxSeq,
-      lastTurn,
-      needsCold: false,
-    });
+    save(lastTurn, false);
     return { lastTurn, needsCold: false };
   }
 
   const emptyResult = { lastTurn: { activity: { state: 'idle' as const } }, needsCold: false };
-  setCachedTail(cacheKey, {
-    headSegmentId: head.segmentId,
-    headSegmentUuid: head.segmentUuid,
-    segmentCount: segments.length,
-    maxSeq: headMaxSeq,
-    ...emptyResult,
-  });
+  save(emptyResult.lastTurn, false);
   return emptyResult;
 }
 
