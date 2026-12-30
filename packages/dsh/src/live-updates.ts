@@ -21,6 +21,7 @@ interface TurnChunkThrottleState {
   session: LiveSessionState;
   publish: (change: NativeChange) => void;
   pending: Map<string, PendingTextPublish>;
+  pendingThought?: { nativeId: string; turnId: string };
   timer?: ReturnType<typeof setTimeout>;
   lastPublishedAt: number;
   restoreApprovalsSet?: () => void;
@@ -68,6 +69,16 @@ export function flushPendingLiveText(
   if (state.timer !== undefined) {
     clearTimeout(state.timer);
     state.timer = undefined;
+  }
+  if (state.pendingThought) {
+    const thought = state.pendingThought;
+    state.pendingThought = undefined;
+    state.lastPublishedAt = Date.now();
+    state.publish({
+      nativeId: thought.nativeId,
+      scope: 'messages',
+      changedTurn: thought.turnId,
+    });
   }
   if (state.pending.size > 0) {
     const entries = [...state.pending.values()];
@@ -224,7 +235,7 @@ export function applyLiveSessionUpdate(
   const now = new Date().toISOString();
   session.updatedAt = now;
 
-  if (kind !== 'agent_message_chunk' && session.activeTurn) {
+  if (kind !== 'agent_message_chunk' && kind !== 'agent_thought_chunk' && session.activeTurn) {
     flushPendingLiveText(session.activeTurn);
   }
 
@@ -247,6 +258,19 @@ export function applyLiveSessionUpdate(
   const activeTurnId = turn.turnId;
 
   if (kind === 'agent_thought_chunk') {
+    const existingThrottle = turnThrottleStates.get(turn);
+    if (existingThrottle && existingThrottle.pending.size > 0) {
+      if (existingThrottle.timer !== undefined) {
+        clearTimeout(existingThrottle.timer);
+        existingThrottle.timer = undefined;
+      }
+      const pendingEntries = [...existingThrottle.pending.values()];
+      existingThrottle.pending.clear();
+      existingThrottle.lastPublishedAt = Date.now();
+      for (const entry of pendingEntries) {
+        emitLiveText(existingThrottle.publish, entry);
+      }
+    }
     const content = asRecord(update.content);
     const text = typeof content?.text === 'string' ? content.text : '';
     if (!text) return;
@@ -261,11 +285,47 @@ export function applyLiveSessionUpdate(
     } else {
       item.text += text;
     }
-    publish({ nativeId: session.nativeId, scope: 'messages', changedTurn: activeTurnId });
+    if (throttleMs <= 0) {
+      publish({ nativeId: session.nativeId, scope: 'messages', changedTurn: activeTurnId });
+      return;
+    }
+    const throttle = getOrCreateThrottleState(session, turn, publish);
+    const nowMs = Date.now();
+    const elapsed = nowMs - throttle.lastPublishedAt;
+    if (
+      throttle.timer === undefined &&
+      !throttle.pendingThought &&
+      throttle.pending.size === 0 &&
+      elapsed >= throttleMs
+    ) {
+      throttle.lastPublishedAt = nowMs;
+      publish({ nativeId: session.nativeId, scope: 'messages', changedTurn: activeTurnId });
+      return;
+    }
+    throttle.pendingThought = { nativeId: session.nativeId, turnId: activeTurnId };
+    if (throttle.timer === undefined) {
+      const delay = Math.max(1, throttleMs - elapsed);
+      const timer = setTimeout(() => {
+        throttle.timer = undefined;
+        flushPendingLiveText(turn);
+      }, delay);
+      timer.unref?.();
+      throttle.timer = timer;
+    }
     return;
   }
 
   if (kind === 'agent_message_chunk') {
+    const existingThrottle = turnThrottleStates.get(turn);
+    if (existingThrottle?.pendingThought) {
+      const thought = existingThrottle.pendingThought;
+      existingThrottle.pendingThought = undefined;
+      existingThrottle.publish({
+        nativeId: thought.nativeId,
+        scope: 'messages',
+        changedTurn: thought.turnId,
+      });
+    }
     const content = asRecord(update.content);
     const text = typeof content?.text === 'string' ? content.text : '';
     if (!text) return;

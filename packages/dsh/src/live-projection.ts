@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { JSONRPCID } from 'json-rpc-2.0';
 import type {
   Activity,
@@ -132,6 +132,38 @@ export function allocateNextLiveTurn(
   }
   const turnNumber = maxTurnNo + 1;
   return { turnId: `turn-${turnNumber}`, turnNumber };
+}
+
+export function createLiveTurnState(params: {
+  turnId: string;
+  turnNumber: number;
+  startedAt: string;
+  userText: string;
+  coldTurnIndexBeforeStart: number;
+  requestId?: string;
+}): LiveTurnState {
+  let resolveCompletion!: () => void;
+  const completion = new Promise<void>((resolve) => {
+    resolveCompletion = resolve;
+  });
+  return {
+    turnId: params.turnId,
+    turnNumber: params.turnNumber,
+    localAttemptId: randomUUID().slice(0, 8),
+    startedAt: params.startedAt,
+    userText: params.userText,
+    ...(params.requestId && { clientMessageId: params.requestId }),
+    coldTurnIndexBeforeStart: params.coldTurnIndexBeforeStart,
+    status: 'running',
+    cancelling: false,
+    textSegmentIndex: 0,
+    entries: [],
+    toolByCallId: new Map(),
+    assistantByKey: new Map(),
+    approvals: new Map(),
+    completion,
+    resolveCompletion,
+  };
 }
 
 function appendLiveEntries(

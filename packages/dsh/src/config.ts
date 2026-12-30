@@ -26,6 +26,8 @@ export interface DshAdapterOptions extends Omit<DshRawOptions, 'env'> {
   /** Optional internal timeout overrides (primarily for deterministic tests). */
   requestTimeoutMs?: number;
   interruptTimeoutMs?: number;
+  /** Optional idle timeout (ms) before reclaiming quiescent ACP subprocesses (0 disables). */
+  idleTimeoutMs?: number;
 }
 
 export interface DshConfig {
@@ -41,6 +43,7 @@ export interface DshConfig {
   childEnv: NodeJS.ProcessEnv;
   requestTimeoutMs?: number;
   interruptTimeoutMs?: number;
+  idleTimeoutMs?: number;
 }
 
 export function isValidDshNativeId(nativeId: unknown): nativeId is string {

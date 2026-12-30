@@ -23,6 +23,14 @@ import {
 } from './acp-client.ts';
 import { assertValidDshNativeId, type DshConfig } from './config.ts';
 import {
+  DEFAULT_IDLE_TIMEOUT_MS,
+  DshIdleReaper,
+  interruptActiveTurn,
+  ReapingClientTracker,
+  reapQuiescentClient,
+  teardownLiveSessions,
+} from './idle-reaper.ts';
+import {
   applyApprovalDecision,
   applyLiveSettings,
   assertSupportedStaticSettings,
@@ -39,13 +47,11 @@ import {
 import {
   allocateNextLiveTurn,
   applyLiveSessionUpdate,
+  createLiveTurnState,
   mergeColdAndLive,
   type LiveSessionState,
-  type LiveTurnState,
 } from './live-projection.ts';
 import type { DshTranscriptSnapshot } from './transcript.ts';
-
-const DEFAULT_INTERRUPT_TIMEOUT_MS = 5_000;
 
 export class DshSessionManager {
   private readonly config: DshConfig;
@@ -56,6 +62,9 @@ export class DshSessionManager {
   private readonly activatingBySession = new Map<string, Promise<void>>();
   private client?: DshAcpClient;
   private connecting?: Promise<DshAcpClient>;
+  private lastKnownSupportsImageInput = false;
+  private readonly reapTracker = new ReapingClientTracker();
+  private readonly idleReaper: DshIdleReaper;
   /** Default create-time model/effort catalog (never overwritten by per-session model switches). */
   private defaultCreateCatalogOptions?: DshConfigOption[];
   /** Per-model stripped config options keyed by wire value to isolate model-specific effort sets. */
@@ -70,10 +79,33 @@ export class DshSessionManager {
     this.config = options.config;
     this.mcp = options.mcp;
     this.publish = options.publish;
+    this.idleReaper = new DshIdleReaper({
+      timeoutMs: options.config.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
+      canReap: () => this.canReapIdleClient(),
+      onReap: () => this.reapIdleClient(),
+    });
+  }
+
+  private canReapIdleClient(): boolean {
+    if (this.closed || this.connecting || this.activatingBySession.size > 0) return false;
+    if (!this.client || this.client.isClosed || this.client.pendingRequestCount > 0) return false;
+    for (const s of this.sessions.values()) {
+      if (s.busy || s.activeTurn) return false;
+    }
+    return true;
+  }
+
+  private reapIdleClient(): Promise<void> {
+    const client = this.client;
+    if (!client || client.isClosed || !this.canReapIdleClient()) return Promise.resolve();
+    this.client = undefined;
+    return this.reapTracker.track(client, reapQuiescentClient(client, this.sessions.values()));
   }
 
   get supportsImageInput(): boolean {
-    return this.client?.capabilities.supportsImageInput === true;
+    return this.client && !this.client.isClosed
+      ? this.client.capabilities.supportsImageInput === true
+      : this.lastKnownSupportsImageInput;
   }
 
   get supportsPierMcp(): boolean {
@@ -86,6 +118,10 @@ export class DshSessionManager {
 
   get activeTimerCount(): number {
     return this.client?.activeTimerCount ?? 0;
+  }
+
+  get hasActiveClient(): boolean {
+    return Boolean(this.client && !this.client.isClosed);
   }
 
   getSession(nativeId: string): LiveSessionState | undefined {
@@ -120,8 +156,10 @@ export class DshSessionManager {
 
   private async ensureClient(cwd?: string): Promise<DshAcpClient> {
     this.assertOpen();
+    this.idleReaper.cancel();
     if (this.client && !this.client.isClosed) return this.client;
     if (!this.connecting) {
+      let boundClient: DshAcpClient | undefined;
       this.connecting = DshAcpClient.connect({
         command: this.config.command,
         args: this.config.args,
@@ -130,23 +168,37 @@ export class DshSessionManager {
         requestTimeoutMs: this.config.requestTimeoutMs,
         handlers: {
           onUpdate: (params) => {
+            if (!boundClient || this.client !== boundClient) return;
             const session = this.sessions.get(params.sessionId);
             if (!session) return;
             applyLiveSessionUpdate(session, params, this.observerId, this.publish, (opts) => {
               this.recordModelCatalogTemplate(currentModelWireValue(opts), opts);
             });
           },
-          onPermissionRequest: (params) =>
-            enqueuePermissionRequest(this.sessions.get(params.sessionId), params, this.publish),
-          onDisconnect: () => {
+          onPermissionRequest: (params) => {
+            if (!boundClient || this.client !== boundClient) {
+              return Promise.resolve({ outcome: { outcome: 'cancelled' } });
+            }
+            return enqueuePermissionRequest(
+              this.sessions.get(params.sessionId),
+              params,
+              this.publish,
+            );
+          },
+          onDisconnect: (reason) => {
+            if (boundClient && this.reapTracker.isReaping(boundClient)) return;
+            if (boundClient && this.client && this.client !== boundClient) return;
             this.client = undefined;
             this.activatingBySession.clear();
-            disconnectAllLiveSessions(this.sessions.values(), this.publish);
+            this.idleReaper.cancel();
+            disconnectAllLiveSessions(this.sessions.values(), this.publish, reason);
           },
         },
       })
         .then((connected) => {
+          boundClient = connected;
           this.client = connected;
+          this.lastKnownSupportsImageInput = connected.capabilities.supportsImageInput === true;
           this.connecting = undefined;
           return connected;
         })
@@ -233,19 +285,23 @@ export class DshSessionManager {
     }
     const client = await this.ensureClient(cwd || undefined);
     const entry = this.upsertLiveSession(nativeId, cwd, title);
-    await this.ensureSessionActivated(client, entry);
-    const parsed = parseDshConfigOptions(
-      entry.configOptions,
-      client.capabilities.supportsImageInput,
-    );
-    if (parsed.replyModels.models.length === 0) {
-      throw new PierError(
-        'reply_settings_unavailable',
-        'DeepSeek Harness 未返回可用模型列表。',
-        409,
+    try {
+      await this.ensureSessionActivated(client, entry);
+      const parsed = parseDshConfigOptions(
+        entry.configOptions,
+        client.capabilities.supportsImageInput,
       );
+      if (parsed.replyModels.models.length === 0) {
+        throw new PierError(
+          'reply_settings_unavailable',
+          'DeepSeek Harness 未返回可用模型列表。',
+          409,
+        );
+      }
+      return parsed.replyModels;
+    } finally {
+      this.idleReaper.schedule();
     }
-    return parsed.replyModels;
   }
 
   private upsertLiveSession(nativeId: string, cwd: string, title: string): LiveSessionState {
@@ -298,28 +354,14 @@ export class DshSessionManager {
     );
     const startedAtMs = Date.now();
     const startedAt = new Date(startedAtMs).toISOString();
-    let resolveCompletion!: () => void;
-    const completion = new Promise<void>((resolve) => {
-      resolveCompletion = resolve;
-    });
-    const turn: LiveTurnState = {
+    const turn = createLiveTurnState({
       turnId,
       turnNumber,
-      localAttemptId: randomUUID().slice(0, 8),
       startedAt,
       userText: text,
-      ...(requestId && { clientMessageId: requestId }),
       coldTurnIndexBeforeStart,
-      status: 'running',
-      cancelling: false,
-      textSegmentIndex: 0,
-      entries: [],
-      toolByCallId: new Map(),
-      assistantByKey: new Map(),
-      approvals: new Map(),
-      completion,
-      resolveCompletion,
-    };
+      requestId,
+    });
     session.activeTurn = turn;
     session.updatedAt = startedAt;
     session.recencyAt = startedAt;
@@ -345,9 +387,11 @@ export class DshSessionManager {
     void promptPromise.then(
       (result) => {
         settlePromptSuccess(session, turn, result.stopReason, this.publish);
+        this.idleReaper.schedule();
       },
       (error: unknown) => {
         settlePromptError(session, turn, error, this.publish);
+        this.idleReaper.schedule();
       },
     );
 
@@ -386,45 +430,49 @@ export class DshSessionManager {
       onModelCatalog: (wire, opts) => this.recordModelCatalogTemplate(wire, opts),
     });
     const client = await this.ensureClient(cwd);
-    formatPromptBlocks(text, images, client.capabilities.supportsImageInput);
-    const createScope = options?.requestId ? { requestId: options.requestId } : undefined;
-    const mcpServers = this.mcpServersFor(options?.pierMcp, createScope);
-    const created = await client.newSession(cwd, mcpServers);
-    const nativeId = assertValidDshNativeId(created.sessionId, 502);
-    const session = this.upsertLiveSession(nativeId, cwd, text.trim().slice(0, 160));
-    session.activatedOnClient = true;
-    session.configOptions = created.configOptions;
-    this.recordDefaultCatalogTemplate(created.configOptions);
-    session.busy = true;
     try {
-      const receipt = await this.runPrompt(
-        client,
-        session,
-        text,
-        images,
-        settings,
-        0,
-        0,
-        false,
-        options?.requestId,
-      );
-      if (options?.pierMcp && this.mcp) {
-        this.mcp.remember(nativeId, options.pierMcp, createScope);
-      }
-      this.publish({ nativeId, scope: 'session' });
-      return receipt;
-    } catch (error) {
-      if (!session.activeTurn) {
-        this.sessions.delete(nativeId);
-        await client.closeSession(nativeId).catch((closeError: unknown) => {
-          process.emitWarning(`DSH session/close cleanup failed: ${String(closeError)}`, {
-            code: 'DSH_ACP',
+      formatPromptBlocks(text, images, client.capabilities.supportsImageInput);
+      const createScope = options?.requestId ? { requestId: options.requestId } : undefined;
+      const mcpServers = this.mcpServersFor(options?.pierMcp, createScope);
+      const created = await client.newSession(cwd, mcpServers);
+      const nativeId = assertValidDshNativeId(created.sessionId, 502);
+      const session = this.upsertLiveSession(nativeId, cwd, text.trim().slice(0, 160));
+      session.activatedOnClient = true;
+      session.configOptions = created.configOptions;
+      this.recordDefaultCatalogTemplate(created.configOptions);
+      session.busy = true;
+      try {
+        const receipt = await this.runPrompt(
+          client,
+          session,
+          text,
+          images,
+          settings,
+          0,
+          0,
+          false,
+          options?.requestId,
+        );
+        if (options?.pierMcp && this.mcp) {
+          this.mcp.remember(nativeId, options.pierMcp, createScope);
+        }
+        this.publish({ nativeId, scope: 'session' });
+        return receipt;
+      } catch (error) {
+        if (!session.activeTurn) {
+          this.sessions.delete(nativeId);
+          await client.closeSession(nativeId).catch((closeError: unknown) => {
+            process.emitWarning(`DSH session/close cleanup failed: ${String(closeError)}`, {
+              code: 'DSH_ACP',
+            });
           });
-        });
+        }
+        throw error;
+      } finally {
+        session.busy = false;
       }
-      throw error;
     } finally {
-      session.busy = false;
+      this.idleReaper.schedule();
     }
   }
 
@@ -475,6 +523,7 @@ export class DshSessionManager {
       );
     } finally {
       session.busy = false;
+      this.idleReaper.schedule();
     }
   }
 
@@ -491,42 +540,13 @@ export class DshSessionManager {
     if (!client || client.isClosed) {
       throw new PierError('dsh_disconnected', 'DeepSeek Harness ACP 连接已断开。', 503);
     }
-    turn.cancelling = true;
-    for (const pending of turn.approvals.values()) {
-      pending.resolve({ outcome: { outcome: 'cancelled' } });
-    }
-    turn.approvals.clear();
-    client.cancelSession(nativeId, turn.promptRequestId);
-
-    const timeoutMs = this.config.interruptTimeoutMs ?? DEFAULT_INTERRUPT_TIMEOUT_MS;
-    let timer: NodeJS.Timeout | undefined;
-    let timedOut = false;
-    try {
-      await Promise.race([
-        turn.completion,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            resolve();
-          }, timeoutMs);
-          timer.unref();
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-
-    if (timedOut && session.activeTurn === turn && turn.status === 'running') {
-      const settledTurnId = settlePromptSuccess(session, turn, 'cancelled', this.publish);
-      session.busy = false;
-      this.publish({ nativeId: session.nativeId, scope: 'session', changedTurn: settledTurnId });
-      await client.close();
-      throw new PierError(
-        'interrupt_timeout',
-        '等待 DeepSeek Harness 中断确认超时，已终止无响应子进程。',
-        504,
-      );
-    }
+    await interruptActiveTurn({
+      client,
+      session,
+      turn,
+      timeoutMs: this.config.interruptTimeoutMs,
+      publish: this.publish,
+    });
   }
 
   inspectApprovals(nativeId: string): Approval[] {
@@ -549,6 +569,7 @@ export class DshSessionManager {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.idleReaper.dispose();
     const activeClient =
       this.client ??
       (await this.connecting?.catch((error: unknown) => {
@@ -561,24 +582,9 @@ export class DshSessionManager {
     this.connecting = undefined;
     this.activatingBySession.clear();
 
-    for (const session of this.sessions.values()) {
-      const turn = session.activeTurn;
-      if (turn) {
-        for (const pending of turn.approvals.values()) {
-          pending.resolve({ outcome: { outcome: 'cancelled' } });
-        }
-        turn.approvals.clear();
-        turn.resolveCompletion();
-      }
-      if (activeClient && !activeClient.isClosed && session.activatedOnClient) {
-        await activeClient.closeSession(session.nativeId).catch((error: unknown) => {
-          process.emitWarning(`DSH session/close during teardown failed: ${String(error)}`, {
-            code: 'DSH_ACP',
-          });
-        });
-      }
-    }
+    await teardownLiveSessions(activeClient, this.sessions.values());
     this.sessions.clear();
     await activeClient?.close();
+    await this.reapTracker.waitAll();
   }
 }

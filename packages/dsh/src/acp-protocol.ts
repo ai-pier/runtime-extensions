@@ -327,6 +327,22 @@ export function mapJsonRpcError(method: string, error: unknown): PierError {
     return new PierError('request_timeout', `DeepSeek Harness ${method} 请求超时。`, 504);
   }
   if (/ACP disconnected|ACP client closing|ACP 连接已关闭/i.test(message)) {
+    const exitMatch = /\(exit_code:(\d+)\)/.exec(message);
+    if (exitMatch) {
+      return new PierError(
+        'dsh_disconnected',
+        `DeepSeek Harness ACP 子进程异常退出（退出码 ${exitMatch[1]}），请检查本机 dsh 状态后重试。`,
+        503,
+      );
+    }
+    const signalMatch = /\(signal:([A-Z0-9_]+)\)/.exec(message);
+    if (signalMatch) {
+      return new PierError(
+        'dsh_disconnected',
+        `DeepSeek Harness ACP 子进程因信号 ${signalMatch[1]} 终止，请重试。`,
+        503,
+      );
+    }
     return new PierError('dsh_disconnected', 'DeepSeek Harness ACP 连接已断开。', 503);
   }
   return new PierError('dsh_protocol', `DeepSeek Harness ${method} 失败：${message}`, 502);

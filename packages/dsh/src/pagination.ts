@@ -80,29 +80,35 @@ export function buildTurnRanges(
   return ranges;
 }
 
+function cloneMessage(message: Message): Message {
+  return message.presentation
+    ? { ...message, presentation: structuredClone(message.presentation) }
+    : { ...message };
+}
+
 export function applyToolBodyMode(
   messages: readonly Message[],
   toolBodies: ReadonlyMap<string, StoredToolBody>,
   mode?: 'on-demand',
 ): Message[] {
-  if (mode !== 'on-demand') return [...messages];
+  if (mode !== 'on-demand') return messages.map(cloneMessage);
   return messages.map((message) => {
     if (message.presentation?.kind !== 'tool' || !message.turnId || !message.presentation.callId) {
-      return message;
+      return cloneMessage(message);
     }
     const stored = toolBodies.get(`${message.turnId}/${message.presentation.callId}`);
-    if (!stored || Object.keys(stored.body).length === 0) return message;
+    if (!stored || Object.keys(stored.body).length === 0) return cloneMessage(message);
     const { input: _input, output: _output, changes: _changes, ...compact } = message.presentation;
     return {
       ...message,
-      presentation: {
+      presentation: structuredClone({
         ...compact,
         bodyRef: {
           turnId: stored.turnId,
           itemId: stored.itemId,
           revision: stored.revision,
         },
-      },
+      }),
     };
   });
 }
@@ -198,5 +204,5 @@ export function resolveStoredToolBody(
   if (entry.revision !== ref.revision) {
     throw new PierError('tool_body_changed', '这条工具记录已更新，请刷新会话。', 409);
   }
-  return { source, body: entry.body };
+  return { source: { ...source }, body: structuredClone(entry.body) };
 }
