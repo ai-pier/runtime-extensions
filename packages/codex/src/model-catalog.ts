@@ -20,7 +20,6 @@ import {
   normalizeCodexServiceTierId,
   readModelDefaultServiceTier,
   readModelServiceTiers,
-  STANDARD_CODEX_SERVICE_TIER,
   type CodexServiceTierOption,
 } from './service-tier.ts';
 import { hasConfigModelContextWindow } from './toml-top-level.ts';
@@ -195,9 +194,7 @@ function projectCatalogServiceTiers(spec: CodexProxyModelSpec): {
   }));
   const normalizedDefault = normalizeCodexServiceTierId(spec.defaultServiceTier);
   const defaultTier =
-    normalizedDefault &&
-    (normalizedDefault === STANDARD_CODEX_SERVICE_TIER ||
-      tiers.some((tier) => tier.id === normalizedDefault))
+    normalizedDefault && tiers.some((tier) => tier.id === normalizedDefault)
       ? normalizedDefault
       : undefined;
   return {
@@ -418,12 +415,15 @@ export function collectProxyModelSpecs(
 ): CodexProxyModelSpec[] {
   const byId = new Map<string, CodexProxyModelSpec>();
   const authoritative = providerCatalog?.controls?.effort === true;
+  const serviceTiersDisabled = providerCatalog?.controls?.serviceTier === false;
   for (const model of providerCatalog?.models ?? []) {
     const id = model.id.trim();
     if (!id || byId.has(id)) continue;
     const rawEfforts = Array.isArray(model.efforts) ? model.efforts : [];
-    const serviceTiers = readModelServiceTiers(model);
-    const defaultServiceTier = readModelDefaultServiceTier(model);
+    const serviceTiers = serviceTiersDisabled ? [] : readModelServiceTiers(model);
+    const defaultServiceTier = serviceTiersDisabled
+      ? undefined
+      : readModelDefaultServiceTier(model);
     byId.set(id, {
       id,
       name: model.name,

@@ -119,12 +119,14 @@ export function normalizeNativeCodexServiceTiers(
 export function isAllowedCodexServiceTier(
   model: ReplyModel | undefined,
   serviceTier: string | undefined,
+  options?: { allowImplicitDefault?: boolean },
 ): boolean {
   const normalized = normalizeCodexServiceTierId(serviceTier);
   if (!normalized || !model) return false;
   const tiers = readModelServiceTiers(model);
   if (tiers.length === 0) return false;
-  return normalized === STANDARD_CODEX_SERVICE_TIER || tiers.some((tier) => tier.id === normalized);
+  if (tiers.some((tier) => tier.id === normalized)) return true;
+  return options?.allowImplicitDefault !== false && normalized === STANDARD_CODEX_SERVICE_TIER;
 }
 
 export function validateCodexNativeServiceTier(
@@ -189,6 +191,9 @@ export async function resolveCodexProxyServiceTier(
       503,
     );
   }
+  if (catalog.controls?.serviceTier === false) {
+    throw new PierError('reply_settings_unavailable', '当前代理通道未声明速度档位能力。', 409);
+  }
   if (catalog.models.length === 0) {
     throw new PierError(
       'reply_settings_unavailable',
@@ -200,7 +205,7 @@ export async function resolveCodexProxyServiceTier(
     catalog.models,
     effectiveModel ?? catalog.current?.model ?? catalog.models.find((entry) => entry.isDefault)?.id,
   );
-  if (!isAllowedCodexServiceTier(model, normalized)) {
+  if (!isAllowedCodexServiceTier(model, normalized, { allowImplicitDefault: false })) {
     throw new PierError('reply_settings_invalid', '当前代理通道或所选模型不支持该速度档位。', 409);
   }
   return normalized;
@@ -245,15 +250,17 @@ export function filterCodexServiceTierForCatalog(
   catalog: ReplyModels | undefined,
   modelId: string | undefined,
   serviceTier: string | undefined,
+  options?: { allowImplicitDefault?: boolean },
 ): string | undefined {
   const normalized = normalizeCodexServiceTierId(serviceTier);
   if (!normalized) return undefined;
-  if (!catalog || catalog.models.length === 0) return undefined;
+  if (!catalog || catalog.controls?.serviceTier === false || catalog.models.length === 0)
+    return undefined;
   const model = findReplyModel(
     catalog.models,
     modelId ?? catalog.current?.model ?? catalog.models.find((entry) => entry.isDefault)?.id,
   );
-  return isAllowedCodexServiceTier(model, normalized) ? normalized : undefined;
+  return isAllowedCodexServiceTier(model, normalized, options) ? normalized : undefined;
 }
 
 export async function projectCodexServiceTierForDetail(params: {
@@ -271,7 +278,9 @@ export async function projectCodexServiceTierForDetail(params: {
       const catalog = await params.providers.models(params.assignedProviderId, {
         currentModel: params.modelId,
       });
-      return filterCodexServiceTierForCatalog(catalog, params.modelId, normalized);
+      return filterCodexServiceTierForCatalog(catalog, params.modelId, normalized, {
+        allowImplicitDefault: false,
+      });
     } catch (error) {
       serviceTierDiagnostics.publish({
         stage: 'detail-service-tier-proxy',
@@ -308,7 +317,11 @@ export async function shouldClearStaleCodexServiceTier(params: {
       const catalog = await params.providers.models(params.providerId, {
         currentModel: params.targetModel,
       });
-      return filterCodexServiceTierForCatalog(catalog, params.targetModel, prior) === undefined;
+      return (
+        filterCodexServiceTierForCatalog(catalog, params.targetModel, prior, {
+          allowImplicitDefault: false,
+        }) === undefined
+      );
     } catch (error) {
       serviceTierDiagnostics.publish({
         stage: 'clear-service-tier-proxy',

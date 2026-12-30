@@ -135,9 +135,14 @@ export async function fetchCodexModelCatalog(rpc: CodexRpc): Promise<CodexModelC
       acceptsImages: !entry.inputModalities || entry.inputModalities.includes('image'),
     });
   }
+  const list = [...models.values()];
   return {
-    controls: { model: true, effort: true },
-    models: [...models.values()],
+    controls: {
+      model: true,
+      effort: true,
+      serviceTier: list.some((model) => Boolean(model.serviceTiers?.length)),
+    },
+    models: list,
   };
 }
 
@@ -214,6 +219,7 @@ export function projectCodexProxySelection(params: {
       catalog,
       currentModel,
       candidateServiceTier,
+      { allowImplicitDefault: false },
     );
     const {
       effort: _droppedEffort,
@@ -265,7 +271,7 @@ export function buildCodexProxyFallbackCatalog(
   ];
   const current = projectCodexProxySelection({ profile, thread });
   return {
-    controls: { model: true, effort: false },
+    controls: { model: true, effort: false, serviceTier: false },
     ...(current && { current }),
     models: names.map((id, index) => ({
       id,

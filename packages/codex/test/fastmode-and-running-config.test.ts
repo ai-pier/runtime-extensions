@@ -1382,3 +1382,169 @@ test('Codex proxy read().replySelection and replyModels().current stay deeply eq
   });
   assert.deepEqual(c3HotDetail.replySelection, c3HotCatalog.current);
 });
+
+test('Codex native ultrafast and dynamic serviceTiers propagate across create, fork, resume, and turn/start with accurate controls.serviceTier', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'pier-codex-ultrafast-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const requests: Array<{ method: string; params: Params }> = [];
+  const observers = new Set<(frame: unknown) => void>();
+  let resumedLoaded = false;
+
+  const rpc: CodexRpc = {
+    observe(fn) {
+      observers.add(fn);
+      return () => observers.delete(fn);
+    },
+    async request(method, rawParams = {}) {
+      const params = rawParams as Params;
+      requests.push({ method, params });
+      if (method === 'model/list') {
+        return {
+          data: [
+            {
+              model: 'gpt-6.4-ultra',
+              displayName: 'GPT-6.4 Ultra',
+              supportedReasoningEfforts: [{ reasoningEffort: 'high', description: 'High' }],
+              defaultReasoningEffort: 'high',
+              serviceTiers: [
+                { id: 'fast', name: 'Fast', description: '2x speed' },
+                { id: 'ultrafast', name: 'Ultra Fast', description: '4x speed' },
+                { id: 'future-speed', name: 'Future Speed', description: 'Dynamic tier' },
+              ],
+              defaultServiceTier: 'fast',
+            },
+          ],
+          nextCursor: null,
+        };
+      }
+      if (method === 'thread/start') {
+        return {
+          thread: {
+            id: 'ultra-created',
+            cwd: home,
+            preview: 'created',
+            updatedAt: 100,
+            status: { type: 'idle' },
+            model: 'gpt-6.4-ultra',
+            serviceTier: String(params.serviceTier ?? ''),
+          },
+          serviceTier: params.serviceTier ?? null,
+        };
+      }
+      if (method === 'thread/fork') {
+        return {
+          thread: {
+            id: 'ultra-forked',
+            cwd: home,
+            preview: 'forked',
+            updatedAt: 101,
+            status: { type: 'idle' },
+            model: 'gpt-6.4-ultra',
+            serviceTier: String(params.serviceTier ?? ''),
+          },
+          serviceTier: params.serviceTier ?? null,
+        };
+      }
+      if (method === 'thread/resume') {
+        resumedLoaded = true;
+        return {
+          thread: {
+            id: 'ultra-cold',
+            cwd: home,
+            preview: 'resumed',
+            updatedAt: 102,
+            status: { type: 'idle' },
+            model: 'gpt-6.4-ultra',
+            serviceTier: String(params.serviceTier ?? ''),
+          },
+          serviceTier: params.serviceTier ?? null,
+        };
+      }
+      if (method === 'thread/read') {
+        const id = String(params.threadId);
+        return {
+          thread: {
+            id,
+            cwd: home,
+            ...(id === 'ultra-cold' && { path: join(home, `rollout-${id}.jsonl`) }),
+            preview: id,
+            updatedAt: 100,
+            status: { type: id === 'ultra-cold' && !resumedLoaded ? 'notLoaded' : 'idle' },
+            historyMode: 'paginated',
+            model: 'gpt-6.4-ultra',
+            turns: [],
+          },
+        };
+      }
+      if (method === 'thread/loaded/list') {
+        return { data: resumedLoaded ? ['ultra-created', 'ultra-cold'] : ['ultra-created'] };
+      }
+      if (method === 'thread/turns/list') return { data: [], nextCursor: null };
+      if (method === 'turn/start') {
+        const threadId = String(params.threadId);
+        queueMicrotask(() => {
+          for (const listener of observers) {
+            listener({
+              method: 'item/completed',
+              params: {
+                threadId,
+                turnId: 'turn-ultra-1',
+                item: {
+                  id: 'u1',
+                  type: 'userMessage',
+                  content: [{ type: 'text', text: 'hello ultra' }],
+                },
+              },
+            });
+          }
+        });
+        return { turn: { id: 'turn-ultra-1' } };
+      }
+      throw new Error(`Unexpected RPC method: ${method}`);
+    },
+  };
+
+  const adapter = createCodexAdapter({
+    home,
+    rpc,
+    resolveRoute: () => ({ mode: 'available' }),
+  });
+  t.after(() => adapter.close?.());
+
+  const models = await adapter.createModels!(home);
+  assert.equal(models.controls?.serviceTier, true);
+
+  await adapter.create!(home, 'hello ultra', [], {
+    model: 'gpt-6.4-ultra',
+    serviceTier: 'ultrafast',
+  } as ReplySettingsWithServiceTier);
+  assert.equal(requests.find((r) => r.method === 'thread/start')?.params.serviceTier, 'ultrafast');
+  assert.equal(requests.find((r) => r.method === 'turn/start')?.params.serviceTier, 'ultrafast');
+
+  await adapter.fork!('ultra-created', {
+    text: 'fork with dynamic tier',
+    settings: {
+      model: 'gpt-6.4-ultra',
+      serviceTier: 'future-speed',
+    } as ReplySettingsWithServiceTier,
+  });
+  assert.equal(
+    requests.find((r) => r.method === 'thread/fork')?.params.serviceTier,
+    'future-speed',
+  );
+  assert.equal(
+    requests.filter((r) => r.method === 'turn/start').at(-1)?.params.serviceTier,
+    'future-speed',
+  );
+
+  await adapter.send('ultra-cold', 'resume with ultrafast', [], {
+    model: 'gpt-6.4-ultra',
+    serviceTier: 'ultrafast',
+  } as ReplySettingsWithServiceTier);
+  assert.equal(requests.find((r) => r.method === 'thread/resume')?.params.serviceTier, 'ultrafast');
+  assert.equal(
+    requests.filter((r) => r.method === 'turn/start').at(-1)?.params.serviceTier,
+    'ultrafast',
+  );
+});

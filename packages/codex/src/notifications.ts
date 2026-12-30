@@ -17,6 +17,7 @@ export interface LivePlanUpdate {
 }
 
 export interface ChangesCallbacks {
+  onRawFrame?(frame: unknown): void;
   onPlanUpdated?(update: LivePlanUpdate): void;
   onTurnStarted?(threadId: string, turnId: string): void;
   onTurnEnded?(threadId: string, turnId: string): void;
@@ -181,6 +182,7 @@ export function changes(
     }
   }
   const stop = rpc.observe?.((frame) => {
+    callbacks?.onRawFrame?.(frame);
     const parsed = notice.safeParse(frame);
     if (!parsed.success) return;
     const { method, params } = parsed.data;
