@@ -6,11 +6,13 @@ import {
   type Receipt,
   type ReplyImage,
   type ReplyModels,
+  type ReplySettings,
 } from '@ai-pier/core';
 import {
   acpSessionInitResult,
   agyFullAccessModeId,
   buildAcpPromptParams,
+  currentSelection,
   decodeAcp,
   toAcpMcpServers,
   type AcpSessionInitResult,
@@ -21,12 +23,18 @@ import {
   assertSupportedAgySettings,
   bindManagedSession,
   createActiveTurn,
+  hasAuthoritativeEffortListing,
   promptTransition,
   resumeManagedAgySession,
   trackSubmission,
+  type ApplySessionSettingsOptions,
 } from './command-helpers.ts';
 import { readTranscriptSnapshot } from './store.ts';
-import { mergeNativeDefaultForCreate, readNativeSettingsModel } from './native-settings.ts';
+import {
+  mergeNativeDefaultForCreate,
+  mergePreservedSettings,
+  readNativeSettingsModel,
+} from './native-settings.ts';
 import { type AgyRpc } from './transport.ts';
 import { type AgyTransportPool } from './transport-pool.ts';
 
@@ -59,6 +67,7 @@ interface CommandContext {
   transportPool: AgyTransportPool;
   recordAcpModels: RecordAcpModels;
   discoverModels: (model?: string) => Promise<ReplyModels>;
+  currentModels: () => ReplyModels | undefined;
   events: ReturnType<typeof createEventHandler>;
   forkCapability: ForkCapability;
 }
@@ -74,6 +83,7 @@ export function createCommands({
   transportPool,
   recordAcpModels,
   discoverModels,
+  currentModels,
   events: { replayUpdate, closePromptStream, finishPromptTurn },
   forkCapability,
 }: CommandContext): Pick<Adapter, 'create' | 'fork' | 'send'> {
@@ -81,6 +91,64 @@ export function createCommands({
   const { managed, getOrCreateManaged, scheduleIdleClose, unloadSession } = registry;
   const pendingSends = new Map<string, symbol>();
   const { resolveStoredOrRpcSession, accessFor, steerTarget } = history;
+
+  function restoreSettings(
+    init: AcpSessionInitResult,
+    acp: ReplyModels,
+    catalog: ReplyModels | undefined,
+    settings: ReplySettings | undefined,
+    previous: ReplySettings | undefined,
+    lastReplyModel: string | undefined,
+    currentAfterInit: ReplySettings | undefined,
+  ): { settings?: ReplySettings; options?: ApplySessionSettingsOptions } {
+    const resetDuringInit = Boolean(
+      previous &&
+      (currentAfterInit?.model !== previous.model || currentAfterInit?.effort !== previous.effort),
+    );
+    // recordAcpModels can infer current.model from the old entry even for an empty response.
+    if (
+      !acp.models.length &&
+      !init.models?.currentModelId &&
+      !acp.current?.effort &&
+      !resetDuringInit
+    ) {
+      return { settings };
+    }
+
+    // configOptions alone lists efforts only for the current model. Never reintroduce
+    // a missing model or override a full listing with stale cached variants.
+    const hasFullModels = Boolean(init.models?.availableModels?.length);
+    const known = hasFullModels ? undefined : (catalog ?? currentModels());
+    let models = acp.models;
+    if (known && !models.length) models = known.models;
+    else if (known) {
+      models = models.map((model) => {
+        const cached = known.models.find((m) => m.id === model.id);
+        if (!cached) return model;
+        return model.efforts.length ? { ...model, aliases: cached.aliases } : cached;
+      });
+    }
+    let preserved = previous;
+    if (!previous?.effort && lastReplyModel) {
+      const last = currentSelection(models, lastReplyModel);
+      if (!previous?.model || previous.model === last?.model) preserved = last;
+    }
+    const merged = mergePreservedSettings({ ...acp, models }, settings, preserved, {
+      deferPreservedEffort: true,
+    });
+    return {
+      settings: merged.settings,
+      options: {
+        ...(merged.preservedEffort && { preservedEffort: merged.preservedEffort }),
+        liveCatalogHasFullEfforts: hasFullModels,
+        liveCatalogHasCurrentEfforts: hasAuthoritativeEffortListing(init),
+        ...(known && { fallbackCatalog: known }),
+        ...(!hasFullModels && {
+          discoverFallbackModels: () => discoverModels().catch(() => undefined),
+        }),
+      },
+    };
+  }
 
   function watchPrompt(
     entry: ManagedSession,
@@ -341,12 +409,15 @@ export function createCommands({
       }
       assertSupportedAgySettings(settings);
       validateModeId(settings?.permissionMode);
+      const sourceSettings = managed.get(nativeId)?.currentSettings;
+      const lastReplyModel =
+        sourceSettings?.model && sourceSettings.effort
+          ? undefined
+          : (await readTranscriptSnapshot(profile, nativeId).catch(() => undefined))
+              ?.lastReplyModel;
       let catalog: ReplyModels | undefined;
       if (settings?.model || settings?.effort) {
-        const sourceModel =
-          managed.get(nativeId)?.currentSettings?.model ??
-          (await readTranscriptSnapshot(profile, nativeId).catch(() => undefined))?.lastReplyModel;
-        catalog = await discoverModels(sourceModel);
+        catalog = await discoverModels(sourceSettings?.model ?? lastReplyModel);
         validateReplySettings(catalog, settings, images.length > 0);
       }
       const inheritedMcp = pierMcp ?? mcp?.access(nativeId);
@@ -387,6 +458,15 @@ export function createCommands({
           forked: true,
         });
         const acpCatalog = recordAcpModels(forked, entry);
+        const restored = restoreSettings(
+          forked,
+          acpCatalog,
+          catalog,
+          settings,
+          sourceSettings,
+          lastReplyModel,
+          entry.currentSettings,
+        );
 
         try {
           await applySessionSettings(
@@ -394,7 +474,8 @@ export function createCommands({
             entry,
             acpCatalog.models.length ? acpCatalog : catalog,
             recordAcpModels,
-            settings,
+            restored.settings,
+            restored.options,
           );
         } catch (error) {
           publish({ nativeId: forkedId, scope: 'session' });
@@ -508,6 +589,12 @@ export function createCommands({
         try {
           let rpc = acquired.rpc;
           const mcpAccess = mcp?.access(nativeId);
+          const baseSettings =
+            effectiveMode && !settings?.permissionMode
+              ? { ...settings, permissionMode: effectiveMode }
+              : settings;
+          let effectiveSettings = baseSettings;
+          let applyOptions: ApplySessionSettingsOptions | undefined;
           const needInitialResume =
             !entry.loaded ||
             entry.mcpAccess !== mcpAccess ||
@@ -531,8 +618,19 @@ export function createCommands({
             });
             acquired = next.acquired;
             rpc = next.rpc;
+            const restored = restoreSettings(
+              next.resumed,
+              next.acpCatalog,
+              catalog,
+              baseSettings,
+              next.preResumeSettings,
+              localBefore?.lastReplyModel,
+              entry.currentSettings,
+            );
+            effectiveSettings = restored.settings;
+            applyOptions = restored.options;
             if (next.catalog) catalog = next.catalog;
-            return { rpc, catalog };
+            return { rpc, catalog, settings: effectiveSettings, options: applyOptions };
           };
           if (needInitialResume) await resumeSession();
           else {
@@ -540,16 +638,13 @@ export function createCommands({
             entry.unloadAfterTurn = false;
           }
           if (effectiveMode) entry.preferredMode = effectiveMode;
-          const effectiveSettings =
-            effectiveMode && !settings?.permissionMode
-              ? { ...settings, permissionMode: effectiveMode }
-              : settings;
           rpc = await applySessionSettingsWithReconnect({
             rpc,
             entry,
             catalog,
             recordAcpModels,
             settings: effectiveSettings,
+            options: applyOptions,
             wasAlreadyLoaded: !needInitialResume,
             reconnect: resumeSession,
           });

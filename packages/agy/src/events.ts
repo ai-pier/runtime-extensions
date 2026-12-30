@@ -288,10 +288,9 @@ export function createEventHandler({
 
     if (kind === 'config_option_update') {
       if (!Array.isArray(update.configOptions)) return;
-      recordAcpModels(
-        { configOptions: update.configOptions as AcpSessionInitResult['configOptions'] },
-        entry,
-      );
+      const configOptions = update.configOptions as AcpSessionInitResult['configOptions'];
+      entry.lastConfigOptions = configOptions;
+      recordAcpModels({ configOptions }, entry);
       publish({ nativeId: sessionId, scope: 'session' });
       return;
     }
