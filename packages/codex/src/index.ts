@@ -41,6 +41,7 @@ import type { InternalDetailReadOptions } from '../../prose-stream.ts';
 import { readCodexRolloutProseDetail } from './rollout-prose-reader.ts';
 import { history, liveInputs, readToolBody } from './messages.ts';
 import { mergeReconciledThreads, reconcileListedThreads } from './threads.ts';
+import { RolloutReconcileIndex } from './rollout-reconcile-index.ts';
 import { ActivityReader } from './activity.ts';
 import {
   resolveNativeRoute,
@@ -129,6 +130,12 @@ export interface CodexOptions {
   diskReconcileBudgetMs?: number;
   /** Cooldown before retrying a slow filesystem disk walk during reconcile (default 600000ms). */
   diskReconcileCooldownMs?: number;
+  /**
+   * Reconcile disk scan strategy: `'local'` uses the incremental directory/file LRU index
+   * under `home/sessions`, while `'rpc'` delegates to `thread/list` without `useStateDbOnly`.
+   * Defaults to `'local'` for real adapters and `'rpc'` when a custom test `rpc` is injected.
+   */
+  reconcileMode?: 'local' | 'rpc';
   /** Cooldown before probing whether `app-server-control.sock` has recovered while on fallback `stdio://` (default 5000ms). */
   controlSocketProbeCooldownMs?: number;
   /** Interval for polling whether retired proxy app-servers have drained to idle before closing (default 1000ms). */
@@ -432,8 +439,10 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     executable: options.executable ?? 'codex',
     experimentalApi: true,
   };
-  const activity = new ActivityReader(config.home);
+  const rolloutIndex = new RolloutReconcileIndex(config.home);
+  const activity = new ActivityReader(config.home, rolloutIndex);
   const legacy = new LegacyHistory(config.home);
+  const reconcileMode = options.reconcileMode ?? (options.rpc ? 'rpc' : 'local');
   const rememberedPermissions = new LRUCache<string, string>({ max: 512 });
   const rememberedServiceTiers = new LRUCache<string, PendingServiceTierRecord>({ max: 512 });
   const rememberThreadServiceTier = (
@@ -1664,7 +1673,10 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
               // updated or loaded during the disk walk reflects the freshest state-DB view,
               // while huge session directories fall back cleanly to state-DB instead of
               // timing out the entire catalog source.
-              const diskResult = await readReconcileDiskThreads(rpc, baseListParams);
+              const diskResult =
+                reconcileMode === 'local' && diskReconcileBudgetMs > 0
+                  ? { threads: await rolloutIndex.scanSessions(), partial: false }
+                  : await readReconcileDiskThreads(rpc, baseListParams);
               if (diskResult.partial) {
                 reportIssue?.(
                   new PierError(
@@ -1723,7 +1735,13 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     async read(nativeId, options?: InternalDetailReadOptions) {
       const rpc = await readRpcFor(nativeId);
       if (options?.proseOnly && options?.bypassCache) {
-        const metadata = await readThread(rpc, nativeId, thread, false);
+        const rawMetadata = await readThread(rpc, nativeId, thread, false);
+        const metadata = rawMetadata.path
+          ? rawMetadata
+          : {
+              ...rawMetadata,
+              path: (await rolloutIndex.findPathById(nativeId)) ?? rawMetadata.path,
+            };
         const fast = await readCodexRolloutProseDetail({
           home: config.home,
           metadata,

@@ -1,41 +1,43 @@
 import { type BigIntStats } from 'node:fs';
-import { open, stat as defaultStat, type FileHandle } from 'node:fs/promises';
+import { open, stat as defaultStat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { LRUCache } from 'lru-cache';
-import { PierError } from '@ai-pier/core';
 import type { TranscriptSnapshot } from '@ai-pier/adapter-acp/core';
-import {
-  capturePrefixFingerprint,
-  verifyPrefixFingerprint,
-  type PrefixFingerprint,
-} from './prefix-fingerprint.ts';
-import { buildSnapshotFromRows, type RawTranscriptRow } from './transcript.ts';
+import { verifyPrefixFingerprint, type PrefixFingerprint } from './prefix-fingerprint.ts';
 import {
   appendRowsToIncrementalProjection,
   createIncrementalProjection,
+  estimateSnapshotMemoryBytes,
   materializeIncrementalSnapshot,
   type IncrementalProjectionState,
 } from './transcript-incremental.ts';
+import {
+  buildPrefixFingerprint,
+  EMPTY_BUFFER,
+  finishPendingLine,
+  ingestBuffer,
+  readHandleRangeIntoSink,
+  type LineParseSink,
+} from './transcript-stream.ts';
 import { readNativeErrorSteps, type NativeErrorSet } from './native-errors.ts';
 
-const READ_CHUNK_BYTES = 2 * 1024 * 1024;
 const CACHE_IDLE_TTL_MS = 5 * 60_000;
-const EMPTY_BUFFER = Buffer.alloc(0);
 
-export const AGY_TRANSCRIPT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
-const AGY_HEAP_EXPANSION_FACTOR = 2.5;
+/**
+ * Total estimated projected heap budget per LRU cache. Sized so a single long-running
+ * ~95 MiB transcript stays hot on the incremental tail-read path while evicting cold
+ * siblings to keep broker RSS strictly bounded.
+ */
+export const AGY_TRANSCRIPT_CACHE_MAX_BYTES = 128 * 1024 * 1024;
 
-function estimateTranscriptMemoryBytes(rawBytes: number): number {
-  return Math.max(4096, Math.ceil(rawBytes * AGY_HEAP_EXPANSION_FACTOR));
+function fileRevisionOf(info: BigIntStats): string {
+  return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 }
 
-// Bound both snapshot and incremental build caches by estimated V8 heap bytes
-// (raw file size * 2.5x object expansion) so large transcripts never pin hundreds
-// of megabytes in the broker process.
 const snapshots = new LRUCache<string, TranscriptSnapshot>({
   max: 32,
   maxSize: AGY_TRANSCRIPT_CACHE_MAX_BYTES,
-  sizeCalculation: (snapshot) => estimateTranscriptMemoryBytes(snapshot.bytes),
+  sizeCalculation: (snapshot) => Math.max(4096, estimateSnapshotMemoryBytes(snapshot)),
   ttl: CACHE_IDLE_TTL_MS,
   updateAgeOnGet: true,
 });
@@ -95,16 +97,15 @@ function enqueueFileRead<T>(filePath: string, task: () => Promise<T>): Promise<T
 }
 
 /**
- * Incremental build state per transcript file. The JSONL is append-only and a
- * row's position is stable, so completed prefix turns are frozen into immutable
- * projected DTOs and only newly appended bytes + the trailing active turn are
- * re-projected on each update.
+ * Incremental build state per transcript file. Completed prefix turns and closed
+ * rows of the trailing turn are frozen into immutable DTOs, so each append reads
+ * only newly written bytes and projects only the newly appended rows.
  */
 interface BuildState {
   projection: IncrementalProjectionState;
-  /** Byte offset up to which the file has been read. */
+  /** Byte offset up to which the file has been consumed. */
   size: number;
-  /** Estimated V8 heap footprint in bytes for LRU accounting. */
+  /** Estimated projected V8 heap footprint in bytes for LRU accounting. */
   estimatedBytes: number;
   dev: bigint;
   ino: bigint;
@@ -120,7 +121,7 @@ interface BuildState {
 const buildStates = new LRUCache<string, BuildState>({
   max: 12,
   maxSize: AGY_TRANSCRIPT_CACHE_MAX_BYTES,
-  sizeCalculation: (state) => state.estimatedBytes,
+  sizeCalculation: (state) => Math.max(4096, state.estimatedBytes),
   ttl: CACHE_IDLE_TTL_MS,
   updateAgeOnGet: true,
 });
@@ -146,146 +147,89 @@ function createBuildState(
   };
 }
 
-function corruptHistory(): PierError {
-  return new PierError('source_unavailable', 'Agy CLI 会话历史包含无法解析的记录。', 502);
+function canReuseBuildState(
+  state: BuildState | undefined,
+  nativeId: string,
+  errorsRevision: string,
+  info: BigIntStats,
+  bytes: number,
+): state is BuildState {
+  if (!state) return false;
+  const sameSizeModified =
+    bytes === state.size && (state.mtimeNs !== info.mtimeNs || state.ctimeNs !== info.ctimeNs);
+  return (
+    state.dev === info.dev &&
+    state.ino === info.ino &&
+    bytes >= state.size &&
+    !sameSizeModified &&
+    state.projection.nativeId === nativeId &&
+    state.projection.errorsRevision === errorsRevision
+  );
 }
 
-/**
- * Decode one line. Returns `undefined` for invalid JSON (a torn flush), `null`
- * for valid JSON that is not a record object, and the row otherwise.
- */
-function parseRecord(line: string): RawTranscriptRow | null | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return undefined;
-  }
-  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-    return parsed as RawTranscriptRow;
-  }
-  return null;
-}
+async function readWithCustomTail(
+  filePath: string,
+  nativeId: string,
+  info: BigIntStats,
+  fileRevision: string,
+  revision: string,
+  statImpl: TranscriptStat,
+  readTailImpl: TranscriptReadTail,
+  errors: NativeErrorSet,
+): Promise<TranscriptSnapshot> {
+  const bytes = Number(info.size);
+  const existing = buildStates.get(filePath);
+  const state = canReuseBuildState(existing, nativeId, errors.revision, info, bytes)
+    ? existing
+    : createBuildState(nativeId, errors.revision, info.dev, info.ino, info.mtimeNs, info.ctimeNs);
 
-function stripCr(line: string): string {
-  return line.endsWith('\r') ? line.slice(0, -1) : line;
-}
-
-function isAsciiBlank(buf: Buffer): boolean {
-  for (let i = 0; i < buf.length; i++) {
-    const b = buf[i];
-    if (b !== 0x20 && b !== 0x09 && b !== 0x0d && b !== 0x0a && b !== 0x0b && b !== 0x0c) {
-      return false;
-    }
-  }
-  return true;
-}
-
-interface LineParseSink {
-  pendingBytes: Buffer;
-  badLine: boolean;
-  rows: RawTranscriptRow[];
-}
-
-function ingestCompleteLine(sink: LineParseSink, rawBuf: Buffer): void {
-  const len =
-    rawBuf.length > 0 && rawBuf[rawBuf.length - 1] === 0x0d ? rawBuf.length - 1 : rawBuf.length;
-  const lineBuf = len === rawBuf.length ? rawBuf : rawBuf.subarray(0, len);
-  if (isAsciiBlank(lineBuf)) return;
-  const line = lineBuf.toString('utf8');
-  if (!line.trim()) return;
-  if (sink.badLine) throw corruptHistory();
-  const record = parseRecord(line);
-  if (record === undefined) {
-    sink.badLine = true;
-    return;
-  }
-  sink.badLine = false;
-  if (record) sink.rows.push(record);
-}
-
-/**
- * Ingest a raw UTF-8 byte chunk by scanning for LF (`0x0a`). Because `0x0a`
- * never occurs inside multibyte UTF-8 sequences, buffering raw unterminated
- * bytes across chunks preserves split multibyte characters without assembling
- * whole-file strings.
- */
-function ingestBuffer(sink: LineParseSink, chunk: Buffer): void {
-  if (chunk.length === 0) return;
-  let start = 0;
-  const firstNl = chunk.indexOf(0x0a, 0);
-  if (firstNl === -1) {
-    sink.pendingBytes =
-      sink.pendingBytes.length > 0 ? Buffer.concat([sink.pendingBytes, chunk]) : Buffer.from(chunk);
-    return;
-  }
-  if (sink.pendingBytes.length > 0) {
-    const combined = Buffer.concat([sink.pendingBytes, chunk.subarray(0, firstNl)]);
-    sink.pendingBytes = EMPTY_BUFFER;
-    ingestCompleteLine(sink, combined);
-  } else {
-    ingestCompleteLine(sink, chunk.subarray(0, firstNl));
-  }
-  start = firstNl + 1;
-
-  while (start < chunk.length) {
-    const nl = chunk.indexOf(0x0a, start);
-    if (nl === -1) break;
-    ingestCompleteLine(sink, chunk.subarray(start, nl));
-    start = nl + 1;
-  }
-  if (start < chunk.length) {
-    sink.pendingBytes = Buffer.from(chunk.subarray(start));
-  }
-}
-
-/**
- * Evaluate any unterminated trailing bytes after the final chunk of a read.
- * Mirrors whole-file tolerance: a parse failure is tolerated only while it is
- * the final line; a complete JSON object without a trailing LF is accepted early.
- */
-function finishPendingLine(sink: LineParseSink): void {
-  if (sink.pendingBytes.length === 0) return;
-  const tail = sink.pendingBytes.toString('utf8');
-  if (tail.trim()) {
-    if (sink.badLine) throw corruptHistory();
-    const record = parseRecord(stripCr(tail));
-    if (record === undefined) {
-      // The owner may still be flushing the final line or a split UTF-8 codepoint.
-      sink.badLine = false;
-      return;
-    }
-    sink.pendingBytes = EMPTY_BUFFER;
-    sink.badLine = false;
-    if (record) sink.rows.push(record);
-    return;
-  }
-  sink.pendingBytes = EMPTY_BUFFER;
-}
-
-async function readHandleRangeIntoSink(
-  handle: FileHandle,
-  start: number,
-  endExclusive: number,
-  sink: LineParseSink,
-): Promise<{ complete: boolean; endPos: number }> {
-  const remaining = endExclusive - start;
-  if (remaining <= 0) return { complete: true, endPos: start };
-  const chunkSize = Math.min(READ_CHUNK_BYTES, remaining);
-  const readBuf = Buffer.allocUnsafe(chunkSize);
-  let pos = start;
-  while (pos < endExclusive) {
-    const toRead = Math.min(chunkSize, endExclusive - pos);
-    const { bytesRead } = await handle.read(readBuf, 0, toRead, pos);
-    if (bytesRead === 0) {
+  if (bytes > state.size) {
+    const sink: LineParseSink = {
+      pendingBytes: state.pendingBytes,
+      badLine: state.badLine,
+      rows: [],
+      onRows: (batch) => appendRowsToIncrementalProjection(state.projection, batch, errors.steps),
+    };
+    try {
+      const buffer = await readTailImpl(filePath, state.size, bytes - 1);
+      ingestBuffer(sink, buffer);
       finishPendingLine(sink);
-      return { complete: false, endPos: pos };
+      state.pendingBytes = sink.pendingBytes;
+      state.badLine = sink.badLine;
+      state.size = bytes;
+      state.mtimeNs = info.mtimeNs;
+      state.ctimeNs = info.ctimeNs;
+      state.prefix = undefined;
+    } catch (error) {
+      buildStates.delete(filePath);
+      throw error;
     }
-    pos += bytesRead;
-    ingestBuffer(sink, readBuf.subarray(0, bytesRead));
   }
-  finishPendingLine(sink);
-  return { complete: true, endPos: pos };
+
+  const snapshot = materializeIncrementalSnapshot(state.projection, revision, bytes, errors.steps);
+  const current = await statImpl(filePath, { bigint: true }).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return undefined;
+      throw error;
+    },
+  );
+  const estimatedBytes = Math.max(
+    state.projection.estimatedBytes,
+    estimateSnapshotMemoryBytes(snapshot),
+  );
+  if (
+    current &&
+    fileRevisionOf(current) === fileRevision &&
+    estimatedBytes <= AGY_TRANSCRIPT_CACHE_MAX_BYTES
+  ) {
+    state.estimatedBytes = estimatedBytes;
+    buildStates.set(filePath, state);
+    snapshots.set(filePath, snapshot);
+  } else {
+    buildStates.delete(filePath);
+    if (estimatedBytes > AGY_TRANSCRIPT_CACHE_MAX_BYTES) snapshots.delete(filePath);
+  }
+  return snapshot;
 }
 
 async function readRevision(
@@ -295,13 +239,43 @@ async function readRevision(
   readTailImpl: TranscriptReadTail | undefined,
   errors: NativeErrorSet,
 ): Promise<TranscriptSnapshot | undefined> {
-  let info: BigIntStats;
-  try {
-    info = await statImpl(filePath, { bigint: true });
-    if (!info.isFile() || info.size === 0n) {
-      buildStates.delete(filePath);
-      return undefined;
+  if (readTailImpl) {
+    let info: BigIntStats;
+    try {
+      info = await statImpl(filePath, { bigint: true });
+      if (!info.isFile() || info.size === 0n) {
+        buildStates.delete(filePath);
+        return undefined;
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        buildStates.delete(filePath);
+        return undefined;
+      }
+      throw error;
     }
+    const fileRevision = fileRevisionOf(info);
+    const revision = `${fileRevision}#${errors.revision}`;
+    const cached = snapshots.get(filePath);
+    if (cached?.revision === revision) return cached;
+    return readWithCustomTail(
+      filePath,
+      nativeId,
+      info,
+      fileRevision,
+      revision,
+      statImpl,
+      readTailImpl,
+      errors,
+    );
+  }
+
+  // Single-handle read: open once and fstat the descriptor so (dev, ino, size,
+  // mtimeNs, ctimeNs), prefix CRC32 verification, and tail read share one inode.
+  let handle;
+  try {
+    handle = await open(filePath, 'r');
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') {
@@ -311,131 +285,109 @@ async function readRevision(
     throw error;
   }
 
-  const fileRevision = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
-  const revision = `${fileRevision}#${errors.revision}`;
-  const cached = snapshots.get(filePath);
-  if (cached?.revision === revision) return cached;
+  try {
+    const info = await handle.stat({ bigint: true });
+    if (!info.isFile() || info.size === 0n) {
+      buildStates.delete(filePath);
+      return undefined;
+    }
+    const fileRevision = fileRevisionOf(info);
+    const revision = `${fileRevision}#${errors.revision}`;
+    const cached = snapshots.get(filePath);
+    if (cached?.revision === revision) return cached;
 
-  const bytes = Number(info.size);
-  const estimatedBytes = estimateTranscriptMemoryBytes(bytes);
-  const cacheable = estimatedBytes <= AGY_TRANSCRIPT_CACHE_MAX_BYTES;
-  if (!cacheable) {
-    buildStates.delete(filePath);
-    snapshots.delete(filePath);
-    return readRevisionUncached(filePath, nativeId, info, revision, readTailImpl, errors);
-  }
+    const bytes = Number(info.size);
+    const existing = buildStates.get(filePath);
+    let state = canReuseBuildState(existing, nativeId, errors.revision, info, bytes)
+      ? existing
+      : createBuildState(nativeId, errors.revision, info.dev, info.ino, info.mtimeNs, info.ctimeNs);
 
-  let state = buildStates.get(filePath);
-  const sameSizeModified =
-    state !== undefined &&
-    bytes === state.size &&
-    (state.mtimeNs !== info.mtimeNs || state.ctimeNs !== info.ctimeNs);
-  if (
-    !state ||
-    state.dev !== info.dev ||
-    state.ino !== info.ino ||
-    bytes < state.size ||
-    sameSizeModified ||
-    state.projection.nativeId !== nativeId ||
-    state.projection.errorsRevision !== errors.revision
-  ) {
-    state = createBuildState(
-      nativeId,
-      errors.revision,
-      info.dev,
-      info.ino,
-      info.mtimeNs,
-      info.ctimeNs,
-    );
-  }
-
-  let readComplete = true;
-  const newRows: RawTranscriptRow[] = [];
-  if (bytes > state.size) {
-    const sink: LineParseSink = {
-      pendingBytes: state.pendingBytes,
-      badLine: state.badLine,
-      rows: newRows,
-    };
-    try {
-      if (readTailImpl) {
-        const buffer = await readTailImpl(filePath, state.size, bytes - 1);
-        ingestBuffer(sink, buffer);
-        finishPendingLine(sink);
+    let readComplete = true;
+    if (bytes > state.size) {
+      try {
+        if (state.size > 0) {
+          const prefixIntact =
+            state.prefix !== undefined && (await verifyPrefixFingerprint(handle, state.prefix));
+          if (!prefixIntact) {
+            state = createBuildState(
+              nativeId,
+              errors.revision,
+              info.dev,
+              info.ino,
+              info.mtimeNs,
+              info.ctimeNs,
+            );
+          }
+        }
+        const initialChecksum =
+          state.size > 0 && state.prefix?.kind === 'crc32' ? state.prefix.checksum : 0;
+        const sink: LineParseSink = {
+          pendingBytes: state.pendingBytes,
+          badLine: state.badLine,
+          rows: [],
+          onRows: (batch) =>
+            appendRowsToIncrementalProjection(state.projection, batch, errors.steps),
+        };
+        const result = await readHandleRangeIntoSink(
+          handle,
+          state.size,
+          bytes,
+          sink,
+          initialChecksum,
+        );
+        readComplete = result.complete;
         state.pendingBytes = sink.pendingBytes;
         state.badLine = sink.badLine;
-        state.size = bytes;
-        state.mtimeNs = info.mtimeNs;
-        state.ctimeNs = info.ctimeNs;
-        state.prefix = undefined;
-      } else {
-        const handle = await open(filePath, 'r');
-        try {
-          if (state.size > 0) {
-            const prefixIntact =
-              state.prefix !== undefined && (await verifyPrefixFingerprint(handle, state.prefix));
-            if (!prefixIntact) {
-              state = createBuildState(
-                nativeId,
-                errors.revision,
-                info.dev,
-                info.ino,
-                info.mtimeNs,
-                info.ctimeNs,
-              );
-              sink.pendingBytes = EMPTY_BUFFER;
-              sink.badLine = false;
-              newRows.length = 0;
-            }
-          }
-          const result = await readHandleRangeIntoSink(handle, state.size, bytes, sink);
-          readComplete = result.complete;
-          state.pendingBytes = sink.pendingBytes;
-          state.badLine = sink.badLine;
-          state.size = result.endPos;
-          if (readComplete) {
-            state.mtimeNs = info.mtimeNs;
-            state.ctimeNs = info.ctimeNs;
-            state.prefix = await capturePrefixFingerprint(handle, state.size, state.prefix);
-          }
-        } finally {
-          await handle.close();
+        state.size = result.endPos;
+        if (readComplete) {
+          state.mtimeNs = info.mtimeNs;
+          state.ctimeNs = info.ctimeNs;
+          state.prefix = buildPrefixFingerprint(state.size, result.checksum);
         }
+      } catch (error) {
+        buildStates.delete(filePath);
+        throw error;
       }
-    } catch (error) {
-      buildStates.delete(filePath);
-      throw error;
     }
-  }
-  if (!readComplete) {
-    buildStates.delete(filePath);
-  }
 
-  if (newRows.length > 0) {
-    appendRowsToIncrementalProjection(state.projection, newRows, errors.steps);
-  }
-  const snapshot = materializeIncrementalSnapshot(state.projection, revision, bytes, errors.steps);
+    if (!readComplete) {
+      buildStates.delete(filePath);
+    }
 
-  const current = await statImpl(filePath, { bigint: true }).catch(
-    (error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return undefined;
-      throw error;
-    },
-  );
-  const currentFileRevision = current
-    ? `${current.dev}:${current.ino}:${current.size}:${current.mtimeNs}:${current.ctimeNs}`
-    : undefined;
-  if (readComplete && currentFileRevision === fileRevision) {
-    state.estimatedBytes = estimatedBytes;
-    buildStates.set(filePath, state);
-    snapshots.set(filePath, snapshot);
-  } else {
-    // Any concurrent mutation (including a rewrite followed by an append) could
-    // have altered bytes between parsing and prefix fingerprinting; drop the
-    // incremental build state so the next read rebuilds from a clean snapshot.
-    buildStates.delete(filePath);
+    const snapshot = materializeIncrementalSnapshot(
+      state.projection,
+      revision,
+      bytes,
+      errors.steps,
+    );
+    const fdAfter = await handle.stat({ bigint: true });
+    const pathAfter = await statImpl(filePath, { bigint: true }).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return undefined;
+        throw error;
+      },
+    );
+    const stable =
+      readComplete &&
+      fileRevisionOf(fdAfter) === fileRevision &&
+      pathAfter !== undefined &&
+      fileRevisionOf(pathAfter) === fileRevision;
+    const estimatedBytes = Math.max(
+      state.projection.estimatedBytes,
+      estimateSnapshotMemoryBytes(snapshot),
+    );
+    if (stable && estimatedBytes <= AGY_TRANSCRIPT_CACHE_MAX_BYTES) {
+      state.estimatedBytes = estimatedBytes;
+      buildStates.set(filePath, state);
+      snapshots.set(filePath, snapshot);
+    } else {
+      buildStates.delete(filePath);
+      if (estimatedBytes > AGY_TRANSCRIPT_CACHE_MAX_BYTES) snapshots.delete(filePath);
+    }
+    return snapshot;
+  } finally {
+    await handle.close();
   }
-  return snapshot;
 }
 
 async function readRevisionUncached(
@@ -447,10 +399,12 @@ async function readRevisionUncached(
   errors: NativeErrorSet,
 ): Promise<TranscriptSnapshot> {
   const bytes = Number(info.size);
+  const projection = createIncrementalProjection(nativeId, errors.revision);
   const sink: LineParseSink = {
     pendingBytes: EMPTY_BUFFER,
     badLine: false,
     rows: [],
+    onRows: (batch) => appendRowsToIncrementalProjection(projection, batch, errors.steps),
   };
   if (readTailImpl) {
     const buffer = await readTailImpl(filePath, 0, bytes - 1);
@@ -464,7 +418,7 @@ async function readRevisionUncached(
       await handle.close();
     }
   }
-  return buildSnapshotFromRows(nativeId, sink.rows, revision, bytes, undefined, errors.steps);
+  return materializeIncrementalSnapshot(projection, revision, bytes, errors.steps);
 }
 
 export async function readTranscriptSnapshot(
@@ -483,7 +437,7 @@ export async function readTranscriptSnapshot(
     'logs',
     'transcript_full.jsonl',
   );
-  let info;
+  let info: BigIntStats;
   try {
     info = await statImpl(filePath, { bigint: true });
     if (!info.isFile() || info.size === 0n) return undefined;
@@ -493,7 +447,7 @@ export async function readTranscriptSnapshot(
     throw error;
   }
   const errors = await readErrors(profile, nativeId);
-  const revision = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}#${errors.revision}`;
+  const revision = `${fileRevisionOf(info)}#${errors.revision}`;
   if (options.bypassCache) {
     const hot = snapshots.peek(filePath);
     if (hot?.revision === revision) return hot;
@@ -502,9 +456,8 @@ export async function readTranscriptSnapshot(
   const cached = snapshots.get(filePath);
   if (cached?.revision === revision) return cached;
 
-  // A change can wake the observer and several HTTP readers together. Only
-  // coalesce reads for exactly this file revision. Different revisions still
-  // queue on one file so their shared BuildState advances one revision at a time.
+  // Coalesce concurrent reads for the exact same file revision; distinct revisions
+  // queue per file so their shared BuildState advances monotonically.
   const key = JSON.stringify([filePath, revision]);
   const pending = pendingSnapshots.get(key);
   if (pending) return pending;
