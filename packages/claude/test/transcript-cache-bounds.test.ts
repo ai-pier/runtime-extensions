@@ -91,7 +91,7 @@ test('Claude parsedCache enforces 64MB estimated memory ceiling and skips oversi
   }
 });
 
-test('P2-1: appending a large non-LF-terminated line over 48 MiB evicts prior cached 18 MiB entry', async () => {
+test('P2-1: appending a large non-LF-terminated line over cap evicts prior cached entry', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'claude-cache-unterm-'));
   const sessionId = randomUUID();
   try {
@@ -99,15 +99,15 @@ test('P2-1: appending a large non-LF-terminated line over 48 MiB evicts prior ca
     const pad = 'y'.repeat(256 * 1024);
     const lines: string[] = [];
     let prev: string | null = null;
-    // ~18 MiB raw JSONL -> estimated ~45 MiB <= 64 MiB cap (gets cached)
-    for (let i = 0; i < 72; i++) {
+    // ~6 MiB raw JSONL -> estimated ~15 MiB <= 20 MiB cap (gets cached)
+    for (let i = 0; i < 24; i++) {
       const uuid = randomUUID();
       lines.push(claudeLine(sessionId, dir, uuid, prev, pad));
       prev = uuid;
     }
     await writeFile(filePath, lines.join('\n') + '\n', 'utf8');
     const st1 = await stat(filePath, { bigint: true });
-    assert.ok(Number(st1.size) > 17 * 1024 * 1024 && Number(st1.size) < 20 * 1024 * 1024);
+    assert.ok(Number(st1.size) > 5 * 1024 * 1024 && Number(st1.size) < 7 * 1024 * 1024);
 
     const rows1 = await readConversationRows(sessionId, {
       path: filePath,
@@ -117,14 +117,14 @@ test('P2-1: appending a large non-LF-terminated line over 48 MiB evicts prior ca
       mtimeNs: st1.mtimeNs,
       ctimeNs: st1.ctimeNs,
     });
-    assert.equal(rows1.length, 72);
+    assert.equal(rows1.length, 24);
     assert.equal(getClaudeParsedCacheStats().has(filePath), true);
 
-    // Append a >31 MiB trailing line WITHOUT trailing LF so total exceeds 48 MiB while completeRecords === 0.
-    const giantTail = claudeLine(sessionId, dir, randomUUID(), prev, 'z'.repeat(31 * 1024 * 1024));
+    // Append a >11 MiB trailing line WITHOUT trailing LF so total exceeds 16 MiB while completeRecords === 0.
+    const giantTail = claudeLine(sessionId, dir, randomUUID(), prev, 'z'.repeat(11 * 1024 * 1024));
     await appendFile(filePath, giantTail, 'utf8');
     const st2 = await stat(filePath, { bigint: true });
-    assert.ok(Number(st2.size) > 48 * 1024 * 1024);
+    assert.ok(Number(st2.size) > 16 * 1024 * 1024);
 
     const rows2 = await readConversationRows(sessionId, {
       path: filePath,
@@ -134,11 +134,11 @@ test('P2-1: appending a large non-LF-terminated line over 48 MiB evicts prior ca
       mtimeNs: st2.mtimeNs,
       ctimeNs: st2.ctimeNs,
     });
-    assert.equal(rows2.length, 73);
+    assert.equal(rows2.length, 25);
     assert.equal(
       getClaudeParsedCacheStats().has(filePath),
       false,
-      'stale 18 MiB cache entry must be evicted when file grows past 48 MiB without trailing LF',
+      'stale cache entry must be evicted when file grows past raw cap without trailing LF',
     );
   } finally {
     await rm(dir, { recursive: true, force: true });

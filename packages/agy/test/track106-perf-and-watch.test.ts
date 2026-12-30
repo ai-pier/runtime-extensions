@@ -64,7 +64,7 @@ function genericRow(stepIndex: number, content: string): string {
   });
 }
 
-test('large >36 MiB transcript stays on incremental tail-read path, preserves final_answer, and detects prefix overwrite + partial trailing line', async (t) => {
+test('large >16 MiB transcript stays on incremental tail-read path, preserves final_answer, and detects prefix overwrite + partial trailing line', async (t) => {
   const profile = await mkdtemp(join(tmpdir(), 'agy-large-tail-'));
   t.after(() => rm(profile, { recursive: true, force: true }));
   const nativeId = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
@@ -72,11 +72,11 @@ test('large >36 MiB transcript stays on incremental tail-read path, preserves fi
   await mkdir(dir, { recursive: true });
   const file = join(dir, 'transcript_full.jsonl');
 
-  // Build a >36 MiB transcript (well above the old 25.6 MiB rawBytes*2.5 cutoff).
+  // Build a >16 MiB transcript within the 24 MiB incremental BuildState budget.
   const payload = 'x'.repeat(32 * 1024);
   const lines: string[] = [userRow(0, 'initial-prompt-marker')];
   let step = 1;
-  while (lines.length < 2350) {
+  while (lines.length < 1100) {
     lines.push(
       plannerRow(step++, 'calling tool', {
         tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo ok' } }],
@@ -89,7 +89,7 @@ test('large >36 MiB transcript stays on incremental tail-read path, preserves fi
 
   const first = await readTranscriptSnapshot(profile, nativeId);
   assert.ok(first);
-  assert.ok(first.bytes > 36 * 1024 * 1024, `expected >36 MiB, got ${first.bytes}`);
+  assert.ok(first.bytes > 16 * 1024 * 1024, `expected >16 MiB, got ${first.bytes}`);
   const statsAfterFirst = getAgyTranscriptCacheStats();
   assert.equal(statsAfterFirst.hasBuildState(file), true, 'large transcript must keep BuildState');
   assert.equal(statsAfterFirst.hasSnapshot(file), true, 'large transcript must keep Snapshot');

@@ -7,7 +7,17 @@ import {
   type TranscriptPage,
   type TurnDelivery,
 } from '@ai-pier/core';
+import { capturePendingTurnAnchor } from './app-overlay.ts';
+import type { AppSteerContext } from './app-send.ts';
 import type { ActiveChildSummary, StoredSession, TranscriptSnapshot } from './store.ts';
+
+export const APP_READ_ONLY_REASON =
+  '该会话由 Antigravity App 原生管理，启用 Pier Sidecar 后可支持续聊。';
+export const APP_READ_ONLY_ACCESS: Access = { mode: 'read-only', reason: APP_READ_ONLY_REASON };
+
+export function appDiagnosticCode(error: unknown): string {
+  return error instanceof Error && 'code' in error ? String(error.code) : 'unavailable';
+}
 
 export function resolveSteerableTurnId(
   access: Access,
@@ -92,6 +102,37 @@ function summarySignature(session: StoredSession): string {
 export interface SummaryChangeTracker {
   readonly initialized: boolean;
   record(sessions: readonly StoredSession[], waitByParent?: ReadonlyMap<string, string>): string[];
+}
+
+export function createAppSteerContextStore(maxEntries = 64) {
+  const contexts = new Map<string, AppSteerContext>();
+  return {
+    peek: (nativeId: string) => contexts.get(nativeId),
+    record(
+      nativeId: string,
+      snapshot: Pick<TranscriptSnapshot, 'messages' | 'ranges' | 'lastReplyModel'>,
+      baseTurnCountOverride?: number,
+    ) {
+      const baseAnchor = capturePendingTurnAnchor(snapshot);
+      contexts.delete(nativeId);
+      contexts.set(nativeId, {
+        ...(snapshot.lastReplyModel && { lastReplyModel: snapshot.lastReplyModel }),
+        baseTurnCount: baseTurnCountOverride ?? snapshot.ranges.length,
+        baseMessageCount: snapshot.messages.length,
+        ...(baseAnchor && { baseAnchor }),
+      });
+      if (contexts.size > maxEntries) {
+        const oldest = contexts.keys().next().value;
+        if (oldest !== undefined) contexts.delete(oldest);
+      }
+    },
+    recordSubmittedModel(nativeId: string, model: string | undefined) {
+      if (!model) return;
+      const prev = contexts.get(nativeId);
+      if (prev) contexts.set(nativeId, { ...prev, lastReplyModel: model });
+    },
+    clear: () => contexts.clear(),
+  };
 }
 
 export function createSummaryChangeTracker(): SummaryChangeTracker {

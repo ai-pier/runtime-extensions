@@ -149,7 +149,8 @@ function freshOpenTurn(t: Thread, fact: TailFact | undefined): fact is TailFact 
   return Number.isFinite(at) && Date.now() - at <= WORKING_FRESH_MS;
 }
 
-const TAIL_CACHE_MAX = 2048;
+const TAIL_CACHE_MAX = 1024;
+const TAIL_CACHE_IDLE_TTL_MS = 15 * 60_000;
 
 export async function rolloutFile(home: string, t: Thread, resolvedHome?: string) {
   if (!t.path || !/^[\w-]+$/.test(t.id)) return undefined;
@@ -173,6 +174,8 @@ export class ActivityReader {
   private readonly rolloutIndex: RolloutReconcileIndex | undefined;
   private readonly cache = new LRUCache<string, { revision: string; scan: TailScan }>({
     max: TAIL_CACHE_MAX,
+    ttl: TAIL_CACHE_IDLE_TTL_MS,
+    updateAgeOnGet: true,
   });
   private readonly nativeGroups: CodexNativeGroupResolver;
   constructor(home: string, rolloutIndex?: RolloutReconcileIndex) {

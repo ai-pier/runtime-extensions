@@ -17,13 +17,21 @@ import {
   type ReplyModels,
   type ToolBodyRef,
 } from '@ai-pier/core';
-import { agyFullAccessModeId, currentSelection, type AcpSessionUpdate } from './protocol.ts';
-import { projectAgySnapshot } from './progress.ts';
+import {
+  mergeAgyCatalogCurrent,
+  resolveAgyCliReplySelection,
+  type AcpSessionUpdate,
+} from './protocol.ts';
 import {
   attachTailBeforeCursor,
-  tryReadRecentTailWindow,
+  readRecentOrFullSnapshot,
   withResolvedTailCursor,
 } from './transcript-tail-reader.ts';
+import {
+  resolveDetailProjection,
+  resolveFastOrFullToolBody,
+  startFastDetailReads,
+} from './transcript-observe-reader.ts';
 import {
   buildAgyProseDetail,
   buildHistoryPage,
@@ -35,7 +43,6 @@ import {
   readAgyProseTranscript,
   readStoredImage,
   readTranscriptSnapshot,
-  resolveStoredToolBody,
   slicePrefixSnapshot,
   type ActiveChildSummary,
   type InternalDetailReadOptions,
@@ -193,6 +200,10 @@ export function createHistory({
     return { state: 'idle' };
   }
 
+  function formatErrorCode(error: unknown): string {
+    return error instanceof Error && 'code' in error ? String(error.code) : 'unavailable';
+  }
+
   function waitingForSession(
     session: StoredSession,
     hasActiveWriter: boolean,
@@ -202,11 +213,7 @@ export function createHistory({
       hasActiveWriter,
       hasManagedActiveTurn: Boolean(managed.get(session.nativeId)?.activeTurn),
       ...(activeChildren !== undefined && { activeChildren }),
-      onError: (stage, error) =>
-        diagnostics.publish({
-          stage,
-          code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
-        }),
+      onError: (stage, error) => diagnostics.publish({ stage, code: formatErrorCode(error) }),
     });
   }
 
@@ -214,10 +221,7 @@ export function createHistory({
     try {
       return groupChildrenByParent(await listActiveChildSummaries(profile));
     } catch (error) {
-      diagnostics.publish({
-        stage: 'wait-children',
-        code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
-      });
+      diagnostics.publish({ stage: 'wait-children', code: formatErrorCode(error) });
       return new Map();
     }
   }
@@ -316,60 +320,59 @@ export function createHistory({
       selection && !('observe' in selection) ? selection.bypassCache === true : false;
     const session = await resolveStoredOrRpcSession(nativeId);
     const entry = managed.get(nativeId);
-    const tail = await tryReadRecentTailWindow(
+    const allowFastTail = !entry?.forked && !entry?.activeTurn;
+    const writersPromise = checkWriters(
+      profile,
+      [nativeId],
+      bypassCache ? { fresh: true } : undefined,
+    );
+    const { tailPromise, observeTailPromise } = startFastDetailReads(
       profile,
       nativeId,
       selection,
-      !entry?.forked && !entry?.activeTurn,
+      allowFastTail,
     );
-    const writerOpts = bypassCache ? { fresh: true } : undefined;
-    const writersPromise = checkWriters(profile, [nativeId], writerOpts);
-    const [snapshot, writers, waiting] = await Promise.all([
-      tail ? Promise.resolve(tail.snapshot) : snapshotFor(session, bypassCache),
+    const [tail, observeTail] = await Promise.all([tailPromise, observeTailPromise]);
+    const [baseSnapshot, writers, waiting] = await Promise.all([
+      observeTail
+        ? observeTail.tailSnapshot
+        : tail
+          ? tail.snapshot
+          : snapshotFor(session, bypassCache),
       writersPromise,
       writersPromise.then((active) => waitingForSession(session, active.has(session.nativeId))),
     ]);
     pruneStaleApprovals(entry);
     const hasHistory =
-      snapshot.messages.length > 0 ||
-      snapshot.ranges.length > 0 ||
+      baseSnapshot.messages.length > 0 ||
+      baseSnapshot.ranges.length > 0 ||
+      Boolean(observeTail?.prefixTurns.length) ||
       Boolean(entry?.forked || entry?.activeTurn);
     const [activity, access, canFork] = await Promise.all([
       activityFor(session, writers, waiting),
       accessFor(session, writers),
       forkCapability.canForkSession({ cwd: session.cwd, hasHistory, entry }),
     ]);
-    const approvals = entry
-      ? [...entry.pendingApprovals.values()].map((pending) => pending.card)
-      : [];
-
+    const approvals = entry ? [...entry.pendingApprovals.values()].map((p) => p.card) : [];
     const {
+      snapshot,
       page,
       observation,
       activity: currentActivity,
-    } = projectAgySnapshot(nativeId, snapshot, activity, selection);
+    } = await resolveDetailProjection({
+      nativeId,
+      selection,
+      tail,
+      observeTail,
+      resolveActivity: () => activity,
+      loadFullSnapshot: () => Promise.resolve(baseSnapshot),
+    });
 
-    const transcriptSelection = snapshot.lastReplyModel
-      ? currentSelection(currentModels()?.models ?? [], snapshot.lastReplyModel)
-      : undefined;
-    const baseSelection =
-      entry?.currentSettings?.model || entry?.currentSettings?.effort
-        ? entry.currentSettings
-        : transcriptSelection || entry?.currentSettings
-          ? { ...transcriptSelection, ...entry?.currentSettings }
-          : undefined;
-    const effectivePermissionMode = entry?.skipPermissions
-      ? agyFullAccessModeId
-      : entry?.loaded
-        ? (baseSelection?.permissionMode ?? entry?.preferredMode)
-        : (entry?.preferredMode ?? baseSelection?.permissionMode);
-    const replySelection =
-      baseSelection || effectivePermissionMode
-        ? {
-            ...baseSelection,
-            ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
-          }
-        : undefined;
+    const replySelection = resolveAgyCliReplySelection({
+      models: currentModels()?.models ?? [],
+      lastReplyModel: snapshot.lastReplyModel,
+      entry,
+    });
 
     const steer = access.mode === 'reply' && steerTarget(entry);
     const detail: NativeDetail = {
@@ -424,27 +427,14 @@ export function createHistory({
         throw new PierError('session_read_only', access.reason, 409);
       }
       const entry = managed.get(nativeId);
-      const local = await readTranscriptSnapshot(profile, nativeId).catch(() => undefined);
+      const local = await readRecentOrFullSnapshot(profile, nativeId, 2, () =>
+        readTranscriptSnapshot(profile, nativeId),
+      ).catch(() => undefined);
       const catalog = await discoverModels(
         entry?.currentSettings?.model ?? local?.lastReplyModel,
         readOptions,
       );
-      const effectivePermissionMode = entry?.skipPermissions
-        ? agyFullAccessModeId
-        : entry?.loaded
-          ? (entry?.currentSettings?.permissionMode ?? entry?.preferredMode)
-          : (entry?.preferredMode ?? entry?.currentSettings?.permissionMode);
-      if (entry?.currentSettings || effectivePermissionMode) {
-        return {
-          ...catalog,
-          current: {
-            ...catalog.current,
-            ...entry?.currentSettings,
-            ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
-          },
-        };
-      }
-      return catalog;
+      return mergeAgyCatalogCurrent(catalog, entry);
     },
     async list(reportIssue?: (error: PierError) => void, scan?: CatalogScan) {
       let stored = await listStoredSessions(profile);
@@ -578,8 +568,13 @@ export function createHistory({
     },
     async readToolBody(nativeId: string, ref: ToolBodyRef): Promise<NativeToolBody> {
       const session = await resolveStoredOrRpcSession(nativeId);
-      const snapshot = await snapshotFor(session);
-      return resolveStoredToolBody({ nativeId: session.nativeId, cwd: session.cwd }, snapshot, ref);
+      return resolveFastOrFullToolBody({
+        profile,
+        source: { nativeId: session.nativeId, cwd: session.cwd },
+        ref,
+        allowFast: !managed.get(nativeId)?.forked,
+        loadFullSnapshot: () => snapshotFor(session),
+      });
     },
     async readImage(nativeId: string, key: string): Promise<Uint8Array> {
       const session = await resolveStoredOrRpcSession(nativeId);

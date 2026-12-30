@@ -74,10 +74,13 @@ interface WaitReaderEntry {
   lastItems: ActivityWaitItem[];
 }
 
-export const AGY_WAIT_CACHE_MAX = 4096;
+export const AGY_WAIT_CACHE_MAX = 1024;
+const WAIT_CACHE_IDLE_TTL_MS = 15 * 60_000;
 
 const cache = new LRUCache<string, WaitReaderEntry>({
   max: AGY_WAIT_CACHE_MAX,
+  ttl: WAIT_CACHE_IDLE_TTL_MS,
+  updateAgeOnGet: true,
 });
 
 const fileQueues = new Map<string, Promise<void>>();

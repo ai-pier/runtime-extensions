@@ -167,11 +167,12 @@ export function createIncrementalProjection(
   nativeId: string,
   errorsRevision: string,
   initialBoundaryState: TurnBoundaryState = INITIAL_TURN_BOUNDARY_STATE,
+  initialRowOffset = 0,
 ): IncrementalProjectionState {
   return {
     nativeId,
     errorsRevision,
-    frozenRowCount: 0,
+    frozenRowCount: initialRowOffset,
     frozenErrorCursor: 0,
     prefixMessages: [],
     prefixRanges: [],

@@ -339,6 +339,41 @@ export interface BridgeHealthTracker {
   close(): void;
 }
 
+/**
+ * Wait briefly for an already-started health probe after history is ready.
+ * If the probe is slow, returns `undefined` so read-only history returns promptly
+ * without optimistically escalating write access while the probe finishes warming.
+ */
+export function settleHealthWithin(
+  promise: Promise<BridgeHealth | undefined>,
+  timeoutMs: number,
+): Promise<BridgeHealth | undefined> {
+  if (timeoutMs <= 0) return promise;
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(undefined);
+    }, timeoutMs);
+    timer.unref();
+    void promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(undefined);
+      },
+    );
+  });
+}
+
 export function createBridgeHealthTracker(
   bridge: AgyAppBridge,
   enableCreate: boolean,
@@ -347,6 +382,7 @@ export function createBridgeHealthTracker(
   let cachedBoundCwd: string | undefined;
   let epoch = 0;
   let inflightForce: Promise<BridgeHealth | undefined> | undefined;
+  let inflightSoft: Promise<BridgeHealth | undefined> | undefined;
   let closed = false;
 
   async function runProbe(force: boolean): Promise<BridgeHealth | undefined> {
@@ -372,14 +408,20 @@ export function createBridgeHealthTracker(
       return enableCreate ? cachedBoundCwd : undefined;
     },
     probe(force = false): Promise<BridgeHealth | undefined> {
-      if (!force && inflightForce) {
-        return inflightForce;
+      if (!force) {
+        if (inflightForce) return inflightForce;
+        if (inflightSoft) return inflightSoft;
       }
       const task = runProbe(force);
       if (force) {
         inflightForce = task;
         void task.finally(() => {
           if (inflightForce === task) inflightForce = undefined;
+        });
+      } else {
+        inflightSoft = task;
+        void task.finally(() => {
+          if (inflightSoft === task) inflightSoft = undefined;
         });
       }
       return task;
@@ -389,6 +431,7 @@ export function createBridgeHealthTracker(
       epoch++;
       cachedBoundCwd = undefined;
       inflightForce = undefined;
+      inflightSoft = undefined;
     },
   };
 }

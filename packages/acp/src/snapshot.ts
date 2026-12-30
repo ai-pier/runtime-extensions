@@ -97,6 +97,27 @@ export function buildTurnRanges(
   return ranges;
 }
 
+/** Commands exceeding this UTF-8 byte size are compacted to a preview in `on-demand` mode. */
+export const ON_DEMAND_COMMAND_MAX_BYTES = 1024;
+/** Target UTF-8 byte budget for compacted `on-demand` command previews. */
+export const ON_DEMAND_COMMAND_PREVIEW_BYTES = 512;
+
+function compactUtf8Preview(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let bytes = 0;
+  let cut = 0;
+  for (let i = 0; i < text.length; ) {
+    const code = text.codePointAt(i)!;
+    const step = code > 0xffff ? 2 : 1;
+    const charBytes = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
+    if (bytes + charBytes > maxBytes) break;
+    bytes += charBytes;
+    i += step;
+    cut = i;
+  }
+  return text.slice(0, cut) + '…';
+}
+
 export function applyToolBodyMode(
   messages: readonly Message[],
   toolBodies: ReadonlyMap<string, StoredToolBody>,
@@ -110,10 +131,25 @@ export function applyToolBodyMode(
     const stored = toolBodies.get(`${message.turnId}/${message.presentation.callId}`);
     if (!stored || Object.keys(stored.body).length === 0) return message;
     const { input: _input, output: _output, changes: _changes, ...compact } = message.presentation;
+    const compactCommand =
+      compact.command &&
+      stored.body.command?.text &&
+      Buffer.byteLength(compact.command.text, 'utf8') > ON_DEMAND_COMMAND_MAX_BYTES
+        ? {
+            ...compact.command,
+            text: compactUtf8Preview(compact.command.text, ON_DEMAND_COMMAND_PREVIEW_BYTES),
+          }
+        : compact.command;
+    const compactText =
+      Buffer.byteLength(message.text, 'utf8') > ON_DEMAND_COMMAND_MAX_BYTES
+        ? compactUtf8Preview(message.text, ON_DEMAND_COMMAND_PREVIEW_BYTES)
+        : message.text;
     return {
       ...message,
+      text: compactText,
       presentation: {
         ...compact,
+        ...(compactCommand && { command: compactCommand }),
         bodyRef: {
           turnId: stored.turnId,
           itemId: stored.itemId,

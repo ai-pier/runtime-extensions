@@ -1,6 +1,10 @@
 import type { z } from 'zod';
-import type { PermissionMode, ReplyModels } from '@ai-pier/core';
-import { decodeAcp as decode, parseModelsFromAcp } from '@ai-pier/adapter-acp/core';
+import type { PermissionMode, ReplyModel, ReplyModels, ReplySettings } from '@ai-pier/core';
+import {
+  currentSelection,
+  decodeAcp as decode,
+  parseModelsFromAcp,
+} from '@ai-pier/adapter-acp/core';
 
 export {
   acpSessionInfo,
@@ -73,4 +77,59 @@ export function parseModelsFromCli(stdout: string, currentSlug?: string): ReplyM
     availableModels.push({ modelId: match[1], name: match[2] });
   }
   return parseModelsFromAcp({ models: { availableModels, currentModelId: currentSlug } });
+}
+
+export function resolveAgyCliReplySelection(input: {
+  models: readonly ReplyModel[];
+  lastReplyModel?: string;
+  entry?: {
+    loaded?: boolean;
+    skipPermissions?: boolean;
+    preferredMode?: string;
+    currentSettings?: ReplySettings;
+  };
+}): ReplySettings | undefined {
+  const { models, lastReplyModel, entry } = input;
+  const transcriptSelection = lastReplyModel ? currentSelection(models, lastReplyModel) : undefined;
+  const baseSelection =
+    entry?.currentSettings?.model || entry?.currentSettings?.effort
+      ? entry.currentSettings
+      : transcriptSelection || entry?.currentSettings
+        ? { ...transcriptSelection, ...entry?.currentSettings }
+        : undefined;
+  const effectivePermissionMode = entry?.skipPermissions
+    ? agyFullAccessModeId
+    : entry?.loaded
+      ? (baseSelection?.permissionMode ?? entry?.preferredMode)
+      : (entry?.preferredMode ?? baseSelection?.permissionMode);
+  if (!baseSelection && !effectivePermissionMode) return undefined;
+  return {
+    ...baseSelection,
+    ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
+  };
+}
+
+export function mergeAgyCatalogCurrent(
+  catalog: ReplyModels,
+  entry?: {
+    loaded?: boolean;
+    skipPermissions?: boolean;
+    preferredMode?: string;
+    currentSettings?: ReplySettings;
+  },
+): ReplyModels {
+  const effectivePermissionMode = entry?.skipPermissions
+    ? agyFullAccessModeId
+    : entry?.loaded
+      ? (entry?.currentSettings?.permissionMode ?? entry?.preferredMode)
+      : (entry?.preferredMode ?? entry?.currentSettings?.permissionMode);
+  if (!entry?.currentSettings && !effectivePermissionMode) return catalog;
+  return {
+    ...catalog,
+    current: {
+      ...catalog.current,
+      ...entry?.currentSettings,
+      ...(effectivePermissionMode && { permissionMode: effectivePermissionMode }),
+    },
+  };
 }

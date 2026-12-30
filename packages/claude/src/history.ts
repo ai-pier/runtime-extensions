@@ -423,7 +423,14 @@ async function readSnapshot(id: string, file: TranscriptFile, bypassCache = fals
   if (!bypassCache) {
     // An append during the SDK read can change the branch selected by the next read.
     const current = await fileAt(file.path);
-    if (current?.revision === file.revision) snapshots.set(file.path, snapshot);
+    if (
+      current?.revision === file.revision &&
+      snapshot.cacheBytes <= CLAUDE_SNAPSHOT_CACHE_MAX_BYTES
+    ) {
+      snapshots.set(file.path, snapshot);
+    } else if (snapshot.cacheBytes > CLAUDE_SNAPSHOT_CACHE_MAX_BYTES) {
+      snapshots.delete(file.path);
+    }
   }
   diagnostics.publish({
     stage: 'snapshot',
@@ -435,14 +442,19 @@ async function readSnapshot(id: string, file: TranscriptFile, bypassCache = fals
   return snapshot;
 }
 
+export const CLAUDE_SNAPSHOT_CACHE_MAX_BYTES = 20 * 1024 * 1024;
+const CLAUDE_SNAPSHOT_CACHE_TTL_MS = 5 * 60_000;
+
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
-// Size the cache by projected in-memory footprint rather than raw JSONL disk size,
-// so large transcripts (100+ MiB of raw tool results projecting to a few MiB of UI
-// messages) actually hit the cache instead of being silently rejected on every read.
+// Size the cache by projected in-memory footprint with a strict broker-wide memory cap
+// and idle TTL so large transcripts stay bounded without inflating steady-state RSS.
 const snapshots = new LRUCache<string, Snapshot>({
-  max: 16,
-  maxSize: 64 * 1024 * 1024,
-  sizeCalculation: (snapshot) => Math.min(snapshot.cacheBytes, 32 * 1024 * 1024),
+  max: 12,
+  maxSize: CLAUDE_SNAPSHOT_CACHE_MAX_BYTES,
+  sizeCalculation: (snapshot) =>
+    Math.max(4096, Math.min(snapshot.cacheBytes, CLAUDE_SNAPSHOT_CACHE_MAX_BYTES)),
+  ttl: CLAUDE_SNAPSHOT_CACHE_TTL_MS,
+  updateAgeOnGet: true,
 });
 const reading = new Map<string, Promise<Snapshot>>();
 

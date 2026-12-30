@@ -46,8 +46,8 @@ interface ParsedTranscriptCache {
   segments: ParsedSegment[];
 }
 
-export const CLAUDE_PARSED_CACHE_MAX_BYTES = 64 * 1024 * 1024;
-export const CLAUDE_MAX_CACHEABLE_RAW_BYTES = 48 * 1024 * 1024;
+export const CLAUDE_PARSED_CACHE_MAX_BYTES = 20 * 1024 * 1024;
+export const CLAUDE_MAX_CACHEABLE_RAW_BYTES = 16 * 1024 * 1024;
 const CLAUDE_HEAP_EXPANSION_FACTOR = 2.5;
 
 function estimateParsedMemoryBytes(rawBytes: number): number {

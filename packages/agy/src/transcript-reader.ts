@@ -2,8 +2,14 @@ import { type BigIntStats } from 'node:fs';
 import { open, stat as defaultStat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { LRUCache } from 'lru-cache';
+import { selectLatestPlan } from '@ai-pier/core/timeline';
 import type { TranscriptSnapshot } from '@ai-pier/adapter-acp/core';
 import { verifyPrefixFingerprint, type PrefixFingerprint } from './prefix-fingerprint.ts';
+import {
+  captureObservedInventoryFromFile,
+  deleteObservedTurnInventory,
+} from './transcript-observed-inventory.ts';
+import { invalidateTurnIndexForFile } from './transcript-turn-index.ts';
 import {
   appendRowsToIncrementalProjection,
   createIncrementalProjection,
@@ -24,18 +30,20 @@ import { readNativeErrorSteps, type NativeErrorSet } from './native-errors.ts';
 const CACHE_IDLE_TTL_MS = 5 * 60_000;
 
 /**
- * Total estimated projected heap budget per LRU cache. Sized so a single long-running
- * ~95 MiB transcript stays hot on the incremental tail-read path while evicting cold
- * siblings to keep broker RSS strictly bounded.
+ * Total estimated projected heap budget for cached full transcript snapshots.
+ * Kept tightly bounded so broker RSS remains well under 250 MB across all adapters
+ * while hot recent reads are served by the persisted turn index and compact tail cache.
  */
-export const AGY_TRANSCRIPT_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+export const AGY_TRANSCRIPT_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+/** Total estimated projected heap budget for incremental full-file build states. */
+export const AGY_BUILD_STATE_CACHE_MAX_BYTES = 24 * 1024 * 1024;
 
 function fileRevisionOf(info: BigIntStats): string {
   return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 }
 
 const snapshots = new LRUCache<string, TranscriptSnapshot>({
-  max: 32,
+  max: 16,
   maxSize: AGY_TRANSCRIPT_CACHE_MAX_BYTES,
   sizeCalculation: (snapshot) => Math.max(4096, estimateSnapshotMemoryBytes(snapshot)),
   ttl: CACHE_IDLE_TTL_MS,
@@ -119,8 +127,8 @@ interface BuildState {
 }
 
 const buildStates = new LRUCache<string, BuildState>({
-  max: 12,
-  maxSize: AGY_TRANSCRIPT_CACHE_MAX_BYTES,
+  max: 8,
+  maxSize: AGY_BUILD_STATE_CACHE_MAX_BYTES,
   sizeCalculation: (state) => Math.max(4096, state.estimatedBytes),
   ttl: CACHE_IDLE_TTL_MS,
   updateAgeOnGet: true,
@@ -223,7 +231,11 @@ async function readWithCustomTail(
     estimatedBytes <= AGY_TRANSCRIPT_CACHE_MAX_BYTES
   ) {
     state.estimatedBytes = estimatedBytes;
-    buildStates.set(filePath, state);
+    if (estimatedBytes <= AGY_BUILD_STATE_CACHE_MAX_BYTES) {
+      buildStates.set(filePath, state);
+    } else {
+      buildStates.delete(filePath);
+    }
     snapshots.set(filePath, snapshot);
   } else {
     buildStates.delete(filePath);
@@ -251,6 +263,8 @@ async function readRevision(
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ENOTDIR') {
         buildStates.delete(filePath);
+        deleteObservedTurnInventory(filePath);
+        invalidateTurnIndexForFile(filePath);
         return undefined;
       }
       throw error;
@@ -376,9 +390,34 @@ async function readRevision(
       state.projection.estimatedBytes,
       estimateSnapshotMemoryBytes(snapshot),
     );
+    if (stable) {
+      const latestPlan = selectLatestPlan(snapshot.messages);
+      await captureObservedInventoryFromFile(
+        filePath,
+        info,
+        errors.revision,
+        snapshot.ranges.map((range) => ({
+          id: range.id,
+          status: range.status,
+          ...(range.startedAt && { startedAt: range.startedAt }),
+          ...(range.completedAt && { completedAt: range.completedAt }),
+          revision: range.revision,
+          previousRevision: range.previousRevision,
+        })),
+        {
+          ...(snapshot.lastReplyModel !== undefined && { lastReplyModel: snapshot.lastReplyModel }),
+          ...(snapshot.firstStepIndex !== undefined && { firstStepIndex: snapshot.firstStepIndex }),
+          ...(latestPlan && { latestPlan }),
+        },
+      );
+    }
     if (stable && estimatedBytes <= AGY_TRANSCRIPT_CACHE_MAX_BYTES) {
       state.estimatedBytes = estimatedBytes;
-      buildStates.set(filePath, state);
+      if (estimatedBytes <= AGY_BUILD_STATE_CACHE_MAX_BYTES) {
+        buildStates.set(filePath, state);
+      } else {
+        buildStates.delete(filePath);
+      }
       snapshots.set(filePath, snapshot);
     } else {
       buildStates.delete(filePath);
