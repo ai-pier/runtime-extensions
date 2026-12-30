@@ -216,7 +216,7 @@ export function createCodexSessionSend(
       const permission = codexPermissionSettings(effectivePermissionMode);
       const threadPermission = codexThreadPermissionSettings(effectivePermissionMode);
       const effectiveModel =
-        settings?.model ?? (target.isProxy ? target.profile?.defaultModel : undefined);
+        settings?.model ?? (target.isProxy ? (t.model ?? target.profile?.defaultModel) : undefined);
       const { effectiveEffort, effectiveServiceTier } = await resolveCodexReplySettings({
         isProxy: target.isProxy,
         providerId: target.providerId,

@@ -37,6 +37,18 @@ export interface WriterIdentityFields {
   providerFingerprint: string;
 }
 
+export function buildWriterIdentity(fields: WriterIdentityFields): string {
+  return JSON.stringify([
+    fields.cwd,
+    fields.model,
+    fields.effort,
+    fields.permissionMode,
+    fields.disallowedTools,
+    fields.mcpAccess,
+    fields.providerFingerprint,
+  ]);
+}
+
 export type RetainedEntry = {
   identity: string;
   identityFields: WriterIdentityFields;

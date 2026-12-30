@@ -157,6 +157,7 @@ export function decodeAcp<T>(
 
 const effortSuffixes = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 const effortPattern = /^(.+)-(none|low|medium|high|xhigh|max)$/;
+const tieredSuffixPattern = /^(.+)-tiered$/;
 const effortLabelPattern = /\s+\((None|Low|Medium|High|XHigh|Extra|Max)\)$/i;
 
 const effortDescriptions: Readonly<Record<string, string>> = {
@@ -170,6 +171,11 @@ const effortDescriptions: Readonly<Record<string, string>> = {
 
 function effortDescription(id: string, name?: string) {
   return effortDescriptions[id] ?? name ?? id;
+}
+
+function stripTieredSuffix(base: string): string {
+  const tiered = tieredSuffixPattern.exec(base);
+  return tiered ? tiered[1] : base;
 }
 
 export function splitModelVariant(slug: string): { base: string; effort?: string } {
@@ -363,6 +369,21 @@ export function currentSelection(
   const { base, effort } = splitModelVariant(slug);
   const byBase = models.find((m) => m.id === base);
   if (byBase) return { model: byBase.id, ...(effort && { effort }) };
+  const normalizedBase = stripTieredSuffix(base);
+  if (normalizedBase !== base) {
+    const byNormalized =
+      models.find((m) => m.id === normalizedBase) ??
+      models.find((m) => m.aliases?.includes(normalizedBase));
+    if (byNormalized) return { model: byNormalized.id, ...(effort && { effort }) };
+    if (effort) {
+      const normalizedAlias = `${normalizedBase}-${effort}`;
+      const byNormalizedAlias = models.find((m) => m.aliases?.includes(normalizedAlias));
+      if (byNormalizedAlias) return { model: byNormalizedAlias.id, effort };
+    }
+  }
+  if (effort) {
+    return { model: normalizedBase, effort };
+  }
   return { model: slug };
 }
 
@@ -374,11 +395,18 @@ export function resolveAcpSelection(
   let model = settings.model;
   let effort = settings.effort;
   if (model) {
+    const split = splitModelVariant(model);
+    const normalizedBase = stripTieredSuffix(split.base);
     const matched =
       catalog.models.find((m) => m.id === model) ??
-      catalog.models.find((m) => m.aliases?.includes(model!));
+      catalog.models.find((m) => m.aliases?.includes(model!)) ??
+      (normalizedBase !== split.base
+        ? (catalog.models.find((m) => m.id === normalizedBase) ??
+          (split.effort
+            ? catalog.models.find((m) => m.aliases?.includes(`${normalizedBase}-${split.effort}`))
+            : undefined))
+        : undefined);
     if (matched && matched.id !== model) {
-      const split = splitModelVariant(model);
       model = matched.id;
       if (!effort && split.effort) effort = split.effort;
     }

@@ -3,6 +3,7 @@ import {
   type Access,
   type Activity,
   type NativeDetail,
+  type ReplySettings,
   type TranscriptPage,
   type TurnDelivery,
 } from '@ai-pier/core';
@@ -26,6 +27,7 @@ export interface BuildAgyAppDetailInput {
   activity: Activity;
   page: TranscriptPage;
   snapshot: TranscriptSnapshot;
+  replySelection?: ReplySettings;
 }
 
 export function buildAgyAppDetail({
@@ -34,6 +36,7 @@ export function buildAgyAppDetail({
   activity,
   page,
   snapshot,
+  replySelection,
 }: BuildAgyAppDetailInput): NativeDetail {
   const steerableTurnId = resolveSteerableTurnId(access, activity, page, snapshot);
   return {
@@ -51,6 +54,7 @@ export function buildAgyAppDetail({
     ...page,
     ...(steerableTurnId && { steerableTurnId }),
     ...(snapshot.lastReplyModel && { lastReplyModel: snapshot.lastReplyModel }),
+    ...(replySelection && { replySelection }),
   };
 }
 

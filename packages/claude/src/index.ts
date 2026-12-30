@@ -208,10 +208,13 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Claud
     const [session, inventory] = await Promise.all([history.lookup(nativeId), readInventory()]);
     return { session, inventory };
   }
-  function currentReplySelection(nativeId: string): ReplySettings | undefined {
+  function currentReplySelection(
+    nativeId: string,
+    fallbackModel?: string,
+  ): ReplySettings | undefined {
     const retainedSelection = writers.activeSettings(nativeId);
     const rememberedSelection = rememberedSettings.get(nativeId);
-    const model = retainedSelection?.model ?? rememberedSelection?.model;
+    const model = retainedSelection?.model ?? rememberedSelection?.model ?? fallbackModel;
     const effort = retainedSelection?.effort ?? rememberedSelection?.effort;
     const permissionMode =
       retainedSelection?.permissionMode ??
@@ -239,7 +242,7 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Claud
       withActivity(session, inventory, async () => openTurn, waiting),
     ]);
     const idle = observed.activity?.state === 'idle';
-    const replySelection = currentReplySelection(nativeId);
+    const replySelection = currentReplySelection(nativeId, lastReplyModel);
     const canFork = await sessionForkable(session, messages.length > 0 || turns.length > 0);
     const active = access.mode === 'reply' && writers.activeTurn(nativeId);
     return {
@@ -364,7 +367,11 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Claud
       const { session, inventory } = await lookupOriginal(nativeId);
       const access = await accessFor(inventory, session);
       if (access.mode === 'read-only') throw new PierError('read_only', access.reason, 409);
-      const selection = currentReplySelection(nativeId);
+      const inMemory = currentReplySelection(nativeId);
+      const persistedModel = inMemory?.model
+        ? undefined
+        : (await history.read(nativeId, 1).catch(() => undefined))?.lastReplyModel;
+      const selection = currentReplySelection(nativeId, persistedModel);
       const selectedModel = selection?.model;
       const selectedEffort = selection?.effort;
       const selectedPermissionMode = selection?.permissionMode;

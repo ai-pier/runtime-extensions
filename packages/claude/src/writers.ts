@@ -21,6 +21,7 @@ import {
 } from './native-process.ts';
 import { turnChanged } from './continuation.ts';
 import {
+  buildWriterIdentity,
   createStartWriters,
   type RetainedEntry,
   type RetainedTurnParams,
@@ -47,18 +48,6 @@ interface Dependencies {
   resolveProviderLaunch: ReturnType<typeof providerResolver>;
   assertOpen(): void;
   isClosed(): boolean;
-}
-
-function buildWriterIdentity(fields: WriterIdentityFields): string {
-  return JSON.stringify([
-    fields.cwd,
-    fields.model,
-    fields.effort,
-    fields.permissionMode,
-    fields.disallowedTools,
-    fields.mcpAccess,
-    fields.providerFingerprint,
-  ]);
 }
 
 export function createWriters({
@@ -161,13 +150,20 @@ export function createWriters({
     if (retained.get(nativeId) === entry) retained.delete(nativeId);
   }
 
-  async function target(nativeId: string, turnId: string, newInputId?: string) {
+  async function target(nativeId: string, turnId: string) {
     assertOpen();
     const entry = retained.get(nativeId);
     if (!entry || !turnId || entry.process.activeTurnId !== turnId) throw turnChanged();
-    const session = await history.lookup(nativeId, newInputId);
-    const inventory = await readInventory();
-    const access = await accessFor(inventory, session);
+    // Steer/interrupt fast path: the live retained process already owns cwd and in-memory
+    // duplicate-request tracking, avoiding worker RPC and full-file token scans while
+    // preserving external-writer inventory and cwd checks.
+    const session: NativeSession = {
+      nativeId,
+      cwd: entry.identityFields.cwd,
+      title: '',
+      updatedAt: '',
+    };
+    const access = await accessFor(await readInventory(), session);
     assertOpen();
     if (retained.get(nativeId) !== entry || entry.process.activeTurnId !== turnId)
       throw turnChanged();
@@ -354,7 +350,7 @@ export function createWriters({
       if (!turnId) throw new PierError('turn_changed', '当前轮次已结束，请重新发送。', 409);
       if (settings)
         throw new PierError('reply_settings_unavailable', '引导当前轮次时不能修改设置。', 409);
-      const { entry, session } = await target(nativeId, turnId, context.requestId);
+      const { entry, session } = await target(nativeId, turnId);
       return entry.process.steer(
         turnId,
         text,
@@ -383,15 +379,18 @@ export function createWriters({
     assertSupportedClaudeSettings(settings);
     await validatePermissionMode(permissionModes, settings?.permissionMode);
     const normalizedDisallowedTools = normalizeClaudeDisallowedTools(settings?.disallowedTools);
-    const launchProvider = await resolveProviderLaunch(assignedProvider, settings?.model);
+    const priorFields = retained.get(nativeId)?.identityFields;
+    const priorSelection = rememberedSettings.get(nativeId);
+    let priorModel = priorFields?.model ?? priorSelection?.model;
+    if (!priorModel && !settings?.model) {
+      priorModel = (await history.read(nativeId, 1).catch(() => undefined))?.lastReplyModel;
+    }
+    const priorEffort = priorFields?.effort ?? priorSelection?.effort;
+    const inheritedModel = settings?.model ?? priorModel;
+    const launchProvider = await resolveProviderLaunch(assignedProvider, inheritedModel);
     let releaseTransferred = false;
     try {
       if (options.quotaScope && !launchProvider.isProxy) await quota.account(session.cwd, nativeId);
-      const priorFields = retained.get(nativeId)?.identityFields;
-      const priorSelection = rememberedSettings.get(nativeId);
-      const priorModel = priorFields?.model ?? priorSelection?.model;
-      const priorEffort = priorFields?.effort ?? priorSelection?.effort;
-      const inheritedModel = settings?.model ?? priorModel;
       const modelChanged = Boolean(settings?.model && settings.model !== priorModel);
       const inheritedEffort = settings?.effort ?? (!modelChanged ? priorEffort : undefined);
       let validatedCatalog: import('@ai-pier/core').ReplyModels | undefined;

@@ -43,6 +43,7 @@ import {
   type ActiveChildSummary,
   type InternalDetailReadOptions,
   type StoredSession,
+  type TranscriptSnapshot,
 } from './store.ts';
 import { groupChildrenByParent, resolveSessionWaitItems } from './wait-tracker.ts';
 import { projectAgySnapshot } from './progress.ts';
@@ -57,9 +58,14 @@ import { createAppModelCache, mergeAppModels } from './app-models.ts';
 import { type AgyModelReadOptions } from './model-cache.ts';
 import { canonicalPath } from './app-input.ts';
 import { createAppCreationHandlers } from './app-create.ts';
-import { createAppOverlay, isNativeSessionRunning } from './app-overlay.ts';
+import {
+  createAppOverlay,
+  capturePendingTurnAnchor,
+  isNativeSessionRunning,
+} from './app-overlay.ts';
 import { buildAgyAppDetail, createSummaryChangeTracker, waitSignatureFor } from './app-detail.ts';
-import { executeAppSend } from './app-send.ts';
+import { executeAppSend, type AppSteerContext } from './app-send.ts';
+import { currentSelection } from './protocol.ts';
 import { createAgyAppQuota, type AgyAppQuotaHooks } from './app-quota.ts';
 import { createAppTurnObserver } from './app-turn-observer.ts';
 import { agyAppQuotaAttribution } from './quota-attribution.ts';
@@ -138,6 +144,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     clear,
   } = createAppOverlay(profile, { now: options.now });
   const createdSessions = new Map<string, StoredSession>();
+  const steerContexts = new Map<string, AppSteerContext>();
   const summaryTracker = createSummaryChangeTracker();
   let reconcilingSummary = false;
   let summaryPending = false;
@@ -257,6 +264,30 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     return quota.annotateCatalog(mergeAppModels(cliCatalog, fallbackSlug));
   }
 
+  function recordObservedSnapshot(
+    nativeId: string,
+    snapshot: Pick<TranscriptSnapshot, 'messages' | 'ranges' | 'lastReplyModel'>,
+  ) {
+    const baseAnchor = capturePendingTurnAnchor(snapshot);
+    steerContexts.delete(nativeId);
+    steerContexts.set(nativeId, {
+      ...(snapshot.lastReplyModel && { lastReplyModel: snapshot.lastReplyModel }),
+      baseTurnCount: snapshot.ranges.length,
+      baseMessageCount: snapshot.messages.length,
+      ...(baseAnchor && { baseAnchor }),
+    });
+    if (steerContexts.size > 64) {
+      const oldest = steerContexts.keys().next().value;
+      if (oldest !== undefined) steerContexts.delete(oldest);
+    }
+  }
+
+  function recordSubmittedModel(nativeId: string, model: string | undefined) {
+    if (!model) return;
+    const prev = steerContexts.get(nativeId);
+    if (prev) steerContexts.set(nativeId, { ...prev, lastReplyModel: model });
+  }
+
   async function readDetail(
     nativeId: string,
     selection?: InternalDetailReadOptions | { observe: HistoryObservationRequest },
@@ -276,6 +307,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       resolvedTail ?? snapshotFor(nativeId, { isRunning, bypassCache }),
       waitingForSession(session, undefined, isRunning),
     ]);
+    recordObservedSnapshot(nativeId, resolvedSnapshot);
     const activity = activityFor(session, writers, waiting);
     if (selection && 'observe' in selection && listeners.size > 0) {
       await turnObserver.reconcileNow(nativeId);
@@ -286,6 +318,10 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       observation,
       activity: currentActivity,
     } = projectAgySnapshot(nativeId, resolvedSnapshot, activity, selection);
+    const knownModels = mergeAppModels(modelCache.peek(), resolvedSnapshot.lastReplyModel).models;
+    const replySelection = resolvedSnapshot.lastReplyModel
+      ? currentSelection(knownModels, resolvedSnapshot.lastReplyModel)
+      : undefined;
 
     const detail = buildAgyAppDetail({
       session,
@@ -293,6 +329,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       activity: currentActivity,
       page: attachTailBeforeCursor(nativeId, page, tail),
       snapshot: resolvedSnapshot,
+      replySelection,
     });
 
     return { detail, ...(observation && { history: observation }) };
@@ -451,6 +488,9 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
           requireSession,
           probeHealth: (force) => healthTracker.probe(force),
           discoverModels,
+          peekSteerContext: (id) => steerContexts.get(id),
+          recordObservedSnapshot,
+          recordSubmittedModel,
           enqueuePendingTurn,
           prepareSendBaseline: (id, snap, isFull) =>
             turnObserver.prepareSendBaseline(id, snap, isFull),
@@ -521,6 +561,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       modelCache.clear();
       clear();
       createdSessions.clear();
+      steerContexts.clear();
       releasePresence();
     },
   };

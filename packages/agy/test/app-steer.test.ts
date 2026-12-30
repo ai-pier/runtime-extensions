@@ -391,7 +391,8 @@ test('Agy App adapter exposes steerableTurnId on running reply sessions, deliver
   assert.equal(receipt1.clientMessageId, req1);
 
   fakeNow += 1_000;
-  // Direct adapter steer call passing settings still omits model from bridge.send.
+  // Direct adapter steer call passing settings still preserves the session's existing model
+  // rather than switching to the passed settings or dropping --model back to global default.
   const receipt2 = await adapter.send(
     runningId,
     'And add unit tests',
@@ -403,11 +404,13 @@ test('Agy App adapter exposes steerableTurnId on running reply sessions, deliver
   assert.equal(receipt2.clientMessageId, req2);
 
   assert.deepEqual(sentPayloads, [
-    { conversationId: runningId, text: 'Also keep comments concise' },
-    { conversationId: runningId, text: 'And add unit tests' },
+    {
+      conversationId: runningId,
+      text: 'Also keep comments concise',
+      model: 'gemini-4-neon-high',
+    },
+    { conversationId: runningId, text: 'And add unit tests', model: 'gemini-4-neon-high' },
   ]);
-  assert.equal('model' in sentPayloads[0], false);
-  assert.equal('model' in sentPayloads[1], false);
 
   // Both steers are visible as provisional before flush.
   const beforeFlush = await service.read(runningPublicId);

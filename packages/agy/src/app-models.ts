@@ -11,6 +11,11 @@ import { createAgyModelCache, type AgyModelCache } from './model-cache.ts';
 import { currentSelection, parseModelsFromCli, resolveAcpSelection } from './protocol.ts';
 
 const execFileAsync = promisify(execFile);
+const appModelSlugPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function isValidAppModelSlug(slug: string | undefined): slug is string {
+  return typeof slug === 'string' && appModelSlugPattern.test(slug);
+}
 
 export function createAppModelCache(options: {
   executable: string;
