@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rename, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type { InternalDetailReadOptions } from '@ai-pier/core';
+import type { InternalDetailReadOptions } from '../../prose-stream.ts';
 import { createCodexAdapter } from '../src/index.ts';
 import type { FullThread } from '../src/protocol.ts';
 import { RolloutReconcileIndex } from '../src/rollout-reconcile-index.ts';
@@ -70,7 +70,7 @@ test('Codex updatedAt stays 100% consistent across indexed, reconcile, read, rea
           return { thread: { ...indexedThread, path: file } };
         }
         return (
-          paginatedFixture(method, params, { ...indexedThread, path: file }) ?? {
+          paginatedFixture(method, params, { turns: indexedThread.turns }) ?? {
             thread: { ...indexedThread, path: file },
           }
         );
