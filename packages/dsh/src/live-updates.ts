@@ -18,7 +18,7 @@ interface PendingTextPublish {
 }
 
 interface TurnChunkThrottleState {
-  sessionId: string;
+  session: LiveSessionState;
   publish: (change: NativeChange) => void;
   pending: Map<string, PendingTextPublish>;
   timer?: ReturnType<typeof setTimeout>;
@@ -27,10 +27,7 @@ interface TurnChunkThrottleState {
 }
 
 const turnThrottleStates = new WeakMap<LiveTurnState, TurnChunkThrottleState>();
-const activeThrottleBySession = new Map<
-  string,
-  { turn: LiveTurnState; state: TurnChunkThrottleState }
->();
+const sessionActiveTurn = new WeakMap<LiveSessionState, LiveTurnState>();
 
 function emitLiveText(publish: (change: NativeChange) => void, entry: PendingTextPublish): void {
   publish({
@@ -48,12 +45,23 @@ function emitLiveText(publish: (change: NativeChange) => void, entry: PendingTex
   });
 }
 
+function isLiveSessionState(value: LiveTurnState | LiveSessionState): value is LiveSessionState {
+  return 'nativeId' in value && 'completedTurns' in value;
+}
+
 /**
- * Flush pending throttled `agent_message_chunk` frames queued for `turn` and cancel
- * its pending timer. Called automatically before non-text events, approval cards,
- * and turn completion/error/disconnect settlement.
+ * Flush pending throttled `agent_message_chunk` frames queued for `target`
+ * (either a `LiveTurnState` or a `LiveSessionState`) and cancel its pending timer.
+ * Bound strictly per object instance via WeakMap with zero shared sessionId maps.
  */
-export function flushPendingLiveText(turn: LiveTurnState | undefined, detach = false): void {
+export function flushPendingLiveText(
+  target: LiveTurnState | LiveSessionState | undefined,
+  detach = false,
+): void {
+  if (!target) return;
+  const turn = isLiveSessionState(target)
+    ? (target.activeTurn ?? sessionActiveTurn.get(target))
+    : target;
   if (!turn) return;
   const state = turnThrottleStates.get(turn);
   if (!state) return;
@@ -70,33 +78,29 @@ export function flushPendingLiveText(turn: LiveTurnState | undefined, detach = f
     }
   }
   if (detach) {
-    const active = activeThrottleBySession.get(state.sessionId);
-    if (active?.turn === turn) activeThrottleBySession.delete(state.sessionId);
+    if (sessionActiveTurn.get(state.session) === turn) {
+      sessionActiveTurn.delete(state.session);
+    }
     turnThrottleStates.delete(turn);
   }
 }
 
-function flushSessionPendingLiveText(sessionId: string): void {
-  const active = activeThrottleBySession.get(sessionId);
-  if (active) flushPendingLiveText(active.turn);
-}
-
 function getOrCreateThrottleState(
-  sessionId: string,
+  session: LiveSessionState,
   turn: LiveTurnState,
   publish: (change: NativeChange) => void,
 ): TurnChunkThrottleState {
   let state = turnThrottleStates.get(turn);
   if (!state) {
     state = {
-      sessionId,
+      session,
       publish,
       pending: new Map(),
       lastPublishedAt: 0,
       wrappedResolve: false,
     };
     turnThrottleStates.set(turn, state);
-    activeThrottleBySession.set(sessionId, { turn, state });
+    sessionActiveTurn.set(session, turn);
     if (typeof turn.resolveCompletion === 'function') {
       const originalResolve = turn.resolveCompletion;
       state.wrappedResolve = true;
@@ -107,7 +111,7 @@ function getOrCreateThrottleState(
     }
   } else {
     state.publish = publish;
-    activeThrottleBySession.set(sessionId, { turn, state });
+    sessionActiveTurn.set(session, turn);
   }
   return state;
 }
@@ -143,8 +147,9 @@ export function buildApprovalCard(
   params: DshPermissionRequestParams,
   cwd: string,
   toolNameHint?: string,
+  session?: LiveSessionState,
 ): { card: Approval; optionFor: Partial<Record<Decision, string>> } {
-  flushSessionPendingLiveText(params.sessionId);
+  if (session) flushPendingLiveText(session);
   const onceId = pickPermissionOption(params.options, ['allow_once'], /allow|accept|approve/i);
   const declineId = pickPermissionOption(
     params.options,
@@ -275,7 +280,7 @@ export function applyLiveSessionUpdate(
       emitLiveText(publish, pendingEntry);
       return;
     }
-    const throttle = getOrCreateThrottleState(session.nativeId, turn, publish);
+    const throttle = getOrCreateThrottleState(session, turn, publish);
     const nowMs = Date.now();
     const elapsed = nowMs - throttle.lastPublishedAt;
     if (throttle.timer === undefined && throttle.pending.size === 0 && elapsed >= throttleMs) {

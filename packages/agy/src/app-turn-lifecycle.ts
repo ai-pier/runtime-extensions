@@ -282,8 +282,19 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
    * Bounded LRU watermark catalog for cold-start sessions. Large enough to cover
    * realistic multi-thousand-session profiles without evicting hot sessions, while
    * preventing unbounded memory growth over long-lived broker uptimes.
+   *
+   * When eviction occurs (`hasEvictedColdWatermarks`), an unseeded session that was
+   * NOT explicitly created via `seedEmptyBaseline` is silently re-seeded from its
+   * current disk snapshot on first touch rather than misclassified as a brand-new
+   * session, guaranteeing 0 historical `turn.started -> turn.completed` replays.
    */
-  const coldWatermarks = new LRUCache<string, SessionWatermarkSeed>({ max: maxColdWatermarks });
+  let hasEvictedColdWatermarks = false;
+  const coldWatermarks = new LRUCache<string, SessionWatermarkSeed>({
+    max: maxColdWatermarks,
+    dispose: (_value, _key, reason) => {
+      if (reason === 'evict') hasEvictedColdWatermarks = true;
+    },
+  });
   /** Existing sessions whose cold-start transcript was unreadable/corrupt (deferred). */
   const deferredBaselines = new Set<string>();
   let coldStartReady = false;
@@ -417,10 +428,17 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
         coldWatermarks.set(input.nativeId, toWatermarkSeed(state));
         return [];
       }
-      if (coldStartReady) {
+      if (coldStartReady && !hasEvictedColdWatermarks) {
         applySeed(state, { watermarkTurnNumber: -1, watermarkRangeCount: 0 });
       } else {
-        applySeed(state, extractWatermarkSeedFromSnapshot(input.snapshot, true, blocking));
+        // Either cold start is not yet ready OR coldWatermarks previously evicted
+        // older sessions due to capacity cap: silently re-seed from disk snapshot
+        // so an evicted historical session never replays old turns.
+        const seed = extractWatermarkSeedFromSnapshot(input.snapshot, true, blocking);
+        applySeed(state, seed);
+        if (hasEvictedColdWatermarks) {
+          coldWatermarks.set(input.nativeId, toWatermarkSeed(state));
+        }
       }
     }
 
@@ -511,10 +529,12 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     coldWatermarks.clear();
     deferredBaselines.clear();
     coldStartReady = false;
+    hasEvictedColdWatermarks = false;
   }
 
   return {
     isColdStartReady: () => coldStartReady,
+    hasEvictedColdWatermarks: () => hasEvictedColdWatermarks,
     isSeeded: (nativeId: string) =>
       states.get(nativeId)?.seeded === true || coldWatermarks.has(nativeId),
     isBaselineDeferred: (nativeId: string) => deferredBaselines.has(nativeId),

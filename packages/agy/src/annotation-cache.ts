@@ -1,3 +1,5 @@
+import { channel } from 'node:diagnostics_channel';
+import { statSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { LRUCache } from 'lru-cache';
@@ -6,15 +8,21 @@ const ANNOTATION_PROFILE_CACHE_MAX = 16;
 const ANNOTATION_ENTRIES_PER_PROFILE_MAX = 8192;
 const ANNOTATION_FILE_SUFFIX = '.pbtxt';
 
+const annotationDiagnostics = channel('ai-pier.agy.annotation');
+
 interface CachedAnnotationEntry {
   exists: boolean;
   title?: string;
-  mtimeNs?: bigint;
+  ino?: bigint;
   size?: bigint;
+  mtimeNs?: bigint;
+  ctimeNs?: bigint;
 }
 
 interface ProfileAnnotationCache {
   entries: LRUCache<string, CachedAnnotationEntry>;
+  /** Monotonic per-id invalidation counter to prevent in-flight stale reads from overwriting newer state. */
+  generations: LRUCache<string, number>;
   dirChecked: boolean;
   dirMissing: boolean;
   dirDev?: bigint;
@@ -35,11 +43,33 @@ function normalizeProfile(profile: string): string {
   return resolve(profile);
 }
 
+function errorCodeOf(error: unknown): string {
+  if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
+    return error.code;
+  }
+  return 'UNKNOWN';
+}
+
+function isNotFoundCode(code: string): boolean {
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+function reportAnnotationReadError(stage: string, error: unknown): void {
+  const code = errorCodeOf(error);
+  annotationDiagnostics.publish({ stage, code });
+  process.emitWarning(`Agy annotation 读取异常（${code}），已回退使用摘要标题`, {
+    code: 'AGY_ANNOTATION_READ',
+  });
+}
+
 function getOrCreateProfileCache(profileKey: string): ProfileAnnotationCache {
   let cache = profileCaches.get(profileKey);
   if (!cache) {
     cache = {
       entries: new LRUCache<string, CachedAnnotationEntry>({
+        max: ANNOTATION_ENTRIES_PER_PROFILE_MAX,
+      }),
+      generations: new LRUCache<string, number>({
         max: ANNOTATION_ENTRIES_PER_PROFILE_MAX,
       }),
       dirChecked: false,
@@ -48,6 +78,16 @@ function getOrCreateProfileCache(profileKey: string): ProfileAnnotationCache {
     profileCaches.set(profileKey, cache);
   }
   return cache;
+}
+
+function getEntryGeneration(cache: ProfileAnnotationCache, nativeId: string): number {
+  return cache.generations.get(nativeId) ?? 0;
+}
+
+function bumpEntryGeneration(cache: ProfileAnnotationCache, nativeId: string): number {
+  const next = (cache.generations.get(nativeId) ?? 0) + 1;
+  cache.generations.set(nativeId, next);
+  return next;
 }
 
 function parseAnnotationTitle(raw: string): string | undefined {
@@ -65,14 +105,14 @@ export function isAnnotationProfileWatched(profile: string): boolean {
 }
 
 /**
- * Mark a profile as actively watched by `observeAgyFiles`. While watched,
- * `add`/`change`/`unlink` events drive exact cache invalidation, allowing
- * repeated `listStoredSessions` sweeps to avoid per-file disk stat/read calls.
+ * Mark a profile as actively watched by `observeAgyFiles`. Watcher events drive
+ * immediate cache invalidation and generation bumps, while filesystem metadata
+ * (`dev/ino/size/mtimeNs/ctimeNs`) remains the single source of truth so rapid
+ * back-to-back writes or coalesced chokidar events never serve stale titles.
  */
 export function registerAnnotationProfileWatch(profile: string): () => void {
   const key = normalizeProfile(profile);
   watchedProfileCounts.set(key, (watchedProfileCounts.get(key) ?? 0) + 1);
-  // Drop stale unwatched state so the first read under watch starts fresh.
   profileCaches.delete(key);
   let released = false;
   return () => {
@@ -95,6 +135,7 @@ export function invalidateAnnotationTitle(
 ): void {
   const cache = profileCaches.get(normalizeProfile(profile));
   if (!cache) return;
+  bumpEntryGeneration(cache, nativeId);
   if (event === 'unlink') {
     cache.entries.set(nativeId, { exists: false });
     cache.presentIds?.delete(nativeId);
@@ -134,23 +175,21 @@ export function getAnnotationCacheStats(profile: string): {
  * Synchronize the `annotations/` directory snapshot before a bulk listing.
  * - Uses 1 `stat(annotationsDir)` syscall; if the directory is missing, every
  *   session hits the negative cache with 0 further syscalls.
- * - Only runs `readdir` when the directory's `dev/ino/mtimeNs/ctimeNs` changed
- *   (or on first inspection), populating `presentIds` so absent `.pbtxt` files
- *   are negatively cached in O(1) without touching the filesystem.
+ * - Only runs `readdir` when the directory's `(dev, ino, mtimeNs, ctimeNs)`
+ *   changed (or on first inspection), populating `presentIds` so absent `.pbtxt`
+ *   files are negatively cached in O(1) without touching the filesystem.
  */
 export async function syncAnnotationDirectory(profile: string): Promise<void> {
   const key = normalizeProfile(profile);
   const cache = getOrCreateProfileCache(key);
-  const watched = (watchedProfileCounts.get(key) ?? 0) > 0;
-  if (watched && cache.dirChecked) return;
 
   const dirPath = join(profile, 'annotations');
   let dirInfo;
   try {
     dirInfo = await stat(dirPath, { bigint: true });
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
+    const code = errorCodeOf(error);
+    if (isNotFoundCode(code)) {
       cache.dirChecked = true;
       cache.dirMissing = true;
       cache.dirDev = undefined;
@@ -161,7 +200,10 @@ export async function syncAnnotationDirectory(profile: string): Promise<void> {
       cache.entries.clear();
       return;
     }
-    throw error;
+    reportAnnotationReadError('stat-dir', error);
+    cache.dirChecked = false;
+    cache.presentIds = undefined;
+    return;
   }
 
   if (!dirInfo.isDirectory()) {
@@ -185,15 +227,18 @@ export async function syncAnnotationDirectory(profile: string): Promise<void> {
   try {
     names = await readdir(dirPath);
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
+    const code = errorCodeOf(error);
+    if (isNotFoundCode(code)) {
       cache.dirChecked = true;
       cache.dirMissing = true;
       cache.presentIds = undefined;
       cache.entries.clear();
       return;
     }
-    throw error;
+    reportAnnotationReadError('readdir', error);
+    cache.dirChecked = false;
+    cache.presentIds = undefined;
+    return;
   }
 
   const nextPresent = new Set<string>();
@@ -203,14 +248,19 @@ export async function syncAnnotationDirectory(profile: string): Promise<void> {
     }
   }
 
-  // Evict negative entries for newly created files and positive entries for deleted files.
   const prevPresent = cache.presentIds;
   if (prevPresent) {
     for (const id of prevPresent) {
-      if (!nextPresent.has(id)) cache.entries.set(id, { exists: false });
+      if (!nextPresent.has(id)) {
+        bumpEntryGeneration(cache, id);
+        cache.entries.set(id, { exists: false });
+      }
     }
     for (const id of nextPresent) {
-      if (!prevPresent.has(id)) cache.entries.delete(id);
+      if (!prevPresent.has(id)) {
+        bumpEntryGeneration(cache, id);
+        cache.entries.delete(id);
+      }
     }
   } else {
     cache.entries.clear();
@@ -225,11 +275,115 @@ export async function syncAnnotationDirectory(profile: string): Promise<void> {
   cache.presentIds = nextPresent;
 }
 
+async function readSingleAnnotationTitle(
+  profile: string,
+  profileKey: string,
+  cache: ProfileAnnotationCache,
+  nativeId: string,
+  allowRetry = true,
+): Promise<string | undefined> {
+  const genBefore = getEntryGeneration(cache, nativeId);
+  const cached = cache.entries.get(nativeId);
+  const filePath = join(profile, 'annotations', nativeId + ANNOTATION_FILE_SUFFIX);
+
+  let info;
+  try {
+    info = statSync(filePath, { bigint: true });
+  } catch (error) {
+    const code = errorCodeOf(error);
+    if (isNotFoundCode(code)) {
+      if (
+        profileCaches.get(profileKey) === cache &&
+        getEntryGeneration(cache, nativeId) === genBefore
+      ) {
+        cache.entries.set(nativeId, { exists: false });
+        cache.presentIds?.delete(nativeId);
+      }
+      return undefined;
+    }
+    // Unexpected I/O error (e.g., EACCES): report explicitly and never poison negative cache.
+    if (profileCaches.get(profileKey) === cache) {
+      cache.entries.delete(nativeId);
+    }
+    reportAnnotationReadError('stat-file', error);
+    return undefined;
+  }
+
+  if (!info.isFile()) {
+    if (
+      profileCaches.get(profileKey) === cache &&
+      getEntryGeneration(cache, nativeId) === genBefore
+    ) {
+      cache.entries.set(nativeId, { exists: false });
+    }
+    return undefined;
+  }
+
+  if (
+    cached &&
+    cached.exists &&
+    cached.ino === info.ino &&
+    cached.size === info.size &&
+    cached.mtimeNs === info.mtimeNs &&
+    cached.ctimeNs === info.ctimeNs
+  ) {
+    return cached.title;
+  }
+
+  let raw: string;
+  try {
+    raw = await readFile(filePath, 'utf8');
+  } catch (error) {
+    const code = errorCodeOf(error);
+    if (isNotFoundCode(code)) {
+      if (
+        profileCaches.get(profileKey) === cache &&
+        getEntryGeneration(cache, nativeId) === genBefore
+      ) {
+        cache.entries.set(nativeId, { exists: false });
+        cache.presentIds?.delete(nativeId);
+      }
+      return undefined;
+    }
+    if (profileCaches.get(profileKey) === cache) {
+      cache.entries.delete(nativeId);
+    }
+    reportAnnotationReadError('read-file', error);
+    return undefined;
+  }
+
+  const title = parseAnnotationTitle(raw);
+  const currentCache = profileCaches.get(profileKey);
+  if (currentCache !== cache || getEntryGeneration(cache, nativeId) !== genBefore) {
+    // A concurrent watcher invalidation or directory change raced with our read:
+    // never store stale data; perform one fresh reread to return the latest title.
+    if (allowRetry) {
+      const latestCache = getOrCreateProfileCache(profileKey);
+      return readSingleAnnotationTitle(profile, profileKey, latestCache, nativeId, false);
+    }
+    return title;
+  }
+
+  cache.entries.set(nativeId, {
+    exists: true,
+    title,
+    ino: info.ino,
+    size: info.size,
+    mtimeNs: info.mtimeNs,
+    ctimeNs: info.ctimeNs,
+  });
+  cache.presentIds?.add(nativeId);
+  return title;
+}
+
 /**
  * Batch-read annotation titles for a list of sessions in one profile.
- * Resolves the profile path and syncs `annotations/` once, serves all watched
- * or negatively-cached entries synchronously in O(N) without Promise churn, and
- * only hits the filesystem concurrently for uncached/stale `.pbtxt` files.
+ * - Syncs `annotations/` with 1 `stat()` call so absent `.pbtxt` files resolve
+ *   in O(1) from negative cache with 0 per-file syscalls.
+ * - Validates every present `.pbtxt` against `(ino, size, mtimeNs, ctimeNs)` so
+ *   rapid back-to-back writes and same-mtime in-place rewrites never return stale
+ *   titles; metadata hits resolve synchronously without libuv queue hops and only
+ *   changed/uncached files perform async `readFile`.
  */
 export async function readCachedAnnotationTitles(
   profile: string,
@@ -238,14 +392,14 @@ export async function readCachedAnnotationTitles(
 ): Promise<Array<string | undefined>> {
   const key = normalizeProfile(profile);
   const cache = getOrCreateProfileCache(key);
-  const watched = (watchedProfileCounts.get(key) ?? 0) > 0;
   await syncAnnotationDirectory(profile);
 
   const results = new Array<string | undefined>(nativeIds.length);
   if (cache.dirChecked && cache.dirMissing) return results;
 
-  const missingIndices: number[] = [];
+  const needReadIndices: number[] = [];
   const presentIds = cache.presentIds;
+  const annDir = join(profile, 'annotations');
   for (let i = 0; i < nativeIds.length; i++) {
     const nativeId = nativeIds[i];
     if (presentIds && !presentIds.has(nativeId)) {
@@ -253,81 +407,52 @@ export async function readCachedAnnotationTitles(
       continue;
     }
     const cached = cache.entries.get(nativeId);
-    if (watched && cached) {
-      results[i] = cached.exists ? cached.title : undefined;
-      continue;
+    if (cached && cached.exists) {
+      try {
+        const info = statSync(join(annDir, nativeId + ANNOTATION_FILE_SUFFIX), { bigint: true });
+        if (
+          info.isFile() &&
+          cached.ino === info.ino &&
+          cached.size === info.size &&
+          cached.mtimeNs === info.mtimeNs &&
+          cached.ctimeNs === info.ctimeNs
+        ) {
+          results[i] = cached.title;
+          continue;
+        }
+      } catch (error) {
+        const code = errorCodeOf(error);
+        if (isNotFoundCode(code)) {
+          cache.entries.set(nativeId, { exists: false });
+          cache.presentIds?.delete(nativeId);
+          continue;
+        }
+        cache.entries.delete(nativeId);
+        reportAnnotationReadError('stat-file', error);
+        continue;
+      }
     }
-    missingIndices.push(i);
+    needReadIndices.push(i);
   }
 
-  if (missingIndices.length === 0) return results;
+  if (needReadIndices.length === 0) return results;
 
   let next = 0;
-  const workerCount = Math.max(1, Math.min(concurrency, missingIndices.length));
+  const workerCount = Math.max(1, Math.min(concurrency, needReadIndices.length));
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
-      while (next < missingIndices.length) {
-        const idx = missingIndices[next++];
-        results[idx] = await readSingleAnnotationTitle(profile, cache, nativeIds[idx]);
+      while (next < needReadIndices.length) {
+        const idx = needReadIndices[next++];
+        results[idx] = await readSingleAnnotationTitle(profile, key, cache, nativeIds[idx]);
       }
     }),
   );
   return results;
 }
 
-async function readSingleAnnotationTitle(
-  profile: string,
-  cache: ProfileAnnotationCache,
-  nativeId: string,
-): Promise<string | undefined> {
-  const cached = cache.entries.get(nativeId);
-  const filePath = join(profile, 'annotations', nativeId + ANNOTATION_FILE_SUFFIX);
-  let info;
-  try {
-    info = await stat(filePath, { bigint: true });
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
-      cache.entries.set(nativeId, { exists: false });
-      cache.presentIds?.delete(nativeId);
-      return undefined;
-    }
-    return undefined;
-  }
-
-  if (!info.isFile()) {
-    cache.entries.set(nativeId, { exists: false });
-    return undefined;
-  }
-
-  if (cached && cached.exists && cached.mtimeNs === info.mtimeNs && cached.size === info.size) {
-    return cached.title;
-  }
-
-  try {
-    const raw = await readFile(filePath, 'utf8');
-    const title = parseAnnotationTitle(raw);
-    cache.entries.set(nativeId, {
-      exists: true,
-      title,
-      mtimeNs: info.mtimeNs,
-      size: info.size,
-    });
-    cache.presentIds?.add(nativeId);
-    return title;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
-      cache.entries.set(nativeId, { exists: false });
-      cache.presentIds?.delete(nativeId);
-    }
-    return undefined;
-  }
-}
-
 /**
  * Read one session's optional `annotations/<nativeId>.pbtxt` title using
- * mtime + ENOENT negative caching.
+ * `(ino, size, mtimeNs, ctimeNs)` + ENOENT negative caching.
  */
 export async function readCachedAnnotationTitle(
   profile: string,
@@ -336,9 +461,8 @@ export async function readCachedAnnotationTitle(
 ): Promise<string | undefined> {
   const key = normalizeProfile(profile);
   const cache = getOrCreateProfileCache(key);
-  const watched = (watchedProfileCounts.get(key) ?? 0) > 0;
 
-  if (options?.directorySynced || watched) {
+  if (options?.directorySynced) {
     if (cache.dirChecked && cache.dirMissing) return undefined;
     if (cache.presentIds && !cache.presentIds.has(nativeId)) {
       if (!cache.entries.has(nativeId)) cache.entries.set(nativeId, { exists: false });
@@ -346,10 +470,5 @@ export async function readCachedAnnotationTitle(
     }
   }
 
-  const cached = cache.entries.get(nativeId);
-  if (watched && cached) {
-    return cached.exists ? cached.title : undefined;
-  }
-
-  return readSingleAnnotationTitle(profile, cache, nativeId);
+  return readSingleAnnotationTitle(profile, key, cache, nativeId);
 }

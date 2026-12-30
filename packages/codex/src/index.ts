@@ -470,6 +470,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     if (!scope || scope.released || scope.rpcs.has(rpc)) return;
     scope.rpcs.add(rpc);
     activeBorrows.set(rpc, (activeBorrows.get(rpc) ?? 0) + 1);
+    threadIdleReaper.bumpRpcGeneration(rpc);
   }
   function hasActiveBorrows(rpc: CodexRpc) {
     return (activeBorrows.get(rpc) ?? 0) > 0;
@@ -565,17 +566,17 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
   const queuedAnswers = new LRUCache<string, Set<string>>({ max: 512 });
   const threadIdleReaper = createThreadIdleReaper({
     idleMs: options.idleThreadUnsubscribeMs,
+    isLocallySafeToUnsubscribe(threadId, rpc) {
+      return (
+        !adapterClosed &&
+        !hasActiveBorrows(rpc) &&
+        !hasOutstandingApprovalsForThread(rpc, threadId) &&
+        !hasOutstandingInputsForThread(rpc, threadId) &&
+        !joined.has(threadId) &&
+        !mediaReads.has(threadId)
+      );
+    },
     async checkBeforeUnsubscribe(threadId, rpc) {
-      if (
-        adapterClosed ||
-        hasActiveBorrows(rpc) ||
-        hasOutstandingApprovalsForThread(rpc, threadId) ||
-        hasOutstandingInputsForThread(rpc, threadId) ||
-        joined.has(threadId) ||
-        mediaReads.has(threadId)
-      ) {
-        return 'defer';
-      }
       try {
         const header = await readThread(rpc, threadId, thread, false);
         if (header.status.type === 'notLoaded') return 'already-unloaded';
@@ -1551,25 +1552,31 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
         return { nativeId: forkedId };
       }
       const identity = requestId ? { clientMessageId: requestId } : {};
-      const result = decode(
-        z.object({ turn: z.object({ id: z.string() }) }),
-        await target.rpc.request('turn/start', {
-          threadId: forkedId,
-          ...permission,
-          ...(effectiveModel && { model: effectiveModel }),
-          ...(effectiveEffort && { effort: effectiveEffort }),
-          ...(effectiveServiceTier && { serviceTier: effectiveServiceTier }),
-          ...(requestId && { clientUserMessageId: requestId }),
-          input: [
-            ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
-            ...images.map((i) => ({
-              type: 'image',
-              url: 'data:' + i.mediaType + ';base64,' + i.data,
-            })),
-          ],
-        }),
-        'turn/start',
-      );
+      let result: { turn: { id: string } };
+      try {
+        result = decode(
+          z.object({ turn: z.object({ id: z.string() }) }),
+          await target.rpc.request('turn/start', {
+            threadId: forkedId,
+            ...permission,
+            ...(effectiveModel && { model: effectiveModel }),
+            ...(effectiveEffort && { effort: effectiveEffort }),
+            ...(effectiveServiceTier && { serviceTier: effectiveServiceTier }),
+            ...(requestId && { clientUserMessageId: requestId }),
+            input: [
+              ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
+              ...images.map((i) => ({
+                type: 'image',
+                url: 'data:' + i.mediaType + ';base64,' + i.data,
+              })),
+            ],
+          }),
+          'turn/start',
+        );
+      } catch (error) {
+        threadIdleReaper.markIdle(forkedId);
+        throw error;
+      }
       if (settings?.permissionMode) rememberedPermissions.set(forkedId, settings.permissionMode);
       return { nativeId: forkedId, turnId: result.turn.id, ...identity };
     },
@@ -2045,17 +2052,23 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
       }
       const method = 'turn/start';
       threadIdleReaper.markActive(nativeId, rpc);
-      const result = decode(
-        z.object({ turn: z.object({ id: z.string() }) }),
-        await rpc.request(method, {
-          ...params,
-          ...permission,
-          ...(effectiveModel && { model: effectiveModel }),
-          ...(effectiveEffort && { effort: effectiveEffort }),
-          ...serviceTierParam,
-        }),
-        method,
-      );
+      let result: { turn: { id: string } };
+      try {
+        result = decode(
+          z.object({ turn: z.object({ id: z.string() }) }),
+          await rpc.request(method, {
+            ...params,
+            ...permission,
+            ...(effectiveModel && { model: effectiveModel }),
+            ...(effectiveEffort && { effort: effectiveEffort }),
+            ...serviceTierParam,
+          }),
+          method,
+        );
+      } catch (error) {
+        threadIdleReaper.markIdle(nativeId);
+        throw error;
+      }
       if (effectiveServiceTier) {
         rememberedServiceTiers.set(nativeId, {
           tier: effectiveServiceTier,

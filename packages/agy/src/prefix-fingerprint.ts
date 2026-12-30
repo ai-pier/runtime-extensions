@@ -1,75 +1,80 @@
-import { createHash } from 'node:crypto';
 import type { FileHandle } from 'node:fs/promises';
+import { crc32 } from 'node:zlib';
 
-const HASH_CHUNK_BYTES = 2 * 1024 * 1024;
-/** Files up to 256 KB are hashed in full; larger append-only files use O(1) multi-window sampling. */
-const FULL_HASH_THRESHOLD_BYTES = 256 * 1024;
-const SAMPLE_WINDOW_BYTES = 4096;
+const CRC_CHUNK_BYTES = 1024 * 1024;
 
 export type PrefixFingerprint =
   | { kind: 'empty'; completeOffset: 0 }
-  | { kind: 'sha256'; completeOffset: number; digest: Buffer }
-  | { kind: 'sampled-sha256'; completeOffset: number; digest: Buffer };
+  | { kind: 'crc32'; completeOffset: number; checksum: number };
 
-async function hashPrefixRange(
+/**
+ * Compute hardware-accelerated CRC32 over every byte in `[startOffset, endOffset)`
+ * using double-buffered 1 MiB chunks so libuv disk reads overlap with SIMD CRC32.
+ */
+async function crc32Range(
   handle: FileHandle,
-  completeOffset: number,
-): Promise<Buffer | undefined> {
-  const hash = createHash('sha256');
-  const chunkSize = Math.min(HASH_CHUNK_BYTES, completeOffset);
-  const readBuf = Buffer.allocUnsafe(chunkSize);
-  let pos = 0;
-  while (pos < completeOffset) {
-    const toRead = Math.min(chunkSize, completeOffset - pos);
-    const { bytesRead } = await handle.read(readBuf, 0, toRead, pos);
+  startOffset: number,
+  endOffset: number,
+  initialChecksum = 0,
+): Promise<number | undefined> {
+  const total = endOffset - startOffset;
+  if (total <= 0) return initialChecksum >>> 0;
+  const chunkSize = Math.min(CRC_CHUNK_BYTES, total);
+  let activeBuf = Buffer.allocUnsafe(chunkSize);
+  let nextBuf = total > chunkSize ? Buffer.allocUnsafe(chunkSize) : undefined;
+
+  let checksum = initialChecksum >>> 0;
+  let pos = startOffset;
+  let pendingRead = handle.read(activeBuf, 0, Math.min(chunkSize, endOffset - pos), pos);
+
+  while (pos < endOffset) {
+    const { bytesRead } = await pendingRead;
     if (bytesRead === 0) return undefined;
-    hash.update(readBuf.subarray(0, bytesRead));
+    const processedBuf = activeBuf;
     pos += bytesRead;
-  }
-  return hash.digest();
-}
 
-async function hashSampledPrefix(
-  handle: FileHandle,
-  completeOffset: number,
-): Promise<Buffer | undefined> {
-  const maxStart = Math.max(0, completeOffset - SAMPLE_WINDOW_BYTES);
-  const offsets = [
-    0,
-    Math.min(maxStart, Math.floor(completeOffset * 0.25)),
-    Math.min(maxStart, Math.floor(completeOffset * 0.5)),
-    Math.min(maxStart, Math.floor(completeOffset * 0.75)),
-    maxStart,
-  ];
-  const hash = createHash('sha256');
-  const readBuf = Buffer.allocUnsafe(SAMPLE_WINDOW_BYTES);
-  for (const offset of offsets) {
-    const toRead = Math.min(SAMPLE_WINDOW_BYTES, completeOffset - offset);
-    if (toRead <= 0) continue;
-    const { bytesRead } = await handle.read(readBuf, 0, toRead, offset);
-    if (bytesRead < toRead) return undefined;
-    hash.update(readBuf.subarray(0, bytesRead));
+    if (pos < endOffset && nextBuf) {
+      const toRead = Math.min(chunkSize, endOffset - pos);
+      pendingRead = handle.read(nextBuf, 0, toRead, pos);
+      checksum = crc32(processedBuf.subarray(0, bytesRead), checksum);
+      // Swap buffers for the next iteration.
+      const swap = activeBuf;
+      activeBuf = nextBuf;
+      nextBuf = swap;
+    } else {
+      checksum = crc32(processedBuf.subarray(0, bytesRead), checksum);
+    }
   }
-  return hash.digest();
+  return checksum >>> 0;
 }
 
 /**
- * Capture a prefix fingerprint of `[0, completeOffset)` so in-place rewrites
- * before an append force a cold rescan without re-reading multi-megabyte files.
+ * Capture a full-byte hardware-accelerated CRC32 checksum over `[0, completeOffset)`.
+ * Every byte of the prefix is covered (zero sampling gaps), so any single-byte in-place
+ * rewrite before an append forces a cold rebuild. When a verified `previous` fingerprint
+ * is supplied, only the newly appended `[previous.completeOffset, completeOffset)` bytes
+ * are folded into the running CRC32.
  */
 export async function capturePrefixFingerprint(
   handle: FileHandle,
   completeOffset: number,
+  previous?: PrefixFingerprint,
 ): Promise<PrefixFingerprint | undefined> {
   if (completeOffset <= 0) {
     return { kind: 'empty', completeOffset: 0 };
   }
-  if (completeOffset <= FULL_HASH_THRESHOLD_BYTES) {
-    const digest = await hashPrefixRange(handle, completeOffset);
-    return digest ? { kind: 'sha256', completeOffset, digest } : undefined;
+  if (previous && previous.kind === 'crc32' && previous.completeOffset <= completeOffset) {
+    if (previous.completeOffset === completeOffset) return previous;
+    const checksum = await crc32Range(
+      handle,
+      previous.completeOffset,
+      completeOffset,
+      previous.checksum,
+    );
+    return checksum !== undefined ? { kind: 'crc32', completeOffset, checksum } : undefined;
   }
-  const digest = await hashSampledPrefix(handle, completeOffset);
-  return digest ? { kind: 'sampled-sha256', completeOffset, digest } : undefined;
+  const checksum = await crc32Range(handle, 0, completeOffset, 0);
+  return checksum !== undefined ? { kind: 'crc32', completeOffset, checksum } : undefined;
 }
 
 export async function verifyPrefixFingerprint(
@@ -77,9 +82,6 @@ export async function verifyPrefixFingerprint(
   fingerprint: PrefixFingerprint,
 ): Promise<boolean> {
   if (fingerprint.kind === 'empty') return true;
-  const digest =
-    fingerprint.kind === 'sampled-sha256'
-      ? await hashSampledPrefix(handle, fingerprint.completeOffset)
-      : await hashPrefixRange(handle, fingerprint.completeOffset);
-  return Boolean(digest && digest.equals(fingerprint.digest));
+  const checksum = await crc32Range(handle, 0, fingerprint.completeOffset, 0);
+  return checksum !== undefined && checksum === fingerprint.checksum;
 }

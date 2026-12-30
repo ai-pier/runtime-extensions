@@ -4,6 +4,7 @@ import type {
   StoredImage,
   StoredToolBody,
   TranscriptSnapshot,
+  TurnFocus,
   TurnRange,
 } from '@ai-pier/adapter-acp/core';
 import type { NativeErrorStep } from './native-errors.ts';
@@ -100,34 +101,53 @@ function isUserInputRow(row: RawTranscriptRow): boolean {
   return row.type === 'USER_INPUT' || row.source === 'USER_EXPLICIT';
 }
 
+function isPlannerWithToolCalls(row: RawTranscriptRow): boolean {
+  return (
+    row.type === 'PLANNER_RESPONSE' && Array.isArray(row.tool_calls) && row.tool_calls.length > 0
+  );
+}
+
 /**
- * Incremental projection state for one append-only Agy JSONL transcript.
+ * Two-level incremental projection state for one append-only Agy JSONL transcript:
  *
- * Completed prefix turns are frozen into immutable `prefixMessages`,
- * `prefixRanges`, `prefixHash`, `prefixToolBodies`, and `prefixImages`.
- * Only the trailing active turn's `RawTranscriptRow[]` is retained and
- * re-projected on each append, reducing 20 MB incremental tail updates from
- * O(all rows) to O(tail turn rows) while producing a byte-identical
- * `TranscriptSnapshot`.
+ * 1. Completed prefix turns are frozen into immutable `prefixMessages`, `prefixRanges`,
+ *    `prefixHash`, `prefixToolBodies`, and `prefixImages`.
+ * 2. Within the currently active trailing turn, already-closed rows (user inputs,
+ *    tool-free planner responses, completed tool batches) are also frozen into
+ *    `tailFrozenMessages` with a rolling per-status SHA-256 hash (`tailHashByStatus`),
+ *    keeping only the last open `PLANNER_RESPONSE(tool_calls) + GENERIC*` batch in
+ *    `tailOpenRows`.
+ *
+ * Appending a line to either a 20 MiB multi-turn or a 20 MiB single-turn (1,280+
+ * responses) transcript projects and hashes only the newly appended row(s) in O(1)
+ * while staying 100% byte-identical to cold `buildSnapshotFromRows`.
  */
 export interface IncrementalProjectionState {
   nativeId: string;
   errorsRevision: string;
-  /** Number of raw rows already frozen into the immutable prefix. */
-  prefixRowCount: number;
-  /** Cursor into `nativeErrors` already consumed by the frozen prefix. */
-  prefixErrorCursor: number;
+  /** Number of raw rows already frozen (prefix turns + closed rows of the tail turn). */
+  frozenRowCount: number;
+  /** Cursor into `nativeErrors` consumed by frozen rows. */
+  frozenErrorCursor: number;
   prefixMessages: Message[];
   prefixRanges: TurnRange[];
   prefixHash: Hash;
   prefixToolBodies: Map<string, StoredToolBody>;
   prefixImages: Map<string, StoredImage>;
   prefixLastReplyModel?: string;
-  prefixFirstStepIndex?: number;
-  /** Turn ID of the currently open trailing turn (`'turn-0'` before any USER_INPUT). */
+  firstStepIndex?: number;
+  /** Active trailing turn state. */
   tailTurnId: string;
-  /** Raw rows belonging exclusively to the trailing active turn. */
-  tailRows: RawTranscriptRow[];
+  tailMeta?: TurnMetaEntry;
+  tailFocus?: TurnFocus;
+  tailLastReplyModel?: string;
+  tailFrozenMessages: Message[];
+  tailFrozenToolBodies: Map<string, StoredToolBody>;
+  tailFrozenImages: Map<string, StoredImage>;
+  /** Rolling SHA-256 over `[tailTurnId, status]` + `tailFrozenMessages` keyed by status. */
+  tailHashByStatus: Map<TurnSummary['status'], Hash>;
+  /** Unclosed trailing rows (at most one `PLANNER_RESPONSE(calls>0)` plus its `GENERIC` outputs). */
+  tailOpenRows: RawTranscriptRow[];
   reuse: SnapshotReuseIndex;
 }
 
@@ -138,15 +158,19 @@ export function createIncrementalProjection(
   return {
     nativeId,
     errorsRevision,
-    prefixRowCount: 0,
-    prefixErrorCursor: 0,
+    frozenRowCount: 0,
+    frozenErrorCursor: 0,
     prefixMessages: [],
     prefixRanges: [],
     prefixHash: createHash('sha256'),
     prefixToolBodies: new Map(),
     prefixImages: new Map(),
     tailTurnId: 'turn-0',
-    tailRows: [],
+    tailFrozenMessages: [],
+    tailFrozenToolBodies: new Map(),
+    tailFrozenImages: new Map(),
+    tailHashByStatus: new Map(),
+    tailOpenRows: [],
     reuse: {
       messages: new Map<string, Message>(),
       bodies: new Map<string, StoredToolBody>(),
@@ -155,61 +179,159 @@ export function createIncrementalProjection(
   };
 }
 
+function getOrSeedTailHash(state: IncrementalProjectionState, status: TurnSummary['status']): Hash {
+  let hash = state.tailHashByStatus.get(status);
+  if (!hash) {
+    hash = createHash('sha256').update(JSON.stringify([state.tailTurnId, status]) + '\n');
+    for (const msg of state.tailFrozenMessages) {
+      hash.update(JSON.stringify(msg) + '\n');
+    }
+    state.tailHashByStatus.set(status, hash);
+  }
+  return hash;
+}
+
+function appendFrozenTailMessages(
+  state: IncrementalProjectionState,
+  newMessages: readonly Message[],
+): void {
+  if (newMessages.length === 0) return;
+  const activeStatus = state.tailMeta?.status ?? 'completed';
+  // Ensure at least the current active status has a rolling hash seeded before pushing.
+  getOrSeedTailHash(state, activeStatus);
+  for (const msg of newMessages) {
+    state.tailFrozenMessages.push(msg);
+    const serialized = JSON.stringify(msg) + '\n';
+    for (const hash of state.tailHashByStatus.values()) {
+      hash.update(serialized);
+    }
+  }
+}
+
+/**
+ * Project a closed batch of rows belonging to the current trailing turn and fold
+ * them into `tailFrozen*` and the rolling SHA-256 hash.
+ */
+function foldRowsIntoTailFrozen(
+  state: IncrementalProjectionState,
+  rows: readonly RawTranscriptRow[],
+  nativeErrors: readonly NativeErrorStep[],
+  finalErrorCutoffStep?: number,
+  closeTrailingRunningTurn = false,
+): void {
+  if (rows.length === 0 && finalErrorCutoffStep === undefined && !closeTrailingRunningTurn) return;
+
+  const projected = projectRowSegment({
+    nativeId: state.nativeId,
+    rows,
+    rowOffset: state.frozenRowCount,
+    initialTurnId: state.tailTurnId,
+    initialTurnMeta: state.tailMeta,
+    initialFocus: state.tailFocus,
+    initialFirstStepIndex: state.firstStepIndex,
+    initialErrorCursor: state.frozenErrorCursor,
+    nativeErrors,
+    finalErrorCutoffStep,
+    closeTrailingRunningTurn,
+    reuse: state.reuse,
+  });
+
+  state.tailMeta = projected.turnMeta.get(state.tailTurnId);
+  state.tailFocus = projected.focus;
+  if (projected.lastReplyModel !== undefined) {
+    state.tailLastReplyModel = projected.lastReplyModel;
+  }
+  if (state.firstStepIndex === undefined && projected.firstStepIndex !== undefined) {
+    state.firstStepIndex = projected.firstStepIndex;
+  }
+  appendFrozenTailMessages(state, projected.messages);
+  for (const [key, body] of projected.toolBodies) {
+    state.tailFrozenToolBodies.set(key, body);
+  }
+  for (const [key, image] of projected.images) {
+    state.tailFrozenImages.set(key, image);
+  }
+  state.frozenRowCount += rows.length;
+  state.frozenErrorCursor = projected.errorCursor;
+}
+
+function flushOpenTailRows(
+  state: IncrementalProjectionState,
+  nativeErrors: readonly NativeErrorStep[],
+  finalErrorCutoffStep?: number,
+  closeTrailingRunningTurn = false,
+): void {
+  if (
+    state.tailOpenRows.length === 0 &&
+    finalErrorCutoffStep === undefined &&
+    !closeTrailingRunningTurn
+  ) {
+    return;
+  }
+  const rows = state.tailOpenRows;
+  state.tailOpenRows = [];
+  foldRowsIntoTailFrozen(state, rows, nativeErrors, finalErrorCutoffStep, closeTrailingRunningTurn);
+}
+
+/**
+ * Freeze the entire current trailing turn into the immutable multi-turn prefix
+ * right before a new `USER_INPUT` starts the next turn.
+ */
 function freezeCurrentTailTurn(
   state: IncrementalProjectionState,
   nextUserStepIndex: number | undefined,
   nativeErrors: readonly NativeErrorStep[],
 ): void {
-  if (state.tailRows.length === 0) return;
+  if (state.tailFrozenMessages.length === 0 && state.tailOpenRows.length === 0) return;
 
-  const projected = projectRowSegment({
-    nativeId: state.nativeId,
-    rows: state.tailRows,
-    rowOffset: state.prefixRowCount,
-    initialTurnId: state.tailTurnId,
-    initialFirstStepIndex: state.prefixFirstStepIndex,
-    initialErrorCursor: state.prefixErrorCursor,
-    nativeErrors,
-    finalErrorCutoffStep: nextUserStepIndex,
-    closeTrailingRunningTurn: true,
-    reuse: state.reuse,
-  });
+  flushOpenTailRows(state, nativeErrors, nextUserStepIndex, true);
 
-  const baseMessageOffset = state.prefixMessages.length;
-  for (const msg of projected.messages) {
-    state.prefixMessages.push(msg);
+  if (state.tailFrozenMessages.length > 0) {
+    const baseMessageOffset = state.prefixMessages.length;
+    const status = state.tailMeta?.status ?? 'completed';
+    const startedAt = state.tailMeta?.startedAt;
+    const completedAt = state.tailMeta?.completedAt;
+    const revision = getOrSeedTailHash(state, status).copy().digest('base64url');
+    const previousRevision = state.prefixHash.copy().digest('base64url');
+
+    for (const msg of state.tailFrozenMessages) {
+      state.prefixMessages.push(msg);
+    }
+    state.prefixRanges.push({
+      id: state.tailTurnId,
+      start: baseMessageOffset,
+      end: state.prefixMessages.length,
+      status,
+      ...(startedAt && { startedAt }),
+      ...(completedAt && { completedAt }),
+      revision,
+      previousRevision,
+    });
+    state.prefixHash.update(revision);
   }
-  const newRanges = buildTurnRangesCached(
-    projected.messages,
-    projected.turnMeta,
-    state.reuse.ranges,
-    state.prefixHash,
-    baseMessageOffset,
-  );
-  for (const range of newRanges) {
-    state.prefixRanges.push(range);
-  }
-  for (const [key, body] of projected.toolBodies) {
+
+  for (const [key, body] of state.tailFrozenToolBodies) {
     state.prefixToolBodies.set(key, body);
   }
-  for (const [key, image] of projected.images) {
+  for (const [key, image] of state.tailFrozenImages) {
     state.prefixImages.set(key, image);
   }
-  if (projected.lastReplyModel !== undefined) {
-    state.prefixLastReplyModel = projected.lastReplyModel;
+  if (state.tailLastReplyModel !== undefined) {
+    state.prefixLastReplyModel = state.tailLastReplyModel;
   }
-  if (state.prefixFirstStepIndex === undefined && projected.firstStepIndex !== undefined) {
-    state.prefixFirstStepIndex = projected.firstStepIndex;
-  }
-  state.prefixRowCount += state.tailRows.length;
-  state.prefixErrorCursor = projected.errorCursor;
-  state.tailRows = [];
+
+  state.tailMeta = undefined;
+  state.tailFocus = undefined;
+  state.tailLastReplyModel = undefined;
+  state.tailFrozenMessages = [];
+  state.tailFrozenToolBodies.clear();
+  state.tailFrozenImages.clear();
+  state.tailHashByStatus.clear();
+  state.tailOpenRows = [];
 }
 
 /**
- * Append newly parsed JSONL rows into the incremental projection state.
- * Whenever a new `USER_INPUT` row arrives, the preceding trailing turn is
- * frozen into the immutable prefix and its raw rows are released.
+ * Append newly parsed JSONL rows into the two-level incremental projection state.
  */
 export function appendRowsToIncrementalProjection(
   state: IncrementalProjectionState,
@@ -221,21 +343,38 @@ export function appendRowsToIncrementalProjection(
       const nextStepIndex =
         typeof row.step_index === 'number'
           ? row.step_index
-          : state.prefixRowCount + state.tailRows.length;
+          : state.frozenRowCount + state.tailOpenRows.length;
       freezeCurrentTailTurn(
         state,
         typeof row.step_index === 'number' ? row.step_index : undefined,
         nativeErrors,
       );
       state.tailTurnId = `turn-${nextStepIndex}`;
+      foldRowsIntoTailFrozen(state, [row], nativeErrors);
+      continue;
     }
-    state.tailRows.push(row);
+
+    if (row.type === 'GENERIC' && state.tailOpenRows.length > 0) {
+      // Pairs with the currently open PLANNER_RESPONSE(tool_calls > 0).
+      state.tailOpenRows.push(row);
+      continue;
+    }
+
+    // Any non-GENERIC row closes any preceding open tool-call batch.
+    if (state.tailOpenRows.length > 0) {
+      flushOpenTailRows(state, nativeErrors);
+    }
+
+    if (isPlannerWithToolCalls(row)) {
+      state.tailOpenRows.push(row);
+    } else {
+      foldRowsIntoTailFrozen(state, [row], nativeErrors);
+    }
   }
 }
 
 /**
- * Materialize a complete `TranscriptSnapshot` by projecting only `state.tailRows`
- * and combining them with the frozen immutable prefix.
+ * Materialize a complete `TranscriptSnapshot` in O(tailOpenRows) + O(1) rolling hash.
  */
 export function materializeIncrementalSnapshot(
   state: IncrementalProjectionState,
@@ -243,53 +382,113 @@ export function materializeIncrementalSnapshot(
   bytes: number,
   nativeErrors: readonly NativeErrorStep[],
 ): TranscriptSnapshot {
-  const tail = projectRowSegment({
-    nativeId: state.nativeId,
-    rows: state.tailRows,
-    rowOffset: state.prefixRowCount,
-    initialTurnId: state.tailTurnId,
-    initialFirstStepIndex: state.prefixFirstStepIndex,
-    initialErrorCursor: state.prefixErrorCursor,
-    nativeErrors,
-    finalErrorCutoffStep: Number.POSITIVE_INFINITY,
-    closeTrailingRunningTurn: false,
-    reuse: state.reuse,
-  });
+  const hasTrailingErrors = state.frozenErrorCursor < nativeErrors.length;
+  const needOpenProjection = state.tailOpenRows.length > 0 || hasTrailingErrors;
 
-  const baseMessageOffset = state.prefixMessages.length;
+  let openMessages: readonly Message[] = [];
+  let tailMeta = state.tailMeta;
+  let focus = state.tailFocus;
+  let tailLastReplyModel = state.tailLastReplyModel;
+  let firstStepIndex = state.firstStepIndex;
+  let openToolBodies: Map<string, StoredToolBody> | undefined;
+  let openImages: Map<string, StoredImage> | undefined;
+
+  if (needOpenProjection) {
+    const tail = projectRowSegment({
+      nativeId: state.nativeId,
+      rows: state.tailOpenRows,
+      rowOffset: state.frozenRowCount,
+      initialTurnId: state.tailTurnId,
+      initialTurnMeta: state.tailMeta,
+      initialFocus: state.tailFocus,
+      initialFirstStepIndex: state.firstStepIndex,
+      initialErrorCursor: state.frozenErrorCursor,
+      nativeErrors,
+      finalErrorCutoffStep: Number.POSITIVE_INFINITY,
+      closeTrailingRunningTurn: false,
+      reuse: state.reuse,
+    });
+    openMessages = tail.messages;
+    tailMeta = tail.turnMeta.get(state.tailTurnId) ?? tailMeta;
+    focus = tail.focus;
+    tailLastReplyModel = tail.lastReplyModel ?? tailLastReplyModel;
+    firstStepIndex = firstStepIndex ?? tail.firstStepIndex;
+    openToolBodies = tail.toolBodies;
+    openImages = tail.images;
+  }
+
+  const totalTailMessages = state.tailFrozenMessages.length + openMessages.length;
   const messages =
-    tail.messages.length === 0
-      ? [...state.prefixMessages]
-      : [...state.prefixMessages, ...tail.messages];
+    state.prefixMessages.length === 0
+      ? openMessages.length === 0
+        ? [...state.tailFrozenMessages]
+        : [...state.tailFrozenMessages, ...openMessages]
+      : totalTailMessages === 0
+        ? [...state.prefixMessages]
+        : openMessages.length === 0
+          ? [...state.prefixMessages, ...state.tailFrozenMessages]
+          : [...state.prefixMessages, ...state.tailFrozenMessages, ...openMessages];
 
-  const tailPrefixHash = state.prefixHash.copy();
-  const tailRanges = buildTurnRangesCached(
-    tail.messages,
-    tail.turnMeta,
-    state.reuse.ranges,
-    tailPrefixHash,
-    baseMessageOffset,
-  );
-  const ranges =
-    tailRanges.length === 0 ? [...state.prefixRanges] : [...state.prefixRanges, ...tailRanges];
+  const ranges = [...state.prefixRanges];
+  if (totalTailMessages > 0) {
+    const firstTailMsg =
+      state.tailFrozenMessages.length > 0 ? state.tailFrozenMessages[0] : openMessages[0];
+    const rangeId = firstTailMsg.turnId ?? `prefix:${firstTailMsg.id}`;
+    const status = tailMeta?.status ?? 'completed';
+    const startedAt = tailMeta?.startedAt;
+    const completedAt = tailMeta?.completedAt;
+
+    const hash =
+      rangeId === state.tailTurnId
+        ? getOrSeedTailHash(state, status).copy()
+        : (() => {
+            const h = createHash('sha256').update(JSON.stringify([rangeId, status]) + '\n');
+            for (const msg of state.tailFrozenMessages) h.update(JSON.stringify(msg) + '\n');
+            return h;
+          })();
+    for (const msg of openMessages) {
+      hash.update(JSON.stringify(msg) + '\n');
+    }
+    const tailRevision = hash.digest('base64url');
+    const previousRevision = state.prefixHash.copy().digest('base64url');
+    ranges.push({
+      id: rangeId,
+      start: state.prefixMessages.length,
+      end: state.prefixMessages.length + totalTailMessages,
+      status,
+      ...(startedAt && { startedAt }),
+      ...(completedAt && { completedAt }),
+      revision: tailRevision,
+      previousRevision,
+    });
+  }
 
   const toolBodies = new Map(state.prefixToolBodies);
-  for (const [key, body] of tail.toolBodies) {
+  for (const [key, body] of state.tailFrozenToolBodies) {
     toolBodies.set(key, body);
+  }
+  if (openToolBodies) {
+    for (const [key, body] of openToolBodies) {
+      toolBodies.set(key, body);
+    }
   }
 
   const images = new Map(state.prefixImages);
-  for (const [key, image] of tail.images) {
+  for (const [key, image] of state.tailFrozenImages) {
     images.set(key, image);
   }
+  if (openImages) {
+    for (const [key, image] of openImages) {
+      images.set(key, image);
+    }
+  }
 
-  const lastReplyModel = tail.lastReplyModel ?? state.prefixLastReplyModel;
-  const firstStepIndex = state.prefixFirstStepIndex ?? tail.firstStepIndex;
+  const lastReplyModel = tailLastReplyModel ?? state.prefixLastReplyModel;
 
   return {
     revision,
     bytes,
-    ...(tail.focus && { focus: tail.focus }),
+    ...(focus && { focus }),
     messages,
     ranges,
     toolBodies,

@@ -172,6 +172,8 @@ test('DSH flushes buffered liveText immediately before tool_call, approval card,
         options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
       },
       '/tmp',
+      undefined,
+      session,
     );
     assert.equal(events.at(-1)?.liveText?.text, 'AB');
     settlePromptError(session, turn, new Error('boom'), publish);
@@ -207,4 +209,78 @@ test('DSH flushes buffered liveText immediately before tool_call, approval card,
     assert.ok(failIdx > 0);
     assert.equal(events[failIdx - 1].liveText?.text, 'Hello World');
   }
+});
+
+test('P2-2: two independent LiveSessionState instances with the same sessionId never cross-flush or collide', () => {
+  const sharedId = 'dsh-shared-session-id';
+  const a = createActiveSession(sharedId);
+  const b = createActiveSession(sharedId);
+  const eventsA: NativeChange[] = [];
+  const eventsB: NativeChange[] = [];
+
+  // Both instances emit a leading chunk + a buffered second chunk.
+  for (const [inst, sink, prefix] of [
+    [a, eventsA, 'A'],
+    [b, eventsB, 'B'],
+  ] as const) {
+    applyLiveSessionUpdate(
+      inst.session,
+      {
+        sessionId: sharedId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: `${prefix}1` },
+        },
+      },
+      `obs-${prefix}`,
+      (c) => sink.push(c),
+      () => {},
+    );
+    applyLiveSessionUpdate(
+      inst.session,
+      {
+        sessionId: sharedId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: `${prefix}2` },
+        },
+      },
+      `obs-${prefix}`,
+      (c) => sink.push(c),
+      () => {},
+    );
+  }
+
+  assert.equal(eventsA.filter((e) => e.liveText).length, 1);
+  assert.equal(eventsB.filter((e) => e.liveText).length, 1);
+
+  // Trigger approval card & settle on instance B: must flush B ONLY, never touching A's buffered chunk.
+  buildApprovalCard(
+    {
+      sessionId: sharedId,
+      toolCall: { toolCallId: 'tool-b', name: 'bash' },
+      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+    },
+    '/tmp',
+    undefined,
+    b.session,
+  );
+  assert.equal(eventsB.at(-1)?.liveText?.text, 'B1B2');
+  assert.equal(
+    eventsA.filter((e) => e.liveText).length,
+    1,
+    'instance B approval must not cross-flush A',
+  );
+
+  settlePromptSuccess(b.session, b.turn, 'end_turn', (c) => eventsB.push(c));
+  assert.equal(
+    eventsA.filter((e) => e.liveText).length,
+    1,
+    'instance B settle must not cross-flush A',
+  );
+
+  // Now settle instance A -> A flushes its own buffered text cleanly.
+  settlePromptSuccess(a.session, a.turn, 'end_turn', (c) => eventsA.push(c));
+  const lastLiveA = eventsA.findLast((e) => Boolean(e.liveText));
+  assert.equal(lastLiveA?.liveText?.text, 'A1A2');
 });

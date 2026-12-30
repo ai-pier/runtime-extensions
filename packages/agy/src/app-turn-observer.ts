@@ -403,7 +403,7 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
   ): void {
     bumpGeneration(nativeId);
     if (lifecycle.isSeeded(nativeId)) return;
-    if (lifecycle.isBaselineDeferred(nativeId)) {
+    if (lifecycle.isBaselineDeferred(nativeId) || lifecycle.hasEvictedColdWatermarks()) {
       lifecycle.seedSessionBaseline(nativeId, baseSnapshot);
       return;
     }

@@ -161,6 +161,8 @@ export interface ProjectRowSegmentInput {
   rows: readonly RawTranscriptRow[];
   rowOffset?: number;
   initialTurnId?: string;
+  initialTurnMeta?: TurnMetaEntry;
+  initialFocus?: TurnFocus;
   initialFirstStepIndex?: number;
   initialErrorCursor?: number;
   nativeErrors?: readonly NativeErrorStep[];
@@ -195,9 +197,12 @@ export function projectRowSegment(input: ProjectRowSegmentInput): ProjectRowSegm
   const images = new Map<string, StoredImage>();
   const turnMeta = new Map<string, TurnMetaEntry>();
   let currentTurnId = input.initialTurnId ?? 'turn-0';
+  if (input.initialTurnMeta) {
+    turnMeta.set(currentTurnId, { ...input.initialTurnMeta });
+  }
   let lastReplyModel: string | undefined;
   let firstStepIndex: number | undefined = input.initialFirstStepIndex;
-  let focus: TurnFocus | undefined;
+  let focus: TurnFocus | undefined = input.initialFocus;
   let errorCursor = input.initialErrorCursor ?? 0;
 
   // Native error steps are absent from the JSONL; merge them by step index into

@@ -256,3 +256,267 @@ test('Codex adapter auto-unsubscribes idle managed thread and seamlessly resumes
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test('P1-03: concurrent lookup borrow, approval, or user-input during async readThread prevents mis-unsubscribe', async () => {
+  for (const kind of ['borrow', 'approval', 'input'] as const) {
+    const home = await mkdtemp(join(tmpdir(), `codex-race-${kind}-`));
+    const cwd = await mkdtemp(join(tmpdir(), `codex-race-cwd-${kind}-`));
+    try {
+      const rolloutPath = join(home, 'rollout-race.jsonl');
+      await writeFile(rolloutPath, '', 'utf8');
+
+      let releaseReadThread!: () => void;
+      let readThreadBlocked!: () => void;
+      const onReadThreadBlocked = new Promise<void>((r) => {
+        readThreadBlocked = r;
+      });
+      let blockNextRead = false;
+      const observers = new Set<(frame: unknown) => void>();
+      const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+      let statusType: 'idle' | 'active' | 'notLoaded' = 'idle';
+
+      const threadPayload = (id: string) => ({
+        id,
+        cwd,
+        path: rolloutPath,
+        preview: 'race test',
+        createdAt: 1700000000,
+        updatedAt: 1700000001,
+        status: { type: statusType },
+        turns: [],
+      });
+
+      const rpc: CodexRpc = {
+        experimentalApi: true,
+        observe(listener) {
+          observers.add(listener);
+          return () => observers.delete(listener);
+        },
+        respond() {},
+        async request(method: string, params?: Record<string, unknown>) {
+          const p = params ?? {};
+          requests.push({ method, params: p });
+          if (method === 'thread/start') {
+            statusType = 'active';
+            return { thread: threadPayload('thread-race-1') };
+          }
+          if (method === 'thread/read') {
+            if (blockNextRead) {
+              blockNextRead = false;
+              readThreadBlocked();
+              await new Promise<void>((r) => {
+                releaseReadThread = r;
+              });
+            }
+            return { thread: threadPayload(String(p.threadId ?? 'thread-race-1')) };
+          }
+          if (method === 'thread/unsubscribe') {
+            statusType = 'notLoaded';
+            return { status: 'unsubscribed' };
+          }
+          if (method === 'thread/loaded/list') {
+            return { data: statusType === 'notLoaded' ? [] : ['thread-race-1'], nextCursor: null };
+          }
+          if (method === 'turn/start') {
+            const input = Array.isArray(p.input) ? p.input : [];
+            queueMicrotask(() => {
+              for (const l of observers) {
+                l({
+                  method: 'item/completed',
+                  params: {
+                    threadId: 'thread-race-1',
+                    turnId: 'turn-1',
+                    item: { id: 'u1', type: 'userMessage', content: input },
+                  },
+                });
+              }
+            });
+            return { threadId: 'thread-race-1', turn: { id: 'turn-1', threadId: 'thread-race-1' } };
+          }
+          return {};
+        },
+        async close() {},
+      };
+
+      const adapter = createCodexAdapter({
+        home,
+        rpc,
+        idleThreadUnsubscribeMs: 25,
+        resolveRoute: () => ({ mode: 'reply', cwd }),
+      });
+
+      try {
+        await adapter.create!(cwd, 'start race');
+        statusType = 'idle';
+        blockNextRead = true;
+        // Trigger turn/completed without adapter.observe() -> starts idle timer -> enters blocked thread/read
+        for (const l of observers) {
+          l({
+            method: 'turn/completed',
+            params: { threadId: 'thread-race-1', turn: { id: 'turn-1', status: 'completed' } },
+          });
+        }
+        await onReadThreadBlocked;
+
+        // While thread/read is suspended, inject concurrent borrow / approval / input!
+        let lookupPromise: Promise<unknown> | undefined;
+        if (kind === 'borrow') {
+          lookupPromise = adapter.lookup('thread-race-1');
+          await delay(5);
+        } else if (kind === 'approval') {
+          for (const l of observers) {
+            l({
+              id: 901,
+              method: 'item/commandExecution/requestApproval',
+              params: {
+                threadId: 'thread-race-1',
+                turnId: 'turn-1',
+                itemId: 'cmd-1',
+                command: 'ls',
+              },
+            });
+          }
+        } else {
+          for (const l of observers) {
+            l({
+              id: 902,
+              method: 'item/tool/requestUserInput',
+              params: {
+                threadId: 'thread-race-1',
+                turnId: 'turn-1',
+                itemId: 'q-1',
+                isBlocking: true,
+                questions: [{ id: 'q1', question: 'Confirm?', isSecret: false, isOther: false }],
+              },
+            });
+          }
+        }
+
+        releaseReadThread();
+        if (lookupPromise) await lookupPromise;
+        await delay(15);
+
+        assert.equal(
+          requests.filter((r) => r.method === 'thread/unsubscribe').length,
+          0,
+          `concurrent ${kind} during readThread must prevent thread/unsubscribe`,
+        );
+      } finally {
+        await adapter.close!();
+      }
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(cwd, { recursive: true, force: true });
+    }
+  }
+});
+
+test('P1-04: reaper recovers from turn.started during check, rejected turn/start after resume, and works without adapter.observe()', async () => {
+  // Path 1: turn.started arrives mid-check -> unsubscribing must reset to false so next idle still reaps.
+  {
+    const unsubscribed: string[] = [];
+    let releaseCheck!: () => void;
+    let checkStarted!: () => void;
+    const onCheckStarted = new Promise<void>((r) => {
+      checkStarted = r;
+    });
+    let firstCheck = true;
+    const rpc: CodexRpc = {
+      async request(method, params) {
+        if (method === 'thread/unsubscribe') {
+          unsubscribed.push(String((params as { threadId?: string })?.threadId ?? ''));
+          return { status: 'unsubscribed' };
+        }
+        return {};
+      },
+    };
+    const reaper = createThreadIdleReaper({
+      idleMs: 25,
+      async checkBeforeUnsubscribe() {
+        if (firstCheck) {
+          firstCheck = false;
+          checkStarted();
+          await new Promise<void>((r) => {
+            releaseCheck = r;
+          });
+        }
+        return 'unsubscribe';
+      },
+    });
+    reaper.track('t-stuck', rpc, { active: false });
+    await onCheckStarted;
+    // New turn starts while check is in flight
+    reaper.markActive('t-stuck');
+    releaseCheck();
+    await delay(10);
+    assert.deepEqual(unsubscribed, [], 'active turn during check must cancel unsubscribe');
+    // Now that turn finishes -> must NOT be stuck with unsubscribing=true!
+    reaper.markIdle('t-stuck');
+    await delay(65);
+    assert.deepEqual(unsubscribed, ['t-stuck'], 'next idle window must still unsubscribe cleanly');
+    reaper.clear();
+  }
+
+  // Path 2 & 3: without adapter.observe(), both normal turn/completed AND rejected turn/start after thread/resume still auto-unsubscribe.
+  {
+    const home = await mkdtemp(join(tmpdir(), 'codex-no-observe-'));
+    const cwd = await mkdtemp(join(tmpdir(), 'codex-no-observe-cwd-'));
+    try {
+      const rolloutPath = join(home, 'rollout-no-obs.jsonl');
+      await writeFile(rolloutPath, '', 'utf8');
+      const fake = makeFakeRpc({ cwd, rolloutPath, initialStatus: 'idle' });
+      let rejectNextTurnStart = false;
+      const origRequest = fake.rpc.request.bind(fake.rpc);
+      fake.rpc.request = async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'turn/start' && rejectNextTurnStart) {
+          rejectNextTurnStart = false;
+          throw new Error('simulated turn/start rejection');
+        }
+        return origRequest(method, params);
+      };
+
+      const adapter = createCodexAdapter({
+        home,
+        rpc: fake.rpc,
+        idleThreadUnsubscribeMs: 30,
+        resolveRoute: () => ({ mode: 'reply', cwd }),
+      });
+      // Deliberately DO NOT call adapter.observe()!
+      try {
+        // Path 3: create + turn/completed without adapter.observe() -> must auto-unsubscribe
+        const created = await adapter.create!(cwd, 'no observer hello');
+        fake.setStatus('idle', []);
+        fake.emit({
+          method: 'turn/completed',
+          params: { threadId: created.nativeId, turn: { id: created.turnId, status: 'completed' } },
+        });
+        await delay(75);
+        assert.equal(
+          fake.requests.filter((r) => r.method === 'thread/unsubscribe').length,
+          1,
+          'must auto-unsubscribe on turn/completed even when adapter.observe() was never called',
+        );
+
+        // Path 2: send() triggers thread/resume, then turn/start throws -> must still auto-unsubscribe
+        rejectNextTurnStart = true;
+        await assert.rejects(() => adapter.send!(created.nativeId, 'will reject turn/start'));
+        assert.equal(
+          fake.isLoaded(created.nativeId),
+          true,
+          'thread was resumed before turn/start failed',
+        );
+        await delay(75);
+        assert.equal(
+          fake.requests.filter((r) => r.method === 'thread/unsubscribe').length,
+          2,
+          'resumed thread whose turn/start failed must still auto-unsubscribe on idle',
+        );
+      } finally {
+        await adapter.close!();
+      }
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(cwd, { recursive: true, force: true });
+    }
+  }
+});

@@ -396,7 +396,7 @@ async function readRevision(
           if (readComplete) {
             state.mtimeNs = info.mtimeNs;
             state.ctimeNs = info.ctimeNs;
-            state.prefix = await capturePrefixFingerprint(handle, state.size);
+            state.prefix = await capturePrefixFingerprint(handle, state.size, state.prefix);
           }
         } finally {
           await handle.close();

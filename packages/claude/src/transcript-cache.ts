@@ -176,6 +176,9 @@ async function loadSegments(
   bypassCache = false,
 ): Promise<readonly ParsedSegment[]> {
   const fileSize = Number(file.size);
+  const isOversized =
+    fileSize > CLAUDE_MAX_CACHEABLE_RAW_BYTES ||
+    estimateParsedMemoryBytes(fileSize) > CLAUDE_PARSED_CACHE_MAX_BYTES;
   const cached = bypassCache ? parsedCache.peek(file.path) : parsedCache.get(file.path);
   let baseSegments: ParsedSegment[] | undefined;
   let startOffset = 0;
@@ -186,6 +189,7 @@ async function loadSegments(
       file.mtimeNs === cached.mtimeNs &&
       file.ctimeNs === cached.ctimeNs
     ) {
+      if (isOversized && !bypassCache) parsedCache.delete(file.path);
       if (fileSize === cached.completeOffset) return cached.segments;
       if (cached.completeOffset > 0 && fileSize > cached.completeOffset) {
         baseSegments = cloneSegments(cached.segments);
@@ -213,6 +217,12 @@ async function loadSegments(
     }
   }
 
+  // Evict any prior cache entry as soon as the file crosses the size ceiling,
+  // even when newly appended bytes have no trailing LF (`completeRecords.length === 0`).
+  if (isOversized && !bypassCache) {
+    parsedCache.delete(file.path);
+  }
+
   const completeRecords: TranscriptRecord[] = [];
   const trailingRecords: TranscriptRecord[] = [];
   let completeOffset = startOffset;
@@ -234,12 +244,9 @@ async function loadSegments(
       if (!bypassCache) parsedCache.delete(file.path);
       throw error;
     }
-    if (!bypassCache) {
+    if (!bypassCache && !isOversized) {
       const estimatedBytes = estimateParsedMemoryBytes(completeOffset);
-      if (
-        fileSize > CLAUDE_MAX_CACHEABLE_RAW_BYTES ||
-        estimatedBytes > CLAUDE_PARSED_CACHE_MAX_BYTES
-      ) {
+      if (estimatedBytes > CLAUDE_PARSED_CACHE_MAX_BYTES) {
         parsedCache.delete(file.path);
       } else {
         const handle = await open(file.path, 'r');

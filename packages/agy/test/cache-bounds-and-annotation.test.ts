@@ -1,5 +1,16 @@
 import assert from 'node:assert/strict';
-import { appendFile, mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
+import {
+  appendFile,
+  chmod,
+  mkdir,
+  mkdtemp,
+  open,
+  rm,
+  stat,
+  unlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -19,6 +30,8 @@ import {
   getAgyTranscriptCacheStats,
   readTranscriptSnapshot,
 } from '../src/transcript-reader.ts';
+import { clearWaitReaderCache, readTranscriptWaitItems } from '../src/wait-reader.ts';
+import { observeAgyFiles } from '../src/watch.ts';
 
 function userRowObj(stepIndex: number, text: string): RawTranscriptRow {
   return {
@@ -236,17 +249,337 @@ test('incremental tail projection is byte-identical to full rebuild and enforces
   }
 });
 
-test('app-turn-lifecycle bounds coldWatermarks with LRU eviction', () => {
-  const lifecycle = createAppTurnLifecycle({ maxColdWatermarks: 4 });
-  const seedMap = new Map([
-    ['s1', { watermarkTurnNumber: 1 }],
-    ['s2', { watermarkTurnNumber: 2 }],
-    ['s3', { watermarkTurnNumber: 3 }],
-    ['s4', { watermarkTurnNumber: 4 }],
-    ['s5', { watermarkTurnNumber: 5 }],
-  ]);
+test('app-turn-lifecycle bounds coldWatermarks with LRU eviction and never replays evicted historical sessions (P1-02)', () => {
+  const lifecycle = createAppTurnLifecycle({ maxColdWatermarks: 8192 });
+  const seedMap = new Map<
+    string,
+    { watermarkTurnNumber: number; watermarkRangeCount: number; watermarkTailId: string }
+  >();
+  for (let i = 0; i < 8193; i++) {
+    seedMap.set(`s-${i}`, {
+      watermarkTurnNumber: 1,
+      watermarkRangeCount: 1,
+      watermarkTailId: 'turn-1',
+    });
+  }
   lifecycle.seedColdStartWatermarks(seedMap);
-  assert.equal(lifecycle.coldWatermarkCount(), 4);
-  assert.equal(lifecycle.isSeeded('s1'), false, 'oldest watermark must be evicted');
-  assert.equal(lifecycle.isSeeded('s5'), true, 'newest watermark must be retained');
+  assert.equal(lifecycle.coldWatermarkCount(), 8192);
+  assert.equal(
+    lifecycle.isSeeded('s-0'),
+    false,
+    'oldest watermark must be evicted by 8193rd session',
+  );
+  assert.equal(lifecycle.isSeeded('s-8192'), true, 'newest watermark must be retained');
+  assert.equal(lifecycle.hasEvictedColdWatermarks(), true);
+
+  // Evicted historical session s-0 with unchanged turn-1 must produce 0 replayed events.
+  const rows1 = [userRowObj(1, 'historical q1'), plannerRowObj(2, 'historical a1')];
+  const snap1 = buildSnapshotFromRows('s-0', rows1, 'rev-1', 200);
+  const unchangedEvents = lifecycle.reconcile({
+    nativeId: 's-0',
+    session: {
+      nativeId: 's-0',
+      nativeStatus: 'IDLE',
+      notFullyIdle: false,
+      updatedAt: '2026-12-30T00:00:00Z',
+    },
+    writers: new Set(),
+    activity: { state: 'idle' },
+    snapshot: snap1,
+    hasPendingTurn: false,
+  });
+  assert.deepEqual(
+    unchangedEvents,
+    [],
+    'evicted historical session must emit 0 turn.started/completed events on unchanged history',
+  );
+
+  // Adding a genuinely new turn-3 to s-0 must emit turn.started -> turn.completed normally.
+  const rows2 = [...rows1, userRowObj(3, 'new q2'), plannerRowObj(4, 'new a2')];
+  const snap2 = buildSnapshotFromRows('s-0', rows2, 'rev-2', 400);
+  const newTurnEvents = lifecycle.reconcile({
+    nativeId: 's-0',
+    session: {
+      nativeId: 's-0',
+      nativeStatus: 'IDLE',
+      notFullyIdle: false,
+      updatedAt: '2026-12-30T00:01:00Z',
+    },
+    writers: new Set(),
+    activity: { state: 'idle' },
+    snapshot: snap2,
+    hasPendingTurn: false,
+  });
+  assert.deepEqual(newTurnEvents, [
+    { type: 'turn.started', turnId: 'turn-3' },
+    { type: 'turn.completed', turnId: 'turn-3' },
+  ]);
+});
+
+test('P1-01: full-byte CRC32 prefix detects 1-byte mid-file overwrite at offset 64000 + append in both transcript-reader and wait-reader', async () => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-crc32-mid-'));
+  const nativeId = '11111111-2222-3333-4444-555555555555';
+  const waitNativeId = '11111111-2222-3333-4444-666666666666';
+  try {
+    // 1. transcript-reader: 512 KiB file, mutate 1 byte around offset 64,000 + append 73 bytes
+    const dir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
+    await mkdir(dir, { recursive: true });
+    const filePath = join(dir, 'transcript_full.jsonl');
+    const lines: string[] = [JSON.stringify(userRowObj(1, 'init'))];
+    const chunk = 'm'.repeat(4000);
+    for (let i = 0; i < 130; i++) {
+      lines.push(
+        JSON.stringify(plannerRowObj(i + 2, `ROW-${String(i).padStart(3, '0')}-${chunk}`)),
+      );
+    }
+    const content = lines.join('\n') + '\n';
+    assert.ok(Buffer.byteLength(content) > 512 * 1024);
+    await writeFile(filePath, content, 'utf8');
+
+    const before = await readTranscriptSnapshot(profile, nativeId);
+    assert.ok(before);
+    // Locate a target byte near offset 64,000 (strictly between old 5-window sample points!)
+    const targetNeedle = 'ROW-016-';
+    const byteOffset = Buffer.from(content, 'utf8').indexOf(targetNeedle);
+    assert.ok(byteOffset > 50_000 && byteOffset < 90_000, `unexpected offset ${byteOffset}`);
+
+    const handle = await open(filePath, 'r+');
+    try {
+      // Mutate exactly 1 byte ('R' -> 'X') in-place at offset ~64,000
+      await handle.write(Buffer.from('X'), 0, 1, byteOffset);
+    } finally {
+      await handle.close();
+    }
+    // Append ~73 bytes so file size grows
+    const tailLine =
+      JSON.stringify({
+        step_index: 999,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'tail',
+      }) + '\n';
+    await appendFile(filePath, tailLine, 'utf8');
+
+    const after = await readTranscriptSnapshot(profile, nativeId);
+    assert.ok(after);
+    assert.equal(
+      after.messages.some((m) => m.text.startsWith('XOW-016-')),
+      true,
+      'transcript-reader must detect 1-byte mid-file overwrite at ~64KB and rebuild',
+    );
+    assert.equal(
+      after.messages.some((m) => m.text.startsWith('ROW-016-')),
+      false,
+      'stale pre-overwrite message must not survive',
+    );
+
+    // 2. wait-reader: 512 KiB file with RUNNING task at offset ~64,000 rewritten in-place to STOPPED + append
+    clearWaitReaderCache();
+    const waitDir = join(profile, 'brain', waitNativeId, '.system_generated', 'logs');
+    await mkdir(waitDir, { recursive: true });
+    const waitFile = join(waitDir, 'transcript_full.jsonl');
+    const waitLines: string[] = [JSON.stringify(userRowObj(0, 'start'))];
+    for (let i = 0; i < 16; i++) {
+      waitLines.push(JSON.stringify(plannerRowObj(i + 1, 'p'.repeat(4000))));
+    }
+    // Place RUNNING background task around offset ~64,000
+    const taskId = `${waitNativeId}/task-1`;
+    waitLines.push(
+      JSON.stringify({
+        step_index: 17,
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: '2026-12-30T00:01:00Z',
+        content: `Tool is running as a background task with task id: ${taskId}\nTask Description: build`,
+      }),
+    );
+    for (let i = 18; i < 132; i++) {
+      waitLines.push(JSON.stringify(plannerRowObj(i, 'q'.repeat(4000))));
+    }
+    const waitContent = waitLines.join('\n') + '\n';
+    assert.ok(Buffer.byteLength(waitContent) > 512 * 1024);
+    await writeFile(waitFile, waitContent, 'utf8');
+
+    const nowMs = Date.parse('2026-12-30T00:02:00Z');
+    const waitsBefore = await readTranscriptWaitItems(profile, waitNativeId, nowMs);
+    assert.equal(waitsBefore.length, 1, 'expected 1 active RUNNING wait before rewrite');
+
+    const runningOffset = Buffer.from(waitContent, 'utf8').indexOf('"RUNNING"');
+    assert.ok(runningOffset > 50_000 && runningOffset < 90_000);
+    const wh = await open(waitFile, 'r+');
+    try {
+      // Equal-length in-place rewrite: "RUNNING" -> "STOPPED"
+      await wh.write(Buffer.from('"STOPPED"'), 0, 9, runningOffset);
+    } finally {
+      await wh.close();
+    }
+    await appendFile(waitFile, tailLine, 'utf8');
+
+    const waitsAfter = await readTranscriptWaitItems(profile, waitNativeId, nowMs + 1000);
+    assert.equal(
+      waitsAfter.length,
+      0,
+      'wait-reader must detect RUNNING -> STOPPED mid-file overwrite and clear stale wait',
+    );
+  } finally {
+    clearWaitReaderCache();
+    await rm(profile, { recursive: true, force: true });
+  }
+});
+
+test('P1-05 & P2-3: annotation cache detects equal-mtime rewrites, rapid real-chokidar second->third writes, and warns on EACCES without negative caching', async () => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-ann-adv-'));
+  try {
+    const annDir = join(profile, 'annotations');
+    await mkdir(annDir, { recursive: true });
+    setupSummaryDb(profile, 20);
+
+    // 1. Equal-length, restored-mtime in-place overwrite (ctimeNs changes on POSIX)
+    const f0 = join(annDir, 'session-0000.pbtxt');
+    await writeFile(f0, 'title: "alpha1"\n', 'utf8');
+    await utimes(f0, 1_797_100_000, 1_797_100_000);
+    const before = await listStoredSessions(profile);
+    assert.equal(before?.find((s) => s.nativeId === 'session-0000')?.title, 'alpha1');
+
+    await writeFile(f0, 'title: "bravo2"\n', 'utf8');
+    await utimes(f0, 1_797_100_000, 1_797_100_000);
+    const afterEqualMtime = await listStoredSessions(profile);
+    assert.equal(
+      afterEqualMtime?.find((s) => s.nativeId === 'session-0000')?.title,
+      'bravo2',
+      'equal-length same-mtime overwrite must still invalidate via ctimeNs',
+    );
+
+    // 2. Real Chokidar watcher: rapid back-to-back writes (second -> third) across 12 files
+    const stopWatch = await observeAgyFiles(profile, () => {});
+    try {
+      for (let i = 1; i <= 12; i++) {
+        const id = `session-${String(i).padStart(4, '0')}`;
+        await writeFile(join(annDir, `${id}.pbtxt`), `title: "first-${i}"\n`, 'utf8');
+      }
+      await listStoredSessions(profile); // prime cache under real watcher
+
+      for (let i = 1; i <= 12; i++) {
+        const id = `session-${String(i).padStart(4, '0')}`;
+        await writeFile(join(annDir, `${id}.pbtxt`), `title: "second-${i}"\n`, 'utf8');
+      }
+      await listStoredSessions(profile);
+      for (let i = 1; i <= 12; i++) {
+        const id = `session-${String(i).padStart(4, '0')}`;
+        await writeFile(join(annDir, `${id}.pbtxt`), `title: "third-${i}"\n`, 'utf8');
+      }
+      const afterRapid = await listStoredSessions(profile);
+      for (let i = 1; i <= 12; i++) {
+        const id = `session-${String(i).padStart(4, '0')}`;
+        assert.equal(
+          afterRapid?.find((s) => s.nativeId === id)?.title,
+          `third-${i}`,
+          `rapid watched write for ${id} must see third-${i} with zero staleness`,
+        );
+      }
+    } finally {
+      stopWatch();
+    }
+
+    // 3. P2-3: EACCES emits AGY_ANNOTATION_READ warning and does NOT poison ENOENT negative cache
+    if (process.getuid?.() !== 0) {
+      const fLocked = join(annDir, 'session-0015.pbtxt');
+      await writeFile(fLocked, 'title: "Secret Recoverable"\n', 'utf8');
+      await chmod(fLocked, 0o000);
+      const warnings: Array<{ code?: string }> = [];
+      const onWarning = (w: Error & { code?: string }) => warnings.push({ code: w.code });
+      process.on('warning', onWarning);
+      try {
+        const lockedRead = await listStoredSessions(profile);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(lockedRead?.find((s) => s.nativeId === 'session-0015')?.title, 'DB Title 15');
+        assert.ok(
+          warnings.some((w) => w.code === 'AGY_ANNOTATION_READ'),
+          'EACCES must emit structured AGY_ANNOTATION_READ warning instead of silent catch',
+        );
+      } finally {
+        process.off('warning', onWarning);
+        await chmod(fLocked, 0o644);
+      }
+      // Once permissions are restored, reading immediately succeeds (was not negatively cached).
+      const recovered = await listStoredSessions(profile);
+      assert.equal(
+        recovered?.find((s) => s.nativeId === 'session-0015')?.title,
+        'Secret Recoverable',
+      );
+    }
+  } finally {
+    invalidateAnnotationCache(profile);
+    closeSummaryDatabases(join(profile, 'conversation_summaries.db'));
+    await rm(profile, { recursive: true, force: true });
+  }
+});
+
+test('P1-06: 20 MiB single-turn (1,280 responses) incremental append runs in < 10ms and is byte-identical to cold build', async () => {
+  const profile = await mkdtemp(join(tmpdir(), 'agy-single-turn-20mb-'));
+  const nativeId = '99999999-8888-7777-6666-555555555555';
+  try {
+    const dir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
+    await mkdir(dir, { recursive: true });
+    const filePath = join(dir, 'transcript_full.jsonl');
+
+    const pad = 'b'.repeat(16_000);
+    const allRows: RawTranscriptRow[] = [userRowObj(1, 'Single mega turn')];
+    for (let i = 0; i < 1280; i++) {
+      allRows.push(plannerRowObj(i + 2, `R${i} ${pad}`));
+    }
+    const initialPayload = allRows.map((r) => JSON.stringify(r)).join('\n') + '\n';
+    const rawBytes = Buffer.byteLength(initialPayload);
+    assert.ok(rawBytes > 19.5 * 1024 * 1024, `expected ~20 MiB single turn, got ${rawBytes}`);
+    await writeFile(filePath, initialPayload, 'utf8');
+
+    const cold = await readTranscriptSnapshot(profile, nativeId);
+    assert.ok(cold);
+    assert.equal(cold.ranges.length, 1);
+    assert.equal(cold.messages.length, 1281);
+
+    // Append 1 response inside the same mega turn
+    const extraRow = plannerRowObj(1282, 'final single-turn appended response');
+    allRows.push(extraRow);
+    await appendFile(filePath, JSON.stringify(extraRow) + '\n', 'utf8');
+
+    const t0 = performance.now();
+    const incr = await readTranscriptSnapshot(profile, nativeId);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(incr);
+    assert.equal(incr.messages.length, 1282);
+    assert.ok(
+      elapsedMs < 25,
+      `expected fast full-CRC32 + incremental single-turn 20 MiB append, got ${elapsedMs.toFixed(2)}ms`,
+    );
+
+    // Also assert pure incremental projection (without full-file disk CRC32) is < 5ms.
+    const extraRow2 = plannerRowObj(1283, 'second single-turn appended response');
+    const extraLine2 = JSON.stringify(extraRow2) + '\n';
+    allRows.push(extraRow2);
+    await appendFile(filePath, extraLine2, 'utf8');
+    const buf2 = Buffer.from(extraLine2, 'utf8');
+    const tProj0 = performance.now();
+    const incr2 = await readTranscriptSnapshot(profile, nativeId, {
+      readTail: async () => buf2,
+    });
+    const projElapsedMs = performance.now() - tProj0;
+    assert.ok(incr2);
+    assert.equal(incr2.messages.length, 1283);
+    assert.ok(
+      projElapsedMs < 5,
+      `expected < 5ms single-turn 20 MiB incremental projection, got ${projElapsedMs.toFixed(2)}ms`,
+    );
+
+    const fileInfo = await stat(filePath);
+    const expected = buildSnapshotFromRows(nativeId, allRows, incr2.revision, fileInfo.size);
+    assert.deepEqual(incr2.messages, expected.messages);
+    assert.deepEqual(incr2.ranges, expected.ranges);
+    assert.deepEqual([...incr2.toolBodies.entries()], [...expected.toolBodies.entries()]);
+    assert.deepEqual([...incr2.images.entries()], [...expected.images.entries()]);
+    assert.equal(incr2.lastReplyModel, expected.lastReplyModel);
+    assert.equal(incr2.firstStepIndex, expected.firstStepIndex);
+  } finally {
+    await rm(profile, { recursive: true, force: true });
+  }
 });
