@@ -1,6 +1,7 @@
 import { open, type FileHandle } from 'node:fs/promises';
 import { PierError } from '@ai-pier/core';
 import { isUpdatePlanTool, planExplanation, planFingerprint, planSteps } from './plan.ts';
+import { isChatAgentEvent } from './questions.ts';
 import {
   argumentsOf,
   isRolloutTool,
@@ -274,7 +275,7 @@ async function consumePlanLines(
     }
     if (!state.facts) return;
     if (record.type === 'event_msg') {
-      if (p.type === 'user_message' || (p.type === 'agent_message' && p.delivery !== 'async')) {
+      if (p.type === 'user_message' || isChatAgentEvent(p)) {
         state.chat++;
       }
       if (p.type === 'plan_update') {

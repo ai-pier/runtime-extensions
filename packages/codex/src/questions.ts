@@ -30,9 +30,35 @@ const replies = z
   .array(z.object({ questionItemId: label, question: z.string(), answer: label }))
   .min(1);
 
+export function parseAsyncQuestions(record: Readonly<Record<string, unknown>>) {
+  if (record.delivery !== 'async' || !Array.isArray(record.questions) || !record.questions.length) {
+    return;
+  }
+  return questions.safeParse(record.questions).data;
+}
+
 export function asyncQuestions(item: Item) {
-  if (item.type !== 'agentMessage' || item.delivery !== 'async') return;
-  return questions.safeParse(item.questions).data;
+  if (item.type !== 'agentMessage') return;
+  return parseAsyncQuestions(item);
+}
+
+/**
+ * Single source of truth for classifying `agent_message` rollout events vs RPC `agentMessage` items:
+ * - `request_user_input_async` carries `delivery: 'async'` with structured `questions` and
+ *   occupies a tool/question slot rather than a chat message slot.
+ * - `send_message_to_user_async` carries `delivery: 'async'` without `questions` and projects
+ *   as an ordinary RPC `agentMessage` occupying a chat message slot.
+ */
+export function isAsyncQuestionEvent(payload: Record<string, unknown>): boolean {
+  return payload.type === 'agent_message' && parseAsyncQuestions(payload) !== undefined;
+}
+
+export function isChatAgentEvent(payload: Record<string, unknown>): boolean {
+  return payload.type === 'agent_message' && !isAsyncQuestionEvent(payload);
+}
+
+export function isChatAgentItem(item: Item): boolean {
+  return item.type === 'agentMessage' && asyncQuestions(item) === undefined;
 }
 
 export function questionReplies(text: string) {

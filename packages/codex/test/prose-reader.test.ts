@@ -59,7 +59,14 @@ test('readCodexRolloutProse extracts user/assistant prose, deduplicates event+re
     row('event_msg', {
       type: 'agent_message',
       delivery: 'async',
+      questions: [{ title: 'Choose a mode', options: ['Fast', 'Safe'] }],
       message: 'async question card should be ignored',
+    }),
+    row('event_msg', {
+      type: 'agent_message',
+      delivery: 'async',
+      phase: 'final_answer',
+      message: '异步进度通知：已完成预扫描。',
     }),
     row('event_msg', {
       type: 'agent_message',
@@ -84,11 +91,13 @@ test('readCodexRolloutProse extracts user/assistant prose, deduplicates event+re
     prose.messages.map((m) => [m.role, m.text]),
     [
       ['user', '请加速冷回填检索'],
+      ['assistant', '异步进度通知：已完成预扫描。'],
       ['assistant', '已完成 Head+Tail 流式读取器。'],
     ],
   );
   assert.equal(prose.messages[0].sourceMessageId, 'req-1');
-  assert.equal(prose.messages[1].id, 'turn-1/msg-a1');
+  assert.equal(prose.messages[1].phase, 'final_answer');
+  assert.equal(prose.messages[2].id, 'turn-1/msg-a1');
 });
 
 test('readCodexRolloutProse streams >5MB rollouts with Head(5 users) + Tail, skips huge tool outputs, and preserves multibyte UTF-8', async (t) => {

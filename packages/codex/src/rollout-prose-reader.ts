@@ -13,6 +13,7 @@ import {
 import { nativeStatus, rolloutFile } from './activity.ts';
 import { objectValue, recordedTime, validPhase } from './legacy-tools.ts';
 import { mtimeNsToMs, summary, type Thread } from './protocol.ts';
+import { isChatAgentEvent } from './questions.ts';
 import { isIgnorableRolloutLine } from './rollout-scan.ts';
 
 export type ReadCodexProseOptions = ProseWindowOptions;
@@ -72,20 +73,30 @@ function extractMessageText(content: unknown, role: 'user' | 'assistant'): strin
 function createCodexScanner(userOnly: boolean) {
   let currentTurnId = '';
   let turnOrder = 0;
-  let lastUser: { text: string; entry: IndexedProseMessage } | undefined;
-  let lastAssistant: { text: string; entry: IndexedProseMessage } | undefined;
+  let lastUser:
+    | { text: string; entry: IndexedProseMessage; source: 'event' | 'response' }
+    | undefined;
+  let lastAssistant:
+    | { text: string; entry: IndexedProseMessage; source: 'event' | 'response' }
+    | undefined;
 
   const pushMessage = (
     out: IndexedProseMessage[],
     role: 'user' | 'assistant',
     raw: string,
     lineOffset: number,
-    meta: { itemId?: string; phase?: 'commentary' | 'final_answer'; at?: string },
+    meta: {
+      itemId?: string;
+      phase?: 'commentary' | 'final_answer';
+      at?: string;
+      source: 'event' | 'response';
+      pairable: boolean;
+    },
   ) => {
     const text = safeClipUtf16(raw, PROSE_MAX_CHARS);
     if (!text) return;
     const prev = role === 'user' ? lastUser : lastAssistant;
-    if (prev?.text === text) {
+    if (meta.pairable && prev && prev.source !== meta.source && prev.text === text) {
       if (meta.itemId) {
         if (role === 'assistant') {
           prev.entry.message.id = `${prev.entry.message.turnId}/${meta.itemId}`;
@@ -116,8 +127,9 @@ function createCodexScanner(userOnly: boolean) {
       },
     };
     out.push(entry);
-    lastUser = role === 'user' ? { text, entry } : undefined;
-    lastAssistant = role === 'assistant' ? { text, entry } : undefined;
+    const nextPrev = meta.pairable ? { text, entry, source: meta.source } : undefined;
+    lastUser = role === 'user' ? nextPrev : undefined;
+    lastAssistant = role === 'assistant' ? nextPrev : undefined;
   };
 
   return (line: Buffer, lineOffset: number, out: IndexedProseMessage[]): void => {
@@ -148,16 +160,18 @@ function createCodexScanner(userOnly: boolean) {
     if (record.type === 'event_msg') {
       if (p.type === 'user_message' && typeof p.message === 'string') {
         const itemId = typeof p.client_id === 'string' && p.client_id ? p.client_id : undefined;
-        pushMessage(out, 'user', p.message.trim(), lineOffset, { itemId, at });
-      } else if (
-        !userOnly &&
-        p.type === 'agent_message' &&
-        p.delivery !== 'async' &&
-        typeof p.message === 'string'
-      ) {
+        pushMessage(out, 'user', p.message.trim(), lineOffset, {
+          itemId,
+          at,
+          source: 'event',
+          pairable: true,
+        });
+      } else if (!userOnly && isChatAgentEvent(p) && typeof p.message === 'string') {
         pushMessage(out, 'assistant', p.message.trim(), lineOffset, {
           phase: validPhase(p.phase),
           at,
+          source: 'event',
+          pairable: p.delivery !== 'async',
         });
       } else if (
         p.type === 'task_complete' ||
@@ -172,12 +186,19 @@ function createCodexScanner(userOnly: boolean) {
     if (record.type !== 'response_item' || p.type !== 'message') return;
     const itemId = typeof p.id === 'string' && p.id ? p.id : undefined;
     if (p.role === 'user') {
-      pushMessage(out, 'user', extractMessageText(p.content, 'user'), lineOffset, { itemId, at });
+      pushMessage(out, 'user', extractMessageText(p.content, 'user'), lineOffset, {
+        itemId,
+        at,
+        source: 'response',
+        pairable: true,
+      });
     } else if (!userOnly && p.role === 'assistant') {
       pushMessage(out, 'assistant', extractMessageText(p.content, 'assistant'), lineOffset, {
         itemId,
         phase: validPhase(p.phase),
         at,
+        source: 'response',
+        pairable: true,
       });
     }
   };

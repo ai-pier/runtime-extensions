@@ -4,6 +4,7 @@ import { PierError } from '@ai-pier/core';
 import { recordPlanCall, recordPlanEvent, applyUpdatePlanOutput } from './legacy-plan.ts';
 import {
   applyLegacyToolOutput,
+  assistantTextHash,
   isRolloutTool,
   legacyToolCall,
   markRolloutTool,
@@ -14,6 +15,7 @@ import {
 } from './legacy-tools.ts';
 import type { AssistantRecord, TurnFacts } from './legacy-projection.ts';
 import { isUpdatePlanTool } from './plan.ts';
+import { isChatAgentEvent } from './questions.ts';
 import {
   captureRolloutFingerprint,
   isIgnorableRolloutLine,
@@ -157,17 +159,26 @@ export async function readLegacyHistorySnapshot(
             at: recordedTime(record.timestamp),
           });
         }
-        // An async question event is synthesized from a tool call; it has no model message.
-        // Its RPC card occupies the call's ordered slot, not a chatOffset of its own.
-        if (p.type === 'agent_message' && p.delivery !== 'async') {
+        // Async question events (`request_user_input_async`, `delivery: 'async'` with
+        // structured `questions`) occupy the tool call's ordered slot, not a chatOffset.
+        // Async message notifications (`send_message_to_user_async`, `delivery: 'async'`
+        // without `questions`) project as ordinary RPC `agentMessage` chat slots, but have
+        // no adjacent assistant `response_item`.
+        if (isChatAgentEvent(p)) {
           state.chat++;
           if (typeof p.message === 'string') {
-            state.emittedAssistant = {
+            const assistant: AssistantRecord = {
               type: 'agentMessage',
               at: recordedTime(record.timestamp),
               phase: validPhase(p.phase),
+              textHash: assistantTextHash(p.message),
+              ...(p.message.length === 0 && { empty: true }),
+              ...(p.delivery === 'async' && { asyncDelivery: true }),
             };
-            state.facts.chat.push(state.emittedAssistant);
+            state.facts.chat.push(assistant);
+            if (p.delivery !== 'async') {
+              state.emittedAssistant = assistant;
+            }
           }
         }
         if (p.type === 'plan_update') {

@@ -10,7 +10,7 @@ import { inferCodexPermissionMode, readPermissionModeSnapshot } from './legacy-p
 import { readLegacyHistorySnapshot, type LegacyScanState } from './legacy-reader.ts';
 import { projectLegacyTurn, type TurnFacts } from './legacy-projection.ts';
 import type { LegacyCall as Call, LegacyItem as Item } from './legacy-tools.ts';
-import { asyncQuestions } from './questions.ts';
+import { isChatAgentItem } from './questions.ts';
 import type { FullThread, Thread } from './protocol.ts';
 import type { RolloutFingerprint } from './rollout-scan.ts';
 
@@ -349,10 +349,7 @@ export class LegacyHistory {
         }
       };
       for (const item of turn.items) {
-        if (
-          item.type === 'userMessage' ||
-          (item.type === 'agentMessage' && !asyncQuestions(item))
-        ) {
+        if (item.type === 'userMessage' || isChatAgentItem(item)) {
           flushBeforeChat();
           chat++;
         } else {

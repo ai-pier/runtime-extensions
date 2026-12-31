@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { FullThread } from './protocol.ts';
 
 export type LegacyItem = FullThread['turns'][number]['items'][number];
@@ -8,6 +9,11 @@ export interface LegacyCall {
 export type MessagePhase = 'commentary' | 'final_answer';
 export function validPhase(value: unknown): MessagePhase | undefined {
   return value === 'commentary' || value === 'final_answer' ? value : undefined;
+}
+
+/** Compact content digest for verifying rollout-to-RPC assistant alignment without retaining bodies. */
+export function assistantTextHash(text: string): string {
+  return createHash('sha256').update(text).digest('base64url').slice(0, 16);
 }
 
 const rolloutToolSources = new WeakMap<LegacyItem, LegacyItem>();
