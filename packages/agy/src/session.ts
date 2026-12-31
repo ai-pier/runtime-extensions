@@ -143,6 +143,7 @@ export interface ManagedSession {
   staleApprovalAt?: string;
   submittedTurns: Map<number, SubmittedTurn>;
   terminalOverrides: Map<string, 'failed' | 'interrupted'>;
+  terminalFailureNotices: Map<string, Message>;
   idleTimer?: NodeJS.Timeout;
 }
 
@@ -254,6 +255,7 @@ export function createSessionRegistry(onSessionUnloaded?: () => void) {
         pendingApprovals: new Map(),
         submittedTurns: new Map(),
         terminalOverrides: new Map(),
+        terminalFailureNotices: new Map(),
       };
       managed.set(info.nativeId, entry);
     } else {

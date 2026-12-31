@@ -7,6 +7,11 @@ import {
 } from './protocol.ts';
 import { recordLiveUpdate } from '@ai-pier/adapter-acp/core';
 import { parseAgyQuestion } from './questions.ts';
+import {
+  AgyRpcFailureError,
+  buildAgyRpcFailureNotice,
+  parseAgyAcpRpcFailure,
+} from './error-metadata.ts';
 import { type AgyRpc } from './transport.ts';
 
 import {
@@ -105,8 +110,33 @@ export function createEventHandler({
           span.terminalTurnId,
           type === 'turn.failed' ? 'failed' : 'interrupted',
         );
+        if (type === 'turn.failed') {
+          const failure =
+            error instanceof AgyRpcFailureError
+              ? error.failure
+              : error && typeof error === 'object'
+                ? parseAgyAcpRpcFailure(
+                    error as { code?: number; message?: string; data?: unknown },
+                  )
+                : undefined;
+          if (failure) {
+            entry.terminalFailureNotices.delete(span.terminalTurnId);
+            entry.terminalFailureNotices.set(
+              span.terminalTurnId,
+              buildAgyRpcFailureNotice(failure, span.terminalTurnId),
+            );
+            while (entry.terminalFailureNotices.size > 8) {
+              const oldest = entry.terminalFailureNotices.keys().next().value;
+              if (oldest === undefined) break;
+              entry.terminalFailureNotices.delete(oldest);
+            }
+          }
+        }
       } else {
-        for (const id of span.rangeIds) entry.terminalOverrides.delete(id);
+        for (const id of span.rangeIds) {
+          entry.terminalOverrides.delete(id);
+          entry.terminalFailureNotices.delete(id);
+        }
       }
     }
     const turnId = span?.terminalTurnId ?? turn.turnId;

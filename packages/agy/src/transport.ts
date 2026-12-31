@@ -1,6 +1,7 @@
 import { basename, dirname } from 'node:path';
 import { PierError } from '@ai-pier/core';
 import { connectAcp, type AcpRpc as AgyRpc } from '@ai-pier/adapter-acp/core';
+import { buildAgyRpcFailureError, parseAgyAcpRpcFailure } from './error-metadata.ts';
 
 export type { AgyRpc };
 
@@ -47,6 +48,10 @@ export async function connectAgy(
               '当前本机 Agy CLI 版本不支持原生 session/fork，请升级 agy CLI。',
               409,
             );
+          }
+          const failure = parseAgyAcpRpcFailure(error);
+          if (failure) {
+            return buildAgyRpcFailureError(failure);
           }
         },
       },

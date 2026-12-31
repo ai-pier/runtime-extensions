@@ -4,8 +4,12 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { BinaryReader, WireType } from '@bufbuild/protobuf/wire';
 import { LRUCache } from 'lru-cache';
-import { z } from 'zod';
-import { nativeIdPattern, type Message } from '@ai-pier/core';
+import { nativeIdPattern, type Message, type TurnFailureLink } from '@ai-pier/core';
+import {
+  agyErrorTitle,
+  buildAgyErrorDetail,
+  extractAgyRpcDetailsMetadata,
+} from './error-metadata.ts';
 
 /**
  * Native terminal errors (quota exhausted, account verification, model failure)
@@ -28,6 +32,11 @@ export interface NativeErrorStep {
   reason?: string;
   model?: string;
   resetAt?: string;
+  validationMessage?: string;
+  validationUrl?: string;
+  appealUrl?: string;
+  learnMoreUrl?: string;
+  links?: readonly TurnFailureLink[];
 }
 
 export interface NativeErrorSet {
@@ -36,12 +45,6 @@ export interface NativeErrorSet {
 }
 
 const emptyErrorSet: NativeErrorSet = { revision: 'none', steps: [] };
-
-const errorInfoSchema = z.object({
-  '@type': z.string(),
-  reason: z.string().optional(),
-  metadata: z.record(z.string(), z.string()).optional(),
-});
 
 interface ErrorDetails {
   message?: string;
@@ -105,20 +108,6 @@ function readErrorStep(bytes: Uint8Array): ErrorDetails | undefined {
   return details;
 }
 
-function readErrorInfo(rpcDetails: readonly string[]) {
-  for (const raw of rpcDetails) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      continue;
-    }
-    const info = errorInfoSchema.safeParse(parsed);
-    if (info.success && info.data['@type'].endsWith('google.rpc.ErrorInfo')) return info.data;
-  }
-  return undefined;
-}
-
 /**
  * Decode one persisted step. Returns `undefined` for steps the user never sees
  * (internal retries without a user message, or errors the runtime marks benign).
@@ -141,44 +130,32 @@ export function decodeNativeErrorStep(
     else reader.skip(wireType, field);
   }
   if (stepType !== errorMessageStepType || !details || details.benign) return undefined;
-  const message = details.message?.trim().split(/\r?\n/)[0]?.slice(0, maxMessageChars);
+  const rawMessage = details.message?.trim();
+  const message = rawMessage?.split(/\r?\n/)[0]?.slice(0, maxMessageChars);
   if (!message) return undefined;
-  const info = readErrorInfo(details.rpcDetails);
-  const model = info?.metadata?.model?.trim();
-  const reset = info?.metadata?.quotaResetTimeStamp;
-  const resetMs = reset ? Date.parse(reset) : Number.NaN;
+  const meta = extractAgyRpcDetailsMetadata(details.rpcDetails, rawMessage);
   return {
     stepIndex,
     ...(at && { at }),
     message,
     ...(details.code !== undefined && details.code > 0 && { code: details.code }),
-    ...(info?.reason && { reason: info.reason }),
-    ...(model && { model }),
-    ...(Number.isFinite(resetMs) && { resetAt: new Date(resetMs).toISOString() }),
+    ...(meta.reason && { reason: meta.reason }),
+    ...(meta.model && { model: meta.model }),
+    ...(meta.resetAt && { resetAt: meta.resetAt }),
+    ...(meta.validationMessage && { validationMessage: meta.validationMessage }),
+    ...(meta.validationUrl && { validationUrl: meta.validationUrl }),
+    ...(meta.appealUrl && { appealUrl: meta.appealUrl }),
+    ...(meta.learnMoreUrl && { learnMoreUrl: meta.learnMoreUrl }),
+    ...(meta.links?.length && { links: meta.links }),
   };
 }
 
 export function nativeErrorTitle(step: NativeErrorStep): string {
-  const model = step.model ? `（${step.model}）` : '';
-  if (step.reason === 'QUOTA_EXHAUSTED' || (step.code === 429 && /quota/i.test(step.message))) {
-    return `模型额度已用尽${model}，可切换其他模型或通道后重发`;
-  }
-  if (step.code === 429 || step.reason === 'RATE_LIMIT_EXCEEDED') {
-    return `模型请求被限流${model}，请稍后重发或切换模型`;
-  }
-  if (step.reason === 'VALIDATION_REQUIRED' || step.code === 403) {
-    return '账号需要验证，请在 Antigravity 中完成验证后重发';
-  }
-  return 'Antigravity 运行失败，本轮未完成';
+  return agyErrorTitle(step);
 }
 
 export function nativeErrorMessage(step: NativeErrorStep, turnId: string): Message {
-  const detail = {
-    ...(step.code !== undefined && { code: step.code }),
-    ...(step.reason && { reason: step.reason }),
-    ...(step.model && { model: step.model }),
-    ...(step.resetAt && { resetAt: step.resetAt }),
-  };
+  const detail = buildAgyErrorDetail(step);
   return {
     id: `${turnId}/step-${step.stepIndex}/error`,
     turnId,
@@ -191,7 +168,8 @@ export function nativeErrorMessage(step: NativeErrorStep, turnId: string): Messa
       kind: 'notice',
       title: nativeErrorTitle(step),
       status: 'failed',
-      ...(Object.keys(detail).length > 0 && { detail }),
+      ...(step.links?.length && { links: [...step.links] }),
+      ...(detail && { detail }),
     },
   };
 }
