@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { NativeChange, NativeTransition } from '@ai-pier/core';
 import type { AgyAppBridge } from '../src/app-bridge.ts';
 import { createAgyAppAdapter } from '../src/app.ts';
+import { WATERMARK_STREAM_MAX_LINE_BYTES } from '../src/app-turn-watermark-stream.ts';
 import { buildSnapshotFromRows, type RawTranscriptRow } from '../src/transcript.ts';
 import {
   appendRowsToIncrementalProjection,
@@ -16,7 +18,11 @@ import {
 } from '../src/transcript-incremental.ts';
 import { readAgyProseTranscript } from '../src/transcript-prose-reader.ts';
 import { readTranscriptSnapshot } from '../src/transcript-reader.ts';
-import { readTranscriptTailWindow } from '../src/transcript-tail-reader.ts';
+import {
+  AGY_TAIL_MIN_FILE_BYTES,
+  readTranscriptTailWindow,
+} from '../src/transcript-tail-reader.ts';
+import { TURN_INDEX_MAX_LINE_BYTES } from '../src/transcript-turn-index.ts';
 import { seedAppDb } from './app-fixture.ts';
 
 function mixed14StepCorpus(): RawTranscriptRow[] {
@@ -545,8 +551,10 @@ test('R4: single user turn followed by 40 consecutive system-wakeup turns (>32 r
   await mkdir(logsDir, { recursive: true });
   t.after(() => rm(root, { recursive: true, force: true }));
 
-  // Seed >2.1 MiB initial turn so tail window (>2 MiB) and reanchor (>32 turns) are exercised.
-  const initialLines = [
+  // Seed a single >2.1 MiB initial user turn made of multi-step intra-turn rows
+  // (each ~760 KiB, strictly within the 2 MiB single-line OOM cap) so cold-start
+  // streaming watermark, tail window (>2 MiB), and reanchor (>32 turns) are exercised.
+  const initialLines: string[] = [
     JSON.stringify({
       step_index: 1,
       source: 'USER_EXPLICIT',
@@ -555,15 +563,48 @@ test('R4: single user turn followed by 40 consecutive system-wakeup turns (>32 r
       created_at: '2026-12-30T08:00:00.000Z',
       content: '<USER_REQUEST>\nLong monitor\n</USER_REQUEST>',
     }),
+  ];
+  for (let i = 0; i < 3; i++) {
+    const callStep = 2 + i * 2;
+    initialLines.push(
+      JSON.stringify({
+        step_index: callStep,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-30T08:00:00.500Z',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: `echo chunk-${i}` } }],
+      }),
+      JSON.stringify({
+        step_index: callStep + 1,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-30T08:00:00.750Z',
+        content: `chunk-${i}: ` + 'z'.repeat(760_000),
+      }),
+    );
+  }
+  initialLines.push(
     JSON.stringify({
-      step_index: 2,
+      step_index: 8,
       type: 'PLANNER_RESPONSE',
       status: 'DONE',
       created_at: '2026-12-30T08:00:01.000Z',
-      content: 'Baseline ready: ' + 'z'.repeat(2_200_000),
+      content: 'Baseline ready.',
     }),
-  ];
-  await writeFile(filePath, initialLines.join('\n') + '\n', 'utf8');
+  );
+  const initialPayload = initialLines.join('\n') + '\n';
+  assert.ok(
+    Buffer.byteLength(initialPayload, 'utf8') > AGY_TAIL_MIN_FILE_BYTES,
+    'initial single turn must exceed 2 MiB tail threshold',
+  );
+  for (const line of initialLines) {
+    const lineBytes = Buffer.byteLength(line, 'utf8');
+    assert.ok(
+      lineBytes <= WATERMARK_STREAM_MAX_LINE_BYTES && lineBytes <= TURN_INDEX_MAX_LINE_BYTES,
+      `each line must remain within the 2 MiB streaming line budget, got ${lineBytes}`,
+    );
+  }
+  await writeFile(filePath, initialPayload, 'utf8');
   seedAppDb(profile, [
     {
       id: nativeId,
@@ -635,4 +676,133 @@ test('R4: single user turn followed by 40 consecutive system-wakeup turns (>32 r
     transitions.map((tr) => [tr.type, tr.turnId]),
     expected,
   );
+});
+
+test('R4b: >2 MiB single-line transcript triggers controlled cold-start budget deferral without replay, then tracks subsequent wakeups monotonically', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-r4b-oversized-line-'));
+  const profile = join(root, 'antigravity');
+  const nativeId = randomUUID();
+  const logsDir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
+  const filePath = join(logsDir, 'transcript_full.jsonl');
+  await mkdir(logsDir, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const oversizedContent =
+    'Oversized baseline: ' + 'z'.repeat(WATERMARK_STREAM_MAX_LINE_BYTES + 64 * 1024);
+  const initialLines = [
+    JSON.stringify({
+      step_index: 1,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-30T08:00:00.000Z',
+      content: '<USER_REQUEST>\nOversized single-line monitor\n</USER_REQUEST>',
+    }),
+    JSON.stringify({
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-30T08:00:01.000Z',
+      content: oversizedContent,
+    }),
+  ];
+  assert.ok(Buffer.byteLength(initialLines[1], 'utf8') > WATERMARK_STREAM_MAX_LINE_BYTES);
+  await writeFile(filePath, initialLines.join('\n') + '\n', 'utf8');
+  seedAppDb(profile, [
+    {
+      id: nativeId,
+      cwd: root,
+      title: 'Oversized Single Line',
+      updatedAt: '2026-12-30T08:00:01.000Z',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+    },
+  ]);
+
+  const diagEvents: Array<{ stage?: string; code?: string }> = [];
+  const onDiag = (message: unknown) => {
+    if (message && typeof message === 'object') {
+      diagEvents.push(message as { stage?: string; code?: string });
+    }
+  };
+  subscribe('ai-pier.agy-app.observation', onDiag);
+  t.after(() => unsubscribe('ai-pier.agy-app.observation', onDiag));
+
+  const adapter = createAgyAppAdapter({
+    profile,
+    watchFiles: false,
+    checkWriters: async () => new Set(),
+  });
+  t.after(() => adapter.close?.());
+
+  const transitions: NativeTransition[] = [];
+  const stop = await adapter.observe!((change: NativeChange) => {
+    if (change.nativeId === nativeId && change.transition) {
+      transitions.push(change.transition);
+    }
+  });
+  t.after(() => stop());
+
+  // Cold-start scan must enforce the 2 MiB line OOM guard with structured diagnostic deferral.
+  assert.ok(
+    diagEvents.some(
+      (event) => event.stage === 'turn-lifecycle-baseline-budget' && event.code === 'line_limit',
+    ),
+    `expected turn-lifecycle-baseline-budget/line_limit diagnostic, got: ${JSON.stringify(diagEvents)}`,
+  );
+
+  // First observation absorbs historical turn-1 conservatively with 0 replays.
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  assert.equal(
+    transitions.length,
+    0,
+    'deferred cold-start baseline must absorb turn-1 with 0 replay',
+  );
+
+  // Subsequent system-wakeup turns emit exact monotonic S->C transitions with 0 drops or replays.
+  const wakeups: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const step = 10 + i * 2;
+    wakeups.push(
+      JSON.stringify({
+        step_index: step,
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-30T08:01:00.000Z',
+        content: `wakeup ${step}`,
+      }),
+      JSON.stringify({
+        step_index: step + 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-30T08:01:01.000Z',
+        content: `report ${step}`,
+      }),
+    );
+  }
+  await appendFile(filePath, wakeups.join('\n') + '\n');
+  await adapter.readObserved!(nativeId, { changedTurns: [], rewritten: false });
+  assert.equal(await waitFor(() => transitions.length >= 6), true);
+  assert.deepEqual(
+    transitions.map((tr) => [tr.type, tr.turnId]),
+    [
+      ['turn.started', 'turn-10'],
+      ['turn.completed', 'turn-10'],
+      ['turn.started', 'turn-12'],
+      ['turn.completed', 'turn-12'],
+      ['turn.started', 'turn-14'],
+      ['turn.completed', 'turn-14'],
+    ],
+  );
+
+  // Full on-demand detail read still renders the >2 MiB historical turn and follow-up wakeups intact.
+  const detail = await adapter.read(nativeId);
+  assert.deepEqual(
+    (detail.turns ?? []).map((turn) => turn.id),
+    ['turn-1', 'turn-10', 'turn-12', 'turn-14'],
+  );
+  const bigReply = detail.messages.find(
+    (msg) => msg.turnId === 'turn-1' && msg.role === 'assistant',
+  );
+  assert.equal(bigReply?.text.length, oversizedContent.length);
 });

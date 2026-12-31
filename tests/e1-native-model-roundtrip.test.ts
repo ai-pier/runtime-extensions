@@ -384,7 +384,7 @@ test(
       await mkdir(join(root, 'codex-home'), { recursive: true });
       const codexHome = await realpath(join(root, 'codex-home'));
       const stateDir = join(root, 'codex-state');
-      await mkdir(stateDir, { recursive: true });
+      await mkdir(stateDir, { recursive: true, mode: 0o700 });
       await writeFile(
         join(codexHome, 'config.toml'),
         codexConfigToml('local-native', srv.port, ''),
@@ -442,7 +442,8 @@ test(
         join(root, 'claude-b'),
         join(root, 'claude-state'),
       ];
-      for (const d of [profileA, profileB, stateDir]) await mkdir(d, { recursive: true });
+      for (const d of [profileA, profileB]) await mkdir(d, { recursive: true });
+      await mkdir(stateDir, { recursive: true, mode: 0o700 });
       const spawnLog = join(root, 'claude-spawns.jsonl');
       const stub = join(root, 'claude-stub.mjs');
       await writeFile(stub, claudeStub(spawnLog));
@@ -497,7 +498,8 @@ test(
     // 3. AGY CLI
     {
       const [profile, stateDir] = [join(root, 'agy-cli'), join(root, 'agy-cli-state')];
-      for (const d of [profile, stateDir]) await mkdir(d, { recursive: true });
+      await mkdir(profile, { recursive: true });
+      await mkdir(stateDir, { recursive: true, mode: 0o700 });
       const agySid = randomUUID();
       const sentModels: string[] = [];
       let currentModel = 'gemini-4-neon';
@@ -638,7 +640,7 @@ test(
       const logsDir = join(profile, 'brain', nativeId, '.system_generated', 'logs');
       const transcriptFile = join(logsDir, 'transcript_full.jsonl');
       await mkdir(logsDir, { recursive: true });
-      await mkdir(stateDir, { recursive: true });
+      await mkdir(stateDir, { recursive: true, mode: 0o700 });
       seedAppDb(profile, [
         {
           id: nativeId,
@@ -737,7 +739,7 @@ test(
     // 5. ACP
     {
       const stateDir = join(root, 'acp-state');
-      await mkdir(stateDir, { recursive: true });
+      await mkdir(stateDir, { recursive: true, mode: 0o700 });
       const [acpScript, acpLog, acpStore] = [
         join(root, 'acp-stub.mjs'),
         join(root, 'acp-log.jsonl'),
@@ -781,7 +783,8 @@ test(
     // 6. DSH
     {
       const [dshHome, stateDir] = [join(root, 'dsh-home'), join(root, 'dsh-state')];
-      for (const d of [dshHome, stateDir]) await mkdir(d, { recursive: true });
+      await mkdir(dshHome, { recursive: true });
+      await mkdir(stateDir, { recursive: true, mode: 0o700 });
       const mockDsh = fileURLToPath(
         new URL('../packages/dsh/test/mock-dsh-acp.mjs', import.meta.url),
       );
@@ -854,7 +857,7 @@ test(
       const pi = await mockPi();
       t.after(() => pi.close());
       const stateDir = join(root, 'pi-state');
-      await mkdir(stateDir, { recursive: true });
+      await mkdir(stateDir, { recursive: true, mode: 0o700 });
       const boot = () =>
         mountHub(
           t,
@@ -896,7 +899,7 @@ test(
       );
       await chmod(zBin, 0o755);
       const stateDir = join(root, 'zcode-state');
-      await mkdir(stateDir, { recursive: true });
+      await mkdir(stateDir, { recursive: true, mode: 0o700 });
       const boot = () =>
         mountHub(
           t,
@@ -945,7 +948,7 @@ test(
     const dir = await mkdtemp(join(tmpdir(), 'pier-e1-codex-abc-'));
     const [home, stateDir] = [join(dir, 'codex-home'), join(dir, 'state')];
     await mkdir(home, { recursive: true });
-    await mkdir(stateDir, { recursive: true });
+    await mkdir(stateDir, { recursive: true, mode: 0o700 });
     const canonicalHome = await realpath(home);
     const srv = await startResponsesMockServer();
     t.after(async () => {

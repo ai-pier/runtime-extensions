@@ -459,12 +459,13 @@ export async function readColdStartTurnWatermarkBounded(
       return { kind: 'deferred', code: 'corrupt_transcript' };
     }
     if (streamed.kind === 'budget_exceeded') {
-      onError?.(
-        'turn-lifecycle-baseline-budget',
+      const budgetError = Object.assign(
         new Error(
           `Cold-start stream scan exceeded ${streamed.reason} budget (${streamed.bytes} bytes)`,
         ),
+        { code: streamed.reason },
       );
+      onError?.('turn-lifecycle-baseline-budget', budgetError);
       return { kind: 'deferred', code: streamed.reason };
     }
     const initiallyActive = await resolveInitiallyActive(
