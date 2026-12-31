@@ -233,6 +233,22 @@ export function appendProvisionalPendingTurns(
   }
 }
 
+export function trimBoundedSet<T>(set: Set<T>, maxSize: number): void {
+  if (set.size <= maxSize) return;
+  for (const item of set) {
+    set.delete(item);
+    if (set.size <= maxSize) break;
+  }
+}
+
+export function trimBoundedMap<K, V>(map: Map<K, V>, maxSize: number): void {
+  if (map.size <= maxSize) return;
+  for (const key of map.keys()) {
+    map.delete(key);
+    if (map.size <= maxSize) break;
+  }
+}
+
 export function findOverlayImageInState(
   profile: string,
   nativeId: string,

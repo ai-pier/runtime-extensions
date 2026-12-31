@@ -17,6 +17,8 @@ import {
   evaluatePendingRetention,
   findOverlayImageInState,
   hardExpirationBeforeReconcile,
+  trimBoundedMap,
+  trimBoundedSet,
   uploadsFromBindingRecord,
   type PendingExpirationReason,
   type PendingRetentionPolicy,
@@ -114,22 +116,6 @@ export function emptySnapshot(): TranscriptSnapshot {
     toolBodies: new Map(),
     images: new Map(),
   };
-}
-
-function trimBoundedSet<T>(set: Set<T>, maxSize: number) {
-  if (set.size <= maxSize) return;
-  for (const item of set) {
-    set.delete(item);
-    if (set.size <= maxSize) break;
-  }
-}
-
-function trimBoundedMap<K, V>(map: Map<K, V>, maxSize: number) {
-  if (map.size <= maxSize) return;
-  for (const key of map.keys()) {
-    map.delete(key);
-    if (map.size <= maxSize) break;
-  }
 }
 
 export function createAppOverlay(profile: string, options: AppOverlayOptions = {}) {
@@ -382,24 +368,31 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
     session: StoredSession,
     writers: ReadonlySet<string>,
     waiting?: readonly ActivityWaitItem[],
+    runtimeFocus?: Activity['focus'],
   ): Activity {
     const waits = normalizeWaiting(waiting);
     const isRunning = isNativeSessionRunning(session, writers);
     const pending = prunePendingTurns(session.nativeId, isRunning);
+    const focus = runtimeFocus?.text.trim() ? runtimeFocus : undefined;
     if (pending.length) {
       return {
         state: 'running',
         since: pending[0].startedAt,
+        ...(focus && { focus }),
         ...(waits && { waiting: waits }),
       };
     }
     const mainRunning = session.nativeStatus === 'CASCADE_RUN_STATUS_RUNNING';
     if (writers.has(session.nativeId) && mainRunning) {
-      return { state: 'running', ...(waits && { waiting: waits }) };
+      return {
+        state: 'running',
+        ...(focus && { focus }),
+        ...(waits && { waiting: waits }),
+      };
     }
     if (waits) return { state: 'idle', waiting: waits };
     if (writers.has(session.nativeId) && session.notFullyIdle === true) {
-      return { state: 'running' };
+      return { state: 'running', ...(focus && { focus }) };
     }
     return { state: 'idle' };
   }

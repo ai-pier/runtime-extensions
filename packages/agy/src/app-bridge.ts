@@ -27,12 +27,16 @@ export {
 
 export const defaultSidecarId = 'ai-pier';
 export const bridgeProtocolVersion = 1;
+export const APP_INTERRUPT_UNAVAILABLE_REASON =
+  'Antigravity App 原生 Sidecar（agentapi）协议不支持从外部中断正在运行的轮次，请在 Antigravity App 窗口中手动停止。';
 
 export interface BridgeHealth {
   ok: true;
   protocolVersion: number;
   canSend: boolean;
   canCreate: boolean;
+  /** Explicit external turn-cancel capability; always `false` for native `agentapi` Sidecar. */
+  canInterrupt?: boolean;
   projectId?: string;
   projectCwd?: string;
 }
@@ -41,7 +45,8 @@ export type BridgeRequest =
   | { op: 'health' }
   | { op: 'send'; conversationId: string; text: string; model?: string; title?: string }
   | { op: 'create'; text: string; model?: string; title?: string }
-  | { op: 'metadata'; conversationId: string };
+  | { op: 'metadata'; conversationId: string }
+  | { op: 'interrupt'; conversationId: string; turnId?: string };
 
 export interface BridgeInputBindingHint {
   nativeGroupId?: string;
@@ -243,6 +248,7 @@ function normalizeBridgeHealth(response: BridgeResponse): BridgeHealth | undefin
     protocolVersion: response.protocolVersion,
     canSend: Boolean(response.canSend),
     canCreate: Boolean(response.canCreate),
+    canInterrupt: Boolean(response.canInterrupt),
     ...(projectId && { projectId }),
     ...(projectCwd && { projectCwd }),
   };

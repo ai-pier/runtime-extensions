@@ -1,6 +1,7 @@
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ActivityWaitItem } from '@ai-pier/core';
+import { readNativeUndeliveredInbox } from './app-undelivered-inbox.ts';
 import {
   childWaitItems,
   listActiveChildSummaries,
@@ -8,9 +9,16 @@ import {
   type ActiveChildSummary,
   type StoredSession,
 } from './store.ts';
-import { readTranscriptWaitItems } from './wait-reader.ts';
+import { readTranscriptWaitSnapshot, type TranscriptWaitSnapshot } from './wait-reader.ts';
+import { readTerminalTaskStepIds } from './wait-step-authority.ts';
 
-export { clearWaitReaderCache, readTranscriptWaitItems } from './wait-reader.ts';
+export {
+  clearWaitReaderCache,
+  readTranscriptWaitItems,
+  readTranscriptWaitSnapshot,
+  type TranscriptWaitSnapshot,
+} from './wait-reader.ts';
+export { clearWaitStepAuthorityCache } from './wait-step-authority.ts';
 export {
   createWaitScanner,
   scanTranscriptWaits,
@@ -210,6 +218,78 @@ async function isTranscriptNewerThanSummary(
 }
 
 /**
+ * Drop transcript-derived background tasks (and timers backed by those tasks)
+ * once authoritative native facts confirm they have already terminated.
+ */
+export function filterClosedTaskWaitItems(
+  items: readonly ActivityWaitItem[],
+  timerBackingTaskIds: ReadonlyMap<string, string> | undefined,
+  closedTaskIds: ReadonlySet<string>,
+  hasBulkStop = false,
+): ActivityWaitItem[] {
+  if (hasBulkStop) return [];
+  if (closedTaskIds.size === 0 || items.length === 0) return [...items];
+  return items.filter((item) => {
+    if (item.kind === 'task' && item.id && closedTaskIds.has(item.id)) return false;
+    if (item.kind === 'timer' && item.id && timerBackingTaskIds) {
+      const backingTaskId = timerBackingTaskIds.get(item.id);
+      if (backingTaskId && closedTaskIds.has(backingTaskId)) return false;
+    }
+    return true;
+  });
+}
+
+async function reconcileTerminalTranscriptWaits(
+  profile: string,
+  nativeId: string,
+  snapshot: TranscriptWaitSnapshot,
+  onError?: (stage: 'wait-children' | 'wait-transcript', error: unknown) => void,
+): Promise<ActivityWaitItem[]> {
+  if (snapshot.items.length === 0) return [];
+  const inbox = readNativeUndeliveredInbox(profile, nativeId, {
+    onError: onError ? (_stage, error) => onError('wait-transcript', error) : undefined,
+  });
+  if (inbox.hasBulkStop) return [];
+
+  const closedTaskIds = new Set<string>(inbox.terminalTaskIds);
+  const candidateTaskIds: string[] = [];
+  const seenCandidates = new Set<string>();
+  for (const item of snapshot.items) {
+    if (
+      item.kind === 'task' &&
+      item.id &&
+      !closedTaskIds.has(item.id) &&
+      !seenCandidates.has(item.id)
+    ) {
+      seenCandidates.add(item.id);
+      candidateTaskIds.push(item.id);
+    }
+  }
+  if (snapshot.timerBackingTaskIds) {
+    for (const backingId of snapshot.timerBackingTaskIds.values()) {
+      if (!closedTaskIds.has(backingId) && !seenCandidates.has(backingId)) {
+        seenCandidates.add(backingId);
+        candidateTaskIds.push(backingId);
+      }
+    }
+  }
+
+  if (candidateTaskIds.length > 0) {
+    const dbTerminal = await readTerminalTaskStepIds(profile, nativeId, candidateTaskIds, {
+      onError: onError ? (_stage, error) => onError('wait-transcript', error) : undefined,
+    });
+    for (const id of dbTerminal) closedTaskIds.add(id);
+  }
+
+  return filterClosedTaskWaitItems(
+    snapshot.items,
+    snapshot.timerBackingTaskIds,
+    closedTaskIds,
+    false,
+  );
+}
+
+/**
  * Single source of truth for resolving a session's `waiting` list across
  * `list()`, `lookup()`, `read()`, and `readObserved()` in both `agy` CLI and
  * `agy-app`.
@@ -249,15 +329,21 @@ export async function resolveSessionWaitItems(
     );
     return childWaitItems(children);
   }
-  const [authority, transcript] = await Promise.all([
+  const [authority, transcriptSnapshot] = await Promise.all([
     listChildSummaryState(profile, session.nativeId).catch((error: unknown) => {
       options?.onError?.('wait-children', error);
       return undefined;
     }),
-    readTranscriptWaitItems(profile, session.nativeId).catch((error: unknown) => {
+    readTranscriptWaitSnapshot(profile, session.nativeId).catch((error: unknown) => {
       options?.onError?.('wait-transcript', error);
-      return [] as ActivityWaitItem[];
+      return { items: [] } as TranscriptWaitSnapshot;
     }),
   ]);
+  const transcript = await reconcileTerminalTranscriptWaits(
+    profile,
+    session.nativeId,
+    transcriptSnapshot,
+    options?.onError,
+  );
   return reconcileWaitItems(authority, transcript);
 }

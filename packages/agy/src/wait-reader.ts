@@ -56,8 +56,16 @@ const B_SUBAGENT_CREATED = Buffer.from('Created the following subagent:');
 const B_SYSTEM_MESSAGE = Buffer.from('SYSTEM_MESSAGE');
 const B_GENERIC = Buffer.from('GENERIC');
 const B_TASK_ID = Buffer.from('task-');
+const B_STEP_INDEX = Buffer.from('"step_index"');
 const B_CONTEXT_SUMMARY = Buffer.from('CONTEXT_SUMMARY');
 const B_CHECKPOINT = Buffer.from('CHECKPOINT');
+
+export interface TranscriptWaitSnapshot {
+  items: ActivityWaitItem[];
+  timerBackingTaskIds?: ReadonlyMap<string, string>;
+}
+
+const EMPTY_WAIT_SNAPSHOT: TranscriptWaitSnapshot = { items: [] };
 
 interface WaitReaderEntry {
   dev: bigint;
@@ -73,6 +81,7 @@ interface WaitReaderEntry {
   lastScannedAt: number;
   lastExpiresAt: number;
   lastItems: ActivityWaitItem[];
+  lastTimerBackingTaskIds?: ReadonlyMap<string, string>;
   estimatedBytes: number;
 }
 
@@ -151,6 +160,9 @@ function mayAffectWaitState(trimmed: Buffer, scanner: WaitScanner): boolean {
     return true;
   }
   if (openTasks && trimmed.indexOf(B_GENERIC) !== -1 && trimmed.indexOf(B_TASK_ID) !== -1) {
+    return true;
+  }
+  if (openTasks && trimmed.indexOf(B_STEP_INDEX) !== -1 && scanner.hasOpenTaskStepNeedle(trimmed)) {
     return true;
   }
   if ((openSubagents || openTasks) && trimmed.indexOf(B_CONTEXT_SUMMARY) !== -1) return true;
@@ -292,11 +304,11 @@ export function createAgyWaitReader(options: AgyWaitReaderOptions = {}) {
     return { entries: cache.size, bytes: cache.calculatedSize };
   }
 
-  async function readTranscriptWaitItems(
+  async function readTranscriptWaitSnapshot(
     profile: string,
     nativeId: string,
     nowMs: number = Date.now(),
-  ): Promise<ActivityWaitItem[]> {
+  ): Promise<TranscriptWaitSnapshot> {
     const filePath = join(
       profile,
       'brain',
@@ -312,7 +324,7 @@ export function createAgyWaitReader(options: AgyWaitReaderOptions = {}) {
       const info = await stat(filePath, { bigint: true });
       if (!info.isFile() || info.size === 0n) {
         cache.delete(filePath);
-        return [];
+        return EMPTY_WAIT_SNAPSHOT;
       }
       outerRevision = fileRevisionOf(info);
       const cached = cache.get(filePath);
@@ -322,13 +334,18 @@ export function createAgyWaitReader(options: AgyWaitReaderOptions = {}) {
         cached.lastScannedAt <= nowMs &&
         nowMs < cached.lastExpiresAt
       ) {
-        return cached.lastItems;
+        return {
+          items: cached.lastItems,
+          ...(cached.lastTimerBackingTaskIds && {
+            timerBackingTaskIds: cached.lastTimerBackingTaskIds,
+          }),
+        };
       }
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ENOTDIR') {
         cache.delete(filePath);
-        return [];
+        return EMPTY_WAIT_SNAPSHOT;
       }
       throw error;
     }
@@ -341,7 +358,7 @@ export function createAgyWaitReader(options: AgyWaitReaderOptions = {}) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code === 'ENOENT' || code === 'ENOTDIR') {
           cache.delete(filePath);
-          return [];
+          return EMPTY_WAIT_SNAPSHOT;
         }
         throw error;
       }
@@ -350,7 +367,7 @@ export function createAgyWaitReader(options: AgyWaitReaderOptions = {}) {
         const info = await handle.stat({ bigint: true });
         if (!info.isFile() || info.size === 0n) {
           cache.delete(filePath);
-          return [];
+          return EMPTY_WAIT_SNAPSHOT;
         }
         const revision = fileRevisionOf(info);
         const size = Number(info.size);
@@ -358,13 +375,24 @@ export function createAgyWaitReader(options: AgyWaitReaderOptions = {}) {
 
         if (cached && cached.lastRevision === revision) {
           if (cached.lastScannedAt <= nowMs && nowMs < cached.lastExpiresAt) {
-            return cached.lastItems;
+            return {
+              items: cached.lastItems,
+              ...(cached.lastTimerBackingTaskIds && {
+                timerBackingTaskIds: cached.lastTimerBackingTaskIds,
+              }),
+            };
           }
           const projected = projectEntry(cached.scanner, cached.trailingRow, nowMs);
           cached.lastScannedAt = nowMs;
           cached.lastExpiresAt = projected.expiresAt;
           cached.lastItems = projected.items;
-          return projected.items;
+          cached.lastTimerBackingTaskIds = projected.timerBackingTaskIds;
+          return {
+            items: projected.items,
+            ...(projected.timerBackingTaskIds && {
+              timerBackingTaskIds: projected.timerBackingTaskIds,
+            }),
+          };
         }
 
         const canAppend =
@@ -382,10 +410,16 @@ export function createAgyWaitReader(options: AgyWaitReaderOptions = {}) {
         const startOffset = canAppend ? cached.completeOffset : 0;
         const scanned = await scanFileRange(handle, startOffset, size, workingScanner);
         const projected = projectEntry(workingScanner, scanned.trailingRow, nowMs);
+        const snapshot: TranscriptWaitSnapshot = {
+          items: projected.items,
+          ...(projected.timerBackingTaskIds && {
+            timerBackingTaskIds: projected.timerBackingTaskIds,
+          }),
+        };
 
         if (scanned.truncated) {
           cache.delete(filePath);
-          return projected.items;
+          return snapshot;
         }
 
         const prefix =
@@ -395,7 +429,7 @@ export function createAgyWaitReader(options: AgyWaitReaderOptions = {}) {
 
         const after = await handle.stat({ bigint: true });
         if (!prefix || fileRevisionOf(after) !== revision) {
-          return projected.items;
+          return snapshot;
         }
 
         const baseEntry = {
@@ -410,6 +444,9 @@ export function createAgyWaitReader(options: AgyWaitReaderOptions = {}) {
           lastScannedAt: nowMs,
           lastExpiresAt: projected.expiresAt,
           lastItems: projected.items,
+          ...(projected.timerBackingTaskIds && {
+            lastTimerBackingTaskIds: projected.timerBackingTaskIds,
+          }),
         };
         const estimatedBytes = estimateWaitReaderEntryBytes(baseEntry);
         if (estimatedBytes <= maxBytes) {
@@ -417,14 +454,22 @@ export function createAgyWaitReader(options: AgyWaitReaderOptions = {}) {
         } else {
           cache.delete(filePath);
         }
-        return projected.items;
+        return snapshot;
       } finally {
         await handle.close();
       }
     });
   }
 
-  return { readTranscriptWaitItems, clear, stats };
+  async function readTranscriptWaitItems(
+    profile: string,
+    nativeId: string,
+    nowMs: number = Date.now(),
+  ): Promise<ActivityWaitItem[]> {
+    return (await readTranscriptWaitSnapshot(profile, nativeId, nowMs)).items;
+  }
+
+  return { readTranscriptWaitItems, readTranscriptWaitSnapshot, clear, stats };
 }
 
 const defaultAgyWaitReader = createAgyWaitReader();
@@ -443,4 +488,12 @@ export function readTranscriptWaitItems(
   nowMs: number = Date.now(),
 ): Promise<ActivityWaitItem[]> {
   return defaultAgyWaitReader.readTranscriptWaitItems(profile, nativeId, nowMs);
+}
+
+export function readTranscriptWaitSnapshot(
+  profile: string,
+  nativeId: string,
+  nowMs: number = Date.now(),
+): Promise<TranscriptWaitSnapshot> {
+  return defaultAgyWaitReader.readTranscriptWaitSnapshot(profile, nativeId, nowMs);
 }

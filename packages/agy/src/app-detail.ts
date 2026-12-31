@@ -6,18 +6,25 @@ import {
   type HistoryObservationRequest,
   type NativeDetail,
   type NativeObservation,
+  type NativeSession,
   type ReplyModels,
   type ReplySettings,
   type TranscriptPage,
   type TurnDelivery,
 } from '@ai-pier/core';
-import type { BridgeHealth, BridgeHealthReadResolution, SidecarHealthState } from './app-bridge.ts';
+import {
+  APP_INTERRUPT_UNAVAILABLE_REASON,
+  type BridgeHealth,
+  type BridgeHealthReadResolution,
+  type SidecarHealthState,
+} from './app-bridge.ts';
 import { mergeAppModels } from './app-models.ts';
 import { capturePendingTurnAnchor, isNativeSessionRunning } from './app-overlay.ts';
 import type { AppSteerContext } from './app-send.ts';
 import { currentSelection } from './protocol.ts';
 import {
   buildAgyProseDetail,
+  mapWithConcurrency,
   readAgyProseTranscript,
   type ActiveChildSummary,
   type InternalDetailReadOptions,
@@ -26,6 +33,8 @@ import {
 } from './store.ts';
 import { resolveDetailProjection, startFastDetailReads } from './transcript-observe-reader.ts';
 import { attachTailBeforeCursor } from './transcript-tail-reader.ts';
+
+export { APP_INTERRUPT_UNAVAILABLE_REASON };
 
 export const APP_READ_ONLY_REASON =
   '该会话由 Antigravity App 原生管理，启用 Pier Sidecar 后可支持续聊。';
@@ -37,6 +46,10 @@ export const APP_DISCONNECTED_READ_ONLY_ACCESS: Access = {
   reason: APP_DISCONNECTED_READ_ONLY_REASON,
 };
 export const APP_BRIDGE_BUSY_REASON = 'Antigravity App Sidecar 暂时繁忙，请稍后重试。';
+
+export function createAppInterruptUnavailableError(): PierError {
+  return new PierError('interrupt_unavailable', APP_INTERRUPT_UNAVAILABLE_REASON, 409);
+}
 
 export function resolveAppReadAccess(resolution: BridgeHealthReadResolution): Access {
   if (resolution.health?.canSend) {
@@ -104,6 +117,9 @@ export function buildAgyAppDetail({
   replySelection,
 }: BuildAgyAppDetailInput): NativeDetail {
   const steerableTurnId = resolveSteerableTurnId(access, activity, page, snapshot);
+  // Intentionally omit `interruptibleTurnId`: Antigravity App's native `agentapi`
+  // Sidecar exposes no external turn-cancel RPC, so UI/CLI capability cues must stay
+  // honest rather than advertising a non-functional interrupt control.
   return {
     session: {
       nativeId: session.nativeId,
@@ -230,7 +246,89 @@ export function createSummaryChangeTracker(): SummaryChangeTracker {
   };
 }
 
-export interface ReadAgyAppProseDetailDeps {
+export interface AppSessionActivityDeps {
+  waitingForSession: (
+    session: StoredSession,
+    activeChildren?: readonly ActiveChildSummary[],
+    isRunning?: boolean,
+  ) => Promise<ActivityWaitItem[]>;
+  runtimeFocusForSession?: (
+    session: StoredSession,
+    isRunning?: boolean,
+  ) => Promise<Activity['focus'] | undefined>;
+  activityFor: (
+    session: StoredSession,
+    writers: ReadonlySet<string>,
+    waiting?: readonly ActivityWaitItem[],
+    runtimeFocus?: Activity['focus'],
+  ) => Activity;
+}
+
+export interface ProjectAppNativeSessionDeps extends AppSessionActivityDeps {
+  settlePendingOverlay: (nativeId: string, isRunning: boolean) => Promise<void>;
+}
+
+export async function projectAppNativeSession(
+  deps: ProjectAppNativeSessionDeps,
+  session: StoredSession,
+  writers: ReadonlySet<string>,
+  activeChildren?: readonly ActiveChildSummary[],
+): Promise<NativeSession> {
+  const isRunning = isNativeSessionRunning(session, writers);
+  await deps.settlePendingOverlay(session.nativeId, isRunning);
+  const [waiting, runtimeFocus] = await Promise.all([
+    deps.waitingForSession(session, activeChildren, isRunning),
+    deps.runtimeFocusForSession?.(session, isRunning) ?? Promise.resolve(undefined),
+  ]);
+  return {
+    nativeId: session.nativeId,
+    title: session.title,
+    cwd: session.cwd,
+    updatedAt: session.updatedAt,
+    activity: deps.activityFor(session, writers, waiting, runtimeFocus),
+  };
+}
+
+export interface ExecuteAppListDeps extends ProjectAppNativeSessionDeps {
+  profile: string;
+  enableCreate: boolean;
+  probeHealth: () => Promise<BridgeHealth | undefined>;
+  listStored: () => Promise<StoredSession[] | undefined>;
+  loadActiveChildren: () => Promise<Map<string, ActiveChildSummary[]>>;
+  createdSessions: Map<string, StoredSession>;
+  checkWriters: (
+    profile: string,
+    nativeIds: readonly string[],
+    options?: { fresh?: boolean },
+  ) => Promise<Set<string>>;
+}
+
+export async function executeAppList(deps: ExecuteAppListDeps): Promise<NativeSession[]> {
+  const [rawStored] = await Promise.all([
+    deps.listStored(),
+    deps.enableCreate ? deps.probeHealth() : Promise.resolve(undefined),
+  ]);
+  const stored = rawStored ?? [];
+  const childrenByParent = await deps.loadActiveChildren();
+  const seen = new Set(stored.map((s) => s.nativeId));
+  const merged = [...stored];
+  for (const [id, created] of deps.createdSessions) {
+    if (seen.has(id)) {
+      deps.createdSessions.delete(id);
+    } else {
+      merged.push(created);
+    }
+  }
+  const writers = await deps.checkWriters(
+    deps.profile,
+    merged.map((s) => s.nativeId),
+  );
+  return mapWithConcurrency(merged, 2, (session) =>
+    projectAppNativeSession(deps, session, writers, childrenByParent.get(session.nativeId) ?? []),
+  );
+}
+
+export interface ReadAgyAppProseDetailDeps extends AppSessionActivityDeps {
   profile: string;
   detailHealthWaitMs: number;
   requireSession: (nativeId: string) => Promise<StoredSession>;
@@ -244,16 +342,6 @@ export interface ReadAgyAppProseDetailDeps {
     nativeIds: readonly string[],
     options?: { fresh?: boolean },
   ) => Promise<Set<string>>;
-  waitingForSession: (
-    session: StoredSession,
-    activeChildren?: readonly ActiveChildSummary[],
-    isRunning?: boolean,
-  ) => Promise<ActivityWaitItem[]>;
-  activityFor: (
-    session: StoredSession,
-    writers: ReadonlySet<string>,
-    waiting?: readonly ActivityWaitItem[],
-  ) => Activity;
 }
 
 export async function readAgyAppProseDetail(
@@ -274,16 +362,17 @@ export async function readAgyAppProseDetail(
     readAgyProseTranscript(deps.profile, nativeId, { recentTurns: readOptions.recentTurns }),
   ]);
   const isRunning = isNativeSessionRunning(session, writers);
-  const [waiting, healthResolution] = await Promise.all([
+  const [waiting, runtimeFocus, healthResolution] = await Promise.all([
     deps.waitingForSession(session, undefined, isRunning),
+    deps.runtimeFocusForSession?.(session, isRunning) ?? Promise.resolve(undefined),
     deps.resolveReadHealth(healthPromise, deps.detailHealthWaitMs),
   ]);
-  const activity = deps.activityFor(session, writers, waiting);
+  const activity = deps.activityFor(session, writers, waiting, runtimeFocus);
   const access = resolveAppReadAccess(healthResolution);
   return buildAgyProseDetail({ session, access, activity, prose });
 }
 
-export interface ExecuteAppDetailReadDeps {
+export interface ExecuteAppDetailReadDeps extends AppSessionActivityDeps {
   profile: string;
   detailHealthWaitMs: number;
   requireSession: (nativeId: string) => Promise<StoredSession>;
@@ -299,16 +388,6 @@ export interface ExecuteAppDetailReadDeps {
   ) => Promise<Set<string>>;
   hydrateOverlay: (nativeId: string) => Promise<void>;
   canOverlayOnTail: (nativeId: string, hasEarlier: boolean, firstTailTurnId?: string) => boolean;
-  waitingForSession: (
-    session: StoredSession,
-    activeChildren?: readonly ActiveChildSummary[],
-    isRunning?: boolean,
-  ) => Promise<ActivityWaitItem[]>;
-  activityFor: (
-    session: StoredSession,
-    writers: ReadonlySet<string>,
-    waiting?: readonly ActivityWaitItem[],
-  ) => Activity;
   applyOverlay: (
     nativeId: string,
     snapshot: TranscriptSnapshot,
@@ -352,10 +431,11 @@ export async function executeAppDetailRead(
   );
   const [writers] = await Promise.all([writersPromise, hydratePromise]);
   const isRunning = isNativeSessionRunning(session, writers);
-  const [rawTail, rawObserveTail, waiting] = await Promise.all([
+  const [rawTail, rawObserveTail, waiting, runtimeFocus] = await Promise.all([
     tailPromise,
     observeTailPromise,
     deps.waitingForSession(session, undefined, isRunning),
+    deps.runtimeFocusForSession?.(session, isRunning) ?? Promise.resolve(undefined),
   ]);
   const tail =
     rawTail && deps.canOverlayOnTail(nativeId, rawTail.hasEarlier, rawTail.snapshot.ranges[0]?.id)
@@ -381,7 +461,7 @@ export async function executeAppDetailRead(
     selection,
     tail,
     observeTail,
-    resolveActivity: () => deps.activityFor(session, writers, waiting),
+    resolveActivity: () => deps.activityFor(session, writers, waiting, runtimeFocus),
     transformSnapshot: (snap) => deps.applyOverlay(nativeId, snap, { isRunning }),
     loadFullSnapshot: () => deps.snapshotFor(nativeId, { isRunning, bypassCache }),
   });

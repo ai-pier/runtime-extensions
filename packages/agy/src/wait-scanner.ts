@@ -2,6 +2,10 @@ import { normalizeTimestamp } from '@ai-pier/adapter-acp/core';
 import type { ActivityWaitItem } from '@ai-pier/core';
 import {
   estimateWaitScannerStateBytes,
+  extractTaskStepNumber,
+  hasOpenTaskStepNeedleInBuffer,
+  isStillRunningSenderSegment,
+  isTerminalTranscriptStepStatus,
   type OpenSubagent,
   type OpenTask,
   type OpenTimer,
@@ -49,6 +53,8 @@ export interface WaitScanResult {
   items: ActivityWaitItem[];
   /** Earliest pending timer deadline (ms since epoch), or `Infinity` when none. */
   expiresAt: number;
+  /** Optional map of active timer item `id` -> linked backing background task ID. */
+  timerBackingTaskIds?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -62,6 +68,7 @@ export interface WaitScanner {
   hasPendingInvokes(): boolean;
   hasPendingHints(): boolean;
   hasOpenTasks(): boolean;
+  hasOpenTaskStepNeedle(buf: Buffer): boolean;
   hasOpenSubagents(): boolean;
   hasOpenTimers(): boolean;
   clone(): WaitScanner;
@@ -84,7 +91,7 @@ const BULK_STOP_PHRASE_RE = /^All your subagents and background tasks have been 
 const OUTER_MESSAGE_HEADER_RE = /^\[Message\]\s+([^\r\n]*?)\bcontent=([\s\S]*)$/i;
 const HEADER_SENDER_RE = /(?:^|\s)sender=([^\s,;)\]}]+)/i;
 const TASK_TERMINAL_RE =
-  /Task(?:\s+id)?\s+["']?([0-9A-Za-z][0-9A-Za-z._\-/]*?)["']?\s+(?:was\s+)?(?:finished|canceled|cancelled|failed|killed)\b/gi;
+  /Task(?:\s+id)?\s+["']?([0-9A-Za-z][0-9A-Za-z._\-/]*?)["']?\s+(?:was\s+)?(?:finished|completed|canceled|cancelled|failed|killed)\b/gi;
 const SCHEDULE_PROMPT_MATCH_PREFIX = 48;
 const SCHEDULE_LINK_ORDINAL_WINDOW = 3;
 const TASK_LIST_ORDINAL_WINDOW = 3;
@@ -385,8 +392,13 @@ function buildWaitScanner(state: WaitScannerState): WaitScanner {
       if (state.tasks.size > 0 || state.subagents.size > 0) {
         for (const match of content.matchAll(SENDER_RE)) {
           const sender = match[1];
-          if (sender.includes('/task-')) closeTask(sender);
-          else if (UUID_RE.test(sender)) state.subagents.delete(sender);
+          if (sender.includes('/task-')) {
+            if (!isStillRunningSenderSegment(content, match.index ?? 0, TASK_TERMINAL_RE)) {
+              closeTask(sender);
+            }
+          } else if (UUID_RE.test(sender)) {
+            state.subagents.delete(sender);
+          }
         }
       }
       if (state.tasks.size > 0 && content.includes('task-')) {
@@ -405,6 +417,15 @@ function buildWaitScanner(state: WaitScannerState): WaitScanner {
 
     if (row.type === 'GENERIC' && state.tasks.size > 0 && content.includes('task-')) {
       for (const match of content.matchAll(TASK_TERMINAL_RE)) closeTask(match[1]);
+    }
+    if (
+      state.tasks.size > 0 &&
+      typeof row.step_index === 'number' &&
+      isTerminalTranscriptStepStatus(row.status)
+    ) {
+      for (const id of [...state.tasks.keys()]) {
+        if (extractTaskStepNumber(id) === row.step_index) closeTask(id);
+      }
     }
 
     const isContextSummary = content.includes('CONTEXT_SUMMARY');
@@ -504,6 +525,7 @@ function buildWaitScanner(state: WaitScannerState): WaitScanner {
       items.push({ kind: 'task', id: task.id, label: task.label, since: task.since });
     }
     let expiresAt = Infinity;
+    let timerBackingTaskIds: Map<string, string> | undefined;
     for (const timer of state.openTimers.values()) {
       if (timer.durationSeconds !== undefined) {
         const deadline = (timer.sinceMs ?? nowMs) + timer.durationSeconds * 1000;
@@ -511,9 +533,17 @@ function buildWaitScanner(state: WaitScannerState): WaitScanner {
         expiresAt = Math.min(expiresAt, deadline);
         onDeadline?.(deadline);
       }
+      if (timer.backingTaskId) {
+        timerBackingTaskIds ??= new Map();
+        timerBackingTaskIds.set(timer.key, timer.backingTaskId);
+      }
       items.push({ kind: 'timer', id: timer.key, label: timer.prompt, since: timer.since });
     }
-    return { items, expiresAt };
+    return {
+      items,
+      expiresAt,
+      ...(timerBackingTaskIds && { timerBackingTaskIds }),
+    };
   };
 
   return {
@@ -523,6 +553,7 @@ function buildWaitScanner(state: WaitScannerState): WaitScanner {
     hasPendingInvokes: () => state.pendingInvokes.length > 0,
     hasPendingHints: () => state.pendingRawHints.length > 0 || state.pendingTaskHints.length > 0,
     hasOpenTasks: () => state.tasks.size > 0,
+    hasOpenTaskStepNeedle: (buf: Buffer) => hasOpenTaskStepNeedleInBuffer(state.tasks, buf),
     hasOpenSubagents: () => state.subagents.size > 0,
     hasOpenTimers: () => state.openTimers.size > 0,
     clone,

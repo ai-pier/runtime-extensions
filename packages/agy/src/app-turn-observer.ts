@@ -48,6 +48,10 @@ export interface AppTurnObserverDeps {
     activeChildren?: readonly ActiveChildSummary[],
     isRunning?: boolean,
   ) => Promise<ActivityWaitItem[]>;
+  runtimeFocusForSession?: (
+    session: StoredSession,
+    isRunning?: boolean,
+  ) => Promise<Activity['focus'] | undefined>;
   hydrateOverlay?: (nativeId: string) => Promise<void>;
   hasActivePendingTurn: (nativeId: string, isRunning?: boolean) => boolean;
   earliestPendingAnchorTurnNumber?: (nativeId: string) => number | undefined;
@@ -61,6 +65,7 @@ export interface AppTurnObserverDeps {
     session: StoredSession,
     writers: ReadonlySet<string>,
     waiting?: readonly ActivityWaitItem[],
+    runtimeFocus?: Activity['focus'],
   ) => Activity;
   onError?: (stage: string, error: unknown) => void;
 }
@@ -86,6 +91,7 @@ function sessionStateSignature(session: StoredSession, activity: Activity): stri
     session.nativeStatus ?? '',
     session.notFullyIdle ? '1' : '0',
     activity.state,
+    activity.focus?.text ?? '',
     waitSig,
   ].join('\0');
 }
@@ -201,8 +207,11 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
           const writers = await deps.checkWriters(deps.profile, [nativeId]);
           const isRunning = isNativeSessionRunning(session, writers);
           const snapshot = deps.applyOverlay(nativeId, rawSnapshot, { isRunning });
-          const waiting = await deps.waitingForSession(session, undefined, isRunning);
-          const activity = deps.activityFor(session, writers, waiting);
+          const [waiting, runtimeFocus] = await Promise.all([
+            deps.waitingForSession(session, undefined, isRunning),
+            deps.runtimeFocusForSession?.(session, isRunning) ?? Promise.resolve(undefined),
+          ]);
+          const activity = deps.activityFor(session, writers, waiting, runtimeFocus);
           const hasPendingTurn = deps.hasActivePendingTurn(nativeId, isRunning);
           const hasSettledFinalAnswer = hasTrailingSettledFinalAnswer(snapshot);
 
@@ -234,12 +243,17 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
             if (deps.isClosed() || !deps.hasListeners()) return;
             if (!freshSession) continue;
             const freshIsRunning = isNativeSessionRunning(freshSession, freshWriters);
-            const freshWaiting = await deps.waitingForSession(
+            const [freshWaiting, freshRuntimeFocus] = await Promise.all([
+              deps.waitingForSession(freshSession, undefined, freshIsRunning),
+              deps.runtimeFocusForSession?.(freshSession, freshIsRunning) ??
+                Promise.resolve(undefined),
+            ]);
+            const freshActivity = deps.activityFor(
               freshSession,
-              undefined,
-              freshIsRunning,
+              freshWriters,
+              freshWaiting,
+              freshRuntimeFocus,
             );
-            const freshActivity = deps.activityFor(freshSession, freshWriters, freshWaiting);
             const freshHasPendingTurn = deps.hasActivePendingTurn(nativeId, freshIsRunning);
             if (deps.isClosed() || !deps.hasListeners()) return;
             if (generations.get(nativeId) !== gen || pendingAgain.has(nativeId)) {
