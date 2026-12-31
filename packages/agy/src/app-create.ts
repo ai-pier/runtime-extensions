@@ -26,6 +26,8 @@ export interface AppCreateDeps {
   sidecarUploadDir: string;
   now?: () => number;
   probeHealth: (force?: boolean) => Promise<BridgeHealth | undefined>;
+  unavailableCreateError?: () => PierError;
+  onBridgeUnavailable?: () => void;
   discoverModels: (
     fallbackSlug?: string,
     readOptions?: AgyModelReadOptions,
@@ -54,11 +56,13 @@ export function createAppCreationHandlers(deps: AppCreateDeps) {
   const assertCreatable = async () => {
     const health = await deps.probeHealth(true);
     if (!health) {
-      throw new PierError(
-        'create_unavailable',
-        'Antigravity App Sidecar 桥接未运行，请先打开 Antigravity App 并启用 Pier Sidecar 后再试。',
-        409,
-      );
+      throw deps.unavailableCreateError
+        ? deps.unavailableCreateError()
+        : new PierError(
+            'create_unavailable',
+            'Antigravity App Sidecar 桥接未运行，请先打开 Antigravity App 并启用 Pier Sidecar 后再试。',
+            409,
+          );
     }
     if (!health.canCreate) {
       throw new PierError(
@@ -108,6 +112,9 @@ export function createAppCreationHandlers(deps: AppCreateDeps) {
         ...(model && { model }),
       });
     } catch (error) {
+      if (error instanceof PierError && error.code === 'create_unavailable') {
+        deps.onBridgeUnavailable?.();
+      }
       const isDeliveryUnknown = error instanceof PierError && error.code === 'delivery_unknown';
       if (!isDeliveryUnknown) {
         await cleanupSavedUploads(saved);

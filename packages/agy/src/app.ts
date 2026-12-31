@@ -55,6 +55,7 @@ import { createAppInputBindingController } from './input-binding/index.ts';
 import {
   APP_READ_ONLY_REASON,
   appDiagnosticCode,
+  createAppBridgeUnavailableError,
   createAppSteerContextStore,
   createSummaryChangeTracker,
   executeAppDetailRead,
@@ -101,7 +102,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       defaultBridgeSocketPath(profile, options.sidecarId),
   );
   const sidecarUploadDir = join(dirname(socketPath), 'uploads');
-  const bridge = options.bridge ?? createAgyAppBridgeClient(socketPath);
+  const bridge = options.bridge ?? createAgyAppBridgeClient(socketPath, { now: options.now });
   // Always mount dynamic create/createModels unless explicitly disabled via allowCreate: false.
   // Bridge availability is probed live on demand so launching Antigravity App after the
   // daemon/broker starts works immediately without a restart.
@@ -153,7 +154,9 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
   const summaryTracker = createSummaryChangeTracker();
   let reconcilingSummary = false;
   let summaryPending = false;
-  const healthTracker = createBridgeHealthTracker(bridge, enableCreate, canonicalPath);
+  const healthTracker = createBridgeHealthTracker(bridge, enableCreate, canonicalPath, {
+    now: options.now,
+  });
   const modelCache = createAppModelCache({
     executable,
     env,
@@ -280,6 +283,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         detailHealthWaitMs: DETAIL_HEALTH_WAIT_MS,
         requireSession,
         probeHealth: () => healthTracker.probe(),
+        resolveReadHealth: (probe, waitMs) => healthTracker.resolveForRead(probe, waitMs),
         checkWriters,
         hydrateOverlay,
         canOverlayOnTail,
@@ -392,6 +396,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
             detailHealthWaitMs: DETAIL_HEALTH_WAIT_MS,
             requireSession,
             probeHealth: () => healthTracker.probe(),
+            resolveReadHealth: (probe, waitMs) => healthTracker.resolveForRead(probe, waitMs),
             checkWriters,
             waitingForSession,
             activityFor,
@@ -438,7 +443,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       await requireSession(nativeId);
       const health = await healthTracker.probe(true);
       if (!health?.canSend) {
-        throw new PierError('session_read_only', APP_READ_ONLY_REASON, 409);
+        throw createAppBridgeUnavailableError(healthTracker.state, 'send');
       }
       const snapshot = await readRecentOrFullSnapshot(profile, nativeId, 2, () =>
         snapshotFor(nativeId),
@@ -465,6 +470,8 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
           hasListeners: () => listeners.size > 0,
           requireSession,
           probeHealth: (force) => healthTracker.probe(force),
+          unavailableSendError: () => createAppBridgeUnavailableError(healthTracker.state, 'send'),
+          onBridgeUnavailable: () => healthTracker.markUnavailable(),
           discoverModels,
           peekSteerContext: steerContexts.peek,
           recordObservedSnapshot: steerContexts.record,
@@ -556,6 +563,8 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       sidecarUploadDir,
       now: options.now,
       probeHealth: (force) => healthTracker.probe(force),
+      unavailableCreateError: () => createAppBridgeUnavailableError(healthTracker.state, 'create'),
+      onBridgeUnavailable: () => healthTracker.markUnavailable(),
       discoverModels,
       createdSessions,
       enqueuePendingTurn,

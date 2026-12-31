@@ -11,7 +11,7 @@ import {
   type TranscriptPage,
   type TurnDelivery,
 } from '@ai-pier/core';
-import { settleHealthWithin, type BridgeHealth } from './app-bridge.ts';
+import type { BridgeHealth, BridgeHealthReadResolution, SidecarHealthState } from './app-bridge.ts';
 import { mergeAppModels } from './app-models.ts';
 import { capturePendingTurnAnchor, isNativeSessionRunning } from './app-overlay.ts';
 import type { AppSteerContext } from './app-send.ts';
@@ -30,6 +30,45 @@ import { attachTailBeforeCursor } from './transcript-tail-reader.ts';
 export const APP_READ_ONLY_REASON =
   '该会话由 Antigravity App 原生管理，启用 Pier Sidecar 后可支持续聊。';
 export const APP_READ_ONLY_ACCESS: Access = { mode: 'read-only', reason: APP_READ_ONLY_REASON };
+export const APP_DISCONNECTED_READ_ONLY_REASON =
+  'Antigravity App Sidecar 连接已断开，当前仅可查看，恢复后将自动解锁续聊。';
+export const APP_DISCONNECTED_READ_ONLY_ACCESS: Access = {
+  mode: 'read-only',
+  reason: APP_DISCONNECTED_READ_ONLY_REASON,
+};
+export const APP_BRIDGE_BUSY_REASON = 'Antigravity App Sidecar 暂时繁忙，请稍后重试。';
+
+export function resolveAppReadAccess(resolution: BridgeHealthReadResolution): Access {
+  if (resolution.health?.canSend) {
+    return { mode: 'reply' };
+  }
+  return resolution.state === 'disconnected'
+    ? APP_DISCONNECTED_READ_ONLY_ACCESS
+    : APP_READ_ONLY_ACCESS;
+}
+
+export function createAppBridgeUnavailableError(
+  state: SidecarHealthState,
+  action: 'send' | 'create',
+): PierError {
+  if (state === 'degraded') {
+    return new PierError('agy_app_bridge_error', APP_BRIDGE_BUSY_REASON, 503);
+  }
+  if (action === 'create') {
+    return new PierError(
+      'create_unavailable',
+      state === 'disconnected'
+        ? 'Antigravity App Sidecar 连接已断开，请确认 Antigravity App 及 Pier Sidecar 正常运行后再试。'
+        : 'Antigravity App Sidecar 桥接未运行，请先打开 Antigravity App 并启用 Pier Sidecar 后再试。',
+      409,
+    );
+  }
+  return new PierError(
+    'session_read_only',
+    state === 'disconnected' ? APP_DISCONNECTED_READ_ONLY_REASON : APP_READ_ONLY_REASON,
+    409,
+  );
+}
 
 export function appDiagnosticCode(error: unknown): string {
   return error instanceof Error && 'code' in error ? String(error.code) : 'unavailable';
@@ -196,6 +235,10 @@ export interface ReadAgyAppProseDetailDeps {
   detailHealthWaitMs: number;
   requireSession: (nativeId: string) => Promise<StoredSession>;
   probeHealth: () => Promise<BridgeHealth | undefined>;
+  resolveReadHealth: (
+    probePromise: Promise<BridgeHealth | undefined>,
+    waitMs: number,
+  ) => Promise<BridgeHealthReadResolution>;
   checkWriters: (
     profile: string,
     nativeIds: readonly string[],
@@ -231,12 +274,12 @@ export async function readAgyAppProseDetail(
     readAgyProseTranscript(deps.profile, nativeId, { recentTurns: readOptions.recentTurns }),
   ]);
   const isRunning = isNativeSessionRunning(session, writers);
-  const [waiting, health] = await Promise.all([
+  const [waiting, healthResolution] = await Promise.all([
     deps.waitingForSession(session, undefined, isRunning),
-    settleHealthWithin(healthPromise, deps.detailHealthWaitMs),
+    deps.resolveReadHealth(healthPromise, deps.detailHealthWaitMs),
   ]);
   const activity = deps.activityFor(session, writers, waiting);
-  const access: Access = health?.canSend ? { mode: 'reply' } : APP_READ_ONLY_ACCESS;
+  const access = resolveAppReadAccess(healthResolution);
   return buildAgyProseDetail({ session, access, activity, prose });
 }
 
@@ -245,6 +288,10 @@ export interface ExecuteAppDetailReadDeps {
   detailHealthWaitMs: number;
   requireSession: (nativeId: string) => Promise<StoredSession>;
   probeHealth: () => Promise<BridgeHealth | undefined>;
+  resolveReadHealth: (
+    probePromise: Promise<BridgeHealth | undefined>,
+    waitMs: number,
+  ) => Promise<BridgeHealthReadResolution>;
   checkWriters: (
     profile: string,
     nativeIds: readonly string[],
@@ -333,8 +380,8 @@ export async function executeAppDetailRead(
   deps.recordSteerContext(nativeId, resolvedSnapshot, totalTurnCount);
 
   if (isObserve && deps.hasListeners()) await deps.reconcileNow(nativeId);
-  const health = await settleHealthWithin(healthPromise, deps.detailHealthWaitMs);
-  const access: Access = health?.canSend ? { mode: 'reply' } : APP_READ_ONLY_ACCESS;
+  const healthResolution = await deps.resolveReadHealth(healthPromise, deps.detailHealthWaitMs);
+  const access = resolveAppReadAccess(healthResolution);
   const knownModels = mergeAppModels(deps.peekModels(), resolvedSnapshot.lastReplyModel).models;
   const replySelection = resolvedSnapshot.lastReplyModel
     ? currentSelection(knownModels, resolvedSnapshot.lastReplyModel)
