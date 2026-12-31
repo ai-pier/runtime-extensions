@@ -320,7 +320,8 @@ export function createHistory({
       selection && !('observe' in selection) ? selection.bypassCache === true : false;
     const session = await resolveStoredOrRpcSession(nativeId);
     const entry = managed.get(nativeId);
-    const allowFastTail = !entry?.forked && !entry?.activeTurn;
+    const allowFastTail =
+      !entry?.forked && !entry?.activeTurn && !entry?.terminalFailureNotices.size;
     const writersPromise = checkWriters(
       profile,
       [nativeId],

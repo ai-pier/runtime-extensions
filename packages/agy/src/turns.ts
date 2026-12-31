@@ -327,7 +327,12 @@ export function applySubmittedRequestIds(
   snapshot: TranscriptSnapshot,
   isFullReplay = false,
 ): TranscriptSnapshot {
-  if (!entry?.submittedTurns.size && !entry?.activeTurn && !entry?.terminalOverrides.size) {
+  if (
+    !entry?.submittedTurns.size &&
+    !entry?.activeTurn &&
+    !entry?.terminalOverrides.size &&
+    !entry?.terminalFailureNotices.size
+  ) {
     return snapshot;
   }
 
@@ -341,9 +346,38 @@ export function applySubmittedRequestIds(
   // streamed sourceMessageId so EventStore anchoring and canonicalMessage() reconcile seamlessly.
   const activeRangeIdx = reconcileSubmittedTurns(entry, messages, ranges, true, isFullReplay);
 
-  if (entry.terminalOverrides.size) {
+  if (entry.terminalOverrides.size || entry.terminalFailureNotices.size) {
     let rehashed = false;
-    for (const range of ranges) {
+    for (let idx = 0; idx < ranges.length; idx++) {
+      const range = ranges[idx];
+      const hasPersistedError = messages
+        .slice(range.start, range.end)
+        .some(
+          (m) =>
+            m.nativeType === 'errorMessage' ||
+            (m.presentation?.kind === 'notice' && m.presentation.status === 'failed'),
+        );
+      if (hasPersistedError) {
+        entry.terminalFailureNotices.delete(range.id);
+      } else {
+        const failureNotice = entry.terminalFailureNotices.get(range.id);
+        if (failureNotice) {
+          const insertAt = range.end;
+          messages.splice(insertAt, 0, failureNotice);
+          range.end += 1;
+          for (let j = idx + 1; j < ranges.length; j++) {
+            ranges[j].start += 1;
+            ranges[j].end += 1;
+          }
+          range.status = 'failed';
+          const noticeDigest = createHash('sha256')
+            .update(JSON.stringify(failureNotice.presentation))
+            .digest('base64url')
+            .slice(0, 12);
+          range.revision = `${range.revision}:rpc-error:${noticeDigest}`;
+          rehashed = true;
+        }
+      }
       const override = entry.terminalOverrides.get(range.id);
       if (!override) continue;
       if (range.status === 'failed' || range.status === 'interrupted') {

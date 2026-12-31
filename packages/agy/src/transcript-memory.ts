@@ -53,7 +53,8 @@ export function estimateMessageBytes(message: Message, hasExternalToolBody: bool
     } else if (message.presentation.kind === 'notice') {
       bytes +=
         estimateStringBytes(message.presentation.title) +
-        estimateUnknownBytes(message.presentation.detail);
+        estimateUnknownBytes(message.presentation.detail) +
+        estimateUnknownBytes(message.presentation.links);
     }
   }
   return bytes;
