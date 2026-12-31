@@ -7,6 +7,22 @@ import {
 } from './store.ts';
 import type { SavedUpload } from './app-input.ts';
 import {
+  DEFAULT_ACTIVE_PENDING_TTL_MS,
+  DEFAULT_IDLE_PENDING_GRACE_MS,
+  DEFAULT_MAX_ACTIVE_PENDING_TTL_MS,
+  DEFAULT_MAX_PENDING_TURNS,
+  appendProvisionalPendingTurns,
+  canOverlayOnTailForState,
+  earliestAnchorTurnNumber,
+  evaluatePendingRetention,
+  findOverlayImageInState,
+  hardExpirationBeforeReconcile,
+  uploadsFromBindingRecord,
+  type PendingExpirationReason,
+  type PendingRetentionPolicy,
+} from './app-overlay-policy.ts';
+import { hasNativeUndeliveredUserMessages } from './app-undelivered-inbox.ts';
+import {
   assignGroupSourceMessageId,
   capturePendingTurnAnchor,
   collectUserInputGroups,
@@ -14,17 +30,18 @@ import {
   ensureImageAssetIndexLoaded,
   loadSessionInputBindings,
   reconcileOverlayGroups,
-  resolveUploadImageKey,
   type BindingResolutionUpdate,
-  type InputBindingRecord,
   type StagedBindingCandidate,
 } from './input-binding/index.ts';
 
-export { capturePendingTurnAnchor };
+export {
+  capturePendingTurnAnchor,
+  DEFAULT_ACTIVE_PENDING_TTL_MS,
+  DEFAULT_IDLE_PENDING_GRACE_MS,
+  DEFAULT_MAX_ACTIVE_PENDING_TTL_MS,
+  DEFAULT_MAX_PENDING_TURNS,
+};
 
-export const DEFAULT_MAX_PENDING_TURNS = 32;
-export const DEFAULT_ACTIVE_PENDING_TTL_MS = 10 * 60_000;
-export const DEFAULT_IDLE_PENDING_GRACE_MS = 60_000;
 const MAX_TRACKED_RANGES = 512;
 
 export interface PendingTurnAnchor {
@@ -73,8 +90,10 @@ export interface SessionOverlay {
 export interface AppOverlayOptions {
   now?: () => number;
   activeTtlMs?: number;
+  maxActiveTtlMs?: number;
   idleGraceMs?: number;
   maxPendingTurns?: number;
+  hasUndeliveredUserMessages?: (nativeId: string) => boolean;
   onError?: (stage: string, error: unknown) => void;
 }
 
@@ -113,25 +132,46 @@ function trimBoundedMap<K, V>(map: Map<K, V>, maxSize: number) {
   }
 }
 
-function uploadsFromRecord(record: InputBindingRecord): SavedUpload[] {
-  return record.attachments.map((att) => ({
-    path: att.path,
-    name: att.name,
-    mediaType: att.mediaType,
-    assetId: att.assetId,
-    ordinal: att.ordinal,
-    ...(att.uploadId && { uploadId: att.uploadId }),
-    ...(att.size !== undefined && { size: att.size }),
-    ...(att.sha256 && { sha256: att.sha256 }),
-  }));
-}
-
 export function createAppOverlay(profile: string, options: AppOverlayOptions = {}) {
   const now = options.now ?? Date.now;
   const activeTtlMs = options.activeTtlMs ?? DEFAULT_ACTIVE_PENDING_TTL_MS;
+  const maxActiveTtlMs = Math.max(
+    activeTtlMs,
+    options.maxActiveTtlMs ?? DEFAULT_MAX_ACTIVE_PENDING_TTL_MS,
+  );
   const idleGraceMs = options.idleGraceMs ?? DEFAULT_IDLE_PENDING_GRACE_MS;
   const maxPendingTurns = options.maxPendingTurns ?? DEFAULT_MAX_PENDING_TURNS;
+  const retentionPolicy: PendingRetentionPolicy = { activeTtlMs, maxActiveTtlMs, idleGraceMs };
+  const checkUndelivered =
+    options.hasUndeliveredUserMessages ??
+    ((nativeId: string) =>
+      hasNativeUndeliveredUserMessages(profile, nativeId, { onError: options.onError }));
   const overlays = new Map<string, SessionOverlay>();
+
+  function makeUndeliveredResolver(nativeId: string, override?: boolean): () => boolean {
+    let resolved: boolean | undefined = override;
+    return () => {
+      if (resolved === undefined) resolved = checkUndelivered(nativeId);
+      return resolved;
+    };
+  }
+
+  function recordExpiredPending(
+    overlay: SessionOverlay,
+    pending: PendingTurn,
+    reason: PendingExpirationReason,
+    updates: BindingResolutionUpdate[],
+  ): void {
+    if (!pending.requestId) return;
+    overlay.ambiguousRequests.add(pending.requestId);
+    trimBoundedSet(overlay.ambiguousRequests, MAX_TRACKED_RANGES);
+    updates.push({
+      requestId: pending.requestId,
+      state: 'ambiguous',
+      proofKind: 'none',
+      ambiguityReason: reason,
+    });
+  }
 
   function getOverlay(nativeId: string): SessionOverlay {
     let overlay = overlays.get(nativeId);
@@ -194,7 +234,10 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
    * point lookups across restarts or fresh instances restore `sourceMessageId`
    * and reconcile accepted/staged bindings without relying on RAM or `list()`.
    */
-  async function hydrateOverlay(nativeId: string): Promise<void> {
+  async function hydrateOverlay(
+    nativeId: string,
+    hydrateOptions?: { hasUndeliveredUserMessages?: boolean },
+  ): Promise<void> {
     const [records] = await Promise.all([
       loadSessionInputBindings(profile, nativeId),
       ensureImageAssetIndexLoaded(profile, nativeId),
@@ -202,6 +245,10 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
     if (!records.length) return;
     const overlay = getOverlay(nativeId);
     const currentNow = now();
+    const resolveUndelivered = makeUndeliveredResolver(
+      nativeId,
+      hydrateOptions?.hasUndeliveredUserMessages,
+    );
     for (const record of records) {
       if (record.state === 'bound' && record.nativeGroupId) {
         overlay.submittedRequests.set(record.nativeGroupId, record.requestId);
@@ -223,7 +270,9 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
         trimBoundedSet(overlay.ambiguousRequests, MAX_TRACKED_RANGES);
         continue;
       }
-      if (currentNow - record.createdAtMs >= activeTtlMs) continue;
+      const ageMs = currentNow - record.createdAtMs;
+      if (ageMs >= maxActiveTtlMs) continue;
+      if (ageMs >= activeTtlMs && !resolveUndelivered()) continue;
       if (hasRequestAlreadySettled(overlay, record.requestId)) continue;
       if (record.state === 'accepted') {
         overlay.stagedBindings.delete(record.requestId);
@@ -241,7 +290,7 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
             requestId: record.requestId,
             ...(record.nativeGroupId && { nativeGroupId: record.nativeGroupId }),
             text: record.pendingText ?? '',
-            uploadedImages: uploadsFromRecord(record),
+            uploadedImages: uploadsFromBindingRecord(record),
             startedAt: record.startedAt,
             createdAtMs: record.createdAtMs,
           });
@@ -262,7 +311,7 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
             }),
             ...(record.baseAnchor && { baseAnchor: record.baseAnchor }),
             text: record.pendingText ?? '',
-            uploadedImages: uploadsFromRecord(record),
+            uploadedImages: uploadsFromBindingRecord(record),
             ...(record.nativeGroupId && { nativeGroupId: record.nativeGroupId }),
           });
         }
@@ -270,44 +319,28 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
     }
   }
 
-  function prunePendingTurns(nativeId: string, isRunning?: boolean): PendingTurn[] {
+  function prunePendingTurns(
+    nativeId: string,
+    isRunning?: boolean,
+    hasUndeliveredUserMessages?: boolean,
+  ): PendingTurn[] {
     const overlay = overlays.get(nativeId);
     if (!overlay?.pendingTurns.length) return [];
     const currentNow = now();
+    const resolveUndelivered = makeUndeliveredResolver(nativeId, hasUndeliveredUserMessages);
     const kept: PendingTurn[] = [];
     const expiredUpdates: BindingResolutionUpdate[] = [];
-    const recordExpired = (pending: PendingTurn, reason: string) => {
-      if (!pending.requestId) return;
-      overlay.ambiguousRequests.add(pending.requestId);
-      trimBoundedSet(overlay.ambiguousRequests, MAX_TRACKED_RANGES);
-      expiredUpdates.push({
-        requestId: pending.requestId,
-        state: 'ambiguous',
-        proofKind: 'none',
-        ambiguityReason: reason,
-      });
-    };
     for (const pending of overlay.pendingTurns) {
-      if (currentNow - pending.createdAtMs >= activeTtlMs) {
-        recordExpired(pending, 'active_ttl_expired');
-        continue;
-      }
-      if (isRunning === true) {
-        pending.idleSinceMs = undefined;
-        kept.push(pending);
-        continue;
-      }
-      if (isRunning === false) {
-        if (pending.idleSinceMs === undefined) pending.idleSinceMs = currentNow;
-        if (currentNow - pending.idleSinceMs >= idleGraceMs) {
-          recordExpired(pending, 'idle_grace_expired');
-          continue;
-        }
-        kept.push(pending);
-        continue;
-      }
-      if (pending.idleSinceMs !== undefined && currentNow - pending.idleSinceMs >= idleGraceMs) {
-        recordExpired(pending, 'idle_grace_expired');
+      const decision = evaluatePendingRetention(
+        pending,
+        currentNow,
+        isRunning,
+        retentionPolicy,
+        resolveUndelivered,
+        true,
+      );
+      if (!decision.keep) {
+        recordExpiredPending(overlay, pending, decision.reason, expiredUpdates);
         continue;
       }
       kept.push(pending);
@@ -315,6 +348,34 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
     overlay.pendingTurns = kept;
     if (expiredUpdates.length) persistResolutions(nativeId, expiredUpdates);
     return kept;
+  }
+
+  function peekHasActivePendingTurn(
+    nativeId: string,
+    isRunning?: boolean,
+    hasUndeliveredUserMessages?: boolean,
+  ): boolean {
+    const overlay = overlays.get(nativeId);
+    if (!overlay?.pendingTurns.length) return false;
+    const currentNow = now();
+    const resolveUndelivered = makeUndeliveredResolver(nativeId, hasUndeliveredUserMessages);
+    for (const pending of overlay.pendingTurns) {
+      const decision = evaluatePendingRetention(
+        pending,
+        currentNow,
+        isRunning,
+        retentionPolicy,
+        resolveUndelivered,
+        false,
+      );
+      if (decision.keep) return true;
+    }
+    return false;
+  }
+
+  function hasPendingOverlayWork(nativeId: string): boolean {
+    const overlay = overlays.get(nativeId);
+    return Boolean(overlay && (overlay.pendingTurns.length > 0 || overlay.stagedBindings.size > 0));
   }
 
   function activityFor(
@@ -353,7 +414,7 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
   function applyOverlay(
     nativeId: string,
     snapshot: TranscriptSnapshot,
-    applyOptions?: { isRunning?: boolean },
+    applyOptions?: { isRunning?: boolean; hasUndeliveredUserMessages?: boolean },
   ): TranscriptSnapshot {
     const overlay = overlays.get(nativeId);
     if (
@@ -370,10 +431,21 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
     const images = new Map(snapshot.images);
 
     const groups = collectUserInputGroups(messages, ranges);
-    const activePending = prunePendingTurns(nativeId, applyOptions?.isRunning);
+    const currentNow = now();
+    const resolutionUpdates: BindingResolutionUpdate[] = [];
+    const reconcilablePending: PendingTurn[] = [];
+    for (const pending of overlay.pendingTurns) {
+      const hardReason = hardExpirationBeforeReconcile(pending, currentNow, retentionPolicy);
+      if (hardReason) {
+        recordExpiredPending(overlay, pending, hardReason, resolutionUpdates);
+        continue;
+      }
+      reconcilablePending.push(pending);
+    }
+    overlay.pendingTurns = reconcilablePending;
     const stagedList = [...overlay.stagedBindings.values()];
 
-    if (activePending.length || stagedList.length) {
+    if (reconcilablePending.length || stagedList.length) {
       const claimedInputs = new Set<string>([
         ...overlay.settledInputs,
         ...overlay.submittedRequests.keys(),
@@ -384,7 +456,7 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
         messages,
         ranges,
         groups,
-        activePending,
+        activePending: reconcilablePending,
         stagedBindings: stagedList,
         claimedInputs,
       });
@@ -404,8 +476,10 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
         trimBoundedSet(overlay.ambiguousRequests, MAX_TRACKED_RANGES);
       }
       overlay.pendingTurns = reconciled.remainingPending;
-      persistResolutions(nativeId, reconciled.resolvedUpdates);
+      resolutionUpdates.push(...reconciled.resolvedUpdates);
     }
+    if (resolutionUpdates.length) persistResolutions(nativeId, resolutionUpdates);
+    prunePendingTurns(nativeId, applyOptions?.isRunning, applyOptions?.hasUndeliveredUserMessages);
 
     if (overlay.submittedRequests.size) {
       for (const group of groups) {
@@ -415,58 +489,14 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
       }
     }
 
-    for (const pending of overlay.pendingTurns) {
-      const start = messages.length;
-      const sourceMessageId = pending.requestId ?? `${pending.turnId}-user`;
-      if (pending.text.trim() || !pending.uploadedImages.length) {
-        messages.push({
-          id: `${pending.turnId}/user`,
-          turnId: pending.turnId,
-          sourceMessageId,
-          nativeType: 'userMessage',
-          role: 'user',
-          text: pending.text,
-          at: pending.startedAt,
-          provisional: true,
-        });
-      }
-      pending.uploadedImages.forEach((img, imgIndex) => {
-        const key = resolveUploadImageKey(profile, nativeId, img);
-        images.set(key, {
-          key,
-          name: img.name,
-          mediaType: img.mediaType,
-          path: img.path,
-        });
-        messages.push({
-          id: `${pending.turnId}/image-${imgIndex}`,
-          turnId: pending.turnId,
-          sourceMessageId,
-          nativeType: 'userImage',
-          role: 'user',
-          text: img.name,
-          at: pending.startedAt,
-          provisional: true,
-          presentation: {
-            kind: 'attachment',
-            mediaType: img.mediaType,
-            name: img.name,
-            imageKey: key,
-            imageSource: 'input',
-          },
-        });
-      });
-      const prevRev = ranges.length ? ranges[ranges.length - 1].revision : '';
-      ranges.push({
-        id: pending.turnId,
-        start,
-        end: messages.length,
-        status: 'running',
-        startedAt: pending.startedAt,
-        revision: `pending:${pending.turnId}:${messages.length}`,
-        previousRevision: prevRev,
-      });
-    }
+    appendProvisionalPendingTurns(
+      profile,
+      nativeId,
+      overlay.pendingTurns,
+      messages,
+      ranges,
+      images,
+    );
 
     return {
       ...snapshot,
@@ -479,9 +509,17 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
 
   async function snapshotFor(
     nativeId: string,
-    applyOptions?: { isRunning?: boolean; bypassCache?: boolean },
+    applyOptions?: {
+      isRunning?: boolean;
+      bypassCache?: boolean;
+      hasUndeliveredUserMessages?: boolean;
+    },
   ): Promise<TranscriptSnapshot> {
-    await hydrateOverlay(nativeId);
+    await hydrateOverlay(nativeId, {
+      ...(applyOptions?.hasUndeliveredUserMessages !== undefined && {
+        hasUndeliveredUserMessages: applyOptions.hasUndeliveredUserMessages,
+      }),
+    });
     const base =
       (await readTranscriptSnapshot(profile, nativeId, {
         ...(applyOptions?.bypassCache && { bypassCache: true }),
@@ -489,41 +527,46 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
     return applyOverlay(nativeId, base, applyOptions);
   }
 
-  function hasActivePendingTurn(nativeId: string, isRunning?: boolean): boolean {
-    return prunePendingTurns(nativeId, isRunning).length > 0;
+  function hasActivePendingTurn(
+    nativeId: string,
+    isRunning?: boolean,
+    hasUndeliveredUserMessages?: boolean,
+  ): boolean {
+    return prunePendingTurns(nativeId, isRunning, hasUndeliveredUserMessages).length > 0;
   }
 
-  function canOverlayOnTail(nativeId: string, hasEarlier: boolean): boolean {
+  function earliestPendingAnchorTurnNumber(nativeId: string): number | undefined {
+    const overlay = overlays.get(nativeId);
+    if (!overlay) return undefined;
+    return earliestAnchorTurnNumber(overlay.pendingTurns, overlay.stagedBindings.values());
+  }
+
+  function canOverlayOnTail(
+    nativeId: string,
+    hasEarlier: boolean,
+    firstTailTurnId?: string,
+  ): boolean {
     if (!hasEarlier) return true;
     const overlay = overlays.get(nativeId);
     if (!overlay) return true;
-    for (const pending of overlay.pendingTurns) {
-      if (!pending.baseAnchor && pending.baseTurnCount > 0) return false;
-    }
-    for (const staged of overlay.stagedBindings.values()) {
-      if (!staged.baseAnchor && staged.baseTurnCount > 0) return false;
-    }
-    return true;
+    return canOverlayOnTailForState(
+      overlay.pendingTurns,
+      overlay.stagedBindings,
+      hasEarlier,
+      firstTailTurnId,
+    );
   }
 
   function findOverlayImage(nativeId: string, key: string): StoredImage | undefined {
     const overlay = overlays.get(nativeId);
     if (!overlay) return undefined;
-    for (const pending of overlay.pendingTurns) {
-      for (const img of pending.uploadedImages) {
-        if (resolveUploadImageKey(profile, nativeId, img) === key) {
-          return { key, name: img.name, mediaType: img.mediaType, path: img.path };
-        }
-      }
-    }
-    for (const staged of overlay.stagedBindings.values()) {
-      for (const img of staged.uploadedImages) {
-        if (resolveUploadImageKey(profile, nativeId, img) === key) {
-          return { key, name: img.name, mediaType: img.mediaType, path: img.path };
-        }
-      }
-    }
-    return undefined;
+    return findOverlayImageInState(
+      profile,
+      nativeId,
+      key,
+      overlay.pendingTurns,
+      overlay.stagedBindings.values(),
+    );
   }
 
   return {
@@ -533,6 +576,9 @@ export function createAppOverlay(profile: string, options: AppOverlayOptions = {
     enqueuePendingTurn,
     hydrateOverlay,
     hasActivePendingTurn,
+    peekHasActivePendingTurn,
+    hasPendingOverlayWork,
+    earliestPendingAnchorTurnNumber,
     canOverlayOnTail,
     findOverlayImage,
     applyOverlay,

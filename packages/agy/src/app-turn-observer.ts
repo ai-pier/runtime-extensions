@@ -50,6 +50,8 @@ export interface AppTurnObserverDeps {
   ) => Promise<ActivityWaitItem[]>;
   hydrateOverlay?: (nativeId: string) => Promise<void>;
   hasActivePendingTurn: (nativeId: string, isRunning?: boolean) => boolean;
+  earliestPendingAnchorTurnNumber?: (nativeId: string) => number | undefined;
+  canOverlayOnTail?: (nativeId: string, hasEarlier: boolean, firstTailTurnId?: string) => boolean;
   applyOverlay: (
     nativeId: string,
     snapshot: TranscriptSnapshot,
@@ -158,13 +160,21 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
           let isFullTranscript = !tailResult?.hasEarlier;
           if (tailResult?.hasEarlier) {
             const watermark = lifecycle.getWatermarkTurnNumber(nativeId);
+            const minAnchorNum = deps.earliestPendingAnchorTurnNumber?.(nativeId);
+            const requiredFloor =
+              watermark !== undefined && minAnchorNum !== undefined
+                ? Math.min(watermark, minAnchorNum)
+                : (watermark ?? minAnchorNum);
             const firstDiskRange = tailResult.snapshot.ranges.find(
               (range) => !isPendingTurnId(range.id),
             );
             const firstTurnNum = firstDiskRange ? parseTurnNumber(firstDiskRange.id) : undefined;
+            const tailCoveredForOverlay =
+              deps.canOverlayOnTail?.(nativeId, tailResult.hasEarlier, firstDiskRange?.id) ?? true;
             if (
-              watermark !== undefined &&
-              (firstTurnNum === undefined || firstTurnNum > watermark)
+              !tailCoveredForOverlay ||
+              (requiredFloor !== undefined &&
+                (firstTurnNum === undefined || firstTurnNum > requiredFloor))
             ) {
               rawSnapshot = undefined;
             }

@@ -298,7 +298,7 @@ export interface ExecuteAppDetailReadDeps {
     options?: { fresh?: boolean },
   ) => Promise<Set<string>>;
   hydrateOverlay: (nativeId: string) => Promise<void>;
-  canOverlayOnTail: (nativeId: string, hasEarlier: boolean) => boolean;
+  canOverlayOnTail: (nativeId: string, hasEarlier: boolean, firstTailTurnId?: string) => boolean;
   waitingForSession: (
     session: StoredSession,
     activeChildren?: readonly ActiveChildSummary[],
@@ -357,9 +357,17 @@ export async function executeAppDetailRead(
     observeTailPromise,
     deps.waitingForSession(session, undefined, isRunning),
   ]);
-  const tail = rawTail && deps.canOverlayOnTail(nativeId, rawTail.hasEarlier) ? rawTail : undefined;
+  const tail =
+    rawTail && deps.canOverlayOnTail(nativeId, rawTail.hasEarlier, rawTail.snapshot.ranges[0]?.id)
+      ? rawTail
+      : undefined;
   const observeTail =
-    rawObserveTail && deps.canOverlayOnTail(nativeId, rawObserveTail.prefixTurns.length > 0)
+    rawObserveTail &&
+    deps.canOverlayOnTail(
+      nativeId,
+      rawObserveTail.prefixTurns.length > 0,
+      rawObserveTail.tailSnapshot.ranges[0]?.id,
+    )
       ? rawObserveTail
       : undefined;
   const {

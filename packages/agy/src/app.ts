@@ -43,7 +43,11 @@ import {
   type TranscriptSnapshot,
 } from './store.ts';
 import { groupChildrenByParent, resolveSessionWaitItems } from './wait-tracker.ts';
-import { readRecentOrFullSnapshot, withResolvedTailCursor } from './transcript-tail-reader.ts';
+import {
+  readRecentOrFullSnapshot,
+  readTranscriptTailWindow,
+  withResolvedTailCursor,
+} from './transcript-tail-reader.ts';
 import { resolveFastOrFullToolBody } from './transcript-observe-reader.ts';
 import { observeAgyFiles } from './watch.ts';
 import { createAppModelCache, mergeAppModels } from './app-models.ts';
@@ -136,6 +140,9 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     enqueuePendingTurn,
     hydrateOverlay,
     hasActivePendingTurn,
+    peekHasActivePendingTurn,
+    hasPendingOverlayWork,
+    earliestPendingAnchorTurnNumber,
     canOverlayOnTail,
     findOverlayImage,
     applyOverlay,
@@ -193,6 +200,8 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     waitingForSession,
     hydrateOverlay,
     hasActivePendingTurn,
+    earliestPendingAnchorTurnNumber,
+    canOverlayOnTail,
     applyOverlay,
     activityFor,
     onError: (stage, error) => diagnostics.publish({ stage, code: diagnosticCode(error) }),
@@ -217,7 +226,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     // resurrect historical zombie tasks across idle chats. Rely on DB state,
     // overlay pendingTurns, and transcript-newer-than-summary staleness detection.
     return resolveSessionWaitItems(profile, session, {
-      hasManagedActiveTurn: hasActivePendingTurn(session.nativeId, isRunning),
+      hasManagedActiveTurn: peekHasActivePendingTurn(session.nativeId, isRunning),
       ...(activeChildren !== undefined && { activeChildren }),
       onError: (stage, error) => diagnostics.publish({ stage, code: diagnosticCode(error) }),
     });
@@ -303,11 +312,12 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
 
   async function settlePendingOverlay(nativeId: string, isRunning: boolean): Promise<void> {
     await hydrateOverlay(nativeId);
-    if (!hasActivePendingTurn(nativeId, isRunning)) return;
+    if (!hasPendingOverlayWork(nativeId)) return;
+    const tail = await readTranscriptTailWindow(profile, nativeId, { recentTurns: 4 });
     const base =
-      (await readRecentOrFullSnapshot(profile, nativeId, 4, () =>
-        readTranscriptSnapshot(profile, nativeId),
-      )) ?? emptySnapshot();
+      tail && canOverlayOnTail(nativeId, tail.hasEarlier, tail.snapshot.ranges[0]?.id)
+        ? tail.snapshot
+        : ((await readTranscriptSnapshot(profile, nativeId)) ?? emptySnapshot());
     applyOverlay(nativeId, base, { isRunning });
   }
 
