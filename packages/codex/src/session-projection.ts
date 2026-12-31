@@ -290,11 +290,9 @@ export function createCodexSessionProjection(deps: SessionProjectionDeps): Codex
     review: interactions.review,
     methods: {
       async lookup(nativeId) {
-        return (
-          await activity.sessions([
-            await readThread(await lifecycle.readRpcFor(nativeId), nativeId, thread, false),
-          ])
-        )[0];
+        return activity.session(
+          await readThread(await lifecycle.readRpcFor(nativeId), nativeId, thread, false),
+        );
       },
       inspectApprovals: (id) => interactions.review(id),
       async decideApproval(id, key, decision) {

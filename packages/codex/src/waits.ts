@@ -43,7 +43,10 @@ const INACTIVE_STATUSES = new Set([
   'errored',
   'error',
   'failed',
+  'interrupted',
+  'shutdown',
   'not_found',
+  'notfound',
   'closed',
   'cancelled',
   'canceled',
@@ -51,6 +54,8 @@ const INACTIVE_STATUSES = new Set([
 
 const ACTIVE_STATUSES = new Set([
   'pending',
+  'pending_init',
+  'pendinginit',
   'initializing',
   'init',
   'running',
@@ -92,10 +97,8 @@ function idList(value: unknown): string[] {
 }
 
 function normalizeTool(raw: unknown): CollabKind {
-  const tool =
-    stringField(raw)
-      ?.toLowerCase()
-      .replace(/[-_\s]+/g, '') ?? '';
+  const rawTool = stringField(raw)?.toLowerCase() ?? '';
+  const tool = rawTool.replace(/^collaboration(?:__|[:./])/, '').replace(/[-_\s]+/g, '');
   if (tool === 'spawnagent' || tool === 'spawn') return 'spawn';
   if (tool === 'wait' || tool === 'waitagent') return 'wait';
   if (tool === 'closeagent' || tool === 'close') return 'close';
@@ -105,19 +108,24 @@ function normalizeTool(raw: unknown): CollabKind {
   return 'other';
 }
 
+function isCollabItemType(type: string): boolean {
+  const lower = type.toLowerCase();
+  return lower === 'collabagenttoolcall' || lower === 'collab_agent_tool_call';
+}
+
 function clip(value: string, max = 120): string {
   const trimmed = value.trim().replace(/\s+/g, ' ');
   return trimmed.length > max ? trimmed.slice(0, max - 1) + '…' : trimmed;
 }
 
 /** Extract collab calls from app-server turn items (camelCase or snake_case). */
-export function collabCallsFromItems(items: readonly unknown[]): CollabCall[] {
+export function collabCallsFromItems(items: readonly unknown[], fallbackAt?: string): CollabCall[] {
   const calls: CollabCall[] = [];
   for (const rawItem of items) {
     const item = record(rawItem);
     const type = stringField(item.type) ?? '';
-    if (type === 'collabAgentToolCall' || type === 'collab_agent_tool_call') {
-      calls.push(collabCallFromCollabItem(item));
+    if (isCollabItemType(type)) {
+      calls.push(collabCallFromCollabItem(item, fallbackAt));
       continue;
     }
     // Legacy rollout projection emits raw function calls as dynamicToolCall.
@@ -126,7 +134,7 @@ export function collabCallsFromItems(items: readonly unknown[]): CollabCall[] {
     if (type === 'dynamicToolCall' || type === 'functionCall' || type === 'function_call') {
       const tool = stringField(item.tool) ?? stringField(item.name);
       if (tool && COLLAB_TOOL_NAMES.has(normalizeTool(tool))) {
-        calls.push(collabCallFromGenericItem(item, tool));
+        calls.push(collabCallFromGenericItem(item, tool, fallbackAt));
       }
     }
   }
@@ -142,7 +150,7 @@ const COLLAB_TOOL_NAMES = new Set<CollabKind>([
   'interrupt',
 ]);
 
-function collabCallFromCollabItem(item: Record<string, unknown>): CollabCall {
+function collabCallFromCollabItem(item: Record<string, unknown>, fallbackAt?: string): CollabCall {
   const args = record(item.arguments);
   const agents = item.agentsStates ?? item.agents_states;
   const receiver = idList(item.receiverThreadIds ?? item.receiver_thread_ids);
@@ -162,7 +170,9 @@ function collabCallFromCollabItem(item: Record<string, unknown>): CollabCall {
     at:
       stringField(item.startedAt) ??
       stringField(item.completedAt) ??
-      (typeof item.startedAtMs === 'number' ? new Date(item.startedAtMs).toISOString() : undefined),
+      (typeof item.startedAtMs === 'number'
+        ? new Date(item.startedAtMs).toISOString()
+        : fallbackAt),
     receiverThreadIds: receiver,
     ...(agentId && { agentId }),
     ...(label && { label: clip(label) }),
@@ -170,7 +180,11 @@ function collabCallFromCollabItem(item: Record<string, unknown>): CollabCall {
   };
 }
 
-function collabCallFromGenericItem(item: Record<string, unknown>, tool: string): CollabCall {
+function collabCallFromGenericItem(
+  item: Record<string, unknown>,
+  tool: string,
+  fallbackAt?: string,
+): CollabCall {
   const rawArgs = item.arguments ?? item.args ?? item.input;
   const args = record(typeof rawArgs === 'string' ? parseJson(rawArgs) : rawArgs);
   const receiver = idList(
@@ -184,7 +198,7 @@ function collabCallFromGenericItem(item: Record<string, unknown>, tool: string):
   const label = stringField(args.taskName) ?? stringField(args.task_name) ?? stringField(args.name);
   const at =
     stringField(item.startedAt) ??
-    (typeof item.startedAtMs === 'number' ? new Date(item.startedAtMs).toISOString() : undefined);
+    (typeof item.startedAtMs === 'number' ? new Date(item.startedAtMs).toISOString() : fallbackAt);
   return {
     tool,
     status: stringField(item.status),
@@ -201,9 +215,10 @@ export function collabCallsFromRolloutRows(rows: readonly unknown[]): CollabCall
   const calls: CollabCall[] = [];
   for (const row of rows) {
     const frame = record(row);
+    const frameAt = stringField(frame.timestamp);
     const payload = record(frame.payload);
     const candidates: unknown[] = [];
-    if (stringField(payload.type)?.includes('collab')) candidates.push(payload);
+    if (stringField(payload.type)?.toLowerCase().includes('collab')) candidates.push(payload);
     if (payload.item) candidates.push(payload.item);
     // Legacy rollout records collab tools as ordinary response_item function calls.
     if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
@@ -213,21 +228,36 @@ export function collabCallsFromRolloutRows(rows: readonly unknown[]): CollabCall
     for (const candidate of candidates) {
       const item = record(candidate);
       const type = stringField(item.type) ?? '';
-      if (type.includes('collab')) {
-        calls.push(...collabCallsFromItems([item]));
+      if (type.toLowerCase().includes('collab')) {
+        calls.push(...collabCallsFromItems([item], frameAt));
         continue;
       }
       if (type === 'function_call' || type === 'custom_tool_call') {
-        calls.push(...collabCallsFromItems([item]));
+        calls.push(...collabCallsFromItems([item], frameAt));
       }
     }
   }
   return calls;
 }
 
+function extractAgentStateStatus(value: unknown): string | undefined {
+  if (typeof value === 'string') return stringField(value)?.toLowerCase();
+  const state = record(value);
+  const direct = stringField(state.status) ?? stringField(state.state);
+  if (direct) return direct.toLowerCase();
+  // Raw rollout JSONL serializes Rust AgentStatus enums as externally tagged
+  // single-key objects (e.g. `{ completed: "..." }`, `{ errored: "..." }`).
+  const keys = Object.keys(state);
+  if (keys.length === 1) {
+    const tag = keys[0].toLowerCase();
+    if (INACTIVE_STATUSES.has(tag) || ACTIVE_STATUSES.has(tag)) return tag;
+  }
+  return undefined;
+}
+
 function mergeAgentStates(threads: Map<string, ThreadState>, agentsStates: unknown) {
   if (!agentsStates) return;
-  const entries: Array<[string, Record<string, unknown>]> = [];
+  const entries: Array<[string, unknown]> = [];
   if (Array.isArray(agentsStates)) {
     for (const entry of agentsStates) {
       const r = record(entry);
@@ -237,16 +267,21 @@ function mergeAgentStates(threads: Map<string, ThreadState>, agentsStates: unkno
   } else {
     const map = record(agentsStates);
     for (const [id, value] of Object.entries(map)) {
-      if (value && typeof value === 'object') entries.push([id, record(value)]);
+      if (typeof value === 'string' || (value && typeof value === 'object')) {
+        entries.push([id, value]);
+      }
     }
   }
-  for (const [id, state] of entries) {
+  for (const [id, rawState] of entries) {
     const thread = threads.get(id) ?? { id, closed: false, waited: false, waitOpen: false };
-    const status = stringField(state.status) ?? stringField(state.state);
-    if (status) thread.status = status.toLowerCase();
-    const name =
-      stringField(state.name) ?? stringField(state.agentName) ?? stringField(state.displayName);
-    if (name && !thread.label) thread.label = clip(name);
+    const status = extractAgentStateStatus(rawState);
+    if (status) thread.status = status;
+    if (rawState && typeof rawState === 'object') {
+      const state = record(rawState);
+      const name =
+        stringField(state.name) ?? stringField(state.agentName) ?? stringField(state.displayName);
+      if (name && !thread.label) thread.label = clip(name);
+    }
     threads.set(id, thread);
   }
 }
