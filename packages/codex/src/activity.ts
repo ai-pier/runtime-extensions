@@ -51,7 +51,7 @@ interface TailScan {
 function tailScan(raw: string): TailScan {
   // Ignore a partial final record and tool completions attributed to an older turn.
   const rows = raw.slice(0, raw.lastIndexOf('\n') + 1).split('\n');
-  const frames: unknown[] = [];
+  let openFrames: unknown[] = [];
   let lifecycle: TailFact | undefined;
   let continuation: TailFact | undefined;
   for (const row of rows) {
@@ -61,40 +61,61 @@ function tailScan(raw: string): TailScan {
     } catch {
       continue;
     }
-    frames.push(frame);
-    if (!row.includes('"event_msg"')) continue;
-    if (frame?.type !== 'event_msg') continue;
-    const event = frame.payload;
-    const at = typeof frame.timestamp === 'string' ? frame.timestamp : undefined;
-    const turnId = typeof event?.turn_id === 'string' ? event.turn_id : undefined;
-    switch (event?.type) {
-      case 'task_complete':
-      case 'turn_complete':
-      case 'turn_aborted':
-        if (!lifecycle?.turnId || !turnId || lifecycle.turnId === turnId) {
-          const state =
-            event.type === 'turn_aborted' ? 'interrupted' : event.error ? 'failed' : 'idle';
-          lifecycle = { state, at, turnId };
-        }
-        break;
-      case 'task_started':
-      case 'turn_started':
-        lifecycle = { state: 'open', at, turnId };
-        break;
-      case 'item_completed':
-        if (!lifecycle) continuation = { state: 'open', at, turnId };
-        else if (lifecycle.state === 'open' && lifecycle.turnId === turnId)
-          lifecycle.lastActivityAt = at;
-        break;
+    if (frame?.type === 'event_msg') {
+      const event = frame.payload;
+      const at = typeof frame.timestamp === 'string' ? frame.timestamp : undefined;
+      const turnId = typeof event?.turn_id === 'string' ? event.turn_id : undefined;
+      switch (event?.type) {
+        case 'task_complete':
+        case 'turn_complete':
+        case 'turn_aborted':
+          if (!lifecycle?.turnId || !turnId || lifecycle.turnId === turnId) {
+            const state =
+              event.type === 'turn_aborted' ? 'interrupted' : event.error ? 'failed' : 'idle';
+            lifecycle = { state, at, turnId };
+            openFrames = [];
+          }
+          continue;
+        case 'task_started':
+        case 'turn_started':
+          lifecycle = { state: 'open', at, turnId };
+          openFrames = [];
+          continue;
+        case 'item_completed':
+          if (!lifecycle) continuation = { state: 'open', at, turnId };
+          else if (lifecycle.state === 'open' && lifecycle.turnId === turnId)
+            lifecycle.lastActivityAt = at;
+          break;
+      }
+    }
+    // Only retain collab frames from the current open turn; terminal turn
+    // events clear earlier snapshots so historical subagents are never resurrected.
+    if (!lifecycle || lifecycle.state === 'open') {
+      openFrames.push(frame);
     }
   }
-  return { fact: lifecycle ?? continuation, calls: collabCallsFromRolloutRows(frames) };
+  return { fact: lifecycle ?? continuation, calls: collabCallsFromRolloutRows(openFrames) };
 }
 
-function turnCollabCalls(t: Thread): CollabCall[] {
+function turnCollabCalls(t: Thread, activeTurnId?: string): CollabCall[] {
   const turns = (t as FullThread).turns;
   if (!Array.isArray(turns)) return [];
-  return collabCallsFromItems(turns.flatMap((turn) => turn.items ?? []));
+  const openTurns = turns.filter(
+    (turn) =>
+      turn.status === 'inProgress' || (activeTurnId !== undefined && turn.id === activeTurnId),
+  );
+  return collabCallsFromItems(openTurns.flatMap((turn) => turn.items ?? []));
+}
+
+function liveCollabWaits(
+  t: Thread,
+  scan: TailScan | undefined,
+  activeTurnId?: string,
+): ActivityWaitItem[] {
+  const turnCalls = turnCollabCalls(t, activeTurnId);
+  // Prefer authoritative open-turn items from app-server when present so a
+  // lagging rollout tail cannot resurrect a subagent that was already closed.
+  return scanCollabWaits(turnCalls.length > 0 ? turnCalls : (scan?.calls ?? []));
 }
 
 function withWaits(activity: Activity, waits: readonly ActivityWaitItem[]): Activity {
@@ -106,12 +127,9 @@ function observation(
   t: Thread,
   scan: TailScan | undefined,
   writerHeld: boolean,
-  turnCalls: readonly CollabCall[] = [],
   catalogWaits: readonly ActivityWaitItem[] = [],
 ): CodexActivityObservation {
   const fact = scan?.fact;
-  const collabWaits = scanCollabWaits([...turnCalls, ...(scan?.calls ?? [])]);
-  const waits = mergeThreadWaits(collabWaits, catalogWaits);
   const rollout = {
     ...(scan?.rolloutUpdatedAtSec !== undefined && {
       rolloutUpdatedAtSec: scan.rolloutUpdatedAtSec,
@@ -121,14 +139,23 @@ function observation(
     }),
   };
   const native = nativeStatus(t);
-  if (native) return { activity: withWaits(native, waits), writerHeld, ...rollout };
+  if (native) {
+    const waits =
+      native.state === 'failed'
+        ? catalogWaits
+        : mergeThreadWaits(liveCollabWaits(t, scan), catalogWaits);
+    return { activity: withWaits(native, waits), writerHeld, ...rollout };
+  }
+  // Terminal, idle, and unloaded threads never resurrect historical collab
+  // snapshots from completed turns; only live catalog child threads remain waited.
   if (fact && fact.state !== 'open')
     return {
-      activity: withWaits({ state: fact.state, since: fact.at }, waits),
+      activity: withWaits({ state: fact.state, since: fact.at }, catalogWaits),
       writerHeld,
       ...rollout,
     };
   if (writerHeld && freshOpenTurn(t, fact)) {
+    const waits = mergeThreadWaits(liveCollabWaits(t, scan, fact.turnId), catalogWaits);
     return {
       activity: withWaits({ state: 'running', since: fact.at }, waits),
       writerHeld,
@@ -137,7 +164,7 @@ function observation(
     };
   }
   return {
-    activity: withWaits(t.status.type === 'idle' ? { state: 'idle' } : unknown, waits),
+    activity: withWaits(t.status.type === 'idle' ? { state: 'idle' } : unknown, catalogWaits),
     writerHeld,
     ...rollout,
   };
@@ -178,6 +205,7 @@ export class ActivityReader {
     updateAgeOnGet: true,
   });
   private readonly nativeGroups: CodexNativeGroupResolver;
+  private catalogWaitsByParent = new Map<string, ActivityWaitItem[]>();
   constructor(home: string, rolloutIndex?: RolloutReconcileIndex) {
     this.home = home;
     this.rolloutIndex = rolloutIndex;
@@ -199,12 +227,25 @@ export class ActivityReader {
     return (await heldCodexWriters(this.home, [nativeId])).has(nativeId);
   }
 
-  async observe(t: Thread): Promise<CodexActivityObservation> {
+  async observe(t: Thread | FullThread): Promise<CodexActivityObservation> {
     const [scan, writerHeld] = await Promise.all([
       this.readTail(t),
       t.status.type === 'notLoaded' ? this.hasWriter(t.id) : false,
     ]);
-    return observation(t, scan, writerHeld, turnCollabCalls(t));
+    return observation(t, scan, writerHeld, this.catalogWaitsByParent.get(t.id) ?? []);
+  }
+
+  async session(t: Thread) {
+    const scan = await this.readTail(t);
+    const [writerHeld, nativeGroups] = await Promise.all([
+      freshOpenTurn(t, scan?.fact) ? this.hasWriter(t.id) : false,
+      this.nativeGroups.resolve(t),
+    ]);
+    return {
+      ...summary(t, scan, nativeGroups),
+      activity: observation(t, scan, writerHeld, this.catalogWaitsByParent.get(t.id) ?? [])
+        .activity,
+    };
   }
 
   async sessions(threads: Thread[]) {
@@ -236,7 +277,8 @@ export class ActivityReader {
       ),
       this.nativeGroups.resolveBatch(threads),
     ]);
-    return records.map(({ thread, scan }) => {
+    const nextCatalogWaits = new Map<string, ActivityWaitItem[]>();
+    const results = records.map(({ thread, scan }) => {
       const children = childrenByParent.get(thread.id) ?? [];
       const catalogWaits = childThreadWaitItems(
         children.map((child) => {
@@ -251,17 +293,14 @@ export class ActivityReader {
           };
         }),
       );
+      if (catalogWaits.length > 0) nextCatalogWaits.set(thread.id, catalogWaits);
       return {
         ...summary(thread, scan, groupsById.get(thread.id)),
-        activity: observation(
-          thread,
-          scan,
-          held.has(thread.id),
-          turnCollabCalls(thread),
-          catalogWaits,
-        ).activity,
+        activity: observation(thread, scan, held.has(thread.id), catalogWaits).activity,
       };
     });
+    this.catalogWaitsByParent = nextCatalogWaits;
+    return results;
   }
 
   private async readTail(t: Thread): Promise<TailScan | undefined> {
