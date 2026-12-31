@@ -29,11 +29,22 @@ import { createCodexSessionCreateFork } from './session-create-fork.ts';
 import { createCodexSessionProjection } from './session-projection.ts';
 import { createCodexSessionSend } from './session-send.ts';
 import { readThread } from './thread-history.ts';
+import {
+  createTransientNoticeStore,
+  type TransientActivityNotice,
+  type TransientActivityNoticeKind,
+} from './transient-notices.ts';
 import type { CodexRpc } from './transport.ts';
 import { createActiveTurnTracker } from './turn-control.ts';
 
 export type { CodexRpc } from './transport.ts';
-export type { CodexThreadHeader, NativeContextOptions, NativeRoute };
+export type {
+  CodexThreadHeader,
+  NativeContextOptions,
+  NativeRoute,
+  TransientActivityNotice,
+  TransientActivityNoticeKind,
+};
 export { resolveNativeRoute, unavailableNativeRoute };
 
 export interface CodexOptions {
@@ -68,6 +79,8 @@ export interface CodexOptions {
   proxyDrainIntervalMs?: number;
   /** Idle delay before unsubscribing an idle managed Codex thread to release its MCP subprocesses (default 240000ms). Set <= 0 to disable. */
   idleThreadUnsubscribeMs?: number;
+  /** Minimum interval in ms between repeated transient retry session hints for the same thread (default 2000ms). */
+  transientNoticeThrottleMs?: number;
 }
 
 export function createCodexAdapter(options: CodexOptions = {}): Adapter {
@@ -81,7 +94,10 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     experimentalApi: true,
   };
   const rolloutIndex = new RolloutReconcileIndex(config.home);
-  const activity = new ActivityReader(config.home, rolloutIndex);
+  const transientNotices = createTransientNoticeStore({
+    throttleMs: options.transientNoticeThrottleMs,
+  });
+  const activity = new ActivityReader(config.home, rolloutIndex, transientNotices);
   const legacy = new LegacyHistory(config.home);
   const reconcileMode = options.reconcileMode ?? (options.rpc ? 'rpc' : 'local');
   const rememberedPermissions = new LRUCache<string, string>({ max: 512 });
@@ -114,6 +130,7 @@ export function createCodexAdapter(options: CodexOptions = {}): Adapter {
     proxyDrainIntervalMs: options.proxyDrainIntervalMs,
     idleThreadUnsubscribeMs: options.idleThreadUnsubscribeMs,
     activeTurnTracker,
+    transientNotices,
     hasActiveMediaRead: (threadId) => mediaReads.has(threadId),
     onTurnEndedForAnswers: (turnId) => queuedAnswers.delete(turnId),
     onNativeRpcReady: (rpc) => attachQuotaRpc?.(rpc),

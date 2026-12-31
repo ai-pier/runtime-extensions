@@ -22,6 +22,12 @@ export interface ChangesCallbacks {
   onTurnStarted?(threadId: string, turnId: string): void;
   onTurnEnded?(threadId: string, turnId: string): void;
   onThreadReset?(threadId: string): void;
+  onTransientFrame?(
+    frame: unknown,
+    context: { publish: (hint: NativeChange) => void; willPublish: boolean },
+  ): void;
+  onDisconnected?(publish: (hint: NativeChange) => void): void;
+  onStopped?(): void;
 }
 
 const notice = z.object({
@@ -183,10 +189,32 @@ export function changes(
   }
   const stop = rpc.observe?.((frame) => {
     callbacks?.onRawFrame?.(frame);
+    if (frame === null) {
+      callbacks?.onDisconnected?.(publish);
+      return;
+    }
     const parsed = notice.safeParse(frame);
+    const parsedId = parsed.success
+      ? parsed.data.method === 'thread/started'
+        ? parsed.data.params.thread?.id
+        : parsed.data.params.threadId
+      : undefined;
+    const isLiveTextDelta =
+      parsed.success &&
+      parsed.data.method === 'item/agentMessage/delta' &&
+      Boolean(parsed.data.params.turnId && parsed.data.params.itemId && parsed.data.params.delta);
+    const willPublish =
+      Boolean(parsedId) &&
+      !isLiveTextDelta &&
+      parsed.success &&
+      (parsed.data.method.startsWith('item/') ||
+        parsed.data.method.startsWith('turn/') ||
+        parsed.data.method.startsWith('thread/') ||
+        parsed.data.method === 'serverRequest/resolved');
+    callbacks?.onTransientFrame?.(frame, { publish, willPublish });
     if (!parsed.success) return;
     const { method, params } = parsed.data;
-    const id = method === 'thread/started' ? params.thread?.id : params.threadId;
+    const id = parsedId;
     if (!id) return;
     if (method === 'item/agentMessage/delta' && params.turnId && params.itemId && params.delta) {
       const key = itemKey(id, params.turnId, params.itemId);
@@ -292,5 +320,6 @@ export function changes(
     flush();
     items.clear();
     inputs.clear();
+    callbacks?.onStopped?.();
   };
 }

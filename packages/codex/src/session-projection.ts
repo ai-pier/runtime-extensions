@@ -405,6 +405,7 @@ export function createCodexSessionProjection(deps: SessionProjectionDeps): Codex
             metadata,
             resolveContext: () => lifecycle.nativeRoute(rpc, metadata),
             resolveNativeGroups: () => activity.resolveNativeGroups(metadata),
+            resolveActivity: (base) => activity.applyTransientNotice(metadata, base),
             recentTurns: readOptions.recentTurns,
           });
           if (fast) return fast;

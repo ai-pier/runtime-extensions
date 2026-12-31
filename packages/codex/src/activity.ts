@@ -5,6 +5,13 @@ import { normalizeWaiting, type Activity, type ActivityWaitItem } from '@ai-pier
 import { mtimeNsToMs, summary, type FullThread, type Thread } from './protocol.ts';
 import { CodexNativeGroupResolver } from './native-groups.ts';
 import type { RolloutReconcileIndex } from './rollout-reconcile-index.ts';
+import {
+  isRolloutTransientRecoveryFrame,
+  parseRolloutTransientEvent,
+  withTransientNotice,
+  type TransientActivityNotice,
+  type TransientNoticeStore,
+} from './transient-notices.ts';
 import { heldCodexWriters } from './writer-locks.ts';
 import {
   childThreadWaitItems,
@@ -44,6 +51,7 @@ export function nativeStatus(t: Thread): Activity | undefined {
 interface TailScan {
   fact?: TailFact;
   calls: CollabCall[];
+  transientNotice?: TransientActivityNotice;
   rolloutUpdatedAtSec?: number;
   rolloutUpdatedAtMs?: number;
 }
@@ -54,6 +62,8 @@ function tailScan(raw: string): TailScan {
   let openFrames: unknown[] = [];
   let lifecycle: TailFact | undefined;
   let continuation: TailFact | undefined;
+  let transientNotice: TransientActivityNotice | undefined;
+  let transientAttempts = 0;
   for (const row of rows) {
     let frame;
     try {
@@ -74,12 +84,16 @@ function tailScan(raw: string): TailScan {
               event.type === 'turn_aborted' ? 'interrupted' : event.error ? 'failed' : 'idle';
             lifecycle = { state, at, turnId };
             openFrames = [];
+            transientNotice = undefined;
+            transientAttempts = 0;
           }
           continue;
         case 'task_started':
         case 'turn_started':
           lifecycle = { state: 'open', at, turnId };
           openFrames = [];
+          transientNotice = undefined;
+          transientAttempts = 0;
           continue;
         case 'item_completed':
           if (!lifecycle) continuation = { state: 'open', at, turnId };
@@ -92,9 +106,37 @@ function tailScan(raw: string): TailScan {
     // events clear earlier snapshots so historical subagents are never resurrected.
     if (!lifecycle || lifecycle.state === 'open') {
       openFrames.push(frame);
+      const parsedTransient = parseRolloutTransientEvent(frame);
+      if (parsedTransient) {
+        if (
+          !(
+            parsedTransient.kind === 'warning' &&
+            transientNotice &&
+            transientNotice.kind !== 'warning'
+          )
+        ) {
+          const attempt = parsedTransient.countAttempt
+            ? Math.max(transientAttempts + 1, parsedTransient.reportedAttempt ?? 0)
+            : parsedTransient.reportedAttempt;
+          if (attempt !== undefined) transientAttempts = attempt;
+          transientNotice = {
+            kind: parsedTransient.kind,
+            message: parsedTransient.message,
+            ...(attempt !== undefined && { attempt }),
+            ...(parsedTransient.at && { at: parsedTransient.at }),
+          };
+        }
+      } else if (isRolloutTransientRecoveryFrame(frame)) {
+        transientNotice = undefined;
+        transientAttempts = 0;
+      }
     }
   }
-  return { fact: lifecycle ?? continuation, calls: collabCallsFromRolloutRows(openFrames) };
+  return {
+    fact: lifecycle ?? continuation,
+    calls: collabCallsFromRolloutRows(openFrames),
+    ...(transientNotice && (!lifecycle || lifecycle.state === 'open') && { transientNotice }),
+  };
 }
 
 function turnCollabCalls(t: Thread, activeTurnId?: string): CollabCall[] {
@@ -128,8 +170,18 @@ function observation(
   scan: TailScan | undefined,
   writerHeld: boolean,
   catalogWaits: readonly ActivityWaitItem[] = [],
+  transientNotices?: TransientNoticeStore,
 ): CodexActivityObservation {
   const fact = scan?.fact;
+  const turns = Array.isArray((t as FullThread).turns) ? (t as FullThread).turns : undefined;
+  const applyTransient = (activity: Activity, activeTurnId?: string) =>
+    transientNotices
+      ? transientNotices.resolveForActivity(t.id, activity, {
+          activeTurnId,
+          turns,
+          fallback: scan?.transientNotice,
+        })
+      : withTransientNotice(activity, scan?.transientNotice);
   const rollout = {
     ...(scan?.rolloutUpdatedAtSec !== undefined && {
       rolloutUpdatedAtSec: scan.rolloutUpdatedAtSec,
@@ -144,27 +196,29 @@ function observation(
       native.state === 'failed'
         ? catalogWaits
         : mergeThreadWaits(liveCollabWaits(t, scan), catalogWaits);
-    return { activity: withWaits(native, waits), writerHeld, ...rollout };
+    return { activity: applyTransient(withWaits(native, waits)), writerHeld, ...rollout };
   }
   // Terminal, idle, and unloaded threads never resurrect historical collab
   // snapshots from completed turns; only live catalog child threads remain waited.
   if (fact && fact.state !== 'open')
     return {
-      activity: withWaits({ state: fact.state, since: fact.at }, catalogWaits),
+      activity: applyTransient(withWaits({ state: fact.state, since: fact.at }, catalogWaits)),
       writerHeld,
       ...rollout,
     };
   if (writerHeld && freshOpenTurn(t, fact)) {
     const waits = mergeThreadWaits(liveCollabWaits(t, scan, fact.turnId), catalogWaits);
     return {
-      activity: withWaits({ state: 'running', since: fact.at }, waits),
+      activity: applyTransient(withWaits({ state: 'running', since: fact.at }, waits), fact.turnId),
       writerHeld,
       activeTurnId: fact.turnId,
       ...rollout,
     };
   }
   return {
-    activity: withWaits(t.status.type === 'idle' ? { state: 'idle' } : unknown, catalogWaits),
+    activity: applyTransient(
+      withWaits(t.status.type === 'idle' ? { state: 'idle' } : unknown, catalogWaits),
+    ),
     writerHeld,
     ...rollout,
   };
@@ -199,6 +253,7 @@ export class ActivityReader {
   private readonly home: string;
   private resolvedHome: string | undefined;
   private readonly rolloutIndex: RolloutReconcileIndex | undefined;
+  private readonly transientNotices: TransientNoticeStore | undefined;
   private readonly cache = new LRUCache<string, { revision: string; scan: TailScan }>({
     max: TAIL_CACHE_MAX,
     ttl: TAIL_CACHE_IDLE_TTL_MS,
@@ -206,10 +261,21 @@ export class ActivityReader {
   });
   private readonly nativeGroups: CodexNativeGroupResolver;
   private catalogWaitsByParent = new Map<string, ActivityWaitItem[]>();
-  constructor(home: string, rolloutIndex?: RolloutReconcileIndex) {
+  constructor(
+    home: string,
+    rolloutIndex?: RolloutReconcileIndex,
+    transientNotices?: TransientNoticeStore,
+  ) {
     this.home = home;
     this.rolloutIndex = rolloutIndex;
+    this.transientNotices = transientNotices;
     this.nativeGroups = new CodexNativeGroupResolver(home);
+  }
+
+  applyTransientNotice(t: Thread, activity: Activity): Activity {
+    return this.transientNotices
+      ? this.transientNotices.resolveForActivity(t.id, activity)
+      : activity;
   }
 
   private async getResolvedHome(): Promise<string> {
@@ -232,7 +298,13 @@ export class ActivityReader {
       this.readTail(t),
       t.status.type === 'notLoaded' ? this.hasWriter(t.id) : false,
     ]);
-    return observation(t, scan, writerHeld, this.catalogWaitsByParent.get(t.id) ?? []);
+    return observation(
+      t,
+      scan,
+      writerHeld,
+      this.catalogWaitsByParent.get(t.id) ?? [],
+      this.transientNotices,
+    );
   }
 
   async session(t: Thread) {
@@ -243,8 +315,13 @@ export class ActivityReader {
     ]);
     return {
       ...summary(t, scan, nativeGroups),
-      activity: observation(t, scan, writerHeld, this.catalogWaitsByParent.get(t.id) ?? [])
-        .activity,
+      activity: observation(
+        t,
+        scan,
+        writerHeld,
+        this.catalogWaitsByParent.get(t.id) ?? [],
+        this.transientNotices,
+      ).activity,
     };
   }
 
@@ -296,7 +373,13 @@ export class ActivityReader {
       if (catalogWaits.length > 0) nextCatalogWaits.set(thread.id, catalogWaits);
       return {
         ...summary(thread, scan, groupsById.get(thread.id)),
-        activity: observation(thread, scan, held.has(thread.id), catalogWaits).activity,
+        activity: observation(
+          thread,
+          scan,
+          held.has(thread.id),
+          catalogWaits,
+          this.transientNotices,
+        ).activity,
       };
     });
     this.catalogWaitsByParent = nextCatalogWaits;

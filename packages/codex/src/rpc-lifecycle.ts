@@ -18,13 +18,18 @@ import {
 import { resolveCodexNativeRoute } from './escape-state.ts';
 import { createLivePlanStore, type LivePlanStore } from './live-plans.ts';
 import type { NativeContextOptions, NativeRoute } from './native-context.ts';
-import { changes } from './notifications.ts';
 import { thread, type Thread as CodexThreadHeader } from './protocol.ts';
 import { createCodexProxyPool, type CodexProxyPool, type ProxyPoolEntry } from './proxy-pool.ts';
 import { hasOutstandingInputs, hasOutstandingInputsForThread, observeInputs } from './questions.ts';
-import { createPeerObserver, createReconcileDiskWalker } from './rpc-observation.ts';
+import {
+  attachCodexRpcObserver,
+  buildCodexObserverCallbacks,
+  createPeerObserver,
+  createReconcileDiskWalker,
+} from './rpc-observation.ts';
 import { IDLE_THREAD_STATUSES, pageAll, readThread, type ThreadHeader } from './thread-history.ts';
 import { createThreadIdleReaper, type ThreadIdleReaper } from './thread-idle-reaper.ts';
+import { createTransientNoticeStore, type TransientNoticeStore } from './transient-notices.ts';
 import { connectCodex, controlSocketEndpoint, type CodexRpc } from './transport.ts';
 import type { ActiveTurnTracker } from './turn-control.ts';
 
@@ -63,6 +68,7 @@ export interface RpcLifecycleOptions {
   proxyDrainIntervalMs?: number;
   idleThreadUnsubscribeMs?: number;
   activeTurnTracker: ActiveTurnTracker;
+  transientNotices?: TransientNoticeStore;
   hasActiveMediaRead: (threadId: string) => boolean;
   onTurnEndedForAnswers: (turnId: string) => void;
   onNativeRpcReady?: (rpc: CodexRpc) => void;
@@ -74,6 +80,7 @@ export interface CodexRpcLifecycle {
   readonly proxyPool: CodexProxyPool;
   readonly threadIdleReaper: ThreadIdleReaper;
   readonly livePlans: LivePlanStore;
+  readonly transientNotices: TransientNoticeStore;
   readonly controlSubscriptions: Set<string>;
   getObservedRpc(): CodexRpc | undefined;
   getActiveConnection(): Promise<CodexRpc> | undefined;
@@ -98,6 +105,7 @@ export interface CodexRpcLifecycle {
 
 export function createCodexRpcLifecycle(options: RpcLifecycleOptions): CodexRpcLifecycle {
   const { config, providers, activeTurnTracker } = options;
+  const transientNotices = options.transientNotices ?? createTransientNoticeStore();
   const canonicalHome = existsSync(config.home) ? realpathSync(config.home) : config.home;
   const diskReconcileBudgetMs = options.diskReconcileBudgetMs ?? DEFAULT_DISK_RECONCILE_BUDGET_MS;
   const diskReconcileCooldownMs = Math.max(
@@ -168,11 +176,14 @@ export function createCodexRpcLifecycle(options: RpcLifecycleOptions): CodexRpcL
       controlSubscriptions.delete(threadId);
       peerObserver.joined.delete(threadId);
       activeTurnTracker.invalidateThreadAll(threadId);
+      transientNotices.clearThread(threadId);
       proxyPool.forgetThread(threadId, rpc);
     },
   });
 
   const livePlans = createLivePlanStore(threadIdleReaper);
+  const attachRpcObserver = (rpc: CodexRpc) =>
+    attachCodexRpcObserver({ rpc, publish, livePlans, transientNotices, activeTurnTracker });
 
   function borrowRpc(rpc: CodexRpc): void {
     const scope = operationBorrows.getStore();
@@ -375,15 +386,7 @@ export function createCodexRpcLifecycle(options: RpcLifecycleOptions): CodexRpcL
         observedRpc = rpc;
         controlSubscriptions.clear();
         void peerObserver.close();
-        const unbindTracker = activeTurnTracker.bindExternalObserver(rpc);
-        const stopChanges = changes(rpc, publish, {
-          ...livePlans.callbacks,
-          onRawFrame: (frame) => activeTurnTracker.handleFrame(rpc, frame),
-        });
-        stopObserving = () => {
-          stopChanges();
-          unbindTracker();
-        };
+        stopObserving = attachRpcObserver(rpc);
       }
       return rpc;
     }
@@ -402,17 +405,7 @@ export function createCodexRpcLifecycle(options: RpcLifecycleOptions): CodexRpcL
       observeApprovals(rpc);
     },
     hasListeners: () => listeners.size > 0,
-    attachObserver: (rpc) => {
-      const unbindTracker = activeTurnTracker.bindExternalObserver(rpc);
-      const stopChanges = changes(rpc, publish, {
-        ...livePlans.callbacks,
-        onRawFrame: (frame) => activeTurnTracker.handleFrame(rpc, frame),
-      });
-      return () => {
-        stopChanges();
-        unbindTracker();
-      };
-    },
+    attachObserver: attachRpcObserver,
     drainCheckIntervalMs: options.proxyDrainIntervalMs,
   });
 
@@ -440,7 +433,7 @@ export function createCodexRpcLifecycle(options: RpcLifecycleOptions): CodexRpcL
     controlSubscriptions,
     requireContext,
     publish,
-    livePlans,
+    createCallbacks: () => buildCodexObserverCallbacks({ livePlans, transientNotices }),
   });
 
   async function openForProvider(
@@ -537,6 +530,7 @@ export function createCodexRpcLifecycle(options: RpcLifecycleOptions): CodexRpcL
     stopObserving?.();
     listeners.clear();
     livePlans.clear();
+    transientNotices.clear();
     await peerObserver.close();
     await proxyPool.close();
     const active = connection;
@@ -568,6 +562,7 @@ export function createCodexRpcLifecycle(options: RpcLifecycleOptions): CodexRpcL
     proxyPool,
     threadIdleReaper,
     livePlans,
+    transientNotices,
     controlSubscriptions,
     getObservedRpc: () => observedRpc,
     getActiveConnection: () => connection,
