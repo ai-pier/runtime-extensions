@@ -101,3 +101,62 @@ export function estimateWaitScannerStateBytes(state: WaitScannerState): number {
   }
   return bytes;
 }
+
+const TERMINAL_TRANSCRIPT_STEP_STATUSES = new Set([
+  'DONE',
+  'COMPLETED',
+  'ERROR',
+  'FAILED',
+  'CANCELLED',
+  'CANCELED',
+  'INTERRUPTED',
+  'INVALID',
+]);
+const TASK_STEP_SUFFIX_RE = /\/task-(\d+)$/;
+const STILL_RUNNING_NOTICE_RE =
+  /(?:^|\bcontent=)\s*Background\s+(?:command|task|workflow)\s+is\s+still\s+running\b/i;
+
+export function isTerminalTranscriptStepStatus(status: string | undefined): boolean {
+  if (!status) return false;
+  return TERMINAL_TRANSCRIPT_STEP_STATUSES.has(status.trim().toUpperCase());
+}
+
+export function extractTaskStepNumber(taskId: string): number | undefined {
+  const match = TASK_STEP_SUFFIX_RE.exec(taskId);
+  if (!match) return undefined;
+  const value = Number(match[1]);
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * True when the `[Message]` segment starting at `senderMatchIndex` contains a
+ * `NotificationTimeoutSeconds` progress reminder ("Background command is still
+ * running after ...") rather than a terminal task completion receipt.
+ */
+export function isStillRunningSenderSegment(
+  content: string,
+  senderMatchIndex: number,
+  terminalRe: RegExp,
+): boolean {
+  const nextBoundary = content.indexOf('\n[Message]', senderMatchIndex);
+  const segment =
+    nextBoundary === -1
+      ? content.slice(senderMatchIndex)
+      : content.slice(senderMatchIndex, nextBoundary);
+  if (!STILL_RUNNING_NOTICE_RE.test(segment)) return false;
+  terminalRe.lastIndex = 0;
+  const hasTerminal = terminalRe.test(segment);
+  terminalRe.lastIndex = 0;
+  return !hasTerminal;
+}
+
+export function hasOpenTaskStepNeedleInBuffer(
+  tasks: ReadonlyMap<string, OpenTask>,
+  buf: Buffer,
+): boolean {
+  for (const id of tasks.keys()) {
+    const stepNum = extractTaskStepNumber(id);
+    if (stepNum !== undefined && buf.indexOf(String(stepNum)) !== -1) return true;
+  }
+  return false;
+}

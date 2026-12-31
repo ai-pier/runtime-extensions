@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { nativeIdPattern } from '@ai-pier/core';
 import {
+  APP_INTERRUPT_UNAVAILABLE_REASON,
   bridgeProtocolVersion,
   defaultBridgeSocketPath,
   defaultSidecarId,
@@ -260,6 +261,9 @@ export async function startAgyAppSidecar(
         protocolVersion: bridgeProtocolVersion,
         canSend: true,
         canCreate: Boolean(project.projectId),
+        // Antigravity's native `agentapi` CLI exposes only get-conversation-metadata,
+        // new-conversation, and send-message; it provides no external cancel/interrupt RPC.
+        canInterrupt: false,
         ...project,
       };
     }
@@ -375,6 +379,18 @@ export async function startAgyAppSidecar(
           status: 502,
         };
       }
+    }
+
+    if (request.op === 'interrupt') {
+      if (!nativeIdPattern.test(request.conversationId) || request.conversationId.startsWith('-')) {
+        return { ok: false, code: 'invalid_request', message: '目标会话标识无效。', status: 400 };
+      }
+      return {
+        ok: false,
+        code: 'interrupt_unavailable',
+        message: APP_INTERRUPT_UNAVAILABLE_REASON,
+        status: 409,
+      };
     }
 
     return { ok: false, code: 'invalid_request', message: '不支持的桥接操作。', status: 400 };

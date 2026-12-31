@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
   PierError,
+  type Activity,
   type ActivityWaitItem,
   type Adapter,
   type HistoryObservationRequest,
@@ -11,7 +12,6 @@ import {
   type NativeChange,
   type NativeHistoryPage,
   type NativeObservation,
-  type NativeSession,
   type NativeStreamUpdate,
   type NativeToolBody,
   type Receipt,
@@ -34,7 +34,6 @@ import {
   listActiveChildSummaries,
   listStoredSessions,
   lookupStoredSession,
-  mapWithConcurrency,
   readSessionImageByKey,
   readTranscriptSnapshot,
   type ActiveChildSummary,
@@ -43,6 +42,7 @@ import {
   type TranscriptSnapshot,
 } from './store.ts';
 import { groupChildrenByParent, resolveSessionWaitItems } from './wait-tracker.ts';
+import { resolveNativeRunningFocus } from './wait-step-authority.ts';
 import {
   readRecentOrFullSnapshot,
   readTranscriptTailWindow,
@@ -60,9 +60,12 @@ import {
   APP_READ_ONLY_REASON,
   appDiagnosticCode,
   createAppBridgeUnavailableError,
+  createAppInterruptUnavailableError,
   createAppSteerContextStore,
   createSummaryChangeTracker,
   executeAppDetailRead,
+  executeAppList,
+  projectAppNativeSession,
   readAgyAppProseDetail,
   waitSignatureFor,
 } from './app-detail.ts';
@@ -198,6 +201,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     lookupSession: lookupObservedSession,
     checkWriters,
     waitingForSession,
+    runtimeFocusForSession,
     hydrateOverlay,
     hasActivePendingTurn,
     earliestPendingAnchorTurnNumber,
@@ -228,6 +232,18 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     return resolveSessionWaitItems(profile, session, {
       hasManagedActiveTurn: peekHasActivePendingTurn(session.nativeId, isRunning),
       ...(activeChildren !== undefined && { activeChildren }),
+      onError: (stage, error) => diagnostics.publish({ stage, code: diagnosticCode(error) }),
+    });
+  }
+
+  function runtimeFocusForSession(
+    session: StoredSession,
+    isRunning?: boolean,
+  ): Promise<Activity['focus'] | undefined> {
+    if (!isRunning && !peekHasActivePendingTurn(session.nativeId, isRunning)) {
+      return Promise.resolve(undefined);
+    }
+    return resolveNativeRunningFocus(profile, session.nativeId, {
       onError: (stage, error) => diagnostics.publish({ stage, code: diagnosticCode(error) }),
     });
   }
@@ -297,6 +313,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         hydrateOverlay,
         canOverlayOnTail,
         waitingForSession,
+        runtimeFocusForSession,
         activityFor,
         applyOverlay,
         snapshotFor,
@@ -340,40 +357,18 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     supportsTurnDelivery: true,
     supportsImageInput: true,
     async list() {
-      const [rawStored] = await Promise.all([
-        listStoredSessions(profile),
-        enableCreate ? healthTracker.probe() : Promise.resolve(undefined),
-      ]);
-      const stored = rawStored ?? [];
-      const childrenByParent = await loadActiveChildren();
-      const seen = new Set(stored.map((s) => s.nativeId));
-      const merged = [...stored];
-      for (const [id, created] of createdSessions) {
-        if (seen.has(id)) {
-          createdSessions.delete(id);
-        } else {
-          merged.push(created);
-        }
-      }
-      const writers = await checkWriters(
+      return executeAppList({
         profile,
-        merged.map((s) => s.nativeId),
-      );
-      return mapWithConcurrency(merged, 2, async (session): Promise<NativeSession> => {
-        const isRunning = isNativeSessionRunning(session, writers);
-        await settlePendingOverlay(session.nativeId, isRunning);
-        const waiting = await waitingForSession(
-          session,
-          childrenByParent.get(session.nativeId) ?? [],
-          isRunning,
-        );
-        return {
-          nativeId: session.nativeId,
-          title: session.title,
-          cwd: session.cwd,
-          updatedAt: session.updatedAt,
-          activity: activityFor(session, writers, waiting),
-        };
+        enableCreate,
+        probeHealth: () => healthTracker.probe(),
+        listStored: () => listStoredSessions(profile),
+        loadActiveChildren,
+        createdSessions,
+        checkWriters,
+        settlePendingOverlay,
+        waitingForSession,
+        runtimeFocusForSession,
+        activityFor,
       });
     },
     async locate(nativeId: string) {
@@ -383,16 +378,11 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     async lookup(nativeId: string) {
       const session = await requireSession(nativeId);
       const writers = await checkWriters(profile, [nativeId]);
-      const isRunning = isNativeSessionRunning(session, writers);
-      await settlePendingOverlay(session.nativeId, isRunning);
-      const waiting = await waitingForSession(session, undefined, isRunning);
-      return {
-        nativeId: session.nativeId,
-        title: session.title,
-        cwd: session.cwd,
-        updatedAt: session.updatedAt,
-        activity: activityFor(session, writers, waiting),
-      };
+      return projectAppNativeSession(
+        { settlePendingOverlay, waitingForSession, runtimeFocusForSession, activityFor },
+        session,
+        writers,
+      );
     },
     // The App DB/transcript and Sidecar bridge expose no per-session execution
     // permission tier (only model/title/text); do not derive one from a global
@@ -409,6 +399,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
             resolveReadHealth: (probe, waitMs) => healthTracker.resolveForRead(probe, waitMs),
             checkWriters,
             waitingForSession,
+            runtimeFocusForSession,
             activityFor,
           },
           nativeId,
@@ -504,6 +495,10 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
         settings,
         context,
       );
+    },
+    async interrupt(nativeId: string) {
+      await requireSession(nativeId);
+      throw createAppInterruptUnavailableError();
     },
     async observe(listener: (hint: NativeChange) => void) {
       listeners.add(listener);
