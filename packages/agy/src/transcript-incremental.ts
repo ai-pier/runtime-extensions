@@ -19,6 +19,7 @@ import {
   INITIAL_TURN_BOUNDARY_STATE,
   type TurnBoundaryState,
 } from './transcript-turn-boundary.ts';
+import type { ImageKeyResolver } from './input-binding/image-keys.ts';
 
 export { estimateSnapshotMemoryBytes };
 
@@ -161,6 +162,7 @@ export interface IncrementalProjectionState {
   /** Incrementally tracked V8 heap estimate (bytes) for frozen messages, tool bodies, and images. */
   estimatedBytes: number;
   reuse: SnapshotReuseIndex;
+  resolveImageKey?: ImageKeyResolver;
 }
 
 export function createIncrementalProjection(
@@ -168,6 +170,7 @@ export function createIncrementalProjection(
   errorsRevision: string,
   initialBoundaryState: TurnBoundaryState = INITIAL_TURN_BOUNDARY_STATE,
   initialRowOffset = 0,
+  resolveImageKey?: ImageKeyResolver,
 ): IncrementalProjectionState {
   return {
     nativeId,
@@ -192,6 +195,7 @@ export function createIncrementalProjection(
       bodies: new Map<string, StoredToolBody>(),
       ranges: new Map<string, CachedTurnRange>(),
     },
+    ...(resolveImageKey && { resolveImageKey }),
   };
 }
 
@@ -252,6 +256,7 @@ function foldRowsIntoTailFrozen(
     finalErrorCutoffStep,
     closeTrailingRunningTurn,
     reuse: state.reuse,
+    resolveImageKey: state.resolveImageKey,
   });
 
   state.tailMeta = projected.turnMeta.get(state.tailTurnId);
@@ -442,6 +447,7 @@ export function materializeIncrementalSnapshot(
       finalErrorCutoffStep: Number.POSITIVE_INFINITY,
       closeTrailingRunningTurn: false,
       reuse: state.reuse,
+      resolveImageKey: state.resolveImageKey,
     });
     openMessages = tail.messages;
     tailMeta = tail.turnMeta.get(state.tailTurnId) ?? tailMeta;

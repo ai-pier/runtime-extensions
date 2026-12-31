@@ -21,9 +21,15 @@ export type BridgeRequest =
   | { op: 'create'; text: string; model?: string; title?: string }
   | { op: 'metadata'; conversationId: string };
 
+export interface BridgeInputBindingHint {
+  nativeGroupId?: string;
+  nativeTurnId?: string;
+  nativeInputId?: string;
+}
+
 export type BridgeResponse =
   | BridgeHealth
-  | { ok: true; conversationId: string; stdout?: string }
+  | ({ ok: true; conversationId: string; stdout?: string } & BridgeInputBindingHint)
   | { ok: true; stdout: string }
   | { ok: false; code: string; message: string; status?: number };
 
@@ -34,12 +40,12 @@ export interface AgyAppBridge {
     text: string;
     model?: string;
     title?: string;
-  }): Promise<{ conversationId: string }>;
+  }): Promise<{ conversationId: string } & BridgeInputBindingHint>;
   create(input: {
     text: string;
     model?: string;
     title?: string;
-  }): Promise<{ conversationId: string }>;
+  }): Promise<{ conversationId: string } & BridgeInputBindingHint>;
   metadata?(conversationId: string): Promise<{ stdout: string }>;
 }
 
@@ -142,6 +148,26 @@ function sendUdsRequest(
 
 function wasWritten(error: unknown): boolean {
   return (error as WrittenFailure | null)?.bridgeWritten === true;
+}
+
+function extractBridgeBindingHint(response: BridgeInputBindingHint): BridgeInputBindingHint {
+  const nativeGroupId =
+    typeof response.nativeGroupId === 'string' && response.nativeGroupId.trim()
+      ? response.nativeGroupId.trim()
+      : undefined;
+  const nativeTurnId =
+    typeof response.nativeTurnId === 'string' && response.nativeTurnId.trim()
+      ? response.nativeTurnId.trim()
+      : undefined;
+  const nativeInputId =
+    typeof response.nativeInputId === 'string' && response.nativeInputId.trim()
+      ? response.nativeInputId.trim()
+      : undefined;
+  return {
+    ...(nativeGroupId && { nativeGroupId }),
+    ...(nativeTurnId && { nativeTurnId }),
+    ...(nativeInputId && { nativeInputId }),
+  };
 }
 
 function isUnavailableSocketError(error: unknown) {
@@ -273,7 +299,10 @@ export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
       if (!('conversationId' in response) || response.conversationId !== input.conversationId) {
         throw new PierError('delivery_unknown', 'Sidecar 回执与目标会话不一致。', 502);
       }
-      return { conversationId: response.conversationId };
+      return {
+        conversationId: response.conversationId,
+        ...extractBridgeBindingHint(response),
+      };
     },
     async create(input) {
       let response: BridgeResponse;
@@ -308,7 +337,10 @@ export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
       if (!('conversationId' in response) || !response.conversationId) {
         throw new PierError('delivery_unknown', 'Sidecar 未返回新会话标识。', 502);
       }
-      return { conversationId: response.conversationId };
+      return {
+        conversationId: response.conversationId,
+        ...extractBridgeBindingHint(response),
+      };
     },
     async metadata(conversationId: string) {
       let response: BridgeResponse;

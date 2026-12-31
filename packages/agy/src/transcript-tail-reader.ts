@@ -6,6 +6,11 @@ import type { HistoryRequest, TranscriptPage } from '@ai-pier/core';
 import type { TranscriptSnapshot } from '@ai-pier/adapter-acp/core';
 import { readNativeErrorSteps, type NativeErrorSet } from './native-errors.ts';
 import {
+  ensureImageAssetIndexLoaded,
+  resolveRegisteredAssetIdSync,
+  type ImageKeyResolver,
+} from './input-binding/index.ts';
+import {
   appendRowsToIncrementalProjection,
   createIncrementalProjection,
   estimateSnapshotMemoryBytes,
@@ -76,6 +81,10 @@ export function clearAgyTailCache(): void {
   lastTailBytesRead = 0;
 }
 
+export function invalidateTailCacheForFile(filePath: string): void {
+  tailStates.delete(filePath);
+}
+
 function fileRevisionOf(info: BigIntStats): string {
   return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 }
@@ -129,7 +138,12 @@ export async function readTranscriptTailWindow(
     throw error;
   }
 
-  const errors = await readErrors(profile, nativeId);
+  const [errors] = await Promise.all([
+    readErrors(profile, nativeId),
+    ensureImageAssetIndexLoaded(profile, nativeId),
+  ]);
+  const resolveImageKey: ImageKeyResolver = (imgPath) =>
+    resolveRegisteredAssetIdSync(profile, nativeId, imgPath);
   const preRevision = `${fileRevisionOf(preInfo)}#${errors.revision}`;
   const hot = tailStates.get(filePath);
   if (
@@ -222,6 +236,7 @@ export async function readTranscriptTailWindow(
           requestedTurns,
           errors,
           maxSliceBytes: AGY_TAIL_CACHE_MAX_BYTES * 2,
+          resolveImageKey,
           onBytesRead: (readBytes) => {
             lastTailBytesRead = readBytes;
           },
@@ -231,6 +246,7 @@ export async function readTranscriptTailWindow(
         }
         state = cold;
       } else if (bytes > state.size) {
+        state.projection.resolveImageKey = resolveImageKey;
         lastTailBytesRead = bytes - state.size;
         const activeState = state;
         const sink: LineParseSink = {
@@ -315,7 +331,12 @@ export async function tryReadSingleTurnSnapshotForToolBody(
     'logs',
     'transcript_full.jsonl',
   );
-  const errors = await readNativeErrorSteps(profile, nativeId);
+  const [errors] = await Promise.all([
+    readNativeErrorSteps(profile, nativeId),
+    ensureImageAssetIndexLoaded(profile, nativeId),
+  ]);
+  const resolveImageKey: ImageKeyResolver = (imgPath) =>
+    resolveRegisteredAssetIdSync(profile, nativeId, imgPath);
   let handle: FileHandle;
   try {
     handle = await open(filePath, 'r');
@@ -351,6 +372,7 @@ export async function tryReadSingleTurnSnapshotForToolBody(
       errors.revision,
       { afterFinal: target.beforeAfterFinal },
       target.rowOffset,
+      resolveImageKey,
     );
     if (parsed.lines.length > 0) {
       appendRowsToIncrementalProjection(
@@ -412,11 +434,13 @@ export function attachTailBeforeCursor(
   tail: Pick<TranscriptTailSnapshot, 'hasEarlier' | 'windowStartOffset'> | undefined,
 ): TranscriptPage {
   if (!tail?.hasEarlier || !page.turns?.length) return page;
+  const anchorTurn = page.turns.find((turn) => !turn.id.startsWith('pending-'));
+  if (!anchorTurn) return page;
   return {
     ...page,
     history: {
       ...page.history,
-      before: buildTailBeforeCursor(nativeId, page.turns[0].id, tail.windowStartOffset),
+      before: buildTailBeforeCursor(nativeId, anchorTurn.id, tail.windowStartOffset),
     },
   };
 }

@@ -1,6 +1,7 @@
 import { LRUCache } from 'lru-cache';
 import type { Activity, NativeTransition } from '@ai-pier/core';
 import {
+  extractWatermarkSeedFromSnapshot,
   hasRangeSettledFinalAnswer,
   hasRangeTerminalEvidence,
   hasTrailingSettledFinalAnswer,
@@ -11,12 +12,15 @@ import {
   isSessionBlockingTerminal,
   mapTerminalRangeStatus,
   parseTurnNumber,
+  type PendingColdTail,
+  type SessionWatermarkSeed,
   type TerminalContext,
   type TerminalTurnTransitionType,
 } from './app-turn-evidence.ts';
 import type { StoredSession, TranscriptSnapshot, TurnRange } from './store.ts';
 
 export {
+  extractWatermarkSeedFromSnapshot,
   hasRangeSettledFinalAnswer,
   hasRangeTerminalEvidence,
   hasTrailingSettledFinalAnswer,
@@ -27,38 +31,14 @@ export {
   isSessionBlockingTerminal,
   mapTerminalRangeStatus,
   parseTurnNumber,
+  type PendingColdTail,
+  type SessionWatermarkSeed,
   type TerminalContext,
   type TerminalTurnTransitionType,
 };
 
 export const MAX_TRACKED_LIFECYCLE_SESSIONS = 2048;
 export const MAX_COLD_WATERMARK_SESSIONS = 8192;
-
-/**
- * Snapshot of the trailing turn when a session was active (RUNNING / WAITING /
- * notFullyIdle) at cold start while already showing a terminal-looking disk row.
- * Until that turn advances (new steps/content/status), it stays withheld from the
- * finalized watermark: no progress before IDLE absorbs it silently (0 replay);
- * any new progress emits its real `turn.started` -> terminal transition.
- */
-export interface PendingColdTail {
-  turnId: string;
-  revision: string;
-  messageCount: number;
-}
-
-export interface SessionWatermarkSeed {
-  /** Highest finalized `turn-<N>` number at baseline; -1 when none finalized. */
-  watermarkTurnNumber: number;
-  /** Exact number of finalized prefix ranges when seeded from a full transcript. */
-  watermarkRangeCount?: number;
-  /** Tail `range.id` at the finalized watermark boundary, if any. */
-  watermarkTailId?: string;
-  /** Latest finalized trailing turn, enabling late native ERROR_MESSAGE upgrade. */
-  lastTerminalTurn?: { turnId: string; type: TerminalTurnTransitionType };
-  /** Trailing turn observed on an initially-active cold-start session. */
-  pendingColdTail?: PendingColdTail;
-}
 
 interface SessionLifecycleState {
   seeded: boolean;
@@ -91,60 +71,6 @@ export interface ReconcileTurnInput {
 export interface AppTurnLifecycleOptions {
   maxSessions?: number;
   maxColdWatermarks?: number;
-}
-
-/**
- * Derive an authoritative historical watermark seed from parsed native ranges.
- * When `initiallyActive` is true and the trailing turn already looks terminal on
- * disk (e.g., an intermediate DONE reply while the session is still RUNNING /
- * notFullyIdle), keep the finalized watermark at the preceding turn and record
- * `pendingColdTail` so real subsequent progress emits S->C while unchanged
- * coldBusy tails absorb silently at IDLE.
- */
-export function extractWatermarkSeedFromSnapshot(
-  snapshot: Pick<TranscriptSnapshot, 'messages' | 'ranges'>,
-  isFullTranscript = true,
-  initiallyActive = false,
-): SessionWatermarkSeed {
-  const diskRanges = snapshot.ranges.filter((range) => !isPendingTurnId(range.id));
-  let contiguous = 0;
-  let highestNum = -1;
-  let tailId: string | undefined;
-  let lastTerminal: SessionWatermarkSeed['lastTerminalTurn'];
-  let pendingColdTail: PendingColdTail | undefined;
-  for (let i = 0; i < diskRanges.length; i++) {
-    const range = diskRanges[i];
-    const isTrailingOverall = i === diskRanges.length - 1;
-    const terminalType = mapTerminalRangeStatus(range.status);
-    const isTerminal =
-      terminalType !== undefined &&
-      hasRangeTerminalEvidence(range, snapshot.messages, terminalType, {
-        isTrailing: isTrailingOverall,
-      });
-    if (isTrailingOverall && !isTerminal) {
-      break;
-    }
-    if (isTrailingOverall && initiallyActive && isTerminal) {
-      pendingColdTail = {
-        turnId: range.id,
-        revision: range.revision,
-        messageCount: range.end - range.start,
-      };
-      break;
-    }
-    contiguous = i + 1;
-    tailId = range.id;
-    const num = parseTurnNumber(range.id);
-    if (num !== undefined && num > highestNum) highestNum = num;
-    if (isTerminal) lastTerminal = { turnId: range.id, type: terminalType };
-  }
-  return {
-    watermarkTurnNumber: highestNum,
-    ...(isFullTranscript && { watermarkRangeCount: contiguous }),
-    ...(tailId !== undefined && { watermarkTailId: tailId }),
-    ...(lastTerminal && { lastTerminalTurn: lastTerminal }),
-    ...(pendingColdTail && { pendingColdTail }),
-  };
 }
 
 function isRangeAlreadyTerminal(
@@ -562,6 +488,60 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
     return undefined;
   }
 
+  function hasPendingTerminalCandidate(
+    nativeId: string,
+    snapshot: Pick<TranscriptSnapshot, 'ranges'>,
+  ): boolean {
+    const diskRanges = snapshot.ranges.filter((range) => !isPendingTurnId(range.id));
+    if (diskRanges.length === 0) return false;
+    const hot = states.get(nativeId);
+    const seed = hot?.seeded
+      ? undefined
+      : (coldWatermarks.peek(nativeId) ?? evictedColdBaselines.get(nativeId));
+    if (!hot?.seeded && !seed) return coldStartReady && !deferredBaselines.has(nativeId);
+    if (hot?.activeStartedTurns.size) return true;
+    const pendingColdTail = hot?.seeded ? hot.pendingColdTail : seed?.pendingColdTail;
+    if (pendingColdTail) return true;
+    const watermarkNum = hot?.seeded ? hot.watermarkTurnNumber : seed!.watermarkTurnNumber;
+    const watermarkCount = hot?.seeded ? hot.watermarkRangeCount : (seed?.watermarkRangeCount ?? 0);
+    const watermarkTailId = hot?.seeded ? hot.watermarkTailId : seed?.watermarkTailId;
+    const lastTerminal = hot?.seeded ? hot.lastTerminalTurn : seed?.lastTerminalTurn;
+    const trailing = diskRanges.at(-1);
+    if (
+      trailing &&
+      lastTerminal &&
+      trailing.id === lastTerminal.turnId &&
+      lastTerminal.type !== 'turn.failed' &&
+      mapTerminalRangeStatus(trailing.status) === 'turn.failed'
+    ) {
+      return true;
+    }
+    const prefixIntact =
+      watermarkCount === 0
+        ? watermarkNum < 0 && watermarkTailId === undefined
+        : watermarkCount <= diskRanges.length &&
+          diskRanges[watermarkCount - 1]?.id === watermarkTailId;
+    for (let i = prefixIntact ? watermarkCount : 0; i < diskRanges.length; i++) {
+      const range = diskRanges[i];
+      const num = parseTurnNumber(range.id);
+      if (num !== undefined && num <= watermarkNum) continue;
+      if (hot?.terminalAfterWatermark.has(range.id)) continue;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Re-anchor lifecycle tracking after a transcript truncation or atomic rewrite
+   * so compacted history is absorbed conservatively without fabricating replays.
+   */
+  function handleHistoryRewritten(nativeId: string): void {
+    states.delete(nativeId);
+    coldWatermarks.delete(nativeId);
+    evictedColdBaselines.delete(nativeId);
+    deferredBaselines.add(nativeId);
+  }
+
   return {
     isColdStartReady: () => coldStartReady,
     isSeeded: (nativeId: string) =>
@@ -570,6 +550,8 @@ export function createAppTurnLifecycle(options: AppTurnLifecycleOptions = {}) {
       evictedColdBaselines.has(nativeId),
     isBaselineDeferred: (nativeId: string) => deferredBaselines.has(nativeId),
     getWatermarkTurnNumber,
+    hasPendingTerminalCandidate,
+    handleHistoryRewritten,
     seedColdStartWatermarks,
     seedSessionBaseline,
     seedEmptyBaseline,

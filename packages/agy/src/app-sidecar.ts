@@ -11,6 +11,7 @@ import {
   bridgeProtocolVersion,
   defaultBridgeSocketPath,
   defaultSidecarId,
+  type BridgeInputBindingHint,
   type BridgeRequest,
   type BridgeResponse,
 } from './app-bridge.ts';
@@ -69,6 +70,64 @@ export function extractConversationId(stdout: string): string | undefined {
   }
   const match = uuidPattern.exec(trimmed);
   return match ? match[0] : undefined;
+}
+
+/**
+ * Extract optional native input coordinates if `agentapi` includes step/turn/message
+ * identifiers in its JSON response. Returns `{}` when the upstream CLI omits them.
+ */
+export function extractNativeInputBindingHint(stdout: string): BridgeInputBindingHint {
+  const trimmed = stdout.trim();
+  if (!trimmed) return {};
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    const response =
+      parsed.response && typeof parsed.response === 'object'
+        ? (parsed.response as Record<string, unknown>)
+        : undefined;
+    const payload =
+      (response?.sendMessage && typeof response.sendMessage === 'object'
+        ? (response.sendMessage as Record<string, unknown>)
+        : undefined) ??
+      (response?.newConversation && typeof response.newConversation === 'object'
+        ? (response.newConversation as Record<string, unknown>)
+        : undefined) ??
+      parsed;
+    const rawStep = payload.stepIndex ?? payload.step_index;
+    const stepIndex =
+      typeof rawStep === 'number' && Number.isSafeInteger(rawStep) && rawStep >= 0
+        ? rawStep
+        : undefined;
+    const rawTurnId = payload.turnId ?? payload.turn_id;
+    const nativeTurnId =
+      typeof rawTurnId === 'string' && rawTurnId.trim()
+        ? rawTurnId.trim()
+        : stepIndex !== undefined
+          ? `turn-${stepIndex}`
+          : undefined;
+    const rawInputId =
+      payload.inputId ?? payload.input_id ?? payload.messageId ?? payload.message_id;
+    const nativeInputId =
+      typeof rawInputId === 'string' && rawInputId.trim()
+        ? rawInputId.trim()
+        : stepIndex !== undefined
+          ? `step-${stepIndex}`
+          : undefined;
+    const rawGroupId = payload.nativeGroupId ?? payload.groupId ?? payload.group_id;
+    const nativeGroupId =
+      typeof rawGroupId === 'string' && rawGroupId.trim()
+        ? rawGroupId.trim()
+        : nativeTurnId && nativeInputId
+          ? `${nativeTurnId}/${nativeInputId}`
+          : undefined;
+    return {
+      ...(nativeGroupId && { nativeGroupId }),
+      ...(nativeTurnId && { nativeTurnId }),
+      ...(nativeInputId && { nativeInputId }),
+    };
+  } catch {
+    return {};
+  }
 }
 
 async function resolveSidecarProject(
@@ -230,7 +289,12 @@ export async function startAgyAppSidecar(
         if (apiError) {
           return { ok: false, code: 'agy_app_send_failed', message: apiError, status: 502 };
         }
-        return { ok: true, conversationId: request.conversationId, stdout: stdout.trim() };
+        return {
+          ok: true,
+          conversationId: request.conversationId,
+          stdout: stdout.trim(),
+          ...extractNativeInputBindingHint(stdout),
+        };
       } catch (error) {
         return {
           ok: false,
@@ -272,7 +336,12 @@ export async function startAgyAppSidecar(
             status: 502,
           };
         }
-        return { ok: true, conversationId, stdout: stdout.trim() };
+        return {
+          ok: true,
+          conversationId,
+          stdout: stdout.trim(),
+          ...extractNativeInputBindingHint(stdout),
+        };
       } catch (error) {
         return {
           ok: false,

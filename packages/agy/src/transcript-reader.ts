@@ -26,6 +26,11 @@ import {
   type LineParseSink,
 } from './transcript-stream.ts';
 import { readNativeErrorSteps, type NativeErrorSet } from './native-errors.ts';
+import {
+  ensureImageAssetIndexLoaded,
+  resolveRegisteredAssetIdSync,
+  type ImageKeyResolver,
+} from './input-binding/index.ts';
 
 const CACHE_IDLE_TTL_MS = 5 * 60_000;
 
@@ -70,6 +75,11 @@ export function peekCachedTranscriptSnapshot(
 ): TranscriptSnapshot | undefined {
   const cached = snapshots.peek(filePath);
   return cached?.revision.startsWith(`${fileRevision}#`) ? cached : undefined;
+}
+
+export function invalidateTranscriptCacheForFile(filePath: string): void {
+  snapshots.delete(filePath);
+  buildStates.delete(filePath);
 }
 
 export function getAgyTranscriptCacheStats(): {
@@ -141,9 +151,16 @@ function createBuildState(
   ino: bigint,
   mtimeNs: bigint,
   ctimeNs: bigint,
+  resolveImageKey?: ImageKeyResolver,
 ): BuildState {
   return {
-    projection: createIncrementalProjection(nativeId, errorsRevision),
+    projection: createIncrementalProjection(
+      nativeId,
+      errorsRevision,
+      undefined,
+      0,
+      resolveImageKey,
+    ),
     size: 0,
     estimatedBytes: 4096,
     dev,
@@ -184,12 +201,22 @@ async function readWithCustomTail(
   statImpl: TranscriptStat,
   readTailImpl: TranscriptReadTail,
   errors: NativeErrorSet,
+  resolveImageKey?: ImageKeyResolver,
 ): Promise<TranscriptSnapshot> {
   const bytes = Number(info.size);
   const existing = buildStates.get(filePath);
   const state = canReuseBuildState(existing, nativeId, errors.revision, info, bytes)
     ? existing
-    : createBuildState(nativeId, errors.revision, info.dev, info.ino, info.mtimeNs, info.ctimeNs);
+    : createBuildState(
+        nativeId,
+        errors.revision,
+        info.dev,
+        info.ino,
+        info.mtimeNs,
+        info.ctimeNs,
+        resolveImageKey,
+      );
+  state.projection.resolveImageKey = resolveImageKey;
 
   if (bytes > state.size) {
     const sink: LineParseSink = {
@@ -250,6 +277,7 @@ async function readRevision(
   statImpl: TranscriptStat,
   readTailImpl: TranscriptReadTail | undefined,
   errors: NativeErrorSet,
+  resolveImageKey?: ImageKeyResolver,
 ): Promise<TranscriptSnapshot | undefined> {
   if (readTailImpl) {
     let info: BigIntStats;
@@ -282,6 +310,7 @@ async function readRevision(
       statImpl,
       readTailImpl,
       errors,
+      resolveImageKey,
     );
   }
 
@@ -314,7 +343,16 @@ async function readRevision(
     const existing = buildStates.get(filePath);
     let state = canReuseBuildState(existing, nativeId, errors.revision, info, bytes)
       ? existing
-      : createBuildState(nativeId, errors.revision, info.dev, info.ino, info.mtimeNs, info.ctimeNs);
+      : createBuildState(
+          nativeId,
+          errors.revision,
+          info.dev,
+          info.ino,
+          info.mtimeNs,
+          info.ctimeNs,
+          resolveImageKey,
+        );
+    state.projection.resolveImageKey = resolveImageKey;
 
     let readComplete = true;
     if (bytes > state.size) {
@@ -330,6 +368,7 @@ async function readRevision(
               info.ino,
               info.mtimeNs,
               info.ctimeNs,
+              resolveImageKey,
             );
           }
         }
@@ -436,9 +475,16 @@ async function readRevisionUncached(
   revision: string,
   readTailImpl: TranscriptReadTail | undefined,
   errors: NativeErrorSet,
+  resolveImageKey?: ImageKeyResolver,
 ): Promise<TranscriptSnapshot> {
   const bytes = Number(info.size);
-  const projection = createIncrementalProjection(nativeId, errors.revision);
+  const projection = createIncrementalProjection(
+    nativeId,
+    errors.revision,
+    undefined,
+    0,
+    resolveImageKey,
+  );
   const sink: LineParseSink = {
     pendingBytes: EMPTY_BUFFER,
     badLine: false,
@@ -485,12 +531,25 @@ export async function readTranscriptSnapshot(
     if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
     throw error;
   }
-  const errors = await readErrors(profile, nativeId);
+  const [errors] = await Promise.all([
+    readErrors(profile, nativeId),
+    ensureImageAssetIndexLoaded(profile, nativeId),
+  ]);
+  const resolveImageKey: ImageKeyResolver = (imgPath) =>
+    resolveRegisteredAssetIdSync(profile, nativeId, imgPath);
   const revision = `${fileRevisionOf(info)}#${errors.revision}`;
   if (options.bypassCache) {
     const hot = snapshots.peek(filePath);
     if (hot?.revision === revision) return hot;
-    return readRevisionUncached(filePath, nativeId, info, revision, readTailImpl, errors);
+    return readRevisionUncached(
+      filePath,
+      nativeId,
+      info,
+      revision,
+      readTailImpl,
+      errors,
+      resolveImageKey,
+    );
   }
   const cached = snapshots.get(filePath);
   if (cached?.revision === revision) return cached;
@@ -501,7 +560,7 @@ export async function readTranscriptSnapshot(
   const pending = pendingSnapshots.get(key);
   if (pending) return pending;
   const reading = enqueueFileRead(filePath, () =>
-    readRevision(filePath, nativeId, statImpl, readTailImpl, errors),
+    readRevision(filePath, nativeId, statImpl, readTailImpl, errors, resolveImageKey),
   ).finally(() => {
     pendingSnapshots.delete(key);
   });

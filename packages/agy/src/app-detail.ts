@@ -2,14 +2,30 @@ import {
   PierError,
   type Access,
   type Activity,
+  type ActivityWaitItem,
+  type HistoryObservationRequest,
   type NativeDetail,
+  type NativeObservation,
+  type ReplyModels,
   type ReplySettings,
   type TranscriptPage,
   type TurnDelivery,
 } from '@ai-pier/core';
-import { capturePendingTurnAnchor } from './app-overlay.ts';
+import { settleHealthWithin, type BridgeHealth } from './app-bridge.ts';
+import { mergeAppModels } from './app-models.ts';
+import { capturePendingTurnAnchor, isNativeSessionRunning } from './app-overlay.ts';
 import type { AppSteerContext } from './app-send.ts';
-import type { ActiveChildSummary, StoredSession, TranscriptSnapshot } from './store.ts';
+import { currentSelection } from './protocol.ts';
+import {
+  buildAgyProseDetail,
+  readAgyProseTranscript,
+  type ActiveChildSummary,
+  type InternalDetailReadOptions,
+  type StoredSession,
+  type TranscriptSnapshot,
+} from './store.ts';
+import { resolveDetailProjection, startFastDetailReads } from './transcript-observe-reader.ts';
+import { attachTailBeforeCursor } from './transcript-tail-reader.ts';
 
 export const APP_READ_ONLY_REASON =
   '该会话由 Antigravity App 原生管理，启用 Pier Sidecar 后可支持续聊。';
@@ -173,4 +189,164 @@ export function createSummaryChangeTracker(): SummaryChangeTracker {
       return changed;
     },
   };
+}
+
+export interface ReadAgyAppProseDetailDeps {
+  profile: string;
+  detailHealthWaitMs: number;
+  requireSession: (nativeId: string) => Promise<StoredSession>;
+  probeHealth: () => Promise<BridgeHealth | undefined>;
+  checkWriters: (
+    profile: string,
+    nativeIds: readonly string[],
+    options?: { fresh?: boolean },
+  ) => Promise<Set<string>>;
+  waitingForSession: (
+    session: StoredSession,
+    activeChildren?: readonly ActiveChildSummary[],
+    isRunning?: boolean,
+  ) => Promise<ActivityWaitItem[]>;
+  activityFor: (
+    session: StoredSession,
+    writers: ReadonlySet<string>,
+    waiting?: readonly ActivityWaitItem[],
+  ) => Activity;
+}
+
+export async function readAgyAppProseDetail(
+  deps: ReadAgyAppProseDetailDeps,
+  nativeId: string,
+  readOptions: InternalDetailReadOptions,
+): Promise<NativeDetail> {
+  const bypassCache = readOptions.bypassCache === true;
+  const session = await deps.requireSession(nativeId);
+  const healthPromise = deps.probeHealth();
+  const writersPromise = deps.checkWriters(
+    deps.profile,
+    [nativeId],
+    bypassCache ? { fresh: true } : undefined,
+  );
+  const [writers, prose] = await Promise.all([
+    writersPromise,
+    readAgyProseTranscript(deps.profile, nativeId, { recentTurns: readOptions.recentTurns }),
+  ]);
+  const isRunning = isNativeSessionRunning(session, writers);
+  const [waiting, health] = await Promise.all([
+    deps.waitingForSession(session, undefined, isRunning),
+    settleHealthWithin(healthPromise, deps.detailHealthWaitMs),
+  ]);
+  const activity = deps.activityFor(session, writers, waiting);
+  const access: Access = health?.canSend ? { mode: 'reply' } : APP_READ_ONLY_ACCESS;
+  return buildAgyProseDetail({ session, access, activity, prose });
+}
+
+export interface ExecuteAppDetailReadDeps {
+  profile: string;
+  detailHealthWaitMs: number;
+  requireSession: (nativeId: string) => Promise<StoredSession>;
+  probeHealth: () => Promise<BridgeHealth | undefined>;
+  checkWriters: (
+    profile: string,
+    nativeIds: readonly string[],
+    options?: { fresh?: boolean },
+  ) => Promise<Set<string>>;
+  hydrateOverlay: (nativeId: string) => Promise<void>;
+  canOverlayOnTail: (nativeId: string, hasEarlier: boolean) => boolean;
+  waitingForSession: (
+    session: StoredSession,
+    activeChildren?: readonly ActiveChildSummary[],
+    isRunning?: boolean,
+  ) => Promise<ActivityWaitItem[]>;
+  activityFor: (
+    session: StoredSession,
+    writers: ReadonlySet<string>,
+    waiting?: readonly ActivityWaitItem[],
+  ) => Activity;
+  applyOverlay: (
+    nativeId: string,
+    snapshot: TranscriptSnapshot,
+    applyOptions?: { isRunning?: boolean },
+  ) => TranscriptSnapshot;
+  snapshotFor: (
+    nativeId: string,
+    applyOptions?: { isRunning?: boolean; bypassCache?: boolean },
+  ) => Promise<TranscriptSnapshot>;
+  recordSteerContext: (
+    nativeId: string,
+    snapshot: TranscriptSnapshot,
+    totalTurnCount?: number,
+  ) => void;
+  hasListeners: () => boolean;
+  reconcileNow: (nativeId: string) => Promise<void>;
+  peekModels: () => ReplyModels | undefined;
+}
+
+export async function executeAppDetailRead(
+  deps: ExecuteAppDetailReadDeps,
+  nativeId: string,
+  selection?: InternalDetailReadOptions | { observe: HistoryObservationRequest },
+): Promise<NativeObservation> {
+  const bypassCache =
+    selection && !('observe' in selection) ? selection.bypassCache === true : false;
+  const isObserve = Boolean(selection && 'observe' in selection);
+  const session = await deps.requireSession(nativeId);
+  const healthPromise = deps.probeHealth();
+  const writersPromise = deps.checkWriters(
+    deps.profile,
+    [nativeId],
+    bypassCache ? { fresh: true } : undefined,
+  );
+  const hydratePromise = deps.hydrateOverlay(nativeId);
+  const { tailPromise, observeTailPromise } = startFastDetailReads(
+    deps.profile,
+    nativeId,
+    selection,
+    true,
+  );
+  const [writers] = await Promise.all([writersPromise, hydratePromise]);
+  const isRunning = isNativeSessionRunning(session, writers);
+  const [rawTail, rawObserveTail, waiting] = await Promise.all([
+    tailPromise,
+    observeTailPromise,
+    deps.waitingForSession(session, undefined, isRunning),
+  ]);
+  const tail = rawTail && deps.canOverlayOnTail(nativeId, rawTail.hasEarlier) ? rawTail : undefined;
+  const observeTail =
+    rawObserveTail && deps.canOverlayOnTail(nativeId, rawObserveTail.prefixTurns.length > 0)
+      ? rawObserveTail
+      : undefined;
+  const {
+    snapshot: resolvedSnapshot,
+    page,
+    observation,
+    activity: currentActivity,
+    totalTurnCount,
+  } = await resolveDetailProjection({
+    nativeId,
+    selection,
+    tail,
+    observeTail,
+    resolveActivity: () => deps.activityFor(session, writers, waiting),
+    transformSnapshot: (snap) => deps.applyOverlay(nativeId, snap, { isRunning }),
+    loadFullSnapshot: () => deps.snapshotFor(nativeId, { isRunning, bypassCache }),
+  });
+  deps.recordSteerContext(nativeId, resolvedSnapshot, totalTurnCount);
+
+  if (isObserve && deps.hasListeners()) await deps.reconcileNow(nativeId);
+  const health = await settleHealthWithin(healthPromise, deps.detailHealthWaitMs);
+  const access: Access = health?.canSend ? { mode: 'reply' } : APP_READ_ONLY_ACCESS;
+  const knownModels = mergeAppModels(deps.peekModels(), resolvedSnapshot.lastReplyModel).models;
+  const replySelection = resolvedSnapshot.lastReplyModel
+    ? currentSelection(knownModels, resolvedSnapshot.lastReplyModel)
+    : undefined;
+
+  const detail = buildAgyAppDetail({
+    session,
+    access,
+    activity: currentActivity,
+    page: attachTailBeforeCursor(nativeId, page, tail),
+    snapshot: resolvedSnapshot,
+    replySelection,
+  });
+  return { detail, ...(observation && { history: observation }) };
 }
