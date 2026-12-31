@@ -18,7 +18,31 @@ import {
 import { connectCodex, type CodexRpc } from './transport.ts';
 
 const MAX_TRACKED_PROXY_MODELS = 64;
+export const MAX_TRACKED_THREAD_OWNERS = 2048;
 const DEFAULT_DRAIN_CHECK_INTERVAL_MS = 1_000;
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function closedThreadIdFromFrame(frame: unknown): string | undefined {
+  const rec = asRecord(frame);
+  if (!rec || typeof rec.method !== 'string') return undefined;
+  const params = asRecord(rec.params);
+  if (!params) return undefined;
+  const isClosed =
+    rec.method === 'thread/closed' ||
+    (rec.method === 'thread/status/changed' && asRecord(params.status)?.type === 'notLoaded');
+  if (!isClosed) return undefined;
+  if (typeof params.threadId === 'string' && params.threadId) return params.threadId;
+  if (typeof params.conversationId === 'string' && params.conversationId) {
+    return params.conversationId;
+  }
+  const threadObj = asRecord(params.thread);
+  return typeof threadObj?.id === 'string' && threadObj.id ? threadObj.id : undefined;
+}
 
 export interface ProxyPoolEntry {
   readonly providerId: string;
@@ -27,6 +51,7 @@ export interface ProxyPoolEntry {
   rpc: Promise<CodexRpc>;
   resolvedRpc?: CodexRpc;
   stopObserving?: () => void;
+  stopLifecycle?: () => void;
   release: () => Promise<void>;
   readonly usesChildProcess: boolean;
   readonly catalogSlugs?: ReadonlySet<string>;
@@ -64,6 +89,7 @@ export interface CodexProxyPool {
   open(providerId: string, requestedModel?: string): Promise<OpenedProxyTarget | undefined>;
   rememberThread(nativeId: string, entry: ProxyPoolEntry): void;
   forgetThread(nativeId: string, rpc?: CodexRpc): void;
+  trackedThreadCount(): number;
   entryForThread(nativeId: string, providerId: string | undefined): ProxyPoolEntry | undefined;
   entryForRpc(providerId: string | undefined, rpc: CodexRpc): ProxyPoolEntry | undefined;
   ownsRpc(providerId: string | undefined, rpc: CodexRpc): Promise<boolean>;
@@ -158,6 +184,8 @@ export function createCodexProxyPool(options: CodexProxyPoolOptions): CodexProxy
     for (const [threadId, owner] of threadOwners) {
       if (owner === entry) threadOwners.delete(threadId);
     }
+    entry.stopLifecycle?.();
+    entry.stopLifecycle = undefined;
     entry.stopObserving?.();
     entry.stopObserving = undefined;
     try {
@@ -344,6 +372,20 @@ export function createCodexProxyPool(options: CodexProxyPoolOptions): CodexProxy
       const rpc = await nextRpc;
       entry.resolvedRpc = rpc;
       if (closed) throw disconnectedError();
+      if (rpc.observe) {
+        entry.stopLifecycle = rpc.observe((frame) => {
+          if (frame === null) {
+            for (const [threadId, owner] of threadOwners) {
+              if (owner === entry) threadOwners.delete(threadId);
+            }
+            return;
+          }
+          const closedId = closedThreadIdFromFrame(frame);
+          if (closedId && threadOwners.get(closedId) === entry) {
+            threadOwners.delete(closedId);
+          }
+        });
+      }
       options.onConnected(rpc);
       if (options.hasListeners() && !entry.stopObserving) {
         entry.stopObserving = options.attachObserver(rpc);
@@ -359,7 +401,14 @@ export function createCodexProxyPool(options: CodexProxyPoolOptions): CodexProxy
     open: (providerId, requestedModel) =>
       withProviderLock(providerId, () => openLocked(providerId, requestedModel)),
     rememberThread: (nativeId, entry) => {
-      if (!entry.closing) threadOwners.set(nativeId, entry);
+      if (entry.closing) return;
+      threadOwners.delete(nativeId);
+      threadOwners.set(nativeId, entry);
+      while (threadOwners.size > MAX_TRACKED_THREAD_OWNERS) {
+        const oldest = threadOwners.keys().next().value;
+        if (oldest === undefined) break;
+        threadOwners.delete(oldest);
+      }
     },
     forgetThread: (nativeId, rpc) => {
       const owned = threadOwners.get(nativeId);
@@ -367,6 +416,7 @@ export function createCodexProxyPool(options: CodexProxyPoolOptions): CodexProxy
       if (rpc && owned.resolvedRpc !== rpc) return;
       threadOwners.delete(nativeId);
     },
+    trackedThreadCount: () => threadOwners.size,
     entryForThread(nativeId, providerId) {
       const owned = threadOwners.get(nativeId);
       if (owned && !owned.closing) return owned;
@@ -412,6 +462,7 @@ export function createCodexProxyPool(options: CodexProxyPoolOptions): CodexProxy
       await Promise.allSettled([...providerLocks.values()]);
       requestedModels.clear();
       lastProviderCatalogs.clear();
+      threadOwners.clear();
       await Promise.all([...new Set([...active.values(), ...retired])].map(closeEntry));
     },
   };

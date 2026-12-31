@@ -56,6 +56,14 @@ const diagnostics = channel('ai-pier.claude.history');
 const READ_CHUNK_BYTES = 2 * 1024 * 1024;
 const WAIT_BATCH_CONCURRENCY = 16;
 export const WAIT_CACHE_MAX = 4096;
+export const WAIT_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+export const WAIT_CACHE_IDLE_TTL_MS = 15 * 60_000;
+
+export interface ClaudeWaitReaderOptions {
+  max?: number;
+  maxBytes?: number;
+  ttlMs?: number;
+}
 
 // Exact ASCII needles covering every state-mutating branch in `wait-tracker.ts`.
 const B_UNICODE_ESCAPE = Buffer.from('\\u');
@@ -82,29 +90,20 @@ interface WaitReaderEntry {
   entries: readonly ClaudeWaitEntry[];
   strict: boolean;
   lastRevision: string;
+  estimatedBytes: number;
 }
 
-const cache = new LRUCache<string, WaitReaderEntry>({ max: WAIT_CACHE_MAX });
-const fileQueues = new Map<string, Promise<void>>();
-const stats: ClaudeWaitCacheStats = {
-  hits: 0,
-  incrementalReads: 0,
-  fullReads: 0,
-  bytesRead: 0,
-};
-
-function enqueueWaitRead<T>(filePath: string, task: () => Promise<T>): Promise<T> {
-  const previous = fileQueues.get(filePath) ?? Promise.resolve();
-  const result = previous.then(task);
-  const tail: Promise<void> = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  fileQueues.set(filePath, tail);
-  void tail.finally(() => {
-    if (fileQueues.get(filePath) === tail) fileQueues.delete(filePath);
-  });
-  return result;
+function estimateWaitReaderEntryBytes(entry: Omit<WaitReaderEntry, 'estimatedBytes'>): number {
+  let bytes = 512 + entry.lastRevision.length * 2 + entry.scanner.estimateBytes();
+  if (entry.prefix.kind === 'sha256') bytes += entry.prefix.digest.byteLength + 64;
+  for (const item of entry.entries) {
+    bytes +=
+      160 +
+      (item.item.id?.length ?? 0) * 2 +
+      (item.item.label?.length ?? 0) * 2 +
+      (item.item.since?.length ?? 0) * 2;
+  }
+  return Math.max(512, bytes);
 }
 
 function isAsciiWhitespace(byte: number): boolean {
@@ -329,112 +328,6 @@ function fileRevisionOf(info: {
   return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 }
 
-export function clearClaudeWaitCache(): void {
-  cache.clear();
-  stats.hits = 0;
-  stats.incrementalReads = 0;
-  stats.fullReads = 0;
-  stats.bytesRead = 0;
-}
-
-export function getClaudeWaitCacheStats(): Readonly<ClaudeWaitCacheStats> {
-  return { ...stats };
-}
-
-export async function readWaitItems(
-  file: ClaudeWaitFile,
-  nowMs: number = Date.now(),
-  options?: ReadWaitItemsOptions,
-): Promise<ActivityWaitItem[]> {
-  const strict = options?.strict === true;
-  const fast = cache.get(file.path);
-  if (fast && fast.lastRevision === file.revision && (!strict || fast.strict)) {
-    stats.hits += 1;
-    return activeClaudeWaitItems(fast.entries, nowMs);
-  }
-
-  return enqueueWaitRead(file.path, async () => {
-    const queued = cache.get(file.path);
-    if (queued && queued.lastRevision === file.revision && (!strict || queued.strict)) {
-      stats.hits += 1;
-      return activeClaudeWaitItems(queued.entries, nowMs);
-    }
-
-    let handle: FileHandle;
-    try {
-      handle = await open(file.path, 'r');
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') cache.delete(file.path);
-      throw error;
-    }
-
-    try {
-      const info = await handle.stat({ bigint: true });
-      if (!info.isFile() || info.size === 0n) {
-        cache.delete(file.path);
-        return [];
-      }
-      const revision = fileRevisionOf(info);
-      const size = Number(info.size);
-      const cached = cache.get(file.path);
-      if (cached && cached.lastRevision === revision && (!strict || cached.strict)) {
-        stats.hits += 1;
-        return activeClaudeWaitItems(cached.entries, nowMs);
-      }
-
-      const canAppend =
-        cached !== undefined &&
-        (!strict || cached.strict) &&
-        cached.dev === info.dev &&
-        cached.ino === info.ino &&
-        cached.completeOffset > 0 &&
-        size > cached.completeOffset &&
-        info.size > cached.size &&
-        (await verifyPrefixFingerprint(handle, cached.prefix));
-
-      const workingScanner = canAppend ? cached.scanner.clone() : createClaudeWaitScanner();
-      const startOffset = canAppend ? cached.completeOffset : 0;
-      const scanned = await scanFileRange(handle, startOffset, size, workingScanner, strict);
-
-      stats.bytesRead += scanned.bytesRead;
-      if (canAppend) stats.incrementalReads += 1;
-      else stats.fullReads += 1;
-
-      const entries = projectEntries(workingScanner, scanned.trailingRow);
-      if (scanned.truncated) {
-        cache.delete(file.path);
-        return activeClaudeWaitItems(entries, nowMs);
-      }
-
-      const prefix =
-        scanned.prefix ??
-        (canAppend && scanned.completeOffset === cached.completeOffset
-          ? cached.prefix
-          : await capturePrefixFingerprint(handle, scanned.completeOffset));
-      const after = await handle.stat({ bigint: true });
-      if (!prefix || fileRevisionOf(after) !== revision) {
-        return activeClaudeWaitItems(entries, nowMs);
-      }
-
-      cache.set(file.path, {
-        dev: info.dev,
-        ino: info.ino,
-        size: info.size,
-        completeOffset: scanned.completeOffset,
-        prefix,
-        scanner: workingScanner,
-        entries,
-        strict,
-        lastRevision: revision,
-      });
-      return activeClaudeWaitItems(entries, nowMs);
-    } finally {
-      await handle.close();
-    }
-  });
-}
-
 function isAbsentWaitError(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -443,44 +336,223 @@ function isAbsentWaitError(error: unknown): boolean {
   );
 }
 
+export function createClaudeWaitReader(options: ClaudeWaitReaderOptions = {}) {
+  const maxBytes = Math.max(512, options.maxBytes ?? WAIT_CACHE_MAX_BYTES);
+  const cache = new LRUCache<string, WaitReaderEntry>({
+    max: Math.max(1, options.max ?? WAIT_CACHE_MAX),
+    maxSize: maxBytes,
+    sizeCalculation: (entry) => Math.max(512, entry.estimatedBytes),
+    ttl: options.ttlMs ?? WAIT_CACHE_IDLE_TTL_MS,
+    updateAgeOnGet: true,
+  });
+  const fileQueues = new Map<string, Promise<void>>();
+  const stats: ClaudeWaitCacheStats = {
+    hits: 0,
+    incrementalReads: 0,
+    fullReads: 0,
+    bytesRead: 0,
+  };
+
+  function enqueueWaitRead<T>(filePath: string, task: () => Promise<T>): Promise<T> {
+    const previous = fileQueues.get(filePath) ?? Promise.resolve();
+    const result = previous.then(task);
+    const tail: Promise<void> = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    fileQueues.set(filePath, tail);
+    void tail.finally(() => {
+      if (fileQueues.get(filePath) === tail) fileQueues.delete(filePath);
+    });
+    return result;
+  }
+
+  function clear(): void {
+    cache.clear();
+    stats.hits = 0;
+    stats.incrementalReads = 0;
+    stats.fullReads = 0;
+    stats.bytesRead = 0;
+  }
+
+  function getStats(): Readonly<ClaudeWaitCacheStats> {
+    return { ...stats };
+  }
+
+  function getMemoryStats(): { entries: number; bytes: number } {
+    return { entries: cache.size, bytes: cache.calculatedSize };
+  }
+
+  async function readWaitItems(
+    file: ClaudeWaitFile,
+    nowMs: number = Date.now(),
+    readOptions?: ReadWaitItemsOptions,
+  ): Promise<ActivityWaitItem[]> {
+    const strict = readOptions?.strict === true;
+    const fast = cache.get(file.path);
+    if (fast && fast.lastRevision === file.revision && (!strict || fast.strict)) {
+      stats.hits += 1;
+      return activeClaudeWaitItems(fast.entries, nowMs);
+    }
+
+    return enqueueWaitRead(file.path, async () => {
+      const queued = cache.get(file.path);
+      if (queued && queued.lastRevision === file.revision && (!strict || queued.strict)) {
+        stats.hits += 1;
+        return activeClaudeWaitItems(queued.entries, nowMs);
+      }
+
+      let handle: FileHandle;
+      try {
+        handle = await open(file.path, 'r');
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') cache.delete(file.path);
+        throw error;
+      }
+
+      try {
+        const info = await handle.stat({ bigint: true });
+        if (!info.isFile() || info.size === 0n) {
+          cache.delete(file.path);
+          return [];
+        }
+        const revision = fileRevisionOf(info);
+        const size = Number(info.size);
+        const cached = cache.get(file.path);
+        if (cached && cached.lastRevision === revision && (!strict || cached.strict)) {
+          stats.hits += 1;
+          return activeClaudeWaitItems(cached.entries, nowMs);
+        }
+
+        const canAppend =
+          cached !== undefined &&
+          (!strict || cached.strict) &&
+          cached.dev === info.dev &&
+          cached.ino === info.ino &&
+          cached.completeOffset > 0 &&
+          size > cached.completeOffset &&
+          info.size > cached.size &&
+          (await verifyPrefixFingerprint(handle, cached.prefix));
+
+        const workingScanner = canAppend ? cached.scanner.clone() : createClaudeWaitScanner();
+        const startOffset = canAppend ? cached.completeOffset : 0;
+        const scanned = await scanFileRange(handle, startOffset, size, workingScanner, strict);
+
+        stats.bytesRead += scanned.bytesRead;
+        if (canAppend) stats.incrementalReads += 1;
+        else stats.fullReads += 1;
+
+        const entries = projectEntries(workingScanner, scanned.trailingRow);
+        if (scanned.truncated) {
+          cache.delete(file.path);
+          return activeClaudeWaitItems(entries, nowMs);
+        }
+
+        const prefix =
+          scanned.prefix ??
+          (canAppend && scanned.completeOffset === cached.completeOffset
+            ? cached.prefix
+            : await capturePrefixFingerprint(handle, scanned.completeOffset));
+        const after = await handle.stat({ bigint: true });
+        if (!prefix || fileRevisionOf(after) !== revision) {
+          return activeClaudeWaitItems(entries, nowMs);
+        }
+
+        const baseEntry = {
+          dev: info.dev,
+          ino: info.ino,
+          size: info.size,
+          completeOffset: scanned.completeOffset,
+          prefix,
+          scanner: workingScanner,
+          entries,
+          strict,
+          lastRevision: revision,
+        };
+        const estimatedBytes = estimateWaitReaderEntryBytes(baseEntry);
+        if (estimatedBytes <= maxBytes) {
+          cache.set(file.path, { ...baseEntry, estimatedBytes });
+        } else {
+          cache.delete(file.path);
+        }
+        return activeClaudeWaitItems(entries, nowMs);
+      } finally {
+        await handle.close();
+      }
+    });
+  }
+
+  async function readWaitItemsBatch(
+    files: readonly ClaudeWaitFile[],
+    nowMs: number = Date.now(),
+  ): Promise<Record<string, ActivityWaitItem[]>> {
+    const result: Record<string, ActivityWaitItem[]> = {};
+    for (let i = 0; i < files.length; i += WAIT_BATCH_CONCURRENCY) {
+      const chunk = files.slice(i, i + WAIT_BATCH_CONCURRENCY);
+      const itemsList = await Promise.all(
+        chunk.map(async (file) => {
+          try {
+            const items = await readWaitItems(file, nowMs);
+            return { path: file.path, items };
+          } catch (error) {
+            if (isAbsentWaitError(error)) {
+              diagnostics.publish({ stage: 'wait-scan', code: 'transcript_vanished' });
+              return { path: file.path, items: [] as ActivityWaitItem[] };
+            }
+            diagnostics.publish({
+              stage: 'wait-scan',
+              code:
+                error instanceof PierError
+                  ? error.code
+                  : error instanceof Error
+                    ? error.name
+                    : 'unknown',
+            });
+            return { path: file.path, items: [] as ActivityWaitItem[] };
+          }
+        }),
+      );
+      for (const { path, items } of itemsList) {
+        if (items.length > 0) result[path] = items;
+      }
+    }
+    return result;
+  }
+
+  return { clear, getStats, getMemoryStats, readWaitItems, readWaitItemsBatch };
+}
+
+const defaultClaudeWaitReader = createClaudeWaitReader();
+
+export function clearClaudeWaitCache(): void {
+  defaultClaudeWaitReader.clear();
+}
+
+export function getClaudeWaitCacheStats(): Readonly<ClaudeWaitCacheStats> {
+  return defaultClaudeWaitReader.getStats();
+}
+
+export function getClaudeWaitCacheMemoryStats(): { entries: number; bytes: number } {
+  return defaultClaudeWaitReader.getMemoryStats();
+}
+
+export function readWaitItems(
+  file: ClaudeWaitFile,
+  nowMs: number = Date.now(),
+  options?: ReadWaitItemsOptions,
+): Promise<ActivityWaitItem[]> {
+  return defaultClaudeWaitReader.readWaitItems(file, nowMs, options);
+}
+
 /**
- * Batch wait-state reader sharing the worker's `WAIT_CACHE_MAX` LRU cache.
+ * Batch wait-state reader sharing the worker's bounded `WAIT_CACHE_MAX` LRU cache.
  * Per-file absence or read failures are isolated so one vanished transcript
  * never fails a catalog listing.
  */
-export async function readWaitItemsBatch(
+export function readWaitItemsBatch(
   files: readonly ClaudeWaitFile[],
   nowMs: number = Date.now(),
 ): Promise<Record<string, ActivityWaitItem[]>> {
-  const result: Record<string, ActivityWaitItem[]> = {};
-  for (let i = 0; i < files.length; i += WAIT_BATCH_CONCURRENCY) {
-    const chunk = files.slice(i, i + WAIT_BATCH_CONCURRENCY);
-    const itemsList = await Promise.all(
-      chunk.map(async (file) => {
-        try {
-          const items = await readWaitItems(file, nowMs);
-          return { path: file.path, items };
-        } catch (error) {
-          if (isAbsentWaitError(error)) {
-            diagnostics.publish({ stage: 'wait-scan', code: 'transcript_vanished' });
-            return { path: file.path, items: [] as ActivityWaitItem[] };
-          }
-          diagnostics.publish({
-            stage: 'wait-scan',
-            code:
-              error instanceof PierError
-                ? error.code
-                : error instanceof Error
-                  ? error.name
-                  : 'unknown',
-          });
-          return { path: file.path, items: [] as ActivityWaitItem[] };
-        }
-      }),
-    );
-    for (const { path, items } of itemsList) {
-      if (items.length > 0) result[path] = items;
-    }
-  }
-  return result;
+  return defaultClaudeWaitReader.readWaitItemsBatch(files, nowMs);
 }

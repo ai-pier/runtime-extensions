@@ -1,6 +1,117 @@
 import { createHash } from 'node:crypto';
 import type { FullThread } from './protocol.ts';
 
+const NON_LATIN1_PATTERN = /[^\u0000-\u00ff]/;
+const V8_STRING_OVERHEAD = 40;
+const MAX_ESTIMATE_DEPTH = 10;
+const MAX_ESTIMATE_VISITS = 512;
+const SHALLOW_SAMPLE_LIMIT = 64;
+const DEEP_SAMPLE_LIMIT = 16;
+
+interface EstimateBudget {
+  remaining: number;
+  seen: Set<object>;
+}
+
+function estimateStringBytes(value: string | undefined): number {
+  if (!value) return 0;
+  return V8_STRING_OVERHEAD + (NON_LATIN1_PATTERN.test(value) ? value.length * 2 : value.length);
+}
+
+function sampleIndices(length: number, limit: number): number[] {
+  if (length <= limit) return Array.from({ length }, (_, index) => index);
+  const indices: number[] = [];
+  const headCount = Math.floor(limit / 2);
+  const tailCount = Math.floor(limit / 4);
+  const midCount = limit - headCount - tailCount;
+  for (let i = 0; i < headCount; i++) indices.push(i);
+  const midSpanEnd = length - tailCount;
+  const step = Math.max(1, Math.floor((midSpanEnd - headCount) / Math.max(1, midCount)));
+  for (let i = 0; i < midCount; i++) {
+    const idx = Math.min(midSpanEnd - 1, headCount + i * step);
+    if (idx >= headCount && idx < midSpanEnd) indices.push(idx);
+  }
+  for (let i = length - tailCount; i < length; i++) indices.push(i);
+  return indices;
+}
+
+export function estimateLegacyValueBytes(
+  value: unknown,
+  depth = 0,
+  budget: EstimateBudget = { remaining: MAX_ESTIMATE_VISITS, seen: new Set<object>() },
+): number {
+  if (value === undefined || value === null) return 0;
+  if (typeof value === 'string') return estimateStringBytes(value);
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+    return 16;
+  }
+  if (ArrayBuffer.isView(value)) return 64 + value.byteLength;
+  if (value instanceof ArrayBuffer) return 64 + value.byteLength;
+  if (typeof value !== 'object') return 0;
+  if (budget.seen.has(value)) return 16;
+  if (depth >= MAX_ESTIMATE_DEPTH || budget.remaining <= 0) {
+    if (Array.isArray(value)) return 64 + value.length * 32;
+    return 96 + Object.keys(value).length * 48;
+  }
+  budget.remaining -= 1;
+  budget.seen.add(value);
+  const limit = depth >= 4 ? DEEP_SAMPLE_LIMIT : SHALLOW_SAMPLE_LIMIT;
+  if (Array.isArray(value)) {
+    const indices = sampleIndices(value.length, limit);
+    let sampled = 0;
+    for (const index of indices) {
+      sampled += estimateLegacyValueBytes(value[index], depth + 1, budget);
+    }
+    const scaled = indices.length > 0 ? Math.round((sampled / indices.length) * value.length) : 0;
+    return 48 + value.length * 8 + scaled;
+  }
+  const entries = Object.entries(value);
+  const indices = sampleIndices(entries.length, limit);
+  let sampled = 0;
+  for (const index of indices) {
+    const [k, v] = entries[index];
+    sampled += estimateStringBytes(k) + estimateLegacyValueBytes(v, depth + 1, budget);
+  }
+  const scaled = indices.length > 0 ? Math.round((sampled / indices.length) * entries.length) : 0;
+  return 80 + entries.length * 16 + scaled;
+}
+
+export function estimateLegacyItemBytes(item: LegacyItem): number {
+  return 160 + estimateLegacyValueBytes(item);
+}
+
+export function estimateLegacyTurnsBytes(
+  turns: ReadonlyMap<
+    string,
+    {
+      calls: ReadonlyMap<string, LegacyCall>;
+      chat: readonly unknown[];
+      plans: readonly unknown[];
+    }
+  >,
+): number {
+  let bytes = 1024;
+  for (const [turnId, facts] of turns) {
+    bytes += 256 + estimateStringBytes(turnId);
+    bytes += facts.chat.length * 160 + facts.plans.length * 192;
+    for (const [callId, call] of facts.calls) {
+      bytes += 96 + estimateStringBytes(callId) + estimateLegacyItemBytes(call.item);
+    }
+  }
+  return bytes;
+}
+
+export function estimatePlanTurnsBytes(turns: ReadonlyMap<string, readonly LegacyCall[]>): number {
+  let bytes = 1024;
+  for (const [turnId, calls] of turns) {
+    bytes += 160 + estimateStringBytes(turnId);
+    for (const call of calls) {
+      bytes += 64 + estimateLegacyItemBytes(call.item);
+    }
+  }
+  return bytes;
+}
+
 export type LegacyItem = FullThread['turns'][number]['items'][number];
 export interface LegacyCall {
   chatOffset: number;

@@ -2,12 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { channel } from 'node:diagnostics_channel';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, truncate, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FSWatcher } from 'chokidar';
 import type { NativeChange } from '@ai-pier/core';
-import { observeAgyFiles, type AgyWatchFactory } from '../src/watch.ts';
+import { observeAgyFiles, WATCH_KNOWN_FILES_MAX, type AgyWatchFactory } from '../src/watch.ts';
 
 class FakeWatcher extends EventEmitter {
   closeCount = 0;
@@ -175,6 +175,7 @@ test('agy watch stop cancels a pending rebuild and closes the current watcher', 
 test('agy watch classifies presence, annotations and conversation changes through the single dir watch', async (t) => {
   const profile = await mkdtemp(join(tmpdir(), 'pier-agy-watch-events-'));
   t.after(() => rm(profile, { recursive: true, force: true }));
+  await mkdir(join(profile, 'conversations'), { recursive: true });
   const { watchers, factory } = harness();
   const changes: NativeChange[] = [];
 
@@ -185,10 +186,13 @@ test('agy watch classifies presence, annotations and conversation changes throug
   const stop = await observePromise;
   const watcher = watchers[0]!;
 
+  const nonEmptyWal = join(profile, 'conversations', 'session-4.db-wal');
+  await writeFile(nonEmptyWal, Buffer.from('wal-frame-bytes'));
+
   watcher.emit('all', 'add', join(profile, 'presence', 'session-1.lock'));
   watcher.emit('all', 'change', join(profile, 'annotations', 'session-2.pbtxt'));
   watcher.emit('all', 'change', join(profile, 'conversations', 'session-3.db'));
-  watcher.emit('all', 'add', join(profile, 'conversations', 'session-4.db-wal'));
+  watcher.emit('all', 'add', nonEmptyWal);
   watcher.emit('all', 'add', join(profile, 'presence', 'unrelated.txt'));
 
   assert.deepEqual(changes, [
@@ -198,4 +202,69 @@ test('agy watch classifies presence, annotations and conversation changes throug
     { nativeId: 'session-4', scope: 'session' },
   ]);
   stop();
+});
+
+test('agy watch ignores 0-byte and vanished .db-wal churn while emitting on real non-empty WAL writes', async (t) => {
+  assert.ok(WATCH_KNOWN_FILES_MAX >= 16_384);
+  const profile = await mkdtemp(join(tmpdir(), 'pier-agy-watch-wal-zero-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const convDir = join(profile, 'conversations');
+  await mkdir(convDir, { recursive: true });
+
+  const { watchers, factory } = harness();
+  const changes: NativeChange[] = [];
+  const observePromise = observeAgyFiles(profile, (change) => changes.push(change), {
+    watchFactory: factory,
+    coalesceMessagesMs: 0,
+  });
+  watchers[0]!.emit('ready');
+  const stop = await observePromise;
+  t.after(() => stop());
+  const watcher = watchers[0]!;
+
+  // 1. 0-byte .db-wal add -> change (still 0) -> unlink must emit ZERO hints.
+  const emptyWal = join(convDir, 'idle-session-1.db-wal');
+  await writeFile(emptyWal, Buffer.alloc(0));
+  watcher.emit('all', 'add', emptyWal);
+  watcher.emit('all', 'change', emptyWal);
+  await unlink(emptyWal);
+  watcher.emit('all', 'unlink', emptyWal);
+
+  // 2. Transient .db-wal that already vanished before probe must emit ZERO hints.
+  watcher.emit('all', 'add', join(convDir, 'vanished-session-2.db-wal'));
+  watcher.emit('all', 'unlink', join(convDir, 'vanished-session-2.db-wal'));
+
+  assert.deepEqual(changes, []);
+
+  // 3. 0-byte .db-wal that later receives real WAL frames DOES emit once non-empty.
+  const activeWal = join(convDir, 'active-session-3.db-wal');
+  await writeFile(activeWal, Buffer.alloc(0));
+  watcher.emit('all', 'add', activeWal);
+  assert.deepEqual(changes, []);
+
+  await writeFile(activeWal, Buffer.from('real-wal-transaction-frame-1'));
+  watcher.emit('all', 'change', activeWal);
+  assert.deepEqual(changes, [{ nativeId: 'active-session-3', scope: 'messages' }]);
+
+  // 4. Duplicate notification with unchanged WAL content emits 0 extra hints.
+  watcher.emit('all', 'change', activeWal);
+  assert.equal(changes.length, 1);
+
+  // 5. Checkpoint truncate back to 0 bytes + subsequent unlink emits 0 noisy hints.
+  await truncate(activeWal, 0);
+  watcher.emit('all', 'change', activeWal);
+  await unlink(activeWal);
+  watcher.emit('all', 'unlink', activeWal);
+  assert.equal(changes.length, 1);
+
+  // 6. Direct unlink of a previously non-empty WAL DOES emit a session hint.
+  const directWal = join(convDir, 'active-session-4.db-wal');
+  await writeFile(directWal, Buffer.from('real-wal-frame'));
+  watcher.emit('all', 'add', directWal);
+  await unlink(directWal);
+  watcher.emit('all', 'unlink', directWal);
+  assert.deepEqual(changes.slice(1), [
+    { nativeId: 'active-session-4', scope: 'session' },
+    { nativeId: 'active-session-4', scope: 'session' },
+  ]);
 });

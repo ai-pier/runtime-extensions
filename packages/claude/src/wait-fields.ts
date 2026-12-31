@@ -182,6 +182,81 @@ export function resultText(content: unknown): string {
     .join('\n');
 }
 
+export const CLAUDE_WAIT_TERMINATED_RUNS_MAX = 2048;
+export const CLAUDE_WAIT_PENDING_MAP_MAX = 512;
+export const CLAUDE_WAIT_OPEN_MAP_MAX = 1024;
+
+export function addBoundedSet(set: Set<string>, value: string, max: number): void {
+  if (set.has(value)) set.delete(value);
+  set.add(value);
+  while (set.size > max) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
+
+export function setBoundedMap<V>(
+  map: Map<string, V>,
+  key: string,
+  value: V,
+  max: number,
+): string | undefined {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  let evicted: string | undefined;
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+    evicted = oldest;
+  }
+  return evicted;
+}
+
+const NON_LATIN1_PATTERN = /[^\u0000-\u00ff]/;
+
+function estimateStrBytes(value: string | undefined): number {
+  if (!value) return 0;
+  return 40 + (NON_LATIN1_PATTERN.test(value) ? value.length * 2 : value.length);
+}
+
+function estimateWaitStateBytes(entry: WaitState): number {
+  let bytes =
+    192 +
+    estimateStrBytes(entry.key) +
+    estimateStrBytes(entry.id) +
+    estimateStrBytes(entry.label) +
+    estimateStrBytes(entry.since);
+  if (entry.activeRunIds) {
+    bytes += 64;
+    for (const runId of entry.activeRunIds) bytes += 32 + estimateStrBytes(runId);
+  }
+  return bytes;
+}
+
+export function estimateClaudeWaitScannerBytes(state: ClaudeWaitScannerState): number {
+  let bytes = 512;
+  for (const [k, v] of state.tasks) bytes += 64 + estimateStrBytes(k) + estimateWaitStateBytes(v);
+  for (const [k, v] of state.timers) bytes += 64 + estimateStrBytes(k) + estimateWaitStateBytes(v);
+  for (const [k, v] of state.byToolUse) {
+    bytes += 64 + estimateStrBytes(k) + estimateStrBytes(v);
+  }
+  for (const [k, v] of state.toolCalls) {
+    bytes += 128 + estimateStrBytes(k) + estimateStrBytes(v.key);
+  }
+  for (const [k, v] of state.cronByToolUse) {
+    bytes += 64 + estimateStrBytes(k) + estimateStrBytes(v);
+  }
+  for (const [k, v] of state.stopTargets) {
+    bytes += 64 + estimateStrBytes(k) + estimateStrBytes(v);
+  }
+  for (const run of state.terminatedRuns) {
+    bytes += 32 + estimateStrBytes(run);
+  }
+  return bytes;
+}
+
 export function parseJsonRecord(text: string): Record<string, unknown> | undefined {
   try {
     const value: unknown = JSON.parse(text);

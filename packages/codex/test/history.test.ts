@@ -491,7 +491,13 @@ test('an observer registered before the native owner starts attaches on the next
   const { createServer } = await import('node:http');
   const { realpath } = await import('node:fs/promises');
   const home = await realpath(await mkdtemp(join(tmpdir(), 'pier-observe-')));
-  const sock = join(home, 'owner.sock');
+  const defaultSock = join(home, 'owner.sock');
+  // Linux AF_UNIX sun_path is capped at 108 bytes; fall back to /tmp when TMPDIR is long.
+  const sockDir =
+    process.platform !== 'win32' && defaultSock.length >= 96
+      ? await mkdtemp(join('/tmp', 'pier-obs-'))
+      : undefined;
+  const sock = sockDir ? join(sockDir, 'owner.sock') : defaultSock;
   const hints: NativeChange[] = [];
   const adapter = createCodexAdapter({ home, endpoint: 'unix://' + sock });
   const stop = await adapter.observe!((hint) => hints.push(hint));
@@ -504,6 +510,7 @@ test('an observer registered before the native owner starts attaches on the next
     await new Promise<void>((r) => server.close(() => r()));
     await new Promise<void>((r) => http.close(() => r()));
     await rm(home, { recursive: true, force: true });
+    if (sockDir) await rm(sockDir, { recursive: true, force: true });
   });
   server.on('connection', (socket) =>
     socket.on('message', (frame) => {

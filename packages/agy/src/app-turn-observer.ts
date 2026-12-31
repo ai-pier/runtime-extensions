@@ -28,7 +28,7 @@ import {
 } from './store.ts';
 import { readTranscriptTailWindow } from './transcript-tail-reader.ts';
 
-const LAST_SESSION_STATE_MAX = 2048;
+const LAST_SESSION_STATE_MAX = 8192;
 
 export interface AppTurnObserverDeps {
   profile: string;
@@ -63,20 +63,26 @@ export interface AppTurnObserverDeps {
   onError?: (stage: string, error: unknown) => void;
 }
 
-function sessionStateSignature(
-  session: StoredSession,
-  writerHeld: boolean,
-  activity: Activity,
-): string {
-  const waitSig = activity.waiting
-    ? activity.waiting.map((item) => `${item.kind}:${item.id}:${item.label ?? ''}`).join(',')
-    : '';
+function coldSummarySignature(session: StoredSession): string {
   return [
     session.title,
     session.updatedAt,
     session.nativeStatus ?? '',
     session.notFullyIdle ? '1' : '0',
-    writerHeld ? '1' : '0',
+  ].join('\0');
+}
+
+function sessionStateSignature(session: StoredSession, activity: Activity): string {
+  const waitSig = activity.waiting
+    ? activity.waiting.map((item) => `${item.kind}:${item.id}:${item.label ?? ''}`).join(',')
+    : '';
+  // Gate on observable session & activity state rather than daemon-level writer
+  // presence, which flips across all idle historical sessions on host restart.
+  return [
+    session.title,
+    session.updatedAt,
+    session.nativeStatus ?? '',
+    session.notFullyIdle ? '1' : '0',
     activity.state,
     waitSig,
   ].join('\0');
@@ -89,6 +95,7 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
   const pendingSessionPublish = new Set<string>();
   const generations = new Map<string, number>();
   const lastSessionStates = new LRUCache<string, string>({ max: LAST_SESSION_STATE_MAX });
+  const coldSessionSummaries = new LRUCache<string, string>({ max: LAST_SESSION_STATE_MAX });
   let baselineSeeded = false;
 
   const messagesCoalescer = createSessionChangeCoalescer({
@@ -170,8 +177,13 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
 
           const session = await deps.lookupSession(nativeId);
           if (!session || deps.isClosed() || !deps.hasListeners()) {
-            if (checkSessionPublish && !session && lastSessionStates.has(nativeId)) {
+            if (
+              checkSessionPublish &&
+              !session &&
+              (lastSessionStates.has(nativeId) || coldSessionSummaries.has(nativeId))
+            ) {
               lastSessionStates.delete(nativeId);
+              coldSessionSummaries.delete(nativeId);
               deps.publish({ nativeId, scope: 'session' });
             }
             continue;
@@ -231,13 +243,19 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
             effectiveHasPendingTurn = freshHasPendingTurn;
           }
 
-          const nextSig = sessionStateSignature(
-            effectiveSession,
-            effectiveWriters.has(nativeId),
-            effectiveActivity,
-          );
+          const nextSig = sessionStateSignature(effectiveSession, effectiveActivity);
           const prevSig = lastSessionStates.get(nativeId);
           lastSessionStates.set(nativeId, nextSig);
+          const coldSummary = coldSessionSummaries.get(nativeId);
+          const matchesColdIdleBaseline =
+            prevSig === undefined &&
+            coldSummary !== undefined &&
+            coldSummary === coldSummarySignature(effectiveSession) &&
+            effectiveActivity.state === 'idle' &&
+            !(effectiveActivity.waiting && effectiveActivity.waiting.length > 0);
+          if (coldSummary !== undefined) {
+            coldSessionSummaries.delete(nativeId);
+          }
 
           const transitions = lifecycle.reconcile({
             nativeId,
@@ -250,7 +268,9 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
           });
           const hasTerminalTransition = transitions.some((item) => item.type !== 'turn.started');
           emitTransitions(nativeId, transitions);
-          if (checkSessionPublish && !hasTerminalTransition && prevSig !== nextSig) {
+          const sessionChanged =
+            prevSig !== undefined ? prevSig !== nextSig : !matchesColdIdleBaseline;
+          if (checkSessionPublish && !hasTerminalTransition && sessionChanged) {
             deps.publish({ nativeId, scope: 'session' });
           }
         } while (pendingAgain.has(nativeId) && !deps.isClosed() && deps.hasListeners());
@@ -322,11 +342,15 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
     const okEntries = new Map<string, SessionWatermarkSeed>();
     const deferredIds = new Set<string>();
     for (let i = 0; i < sessions.length; i++) {
+      const session = sessions[i];
+      if (!lastSessionStates.has(session.nativeId)) {
+        coldSessionSummaries.set(session.nativeId, coldSummarySignature(session));
+      }
       const result = results[i];
       if (result.kind === 'ok') {
-        okEntries.set(sessions[i].nativeId, result.seed);
+        okEntries.set(session.nativeId, result.seed);
       } else {
-        deferredIds.add(sessions[i].nativeId);
+        deferredIds.add(session.nativeId);
       }
     }
     lifecycle.seedColdStartWatermarks(okEntries, deferredIds);
@@ -356,6 +380,11 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
     isStillPresentOnDisk?: (nativeId: string) => boolean,
   ): void {
     lifecycle.pruneKnownSessions(existingIds, isStillPresentOnDisk);
+    for (const nativeId of [...coldSessionSummaries.keys()]) {
+      if (!existingIds.has(nativeId) && !isStillPresentOnDisk?.(nativeId)) {
+        coldSessionSummaries.delete(nativeId);
+      }
+    }
   }
 
   function prepareCreateBaseline(nativeId: string): void {
@@ -403,6 +432,7 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
     pendingSessionPublish.clear();
     generations.clear();
     lastSessionStates.clear();
+    coldSessionSummaries.clear();
     baselineSeeded = false;
     lifecycle.clear();
   }

@@ -559,7 +559,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       }
       await transportPool.close();
       modelCache.clear();
-      managed.clear();
+      registry.clear();
       history.clear();
       forkCapability.reset();
       releasePresence();

@@ -201,6 +201,8 @@ export function createEventHandler({
             'turn.failed',
             new PierError('agy_disconnected', 'Agy CLI 连接已断开。', 503),
           );
+        } else {
+          registry.pruneStaleManaged(entry.nativeId);
         }
       }
       return;
