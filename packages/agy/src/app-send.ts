@@ -46,6 +46,8 @@ export interface AppSendDeps {
   hasListeners: () => boolean;
   requireSession: (nativeId: string) => Promise<StoredSession>;
   probeHealth: (force?: boolean) => Promise<BridgeHealth | undefined>;
+  unavailableSendError?: () => PierError;
+  onBridgeUnavailable?: () => void;
   discoverModels: (
     fallbackSlug?: string,
     readOptions?: AgyModelReadOptions,
@@ -99,7 +101,9 @@ export async function executeAppSend(
   // Steer fast path reuses the bridge's fresh health cache instead of forcing a UDS round-trip.
   const health = await deps.probeHealth(!isSteer);
   if (!health?.canSend) {
-    throw new PierError('session_read_only', deps.readOnlyReason, 409);
+    throw deps.unavailableSendError
+      ? deps.unavailableSendError()
+      : new PierError('session_read_only', deps.readOnlyReason, 409);
   }
   const cachedSteer = isSteer ? deps.peekSteerContext?.(nativeId) : undefined;
   let tailBaseline: Awaited<ReturnType<typeof readTranscriptTailWindow>>;
@@ -190,6 +194,9 @@ export async function executeAppSend(
       ...(model && { model }),
     });
   } catch (error) {
+    if (error instanceof PierError && error.code === 'session_read_only') {
+      deps.onBridgeUnavailable?.();
+    }
     const isDeliveryUnknown = error instanceof PierError && error.code === 'delivery_unknown';
     if (isDeliveryUnknown) {
       // Delivery is uncertain after UDS write: keep staged assets and binding intact for recovery.

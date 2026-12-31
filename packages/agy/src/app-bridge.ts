@@ -2,6 +2,28 @@ import { existsSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { PierError } from '@ai-pier/core';
+import {
+  classifyBridgeHealthError,
+  isUnavailableSocketError,
+  type BridgeHealthProbeResult,
+} from './app-bridge-health.ts';
+
+export {
+  DEFAULT_SWR_HEALTH_WINDOW_MS,
+  DEFAULT_TRANSIENT_FAILURE_THRESHOLD,
+  DEFAULT_TRANSIENT_GRACE_MS,
+  DEFAULT_WARM_REVALIDATE_WAIT_MS,
+  classifyBridgeHealthError,
+  createBridgeHealthTracker,
+  isUnavailableSocketError,
+  settleHealthWithin,
+  type BridgeHealthFailureKind,
+  type BridgeHealthProbeResult,
+  type BridgeHealthReadResolution,
+  type BridgeHealthTracker,
+  type BridgeHealthTrackerOptions,
+  type SidecarHealthState,
+} from './app-bridge-health.ts';
 
 export const defaultSidecarId = 'ai-pier';
 export const bridgeProtocolVersion = 1;
@@ -35,6 +57,7 @@ export type BridgeResponse =
 
 export interface AgyAppBridge {
   health(force?: boolean): Promise<BridgeHealth | undefined>;
+  probeHealth?(force?: boolean): Promise<BridgeHealthProbeResult>;
   send(input: {
     conversationId: string;
     text: string;
@@ -48,6 +71,19 @@ export interface AgyAppBridge {
   }): Promise<{ conversationId: string } & BridgeInputBindingHint>;
   metadata?(conversationId: string): Promise<{ stdout: string }>;
 }
+
+export interface AgyAppBridgeClientOptions {
+  now?: () => number;
+  healthTimeoutMs?: number;
+  positiveCacheTtlMs?: number;
+  negativeCacheTtlMs?: number;
+  transientCooldownMs?: number;
+}
+
+export const HEALTH_UDS_TIMEOUT_MS = 2_500;
+export const HEALTH_POSITIVE_CACHE_TTL_MS = 5_000;
+export const HEALTH_NEGATIVE_CACHE_TTL_MS = 2_500;
+export const HEALTH_TRANSIENT_COOLDOWN_MS = 500;
 
 export function defaultBridgeSocketPath(profile: string, sidecarId = defaultSidecarId): string {
   return join(profile, 'sidecar_data', sidecarId, 'data', 'bridge.sock');
@@ -170,15 +206,20 @@ function extractBridgeBindingHint(response: BridgeInputBindingHint): BridgeInput
   };
 }
 
-function isUnavailableSocketError(error: unknown) {
-  const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  return (
-    code === 'ENOENT' ||
-    code === 'ECONNREFUSED' ||
-    code === 'ENOTSOCK' ||
-    code === 'EACCES' ||
-    code === 'EPERM'
-  );
+function classifyHealthResponse(response: BridgeResponse): BridgeHealthProbeResult {
+  if (response.ok !== true) {
+    const code = response.code?.trim() || 'agy_app_bridge_error';
+    return {
+      status: 'failed',
+      kind: code === 'invalid_request' ? 'protocol' : 'transient',
+      code,
+    };
+  }
+  const health = normalizeBridgeHealth(response);
+  if (!health) {
+    return { status: 'failed', kind: 'protocol', code: 'protocol_mismatch' };
+  }
+  return { status: 'healthy', health };
 }
 
 function normalizeBridgeHealth(response: BridgeResponse): BridgeHealth | undefined {
@@ -207,65 +248,102 @@ function normalizeBridgeHealth(response: BridgeResponse): BridgeHealth | undefin
   };
 }
 
-export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
+export function createAgyAppBridgeClient(
+  socketPath: string,
+  options: AgyAppBridgeClientOptions = {},
+): AgyAppBridge {
+  const now = options.now ?? Date.now;
+  const healthTimeoutMs = Math.max(50, options.healthTimeoutMs ?? HEALTH_UDS_TIMEOUT_MS);
+  const positiveCacheTtlMs = Math.max(
+    0,
+    options.positiveCacheTtlMs ?? HEALTH_POSITIVE_CACHE_TTL_MS,
+  );
+  const negativeCacheTtlMs = Math.max(
+    0,
+    options.negativeCacheTtlMs ?? HEALTH_NEGATIVE_CACHE_TTL_MS,
+  );
+  const transientCooldownMs = Math.max(
+    0,
+    options.transientCooldownMs ?? HEALTH_TRANSIENT_COOLDOWN_MS,
+  );
+  const isNamedPipe = socketPath.startsWith('\\\\.\\pipe\\');
+
   let cachedHealth:
-    | { at: number; value: BridgeHealth | undefined; socketMissing?: boolean }
+    | { at: number; result: BridgeHealthProbeResult; socketMissing?: boolean }
     | undefined;
-  let inflightHealth: Promise<BridgeHealth | undefined> | undefined;
+  let inflightProbe: Promise<BridgeHealthProbeResult> | undefined;
   let probeGeneration = 0;
 
   function invalidateHealthCache() {
-    probeGeneration++;
+    probeGeneration += 1;
     cachedHealth = undefined;
-    inflightHealth = undefined;
+    inflightProbe = undefined;
   }
 
-  async function probe(useCache: boolean): Promise<BridgeHealth | undefined> {
-    if (useCache && cachedHealth && Date.now() - cachedHealth.at < 2_500) {
+  function readCachedProbe(): BridgeHealthProbeResult | undefined {
+    if (!cachedHealth) return undefined;
+    const age = now() - cachedHealth.at;
+    if (cachedHealth.result.status === 'healthy') {
+      if (age < positiveCacheTtlMs && (isNamedPipe || existsSync(socketPath))) {
+        return cachedHealth.result;
+      }
+      return undefined;
+    }
+    if (cachedHealth.result.kind === 'transient') {
+      return age < transientCooldownMs ? cachedHealth.result : undefined;
+    }
+    if (age < negativeCacheTtlMs) {
       // If the previous miss was ENOENT and bridge.sock has now appeared on disk
       // (Antigravity App launched after the daemon/broker), bypass the negative cache immediately.
-      if (
-        !(cachedHealth.value === undefined && cachedHealth.socketMissing && existsSync(socketPath))
-      ) {
-        return cachedHealth.value;
+      if (!(cachedHealth.socketMissing && !isNamedPipe && existsSync(socketPath))) {
+        return cachedHealth.result;
       }
     }
-    if (useCache && inflightHealth) {
-      return inflightHealth;
-    }
-    if (!useCache) {
+    return undefined;
+  }
+
+  async function probe(useCache: boolean): Promise<BridgeHealthProbeResult> {
+    if (useCache) {
+      const cached = readCachedProbe();
+      if (cached) return cached;
+      if (inflightProbe) return inflightProbe;
+    } else {
       cachedHealth = undefined;
     }
     const generation = ++probeGeneration;
-    const request = (async () => {
+    const request = (async (): Promise<BridgeHealthProbeResult> => {
       try {
-        const response = await sendUdsRequest(socketPath, { op: 'health' }, 1_000);
-        const value = normalizeBridgeHealth(response);
+        const response = await sendUdsRequest(socketPath, { op: 'health' }, healthTimeoutMs);
+        const result = classifyHealthResponse(response);
         if (generation === probeGeneration) {
-          cachedHealth = { at: Date.now(), value };
+          cachedHealth = { at: now(), result };
         }
-        return value;
+        return result;
       } catch (error) {
-        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        const result = classifyBridgeHealthError(error);
         if (generation === probeGeneration) {
           cachedHealth = {
-            at: Date.now(),
-            value: undefined,
-            socketMissing: code === 'ENOENT',
+            at: now(),
+            result,
+            socketMissing: result.code === 'ENOENT',
           };
         }
-        return undefined;
+        return result;
       }
     })();
-    inflightHealth = request;
+    inflightProbe = request;
     void request.finally(() => {
-      if (inflightHealth === request) inflightHealth = undefined;
+      if (inflightProbe === request) inflightProbe = undefined;
     });
     return request;
   }
 
   return {
-    health: (force = false) => probe(!force),
+    probeHealth: (force = false) => probe(!force),
+    health: async (force = false) => {
+      const result = await probe(!force);
+      return result.status === 'healthy' ? result.health : undefined;
+    },
     async send(input) {
       let response: BridgeResponse;
       try {
@@ -361,109 +439,6 @@ export function createAgyAppBridgeClient(socketPath: string): AgyAppBridge {
       return {
         stdout: 'stdout' in response && typeof response.stdout === 'string' ? response.stdout : '',
       };
-    },
-  };
-}
-
-export interface BridgeHealthTracker {
-  readonly boundCwd: string | undefined;
-  probe(force?: boolean): Promise<BridgeHealth | undefined>;
-  close(): void;
-}
-
-/**
- * Wait briefly for an already-started health probe after history is ready.
- * If the probe is slow, returns `undefined` so read-only history returns promptly
- * without optimistically escalating write access while the probe finishes warming.
- */
-export function settleHealthWithin(
-  promise: Promise<BridgeHealth | undefined>,
-  timeoutMs: number,
-): Promise<BridgeHealth | undefined> {
-  if (timeoutMs <= 0) return promise;
-  return new Promise((resolve) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      resolve(undefined);
-    }, timeoutMs);
-    timer.unref();
-    void promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(value);
-      },
-      () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(undefined);
-      },
-    );
-  });
-}
-
-export function createBridgeHealthTracker(
-  bridge: AgyAppBridge,
-  enableCreate: boolean,
-  resolvePath: (dir: string) => Promise<string>,
-): BridgeHealthTracker {
-  let cachedBoundCwd: string | undefined;
-  let epoch = 0;
-  let inflightForce: Promise<BridgeHealth | undefined> | undefined;
-  let inflightSoft: Promise<BridgeHealth | undefined> | undefined;
-  let closed = false;
-
-  async function runProbe(force: boolean): Promise<BridgeHealth | undefined> {
-    const currentEpoch = ++epoch;
-    const health = await Promise.resolve()
-      .then(() => bridge.health(force))
-      .catch(() => undefined);
-    if (closed || currentEpoch !== epoch) return health;
-    const rawProjectCwd = typeof health?.projectCwd === 'string' ? health.projectCwd.trim() : '';
-    if (!enableCreate || !health?.canCreate || !rawProjectCwd) {
-      cachedBoundCwd = undefined;
-      return health;
-    }
-    const resolved = await resolvePath(rawProjectCwd).catch(() => undefined);
-    if (!closed && currentEpoch === epoch) {
-      cachedBoundCwd = resolved;
-    }
-    return health;
-  }
-
-  return {
-    get boundCwd(): string | undefined {
-      return enableCreate ? cachedBoundCwd : undefined;
-    },
-    probe(force = false): Promise<BridgeHealth | undefined> {
-      if (!force) {
-        if (inflightForce) return inflightForce;
-        if (inflightSoft) return inflightSoft;
-      }
-      const task = runProbe(force);
-      if (force) {
-        inflightForce = task;
-        void task.finally(() => {
-          if (inflightForce === task) inflightForce = undefined;
-        });
-      } else {
-        inflightSoft = task;
-        void task.finally(() => {
-          if (inflightSoft === task) inflightSoft = undefined;
-        });
-      }
-      return task;
-    },
-    close() {
-      closed = true;
-      epoch++;
-      cachedBoundCwd = undefined;
-      inflightForce = undefined;
-      inflightSoft = undefined;
     },
   };
 }
