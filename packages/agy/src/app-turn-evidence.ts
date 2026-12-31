@@ -15,6 +15,72 @@ export interface TerminalContext {
   hasSettledFinalAnswer: boolean;
 }
 
+export interface PendingColdTail {
+  turnId: string;
+  revision: string;
+  messageCount: number;
+}
+
+export interface SessionWatermarkSeed {
+  /** Highest finalized `turn-<N>` number at baseline; -1 when none finalized. */
+  watermarkTurnNumber: number;
+  /** Exact number of finalized prefix ranges when seeded from a full transcript. */
+  watermarkRangeCount?: number;
+  /** Tail `range.id` at the finalized watermark boundary, if any. */
+  watermarkTailId?: string;
+  /** Latest finalized trailing turn, enabling late native ERROR_MESSAGE upgrade. */
+  lastTerminalTurn?: { turnId: string; type: TerminalTurnTransitionType };
+  /** Trailing turn observed on an initially-active cold-start session. */
+  pendingColdTail?: PendingColdTail;
+}
+
+/**
+ * Derive an authoritative historical watermark seed from parsed native ranges.
+ */
+export function extractWatermarkSeedFromSnapshot(
+  snapshot: Pick<TranscriptSnapshot, 'messages' | 'ranges'>,
+  isFullTranscript = true,
+  initiallyActive = false,
+): SessionWatermarkSeed {
+  const diskRanges = snapshot.ranges.filter((range) => !isPendingTurnId(range.id));
+  let contiguous = 0;
+  let highestNum = -1;
+  let tailId: string | undefined;
+  let lastTerminal: SessionWatermarkSeed['lastTerminalTurn'];
+  let pendingColdTail: PendingColdTail | undefined;
+  for (let i = 0; i < diskRanges.length; i++) {
+    const range = diskRanges[i];
+    const isTrailingOverall = i === diskRanges.length - 1;
+    const terminalType = mapTerminalRangeStatus(range.status);
+    const isTerminal =
+      terminalType !== undefined &&
+      hasRangeTerminalEvidence(range, snapshot.messages, terminalType, {
+        isTrailing: isTrailingOverall,
+      });
+    if (isTrailingOverall && !isTerminal) break;
+    if (isTrailingOverall && initiallyActive && isTerminal) {
+      pendingColdTail = {
+        turnId: range.id,
+        revision: range.revision,
+        messageCount: range.end - range.start,
+      };
+      break;
+    }
+    contiguous = i + 1;
+    tailId = range.id;
+    const num = parseTurnNumber(range.id);
+    if (num !== undefined && num > highestNum) highestNum = num;
+    if (isTerminal) lastTerminal = { turnId: range.id, type: terminalType };
+  }
+  return {
+    watermarkTurnNumber: highestNum,
+    ...(isFullTranscript && { watermarkRangeCount: contiguous }),
+    ...(tailId !== undefined && { watermarkTailId: tailId }),
+    ...(lastTerminal && { lastTerminalTurn: lastTerminal }),
+    ...(pendingColdTail && { pendingColdTail }),
+  };
+}
+
 export function isPendingTurnId(turnId: string): boolean {
   return turnId.startsWith('pending-');
 }

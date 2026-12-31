@@ -37,6 +37,7 @@ import { closeSummaryDatabases, readTranscriptSnapshot } from './store.ts';
 import { connectAgy, type AgyRpc } from './transport.ts';
 import { createAgyTransportPool } from './transport-pool.ts';
 import { observeAgyFiles } from './watch.ts';
+import { createSessionWorkCoalescer } from './observation/index.ts';
 
 import {
   type ManagedSession,
@@ -123,6 +124,41 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
   const observerId = randomUUID();
   const listeners = new Set<(hint: NativeChange) => void>();
   const fileWatchers = new Set<() => void>();
+  const streamWatchCoalescer = createSessionWorkCoalescer<NativeChange>({
+    merge: (prev, next) => ({
+      nativeId: next.nativeId,
+      scope: prev.scope === 'session' || next.scope === 'session' ? 'session' : 'messages',
+      ...((prev.historyRewritten || next.historyRewritten) && { historyRewritten: true }),
+      ...(next.changedTurn !== undefined
+        ? { changedTurn: next.changedTurn }
+        : prev.changedTurn !== undefined
+          ? { changedTurn: prev.changedTurn }
+          : {}),
+    }),
+    run: async (nativeId, change) => {
+      const entry = managed.get(nativeId);
+      if (entry?.activeTurn?.activeStream) {
+        try {
+          const local = await readTranscriptSnapshot(profile, nativeId);
+          if (!closed && local && entry.activeTurn?.activeStream) {
+            reconcileSubmittedTurns(entry, local.messages, local.ranges, false, false);
+          }
+        } catch (error) {
+          diagnostics.publish({
+            stage: 'watch-reconcile',
+            code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+          });
+        }
+      }
+      if (!closed) publish(change);
+    },
+    onError: (_nativeId, error) => {
+      diagnostics.publish({
+        stage: 'watch-reconcile',
+        code: error instanceof Error && 'code' in error ? String(error.code) : 'unavailable',
+      });
+    },
+  });
   const registry = createSessionRegistry(() => transportPool.reapDraining());
   const { managed } = registry;
   const replayCaptures = new Map<string, AcpSessionUpdate[]>();
@@ -466,17 +502,11 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         try {
           stopFiles = await watchAgyFiles(profile, (change) => {
             const entry = managed.get(change.nativeId);
-            if (entry?.activeTurn?.activeStream) {
-              void readTranscriptSnapshot(profile, change.nativeId)
-                .then((local) => {
-                  if (!closed && local && entry.activeTurn?.activeStream) {
-                    reconcileSubmittedTurns(entry, local.messages, local.ranges, false, false);
-                  }
-                })
-                .catch(() => {})
-                .finally(() => {
-                  if (!closed) publish(change);
-                });
+            if (
+              entry?.activeTurn?.activeStream ||
+              streamWatchCoalescer.isInFlight(change.nativeId)
+            ) {
+              void streamWatchCoalescer.schedule(change.nativeId, change);
               return;
             }
             publish(change);
@@ -499,6 +529,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
     },
     async close() {
       closed = true;
+      streamWatchCoalescer.clear();
       listeners.clear();
       for (const stop of fileWatchers) {
         try {

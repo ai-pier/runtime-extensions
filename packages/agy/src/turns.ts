@@ -14,6 +14,7 @@ import {
   type SubmittedTurn,
   diagnostics,
 } from './session.ts';
+import { computeCliLiveImageKey } from './input-binding/image-keys.ts';
 export function textDigest(text: string): string {
   return createHash('sha256').update(text).digest('base64url');
 }
@@ -399,9 +400,12 @@ export function applySubmittedRequestIds(
       }
       active.userImages.forEach((img, imgIndex) => {
         const name = '图片';
-        const key = createHash('sha256')
-          .update(JSON.stringify([nativeId, active.turnId, 'input-live', imgIndex]))
-          .digest('hex');
+        const key = computeCliLiveImageKey(
+          nativeId,
+          active.requestId ?? active.turnId,
+          imgIndex,
+          img.data,
+        );
         images.set(key, {
           key,
           name,

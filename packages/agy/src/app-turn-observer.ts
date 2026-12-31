@@ -1,3 +1,4 @@
+import { LRUCache } from 'lru-cache';
 import type { Activity, ActivityWaitItem, NativeChange, NativeTransition } from '@ai-pier/core';
 import { emptySnapshot, isNativeSessionRunning } from './app-overlay.ts';
 import {
@@ -16,6 +17,7 @@ import {
   readColdStartTurnWatermarkBounded,
 } from './app-turn-watermark.ts';
 import type { CheckWritersOptions } from './locks.ts';
+import { createSessionChangeCoalescer, DEFAULT_MESSAGES_COALESCE_MS } from './observation/index.ts';
 import { invalidatePresence } from './presence-snapshot.ts';
 import {
   mapWithConcurrency,
@@ -26,9 +28,12 @@ import {
 } from './store.ts';
 import { readTranscriptTailWindow } from './transcript-tail-reader.ts';
 
+const LAST_SESSION_STATE_MAX = 2048;
+
 export interface AppTurnObserverDeps {
   profile: string;
   now?: () => number;
+  coalesceMessagesMs?: number;
   hasListeners: () => boolean;
   isClosed: () => boolean;
   publish: (change: NativeChange) => void;
@@ -43,6 +48,7 @@ export interface AppTurnObserverDeps {
     activeChildren?: readonly ActiveChildSummary[],
     isRunning?: boolean,
   ) => Promise<ActivityWaitItem[]>;
+  hydrateOverlay?: (nativeId: string) => Promise<void>;
   hasActivePendingTurn: (nativeId: string, isRunning?: boolean) => boolean;
   applyOverlay: (
     nativeId: string,
@@ -57,12 +63,43 @@ export interface AppTurnObserverDeps {
   onError?: (stage: string, error: unknown) => void;
 }
 
+function sessionStateSignature(
+  session: StoredSession,
+  writerHeld: boolean,
+  activity: Activity,
+): string {
+  const waitSig = activity.waiting
+    ? activity.waiting.map((item) => `${item.kind}:${item.id}:${item.label ?? ''}`).join(',')
+    : '';
+  return [
+    session.title,
+    session.updatedAt,
+    session.nativeStatus ?? '',
+    session.notFullyIdle ? '1' : '0',
+    writerHeld ? '1' : '0',
+    activity.state,
+    waitSig,
+  ].join('\0');
+}
+
 export function createAppTurnObserver(deps: AppTurnObserverDeps) {
   const lifecycle = createAppTurnLifecycle();
   const inFlight = new Map<string, Promise<void>>();
   const pendingAgain = new Set<string>();
+  const pendingSessionPublish = new Set<string>();
   const generations = new Map<string, number>();
+  const lastSessionStates = new LRUCache<string, string>({ max: LAST_SESSION_STATE_MAX });
   let baselineSeeded = false;
+
+  const messagesCoalescer = createSessionChangeCoalescer({
+    minMessagesIntervalMs: deps.coalesceMessagesMs ?? DEFAULT_MESSAGES_COALESCE_MS,
+    now: deps.now,
+    emit: (change) => {
+      if (deps.isClosed()) return;
+      deps.publish(change);
+      scheduleReconcile(change.nativeId);
+    },
+  });
 
   function bumpGeneration(nativeId: string): number {
     const next = (generations.get(nativeId) ?? 0) + 1;
@@ -100,14 +137,16 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
       try {
         do {
           pendingAgain.delete(nativeId);
+          const checkSessionPublish = pendingSessionPublish.delete(nativeId);
           if (deps.isClosed() || !deps.hasListeners()) return;
           const gen = bumpGeneration(nativeId);
 
           // Sample transcript FIRST, then session/writer/waiting status so an
           // old IDLE session row can never be paired with a newly written turn.
-          const tailResult = await readTranscriptTailWindow(deps.profile, nativeId, {
-            recentTurns: 4,
-          });
+          const [tailResult] = await Promise.all([
+            readTranscriptTailWindow(deps.profile, nativeId, { recentTurns: 4 }),
+            deps.hydrateOverlay?.(nativeId),
+          ]);
           let rawSnapshot = tailResult?.snapshot;
           let isFullTranscript = !tailResult?.hasEarlier;
           if (tailResult?.hasEarlier) {
@@ -130,7 +169,13 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
           if (deps.isClosed() || !deps.hasListeners()) return;
 
           const session = await deps.lookupSession(nativeId);
-          if (!session || deps.isClosed() || !deps.hasListeners()) continue;
+          if (!session || deps.isClosed() || !deps.hasListeners()) {
+            if (checkSessionPublish && !session && lastSessionStates.has(nativeId)) {
+              lastSessionStates.delete(nativeId);
+              deps.publish({ nativeId, scope: 'session' });
+            }
+            continue;
+          }
           const writers = await deps.checkWriters(deps.profile, [nativeId]);
           const isRunning = isNativeSessionRunning(session, writers);
           const snapshot = deps.applyOverlay(nativeId, rawSnapshot, { isRunning });
@@ -142,6 +187,7 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
           if (deps.isClosed() || !deps.hasListeners()) return;
           if (generations.get(nativeId) !== gen || pendingAgain.has(nativeId)) {
             pendingAgain.add(nativeId);
+            if (checkSessionPublish) pendingSessionPublish.add(nativeId);
             continue;
           }
 
@@ -157,7 +203,8 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
             hasPendingTurn,
             hasSettledFinalAnswer,
           });
-          if (!blocking) {
+          // Only perform the fresh double-check when a turn could actually emit a terminal transition.
+          if (!blocking && lifecycle.hasPendingTerminalCandidate(nativeId, snapshot)) {
             const [freshSession, freshWriters] = await Promise.all([
               deps.lookupSession(nativeId),
               deps.checkWriters(deps.profile, [nativeId], { fresh: true }),
@@ -175,6 +222,7 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
             if (deps.isClosed() || !deps.hasListeners()) return;
             if (generations.get(nativeId) !== gen || pendingAgain.has(nativeId)) {
               pendingAgain.add(nativeId);
+              if (checkSessionPublish) pendingSessionPublish.add(nativeId);
               continue;
             }
             effectiveSession = freshSession;
@@ -182,6 +230,14 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
             effectiveActivity = freshActivity;
             effectiveHasPendingTurn = freshHasPendingTurn;
           }
+
+          const nextSig = sessionStateSignature(
+            effectiveSession,
+            effectiveWriters.has(nativeId),
+            effectiveActivity,
+          );
+          const prevSig = lastSessionStates.get(nativeId);
+          lastSessionStates.set(nativeId, nextSig);
 
           const transitions = lifecycle.reconcile({
             nativeId,
@@ -192,7 +248,11 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
             hasPendingTurn: effectiveHasPendingTurn,
             isFullTranscript,
           });
+          const hasTerminalTransition = transitions.some((item) => item.type !== 'turn.started');
           emitTransitions(nativeId, transitions);
+          if (checkSessionPublish && !hasTerminalTransition && prevSig !== nextSig) {
+            deps.publish({ nativeId, scope: 'session' });
+          }
         } while (pendingAgain.has(nativeId) && !deps.isClosed() && deps.hasListeners());
       } catch (error) {
         deps.onError?.('turn-lifecycle', error);
@@ -200,6 +260,7 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
         inFlight.delete(nativeId);
         if (deps.isClosed() || !deps.hasListeners()) {
           pendingAgain.delete(nativeId);
+          pendingSessionPublish.delete(nativeId);
         }
       }
     })();
@@ -314,8 +375,19 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
 
   function handleObservedFileChange(change: NativeChange): void {
     if (deps.isClosed()) return;
-    deps.publish(change);
-    scheduleReconcile(change.nativeId);
+    if (change.historyRewritten) {
+      lifecycle.handleHistoryRewritten(change.nativeId);
+      messagesCoalescer.submit(change);
+      return;
+    }
+    if (change.scope === 'session') {
+      // Gate presence/session file notifications on actual observed session/activity change
+      // so repeated no-op presence lock touches never fan out spurious `session.updated` events.
+      pendingSessionPublish.add(change.nativeId);
+      scheduleReconcile(change.nativeId);
+      return;
+    }
+    messagesCoalescer.submit(change);
   }
 
   function handleSummaryChanged(nativeId: string): void {
@@ -325,9 +397,12 @@ export function createAppTurnObserver(deps: AppTurnObserverDeps) {
   }
 
   function clear(): void {
+    messagesCoalescer.dispose();
     inFlight.clear();
     pendingAgain.clear();
+    pendingSessionPublish.clear();
     generations.clear();
+    lastSessionStates.clear();
     baselineSeeded = false;
     lifecycle.clear();
   }

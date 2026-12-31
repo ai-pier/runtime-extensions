@@ -4,7 +4,6 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
   PierError,
-  type Access,
   type ActivityWaitItem,
   type Adapter,
   type HistoryObservationRequest,
@@ -26,53 +25,43 @@ import {
   createAgyAppBridgeClient,
   createBridgeHealthTracker,
   defaultBridgeSocketPath,
-  settleHealthWithin,
   type AgyAppBridge,
 } from './app-bridge.ts';
 import { type AgyWritersChecker } from './locks.ts';
 import { acquirePresenceProfile, queryAppPresenceWriters } from './presence-snapshot.ts';
 import {
-  buildAgyProseDetail,
   buildHistoryPage,
   listActiveChildSummaries,
   listStoredSessions,
   lookupStoredSession,
   mapWithConcurrency,
-  readAgyProseTranscript,
-  readStoredImage,
+  readSessionImageByKey,
+  readTranscriptSnapshot,
   type ActiveChildSummary,
   type InternalDetailReadOptions,
   type StoredSession,
   type TranscriptSnapshot,
 } from './store.ts';
 import { groupChildrenByParent, resolveSessionWaitItems } from './wait-tracker.ts';
-import {
-  attachTailBeforeCursor,
-  readRecentOrFullSnapshot,
-  withResolvedTailCursor,
-} from './transcript-tail-reader.ts';
-import {
-  resolveDetailProjection,
-  resolveFastOrFullToolBody,
-  startFastDetailReads,
-} from './transcript-observe-reader.ts';
+import { readRecentOrFullSnapshot, withResolvedTailCursor } from './transcript-tail-reader.ts';
+import { resolveFastOrFullToolBody } from './transcript-observe-reader.ts';
 import { observeAgyFiles } from './watch.ts';
 import { createAppModelCache, mergeAppModels } from './app-models.ts';
 import { type AgyModelReadOptions } from './model-cache.ts';
 import { canonicalPath } from './app-input.ts';
 import { createAppCreationHandlers } from './app-create.ts';
-import { createAppOverlay, isNativeSessionRunning } from './app-overlay.ts';
+import { createAppOverlay, emptySnapshot, isNativeSessionRunning } from './app-overlay.ts';
+import { createAppInputBindingController } from './input-binding/index.ts';
 import {
-  APP_READ_ONLY_ACCESS,
   APP_READ_ONLY_REASON,
   appDiagnosticCode,
-  buildAgyAppDetail,
   createAppSteerContextStore,
   createSummaryChangeTracker,
+  executeAppDetailRead,
+  readAgyAppProseDetail,
   waitSignatureFor,
 } from './app-detail.ts';
 import { executeAppSend } from './app-send.ts';
-import { currentSelection } from './protocol.ts';
 import { createAgyAppQuota, type AgyAppQuotaHooks } from './app-quota.ts';
 import { createAppTurnObserver } from './app-turn-observer.ts';
 import { agyAppQuotaAttribution } from './quota-attribution.ts';
@@ -138,14 +127,27 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
   const listeners = new Set<(hint: NativeChange) => void>();
   const fileWatchers = new Set<() => void>();
   let closed = false;
+  const overlay = createAppOverlay(profile, {
+    now: options.now,
+    onError: (stage, error) => diagnostics.publish({ stage, code: diagnosticCode(error) }),
+  });
   const {
     enqueuePendingTurn,
+    hydrateOverlay,
     hasActivePendingTurn,
+    canOverlayOnTail,
+    findOverlayImage,
     applyOverlay,
     activityFor,
     snapshotFor,
     clear,
-  } = createAppOverlay(profile, { now: options.now });
+  } = overlay;
+  const inputBindings = createAppInputBindingController({
+    profile,
+    sidecarUploadDir,
+    now: options.now,
+    overlay,
+  });
   const createdSessions = new Map<string, StoredSession>();
   const steerContexts = createAppSteerContextStore();
   const summaryTracker = createSummaryChangeTracker();
@@ -186,6 +188,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     lookupSession: lookupObservedSession,
     checkWriters,
     waitingForSession,
+    hydrateOverlay,
     hasActivePendingTurn,
     applyOverlay,
     activityFor,
@@ -267,71 +270,41 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     return quota.annotateCatalog(mergeAppModels(cliCatalog, fallbackSlug));
   }
 
-  async function readDetail(
+  function readDetail(
     nativeId: string,
     selection?: InternalDetailReadOptions | { observe: HistoryObservationRequest },
   ): Promise<NativeObservation> {
-    const bypassCache =
-      selection && !('observe' in selection) ? selection.bypassCache === true : false;
-    const isObserve = Boolean(selection && 'observe' in selection);
-    const session = await requireSession(nativeId);
-    // Start health probe, writer check, and bounded history/observe reads in parallel
-    // so a slow Sidecar health probe never stalls transcript reading.
-    const healthPromise = healthTracker.probe();
-    const writersPromise = checkWriters(
-      profile,
-      [nativeId],
-      bypassCache ? { fresh: true } : undefined,
-    );
-    const { tailPromise, observeTailPromise } = startFastDetailReads(
-      profile,
+    return executeAppDetailRead(
+      {
+        profile,
+        detailHealthWaitMs: DETAIL_HEALTH_WAIT_MS,
+        requireSession,
+        probeHealth: () => healthTracker.probe(),
+        checkWriters,
+        hydrateOverlay,
+        canOverlayOnTail,
+        waitingForSession,
+        activityFor,
+        applyOverlay,
+        snapshotFor,
+        recordSteerContext: steerContexts.record,
+        hasListeners: () => listeners.size > 0,
+        reconcileNow: (id) => turnObserver.reconcileNow(id),
+        peekModels: () => modelCache.peek(),
+      },
       nativeId,
       selection,
-      true,
     );
-    const writers = await writersPromise;
-    const isRunning = isNativeSessionRunning(session, writers);
-    const hasPending = hasActivePendingTurn(nativeId, isRunning);
-    const [tail, observeTail, waiting] = await Promise.all([
-      hasPending ? undefined : tailPromise,
-      hasPending ? undefined : observeTailPromise,
-      waitingForSession(session, undefined, isRunning),
-    ]);
-    const {
-      snapshot: resolvedSnapshot,
-      page,
-      observation,
-      activity: currentActivity,
-      totalTurnCount,
-    } = await resolveDetailProjection({
-      nativeId,
-      selection,
-      tail,
-      observeTail,
-      // Evaluate activity AFTER overlay/snapshot settles flushed pendingTurns.
-      resolveActivity: () => activityFor(session, writers, waiting),
-      transformSnapshot: (snap) => applyOverlay(nativeId, snap, { isRunning }),
-      loadFullSnapshot: () => snapshotFor(nativeId, { isRunning, bypassCache }),
-    });
-    steerContexts.record(nativeId, resolvedSnapshot, totalTurnCount);
+  }
 
-    if (isObserve && listeners.size > 0) await turnObserver.reconcileNow(nativeId);
-    const health = await settleHealthWithin(healthPromise, DETAIL_HEALTH_WAIT_MS);
-    const access: Access = health?.canSend ? { mode: 'reply' } : APP_READ_ONLY_ACCESS;
-    const knownModels = mergeAppModels(modelCache.peek(), resolvedSnapshot.lastReplyModel).models;
-    const replySelection = resolvedSnapshot.lastReplyModel
-      ? currentSelection(knownModels, resolvedSnapshot.lastReplyModel)
-      : undefined;
-
-    const detail = buildAgyAppDetail({
-      session,
-      access,
-      activity: currentActivity,
-      page: attachTailBeforeCursor(nativeId, page, tail),
-      snapshot: resolvedSnapshot,
-      replySelection,
-    });
-    return { detail, ...(observation && { history: observation }) };
+  async function settlePendingOverlay(nativeId: string, isRunning: boolean): Promise<void> {
+    await hydrateOverlay(nativeId);
+    if (!hasActivePendingTurn(nativeId, isRunning)) return;
+    const base =
+      (await readRecentOrFullSnapshot(profile, nativeId, 4, () =>
+        readTranscriptSnapshot(profile, nativeId),
+      )) ?? emptySnapshot();
+    applyOverlay(nativeId, base, { isRunning });
   }
 
   const adapter: AgyAppAdapter = {
@@ -374,9 +347,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       );
       return mapWithConcurrency(merged, 2, async (session): Promise<NativeSession> => {
         const isRunning = isNativeSessionRunning(session, writers);
-        if (hasActivePendingTurn(session.nativeId, isRunning)) {
-          await snapshotFor(session.nativeId, { isRunning });
-        }
+        await settlePendingOverlay(session.nativeId, isRunning);
         const waiting = await waitingForSession(
           session,
           childrenByParent.get(session.nativeId) ?? [],
@@ -399,9 +370,7 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       const session = await requireSession(nativeId);
       const writers = await checkWriters(profile, [nativeId]);
       const isRunning = isNativeSessionRunning(session, writers);
-      if (hasActivePendingTurn(session.nativeId, isRunning)) {
-        await snapshotFor(session.nativeId, { isRunning });
-      }
+      await settlePendingOverlay(session.nativeId, isRunning);
       const waiting = await waitingForSession(session, undefined, isRunning);
       return {
         nativeId: session.nativeId,
@@ -416,22 +385,20 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     // permission preset, since that could escalate cross-runtime inheritance.
     // replySelection.permissionMode therefore stays undefined for cold app sessions.
     async read(nativeId: string, readOptions?: InternalDetailReadOptions) {
-      if (readOptions?.proseOnly && readOptions?.bypassCache) {
-        const session = await requireSession(nativeId);
-        const healthPromise = healthTracker.probe();
-        const writersPromise = checkWriters(profile, [nativeId], { fresh: true });
-        const [writers, prose] = await Promise.all([
-          writersPromise,
-          readAgyProseTranscript(profile, nativeId, { recentTurns: readOptions.recentTurns }),
-        ]);
-        const isRunning = isNativeSessionRunning(session, writers);
-        const [waiting, health] = await Promise.all([
-          waitingForSession(session, undefined, isRunning),
-          settleHealthWithin(healthPromise, DETAIL_HEALTH_WAIT_MS),
-        ]);
-        const activity = activityFor(session, writers, waiting);
-        const access: Access = health?.canSend ? { mode: 'reply' } : APP_READ_ONLY_ACCESS;
-        return buildAgyProseDetail({ session, access, activity, prose });
+      if (readOptions?.proseOnly) {
+        return readAgyAppProseDetail(
+          {
+            profile,
+            detailHealthWaitMs: DETAIL_HEALTH_WAIT_MS,
+            requireSession,
+            probeHealth: () => healthTracker.probe(),
+            checkWriters,
+            waitingForSession,
+            activityFor,
+          },
+          nativeId,
+          readOptions,
+        );
       }
       return (await readDetail(nativeId, readOptions)).detail;
     },
@@ -459,8 +426,13 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
     },
     async readImage(nativeId: string, key: string): Promise<Uint8Array> {
       await requireSession(nativeId);
-      const snapshot = await snapshotFor(nativeId);
-      return readStoredImage(profile, nativeId, snapshot, key, [sidecarUploadDir]);
+      return readSessionImageByKey({
+        profile,
+        nativeId,
+        key,
+        extraAllowedRoots: [sidecarUploadDir],
+        peekLiveImage: (imageKey) => findOverlayImage(nativeId, imageKey),
+      });
     },
     async replyModels(nativeId: string, readOptions?: AgyModelReadOptions): Promise<ReplyModels> {
       await requireSession(nativeId);
@@ -498,6 +470,12 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
           recordObservedSnapshot: steerContexts.record,
           recordSubmittedModel: steerContexts.recordSubmittedModel,
           enqueuePendingTurn,
+          commitUploadedAssets: inputBindings.commitUploadedAssets,
+          rollbackUploadedAssets: inputBindings.rollbackUploadedAssets,
+          stageInputBinding: inputBindings.stageSendBinding,
+          commitInputReceipt: inputBindings.commitSendReceipt,
+          markBindingDeliveryUnknown: inputBindings.markDeliveryUnknown,
+          abortInputBinding: inputBindings.abortSendBinding,
           prepareSendBaseline: (id, snap, isFull) =>
             turnObserver.prepareSendBaseline(id, snap, isFull),
           reconcileNow: (id) => turnObserver.reconcileNow(id),
@@ -581,6 +559,8 @@ export function createAgyAppAdapter(options: AgyAppOptions = {}): AgyAppAdapter 
       discoverModels,
       createdSessions,
       enqueuePendingTurn,
+      commitUploadedAssets: inputBindings.commitUploadedAssets,
+      stageAndAcceptCreateBinding: inputBindings.stageAndAcceptCreateBinding,
       prepareCreateBaseline: (nativeId) => turnObserver.prepareCreateBaseline(nativeId),
       notifySubmitted: (nativeId) => turnObserver.notifySubmitted(nativeId),
       onError: (stage, error) => diagnostics.publish({ stage, code: diagnosticCode(error) }),

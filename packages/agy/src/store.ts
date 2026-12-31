@@ -1,6 +1,6 @@
 import { realpath } from 'node:fs/promises';
 import { statSync, type BigIntStats } from 'node:fs';
-import { basename, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { LRUCache } from 'lru-cache';
@@ -16,7 +16,14 @@ import {
   readCachedAnnotationTitle,
   readCachedAnnotationTitles,
 } from './annotation-cache.ts';
-import { readRegularFile } from './local-file.ts';
+import {
+  clearImageAssetIndexCache,
+  getImageAssetStats,
+  isValidImageKey,
+  readSessionImageByKey,
+  readValidatedImageFile,
+  resolveLegacyV1ImageFromSnapshot,
+} from './input-binding/index.ts';
 
 export { alignActiveTurnRanges } from './progress.ts';
 export {
@@ -46,7 +53,7 @@ export interface StoredSession extends NativeSession {
   notFullyIdle?: boolean;
 }
 
-const maxImageBytes = 24 * 1024 * 1024;
+export { clearImageAssetIndexCache, getImageAssetStats, readSessionImageByKey };
 export {
   buildSnapshotFromRows,
   extractUserInput,
@@ -571,11 +578,10 @@ export async function readStoredImage(
   function unavailable(): never {
     throw new PierError('image_unavailable', '该原生会话的图片已不可用。', 404);
   }
-  function tooLarge(): never {
-    throw new PierError('image_too_large', '原图超过预览大小限制。', 413);
-  }
 
-  const entry = snapshot.images.get(key);
+  if (!isValidImageKey(key)) return unavailable();
+  const entry =
+    snapshot.images.get(key) ?? resolveLegacyV1ImageFromSnapshot(nativeId, snapshot, key);
   if (!entry) return unavailable();
   if (entry.base64) return decodeBase64Image(entry.base64);
   if (!entry.path) return unavailable();
@@ -586,10 +592,5 @@ export async function readStoredImage(
   ).filter((root): root is string => Boolean(root));
   if (!allowedRoots.length) return unavailable();
 
-  return readRegularFile(entry.path, maxImageBytes, unavailable, tooLarge, (canonical) =>
-    allowedRoots.some((root) => {
-      const rel = relative(root, canonical);
-      return !!rel && !rel.startsWith('..' + sep) && rel !== '..' && !isAbsolute(rel);
-    }),
-  );
+  return readValidatedImageFile({ filePath: entry.path, allowedRoots });
 }

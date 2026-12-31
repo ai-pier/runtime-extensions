@@ -1,7 +1,6 @@
 import { once } from 'node:events';
-import { statSync } from 'node:fs';
-import { readdir, stat } from 'node:fs/promises';
-import { join, relative, sep } from 'node:path';
+import { readdir } from 'node:fs/promises';
+import { join, relative, resolve, sep } from 'node:path';
 import { channel } from 'node:diagnostics_channel';
 import { watch as chokidarWatch, type FSWatcher } from 'chokidar';
 import { LRUCache } from 'lru-cache';
@@ -11,7 +10,19 @@ import {
   invalidateAnnotationTitle,
   registerAnnotationProfileWatch,
 } from './annotation-cache.ts';
+import {
+  createSessionChangeCoalescer,
+  DEFAULT_MESSAGES_COALESCE_MS,
+  probeFileContentSignature,
+  seedFileContentSignature,
+  type FileChangeKind,
+  type FileContentSignature,
+} from './observation/index.ts';
 import { invalidatePresence } from './presence-snapshot.ts';
+import { deleteObservedTurnInventory } from './transcript-observed-inventory.ts';
+import { invalidateTranscriptCacheForFile } from './transcript-reader.ts';
+import { invalidateTailCacheForFile } from './transcript-tail-reader.ts';
+import { invalidateTurnIndexForFile } from './transcript-turn-index.ts';
 
 const sessionIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/;
 const lockFilePattern = /^([A-Za-z0-9][A-Za-z0-9_-]{0,95})\.lock$/;
@@ -35,31 +46,25 @@ export interface ObserveAgyFilesOptions {
   retryDelaysMs?: readonly number[];
   /** Watcher factory override; regression tests inject synthetic watchers. */
   watchFactory?: AgyWatchFactory;
+  /** Minimum interval between coalesced non-structural `messages` hints per session (ms). */
+  coalesceMessagesMs?: number;
+  /** Injectable clock for deterministic coalescing tests. */
+  now?: () => number;
 }
 
 const WATCH_KNOWN_FILES_MAX = 4096;
 
-interface FileMetaSignature {
-  dev: bigint;
-  ino: bigint;
-  size: bigint;
-  mtimeNs: bigint;
-  ctimeNs: bigint;
-}
-
-function sameMaterialFileMeta(prev: FileMetaSignature, next: FileMetaSignature): boolean {
-  return (
-    prev.dev === next.dev &&
-    prev.ino === next.ino &&
-    prev.size === next.size &&
-    prev.mtimeNs === next.mtimeNs
-  );
+function invalidateTranscriptCachesForRewrite(filePath: string): void {
+  invalidateTranscriptCacheForFile(filePath);
+  invalidateTailCacheForFile(filePath);
+  invalidateTurnIndexForFile(filePath);
+  deleteObservedTurnInventory(filePath);
 }
 
 async function seedFlatDirBaseline(
   dir: string,
   pattern: RegExp,
-  knownFiles: LRUCache<string, FileMetaSignature>,
+  knownFiles: LRUCache<string, FileContentSignature>,
 ): Promise<void> {
   let entries: string[];
   try {
@@ -74,20 +79,9 @@ async function seedFlatDirBaseline(
       if (!pattern.test(name)) return;
       const filePath = join(dir, name);
       if (knownFiles.peek(filePath)) return;
-      try {
-        const st = await stat(filePath, { bigint: true });
-        if (!st.isFile() || knownFiles.peek(filePath)) return;
-        knownFiles.set(filePath, {
-          dev: st.dev,
-          ino: st.ino,
-          size: st.size,
-          mtimeNs: st.mtimeNs,
-          ctimeNs: st.ctimeNs,
-        });
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EACCES') return;
-        throw error;
+      const sig = await seedFileContentSignature(filePath);
+      if (sig && !knownFiles.peek(filePath)) {
+        knownFiles.set(filePath, sig);
       }
     }),
   );
@@ -95,7 +89,7 @@ async function seedFlatDirBaseline(
 
 async function seedBrainTranscriptBaseline(
   profile: string,
-  knownFiles: LRUCache<string, FileMetaSignature>,
+  knownFiles: LRUCache<string, FileContentSignature>,
 ): Promise<void> {
   const brainDir = join(profile, 'brain');
   let entries: string[];
@@ -118,20 +112,9 @@ async function seedBrainTranscriptBaseline(
           'transcript_full.jsonl',
         );
         if (knownFiles.peek(filePath)) return;
-        try {
-          const st = await stat(filePath, { bigint: true });
-          if (!st.isFile() || knownFiles.peek(filePath)) return;
-          knownFiles.set(filePath, {
-            dev: st.dev,
-            ino: st.ino,
-            size: st.size,
-            mtimeNs: st.mtimeNs,
-            ctimeNs: st.ctimeNs,
-          });
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EACCES') return;
-          throw error;
+        const sig = await seedFileContentSignature(filePath);
+        if (sig && !knownFiles.peek(filePath)) {
+          knownFiles.set(filePath, sig);
         }
       }),
     );
@@ -148,15 +131,17 @@ function watchErrorCode(error: unknown): string {
  * Watch Agy CLI / App local profile for transcript updates, lock transitions, title edits,
  * summary DB status transitions, and new sessions written by external native processes.
  *
- * The watcher error listener is attached synchronously at construction: an error before
- * `ready` must never become an uncaught exception. Fatal errors (for example ENOSPC) tear
- * down the dead watcher and rebuild it with bounded exponential backoff until `stop()`.
+ * State (file content signatures, coalescer buckets, retry timers) is strictly isolated
+ * per profile instance. No-op stat/utimes/self-read notifications and transient 0-byte
+ * rewrite windows are filtered before emitting hints, and high-frequency message growth
+ * bursts are coalesced per session.
  */
 export async function observeAgyFiles(
-  profile: string,
+  rawProfile: string,
   publish: (change: NativeChange) => void,
   options: ObserveAgyFilesOptions = {},
 ): Promise<() => void> {
+  const profile = resolve(rawProfile);
   const createWatcher = options.watchFactory ?? chokidarWatch;
   const retryDelays =
     options.retryDelaysMs && options.retryDelaysMs.length > 0
@@ -169,45 +154,73 @@ export async function observeAgyFiles(
   let releaseAnnotationWatch: (() => void) | undefined;
   let retryIndex = 0;
   let generation = 0;
-  const knownFiles = new LRUCache<string, FileMetaSignature>({ max: WATCH_KNOWN_FILES_MAX });
+  const knownFiles = new LRUCache<string, FileContentSignature>({ max: WATCH_KNOWN_FILES_MAX });
 
-  const emit = (nativeId: string, scope: NativeChange['scope']) => {
-    if (!closed && sessionIdPattern.test(nativeId)) publish({ nativeId, scope });
+  const coalescer = createSessionChangeCoalescer({
+    minMessagesIntervalMs: options.coalesceMessagesMs ?? DEFAULT_MESSAGES_COALESCE_MS,
+    now: options.now,
+    emit: (change) => {
+      if (!closed && sessionIdPattern.test(change.nativeId)) publish(change);
+    },
+  });
+
+  const emit = (
+    nativeId: string,
+    scope: NativeChange['scope'],
+    extra?: Pick<NativeChange, 'historyRewritten'>,
+  ) => {
+    if (closed || !sessionIdPattern.test(nativeId)) return;
+    coalescer.submit({
+      nativeId,
+      scope,
+      ...(extra?.historyRewritten && { historyRewritten: true }),
+    });
   };
-  const shouldEmitFileEvent = (event: string, filePath: string): boolean => {
+
+  /**
+   * Inspect real file identity (dev/ino/size/mtime) and bounded section content hash.
+   * Returns `undefined` when nothing materially changed or when a previously non-empty
+   * file transiently dropped to 0 bytes mid-rewrite.
+   */
+  const classifyWatchedFileEvent = (
+    event: string,
+    filePath: string,
+    isTranscript: boolean,
+  ): FileChangeKind | 'unlink' | undefined => {
     if (event === 'unlink') {
       knownFiles.delete(filePath);
-      return true;
+      if (isTranscript) invalidateTranscriptCachesForRewrite(filePath);
+      return 'unlink';
     }
-    let st;
-    try {
-      st = statSync(filePath, { bigint: true, throwIfNoEntry: false });
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EACCES') {
-        knownFiles.delete(filePath);
-        return true;
-      }
-      throw error;
-    }
-    if (!st) {
-      knownFiles.delete(filePath);
-      return true;
-    }
-    const next: FileMetaSignature = {
-      dev: st.dev,
-      ino: st.ino,
-      size: st.size,
-      mtimeNs: st.mtimeNs,
-      ctimeNs: st.ctimeNs,
-    };
     const prev = knownFiles.get(filePath);
-    if (prev && sameMaterialFileMeta(prev, next)) {
-      return false;
+    const probed = probeFileContentSignature(filePath, prev);
+    if (!probed.exists) {
+      knownFiles.delete(filePath);
+      if (isTranscript && prev) invalidateTranscriptCachesForRewrite(filePath);
+      // Missing synthetic paths in unit tests (no prior baseline) preserve event delivery.
+      return prev ? 'unlink' : 'created';
     }
-    knownFiles.set(filePath, next);
-    return true;
+    if (probed.kind === 'unchanged') {
+      if (probed.signature && probed.signature !== prev) {
+        knownFiles.set(filePath, probed.signature);
+      }
+      return undefined;
+    }
+    if (probed.kind === 'transient-empty') {
+      // Do NOT update `knownFiles` to 0 bytes or emit an empty-file hint mid-rewrite:
+      // once the rewritten bytes land, comparing against the non-empty `prev` classifies
+      // the transition cleanly as `rewrite` with `historyRewritten: true`.
+      return undefined;
+    }
+    if (probed.signature) {
+      knownFiles.set(filePath, probed.signature);
+    }
+    if (isTranscript && probed.kind === 'rewrite') {
+      invalidateTranscriptCachesForRewrite(filePath);
+    }
+    return probed.kind;
   };
+
   const scheduleSummaryChange = () => {
     if (closed || !options.onSummaryChange || summaryTimer) return;
     summaryTimer = setTimeout(() => {
@@ -219,12 +232,11 @@ export async function observeAgyFiles(
 
   function report(error: unknown, attempt: number) {
     const code = watchErrorCode(error);
-    // Structured diagnostics carry only the error code, never paths or content.
     watchDiagnostics.publish({ stage: 'error', code, attempt });
     process.emitWarning('Agy CLI 文件监听异常，将按退避策略重建监听', { code });
   }
 
-  function handleEvent(watcher: FSWatcher, event: string, filePath: string) {
+  function handleEvent(_watcher: FSWatcher, event: string, filePath: string) {
     if (event !== 'add' && event !== 'change' && event !== 'unlink') return;
     const rel = relative(profile, filePath);
     if (!rel || rel.startsWith('..')) return;
@@ -247,7 +259,7 @@ export async function observeAgyFiles(
     }
     if (top === 'annotations' && second) {
       const match = annotationFilePattern.exec(second);
-      if (match && shouldEmitFileEvent(event, filePath)) {
+      if (match && classifyWatchedFileEvent(event, filePath, false)) {
         invalidateAnnotationTitle(profile, match[1], event);
         emit(match[1], 'session');
       }
@@ -255,7 +267,7 @@ export async function observeAgyFiles(
     }
     if (top === 'conversations' && second) {
       const match = dbFilePattern.exec(second);
-      if (match && shouldEmitFileEvent(event, filePath)) {
+      if (match && classifyWatchedFileEvent(event, filePath, false)) {
         emit(match[1], event === 'change' ? 'messages' : 'session');
       }
       return;
@@ -267,7 +279,13 @@ export async function observeAgyFiles(
       fourth === 'logs' &&
       fifth === 'transcript_full.jsonl'
     ) {
-      if (shouldEmitFileEvent(event, filePath)) {
+      const kind = classifyWatchedFileEvent(event, filePath, true);
+      if (!kind) return;
+      if (kind === 'rewrite') {
+        emit(second, 'messages', { historyRewritten: true });
+      } else if (kind === 'unlink') {
+        emit(second, 'session');
+      } else {
         emit(second, event === 'change' ? 'messages' : 'session');
       }
     }
@@ -339,7 +357,6 @@ export async function observeAgyFiles(
       return;
     }
     current = watcher;
-    // Attach before any async readiness work so initialization errors are captured.
     watcher.on('error', (error: unknown) => {
       if (closed || token !== generation) return;
       releaseAnnotationWatch?.();
@@ -348,7 +365,9 @@ export async function observeAgyFiles(
       invalidatePresence(profile);
       report(error, retryIndex + 1);
       generation += 1;
-      void watcher.close().catch(() => undefined);
+      void watcher.close().catch((closeError: unknown) => {
+        watchDiagnostics.publish({ stage: 'close-error', code: watchErrorCode(closeError) });
+      });
       if (current === watcher) current = undefined;
       scheduleRebuild();
     });
@@ -357,21 +376,22 @@ export async function observeAgyFiles(
     try {
       await once(watcher, 'ready');
     } catch (error) {
-      // The immediate error listener usually handles this first; this guard also
-      // covers a ready rejection without a preceding error event.
       if (closed || token !== generation) return;
       report(error, retryIndex + 1);
       generation += 1;
-      await watcher.close().catch(() => undefined);
+      await watcher.close().catch((closeError: unknown) => {
+        watchDiagnostics.publish({ stage: 'close-error', code: watchErrorCode(closeError) });
+      });
       if (current === watcher) current = undefined;
       scheduleRebuild();
       return;
     }
     if (closed || token !== generation) {
-      await watcher.close().catch(() => undefined);
+      await watcher.close().catch((closeError: unknown) => {
+        watchDiagnostics.publish({ stage: 'close-error', code: watchErrorCode(closeError) });
+      });
       return;
     }
-    // A healthy watcher resets the backoff sequence.
     retryIndex = 0;
     if (!releaseAnnotationWatch) {
       releaseAnnotationWatch = registerAnnotationProfileWatch(profile);
@@ -388,6 +408,7 @@ export async function observeAgyFiles(
   return () => {
     closed = true;
     generation += 1;
+    coalescer.dispose();
     releaseAnnotationWatch?.();
     releaseAnnotationWatch = undefined;
     if (retryTimer) {
@@ -398,7 +419,9 @@ export async function observeAgyFiles(
       clearTimeout(summaryTimer);
       summaryTimer = undefined;
     }
-    void current?.close().catch(() => undefined);
+    void current?.close().catch((closeError: unknown) => {
+      watchDiagnostics.publish({ stage: 'close-error', code: watchErrorCode(closeError) });
+    });
     current = undefined;
   };
 }

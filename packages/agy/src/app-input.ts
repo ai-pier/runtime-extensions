@@ -1,7 +1,8 @@
-import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readlink, realpath, unlink, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, mkdir, readlink, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, parse, relative, sep } from 'node:path';
 import { PierError, type ReplyImage } from '@ai-pier/core';
+import { detectRasterMediaType } from './input-binding/image-keys.ts';
 
 const maxUploadImageBytes = 24 * 1024 * 1024;
 
@@ -16,6 +17,11 @@ export interface SavedUpload {
   path: string;
   name: string;
   mediaType: string;
+  uploadId?: string;
+  ordinal?: number;
+  size?: number;
+  sha256?: string;
+  assetId?: string;
 }
 
 const maxSymlinkDepth = 40;
@@ -148,6 +154,9 @@ export async function saveUploadedImages(
     if (bytes.length > maxUploadImageBytes) {
       throw new PierError('image_too_large', '上传的图片超过大小限制。', 413);
     }
+    if (!detectRasterMediaType(bytes)) {
+      throw new PierError('invalid_request', '图片内容为空或格式无效。', 400);
+    }
     decoded.push({ bytes, mediaType: image.mediaType, ext });
   }
 
@@ -157,10 +166,29 @@ export async function saveUploadedImages(
     const stamp = Date.now();
     for (let index = 0; index < decoded.length; index++) {
       const item = decoded[index];
-      const name = `pier-${stamp}-${index}-${randomUUID().slice(0, 8)}${item.ext}`;
+      const uploadId = randomUUID();
+      const sha256 = createHash('sha256').update(item.bytes).digest('hex');
+      const name = `pier-${stamp}-${index}-${uploadId.slice(0, 8)}${item.ext}`;
       const path = join(targetDir, name);
-      await writeFile(path, item.bytes, { mode: 0o600 });
-      saved.push({ path, name, mediaType: item.mediaType });
+      const tmpPath = join(targetDir, `.${name}.${process.pid}.tmp`);
+      try {
+        await writeFile(tmpPath, item.bytes, { mode: 0o600 });
+        await rename(tmpPath, path);
+      } catch (writeError) {
+        await unlink(tmpPath).catch((cleanupError: unknown) => {
+          if (errnoCode(cleanupError) !== 'ENOENT') throw cleanupError;
+        });
+        throw writeError;
+      }
+      saved.push({
+        path,
+        name,
+        mediaType: item.mediaType,
+        uploadId,
+        ordinal: index,
+        size: item.bytes.length,
+        sha256,
+      });
     }
     return saved;
   } catch (error) {

@@ -20,6 +20,7 @@ import {
   tryLoadFreshTurnIndex,
   type PersistedTurnIndex,
 } from './transcript-turn-index.ts';
+import type { ImageKeyResolver } from './input-binding/image-keys.ts';
 
 /** Single bounded fast reverse-probe size when no persisted turn index exists yet. */
 export const FAST_REVERSE_PROBE_BYTES = 512 * 1024;
@@ -154,6 +155,7 @@ async function buildTailStateFromTurnIndex(
   index: PersistedTurnIndex,
   maxSliceBytes: number,
   onBytesRead: (bytes: number) => void,
+  resolveImageKey?: ImageKeyResolver,
 ): Promise<TailBuildState | undefined> {
   if (index.turns.length === 0) return undefined;
   const size = Number(info.size);
@@ -180,6 +182,7 @@ async function buildTailStateFromTurnIndex(
     errors.revision,
     initialBoundaryState,
     startTurn.rowOffset,
+    resolveImageKey,
   );
   if (parsed.lines.length > 0) {
     appendRowsToIncrementalProjection(
@@ -219,6 +222,7 @@ export async function readColdTailWindow(input: {
   requestedTurns: number;
   errors: NativeErrorSet;
   maxSliceBytes: number;
+  resolveImageKey?: ImageKeyResolver;
   onBytesRead: (bytes: number) => void;
 }): Promise<TailBuildState | undefined> {
   const {
@@ -230,6 +234,7 @@ export async function readColdTailWindow(input: {
     requestedTurns,
     errors,
     maxSliceBytes,
+    resolveImageKey,
     onBytesRead,
   } = input;
   const size = Number(info.size);
@@ -250,6 +255,7 @@ export async function readColdTailWindow(input: {
       existingIndex,
       maxSliceBytes,
       onBytesRead,
+      resolveImageKey,
     );
     if (indexedState) return indexedState;
   }
@@ -317,6 +323,8 @@ export async function readColdTailWindow(input: {
             nativeId,
             errors.revision,
             initialBoundaryState,
+            0,
+            resolveImageKey,
           );
           if (selectedLines.length > 0) {
             appendRowsToIncrementalProjection(
@@ -360,6 +368,7 @@ export async function readColdTailWindow(input: {
       builtIndex,
       maxSliceBytes,
       onBytesRead,
+      resolveImageKey,
     );
   }
 

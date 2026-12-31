@@ -7,15 +7,17 @@ import {
   type ReplyModels,
   type ReplySettings,
 } from '@ai-pier/core';
-import type { AgyAppBridge, BridgeHealth } from './app-bridge.ts';
+import type { AgyAppBridge, BridgeHealth, BridgeInputBindingHint } from './app-bridge.ts';
 import {
   assertDirectoryWithinProject,
   canonicalPath,
   cleanupSavedUploads,
   saveUploadedImages,
+  type SavedUpload,
 } from './app-input.ts';
 import { resolveAppModelSlug } from './app-models.ts';
 import type { EnqueuePendingTurnInput, PendingTurn } from './app-overlay.ts';
+import type { InputBindingRecord } from './input-binding/index.ts';
 import type { AgyModelReadOptions } from './model-cache.ts';
 import { formatPromptWithImagePaths, type StoredSession } from './store.ts';
 
@@ -30,6 +32,15 @@ export interface AppCreateDeps {
   ) => Promise<ReplyModels>;
   createdSessions: Map<string, StoredSession>;
   enqueuePendingTurn: (nativeId: string, input: EnqueuePendingTurnInput) => PendingTurn | undefined;
+  commitUploadedAssets?: (
+    nativeId: string,
+    uploads: readonly SavedUpload[],
+  ) => Promise<SavedUpload[]>;
+  stageAndAcceptCreateBinding?: (
+    nativeId: string,
+    input: EnqueuePendingTurnInput & { requestId: string },
+    hint: BridgeInputBindingHint,
+  ) => Promise<InputBindingRecord | undefined>;
   prepareCreateBaseline: (nativeId: string) => void;
   notifySubmitted: (nativeId: string) => void;
   onError?: (stage: string, error: unknown) => void;
@@ -85,22 +96,30 @@ export function createAppCreationHandlers(deps: AppCreateDeps) {
       const catalog = await deps.discoverModels();
       model = resolveAppModelSlug(catalog, settings, hasImages);
     }
-    const saved = hasImages ? await saveUploadedImages(deps.sidecarUploadDir, images!) : [];
+    let saved = hasImages ? await saveUploadedImages(deps.sidecarUploadDir, images!) : [];
     const payloadText = formatPromptWithImagePaths(
       text,
       saved.map((item) => item.path),
     );
-    let conversationId: string;
+    let created: { conversationId: string } & BridgeInputBindingHint;
     try {
-      ({ conversationId } = await deps.bridge.create({
+      created = await deps.bridge.create({
         text: payloadText,
         ...(model && { model }),
-      }));
+      });
     } catch (error) {
-      await cleanupSavedUploads(saved);
+      const isDeliveryUnknown = error instanceof PierError && error.code === 'delivery_unknown';
+      if (!isDeliveryUnknown) {
+        await cleanupSavedUploads(saved);
+      }
       throw error;
     }
+    const { conversationId } = created;
+    if (saved.length > 0 && deps.commitUploadedAssets) {
+      saved = await deps.commitUploadedAssets(conversationId, saved);
+    }
     const now = new Date((deps.now ?? Date.now)()).toISOString();
+    const pendingTurnId = `pending-${randomUUID().slice(0, 8)}`;
     deps.createdSessions.set(conversationId, {
       nativeId: conversationId,
       title: '',
@@ -108,15 +127,27 @@ export function createAppCreationHandlers(deps: AppCreateDeps) {
       updatedAt: now,
     });
     deps.prepareCreateBaseline(conversationId);
-    deps.enqueuePendingTurn(conversationId, {
+    const pendingInput: EnqueuePendingTurnInput = {
       baseTurnCount: 0,
       baseMessageCount: 0,
-      turnId: `pending-${randomUUID().slice(0, 8)}`,
+      turnId: pendingTurnId,
       ...(creation?.requestId && { requestId: creation.requestId }),
+      ...(created.nativeGroupId && { nativeGroupId: created.nativeGroupId }),
       text,
       uploadedImages: saved,
       startedAt: now,
-    });
+    };
+    const committed =
+      creation?.requestId && deps.stageAndAcceptCreateBinding
+        ? await deps.stageAndAcceptCreateBinding(
+            conversationId,
+            { ...pendingInput, requestId: creation.requestId },
+            created,
+          )
+        : undefined;
+    if (committed?.state !== 'bound') {
+      deps.enqueuePendingTurn(conversationId, pendingInput);
+    }
     deps.notifySubmitted(conversationId);
     return {
       nativeId: conversationId,
