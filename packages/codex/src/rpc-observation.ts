@@ -2,10 +2,46 @@ import { channel } from 'node:diagnostics_channel';
 import { z } from 'zod';
 import { PierError, type NativeChange } from '@ai-pier/core';
 import type { LivePlanStore } from './live-plans.ts';
-import { changes } from './notifications.ts';
+import { changes, type ChangesCallbacks } from './notifications.ts';
 import { decode, thread } from './protocol.ts';
 import { owned, pageAll, type ThreadHeader } from './thread-history.ts';
+import type { TransientNoticeStore } from './transient-notices.ts';
 import type { CodexRpc } from './transport.ts';
+import type { ActiveTurnTracker } from './turn-control.ts';
+
+export function buildCodexObserverCallbacks(options: {
+  livePlans: LivePlanStore;
+  transientNotices: TransientNoticeStore;
+  activeTurnTracker?: ActiveTurnTracker;
+  rpc?: CodexRpc;
+}): ChangesCallbacks {
+  const transientObserver = options.transientNotices.createObserver();
+  const { rpc, activeTurnTracker } = options;
+  return {
+    ...options.livePlans.callbacks,
+    ...(rpc && activeTurnTracker
+      ? { onRawFrame: (frame) => activeTurnTracker.handleFrame(rpc, frame) }
+      : {}),
+    onTransientFrame: transientObserver.handleFrame,
+    onDisconnected: transientObserver.handleDisconnected,
+    onStopped: transientObserver.handleStopped,
+  };
+}
+
+export function attachCodexRpcObserver(options: {
+  rpc: CodexRpc;
+  publish: (hint: NativeChange) => void;
+  livePlans: LivePlanStore;
+  transientNotices: TransientNoticeStore;
+  activeTurnTracker: ActiveTurnTracker;
+}): () => void {
+  const unbindTracker = options.activeTurnTracker.bindExternalObserver(options.rpc);
+  const stopChanges = changes(options.rpc, options.publish, buildCodexObserverCallbacks(options));
+  return () => {
+    stopChanges();
+    unbindTracker();
+  };
+}
 
 export interface ReconcileDiskWalker {
   read(
@@ -97,7 +133,7 @@ export function createPeerObserver(options: {
   controlSubscriptions: Set<string>;
   requireContext: (rpc: CodexRpc, t: ThreadHeader) => Promise<void>;
   publish: (hint: NativeChange) => void;
-  livePlans: LivePlanStore;
+  createCallbacks: () => ChangesCallbacks;
 }): PeerObserver {
   const joined = new Map<string, symbol>();
   let peer: Promise<CodexRpc> | undefined;
@@ -147,7 +183,7 @@ export function createPeerObserver(options: {
           joined.clear();
         }).then((link) => {
           if (peer === opening)
-            stopPeer = changes(link, options.publish, options.livePlans.callbacks);
+            stopPeer = changes(link, options.publish, options.createCallbacks());
           return link;
         });
         peer = opening;

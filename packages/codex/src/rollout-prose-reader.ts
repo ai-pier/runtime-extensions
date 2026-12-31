@@ -1,5 +1,5 @@
 import { open, type FileHandle } from 'node:fs/promises';
-import { PierError, type Access, type NativeDetail } from '@ai-pier/core';
+import { PierError, type Access, type Activity, type NativeDetail } from '@ai-pier/core';
 import {
   PROSE_MAX_CHARS,
   PROSE_MAX_PARSEABLE_LINE_BYTES,
@@ -274,6 +274,7 @@ export async function readCodexRolloutProseDetail(input: {
   metadata: Thread;
   resolveContext: () => Promise<Access | { mode: 'available' }>;
   resolveNativeGroups: () => Promise<Parameters<typeof summary>[2]>;
+  resolveActivity?: (base: Activity) => Activity;
   recentTurns?: number;
 }): Promise<NativeDetail | undefined> {
   if (!input.metadata.path) return undefined;
@@ -290,9 +291,10 @@ export async function readCodexRolloutProseDetail(input: {
     input.resolveContext(),
     input.resolveNativeGroups(),
   ]);
-  const activity =
+  const baseActivity: Activity =
     nativeStatus(input.metadata) ??
     ({ state: input.metadata.status.type === 'idle' ? 'idle' : 'unknown' } as const);
+  const activity = input.resolveActivity ? input.resolveActivity(baseActivity) : baseActivity;
   return {
     session: {
       ...summary(input.metadata, prose, nativeGroups),
