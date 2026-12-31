@@ -5,7 +5,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { BinaryReader, WireType } from '@bufbuild/protobuf/wire';
 import { LRUCache } from 'lru-cache';
-import { nativeIdPattern, type Message, type TurnFailureLink } from '@ai-pier/core';
+import {
+  nativeIdPattern,
+  sanitizeFailureDetail,
+  type Message,
+  type TurnFailureLink,
+} from '@ai-pier/core';
 import {
   agyErrorTitle,
   buildAgyErrorDetail,
@@ -132,7 +137,8 @@ export function decodeNativeErrorStep(
   }
   if (stepType !== errorMessageStepType || !details || details.benign) return undefined;
   const rawMessage = details.message?.trim();
-  const message = rawMessage?.split(/\r?\n/)[0]?.slice(0, maxMessageChars);
+  const firstLine = rawMessage?.split(/\r?\n/)[0];
+  const message = firstLine ? sanitizeFailureDetail(firstLine, maxMessageChars).trim() : '';
   if (!message) return undefined;
   const meta = extractAgyRpcDetailsMetadata(details.rpcDetails, rawMessage);
   return {

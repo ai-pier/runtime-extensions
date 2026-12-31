@@ -17,6 +17,7 @@ import {
   getNativeErrorCacheSize,
   NATIVE_ERROR_CACHE_MAX,
   NATIVE_ERROR_CACHE_TTL_MS,
+  nativeErrorMessage,
   readNativeErrorSteps,
 } from '../src/native-errors.ts';
 import {
@@ -173,6 +174,53 @@ test('decodes the user-facing quota error and never exposes trace details', () =
     'benign',
   );
   assert.equal(decodeNativeErrorStep(10, errorPayload({ ...quota, stepType: 15 })), undefined);
+});
+
+test('sanitizes credentials in first-line native error messages while preserving sanitized links', () => {
+  const step = decodeNativeErrorStep(
+    11,
+    errorPayload({
+      code: 403,
+      reason: 'VALIDATION_REQUIRED',
+      message: [
+        'Verification Required: https://accounts.google.com/v3/signin/continue?token=xxx&api_key=yyy&cookie=zzz&plt=keep_plt (Bearer super_secret_bearer_12345, sk-secret_key_1234567890)',
+        'Follow up: https://docs.example.com/verify?token=line2_secret&ref=guide',
+      ].join('\n'),
+    }),
+  );
+  assert.ok(step);
+  assert.equal(step.message.includes('xxx'), false);
+  assert.equal(step.message.includes('yyy'), false);
+  assert.equal(step.message.includes('zzz'), false);
+  assert.equal(step.message.includes('super_secret_bearer_12345'), false);
+  assert.equal(step.message.includes('sk-secret_key_1234567890'), false);
+  assert.equal(step.message.includes('line2_secret'), false);
+  assert.equal(step.message.includes('Follow up:'), false);
+  assert.ok(step.message.includes('Verification Required:'));
+  assert.ok(step.message.includes('Bearer [REDACTED]'));
+  assert.ok(step.message.includes('[REDACTED]'));
+  assert.deepEqual(step.links, [
+    { url: 'https://accounts.google.com/v3/signin/continue?plt=keep_plt' },
+    { url: 'https://docs.example.com/verify?ref=guide' },
+  ]);
+
+  const projected = nativeErrorMessage(step, 'turn-10');
+  assert.equal(projected.text, step.message);
+  assert.equal(projected.presentation?.kind, 'notice');
+  if (projected.presentation?.kind === 'notice') {
+    assert.deepEqual(projected.presentation.links, step.links);
+  }
+  const serialized = JSON.stringify(projected);
+  for (const leaked of [
+    'xxx',
+    'yyy',
+    'zzz',
+    'super_secret_bearer_12345',
+    'sk-secret_key_1234567890',
+    'line2_secret',
+  ]) {
+    assert.equal(serialized.includes(leaked), false, `projected message leaked ${leaked}`);
+  }
 });
 
 test('a prompt answered only by a hidden native quota error projects a failed turn', async (t) => {
