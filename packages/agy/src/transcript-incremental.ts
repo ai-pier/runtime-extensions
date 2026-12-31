@@ -12,6 +12,7 @@ import { projectRowSegment, type RawTranscriptRow, type SnapshotReuseIndex } fro
 import {
   estimateMessageBytes,
   estimateSnapshotMemoryBytes,
+  estimateStoredImageBytes,
   estimateToolBodyBytes,
 } from './transcript-memory.ts';
 import {
@@ -278,10 +279,10 @@ function foldRowsIntoTailFrozen(
     state.estimatedBytes += estimateToolBodyBytes(body);
   }
   for (const [key, image] of projected.images) {
-    if (!state.tailFrozenImages.has(key) && !state.prefixImages.has(key)) {
-      state.estimatedBytes += 256;
-    }
+    const prev = state.tailFrozenImages.get(key) ?? state.prefixImages.get(key);
+    if (prev) state.estimatedBytes -= estimateStoredImageBytes(prev);
     state.tailFrozenImages.set(key, image);
+    state.estimatedBytes += estimateStoredImageBytes(image);
   }
   state.frozenRowCount += rows.length;
   state.frozenErrorCursor = projected.errorCursor;

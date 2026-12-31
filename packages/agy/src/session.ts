@@ -21,7 +21,6 @@ import {
   type AcpSessionUpdate,
 } from './protocol.ts';
 import { type AgyQuestion } from './questions.ts';
-import { type TranscriptSnapshot } from './store.ts';
 import { type AgyRpc, type ConnectAgyOptions } from './transport.ts';
 
 export const diagnostics = channel('ai-pier.agy.observation');
@@ -124,9 +123,9 @@ export interface ManagedSession {
   cwd: string;
   title: string;
   updatedAt: string;
+  lastAccessedAt: number;
   loaded: boolean;
   forked?: boolean;
-  preForkReplay?: TranscriptSnapshot;
   skipPermissions?: boolean;
   /** Whether the currently loaded `rpc` belongs to the `--dangerously-skip-permissions` transport. */
   rpcBypass?: boolean;
@@ -238,12 +237,105 @@ export type ChangePublisher = (change: NativeChange) => void;
 
 const idleSessionTimeoutMs = 30_000;
 const maxIdleLoadedSessions = 8;
+export const MANAGED_SESSION_IDLE_TTL_MS = 30 * 60_000;
+export const MAX_MANAGED_SESSIONS = 256;
+export const MAX_SUBMITTED_TURNS_PER_SESSION = 64;
 
-export function createSessionRegistry(onSessionUnloaded?: () => void) {
+export interface SessionRegistryOptions {
+  onSessionUnloaded?: () => void;
+  /** Idle TTL (ms) after which unloaded sessions without live work are evicted from `managed`. */
+  managedIdleTtlMs?: number;
+  /** Soft/hard upper bound on `managed` entries before evicting oldest unloaded idle sessions. */
+  maxManagedSessions?: number;
+  /** Injectable clock for deterministic idle-pruning tests. */
+  now?: () => number;
+}
+
+function isIdleUnloadedEntry(entry: ManagedSession): boolean {
+  return (
+    !entry.loaded && !entry.activeTurn && entry.pendingApprovals.size === 0 && !entry.idleTimer
+  );
+}
+
+export function createSessionRegistry(optionsOrCallback?: (() => void) | SessionRegistryOptions) {
+  const opts: SessionRegistryOptions =
+    typeof optionsOrCallback === 'function'
+      ? { onSessionUnloaded: optionsOrCallback }
+      : (optionsOrCallback ?? {});
+  const onSessionUnloaded = opts.onSessionUnloaded;
+  const managedIdleTtlMs = opts.managedIdleTtlMs ?? MANAGED_SESSION_IDLE_TTL_MS;
+  const maxManagedSessions = Math.max(1, opts.maxManagedSessions ?? MAX_MANAGED_SESSIONS);
+  const now = opts.now ?? Date.now;
   const managed = new Map<string, ManagedSession>();
+  let pruneTimer: NodeJS.Timeout | undefined;
+
+  function clearPruneTimer() {
+    if (pruneTimer) {
+      clearTimeout(pruneTimer);
+      pruneTimer = undefined;
+    }
+  }
+
+  function scheduleStalePrune() {
+    clearPruneTimer();
+    if (!Number.isFinite(managedIdleTtlMs) || managedIdleTtlMs <= 0) return;
+    let earliestExpiry = Number.POSITIVE_INFINITY;
+    for (const entry of managed.values()) {
+      if (!isIdleUnloadedEntry(entry)) continue;
+      const expiry = entry.lastAccessedAt + managedIdleTtlMs;
+      if (expiry < earliestExpiry) earliestExpiry = expiry;
+    }
+    if (!Number.isFinite(earliestExpiry)) return;
+    const delayMs = Math.max(1, Math.min(managedIdleTtlMs, earliestExpiry - now()));
+    pruneTimer = setTimeout(() => {
+      pruneTimer = undefined;
+      pruneStaleManaged();
+    }, delayMs);
+    pruneTimer.unref();
+  }
+
+  function pruneStaleManaged(excludeId?: string): number {
+    let evicted = 0;
+    const currentTime = now();
+    if (Number.isFinite(managedIdleTtlMs) && managedIdleTtlMs > 0) {
+      for (const [id, entry] of [...managed]) {
+        if (id === excludeId) continue;
+        if (isIdleUnloadedEntry(entry) && currentTime - entry.lastAccessedAt >= managedIdleTtlMs) {
+          managed.delete(id);
+          evicted += 1;
+        }
+      }
+    }
+    if (managed.size > maxManagedSessions) {
+      // First evict oldest idle unloaded sessions with no submitted turn mappings.
+      for (const [id, entry] of [...managed]) {
+        if (managed.size <= maxManagedSessions) break;
+        if (id === excludeId) continue;
+        if (isIdleUnloadedEntry(entry) && entry.submittedTurns.size === 0) {
+          managed.delete(id);
+          evicted += 1;
+        }
+      }
+    }
+    if (managed.size > maxManagedSessions) {
+      // Hard capacity ceiling: evict oldest idle unloaded entries while never dropping active work.
+      for (const [id, entry] of [...managed]) {
+        if (managed.size <= maxManagedSessions) break;
+        if (id === excludeId) continue;
+        if (isIdleUnloadedEntry(entry)) {
+          managed.delete(id);
+          evicted += 1;
+        }
+      }
+    }
+    scheduleStalePrune();
+    return evicted;
+  }
+
   function getOrCreateManaged(
     info: Pick<NativeSession, 'nativeId' | 'cwd' | 'title' | 'updatedAt'>,
   ) {
+    const currentTime = now();
     let entry = managed.get(info.nativeId);
     if (!entry) {
       entry = {
@@ -251,6 +343,7 @@ export function createSessionRegistry(onSessionUnloaded?: () => void) {
         cwd: info.cwd,
         title: info.title,
         updatedAt: info.updatedAt,
+        lastAccessedAt: currentTime,
         loaded: false,
         pendingApprovals: new Map(),
         submittedTurns: new Map(),
@@ -259,15 +352,21 @@ export function createSessionRegistry(onSessionUnloaded?: () => void) {
       };
       managed.set(info.nativeId, entry);
     } else {
+      // Refresh LRU insertion order on access.
+      managed.delete(info.nativeId);
+      managed.set(info.nativeId, entry);
+      entry.lastAccessedAt = currentTime;
       if (info.cwd) entry.cwd = info.cwd;
       if (info.title) entry.title = info.title;
       if (info.updatedAt && info.updatedAt > entry.updatedAt) entry.updatedAt = info.updatedAt;
     }
+    pruneStaleManaged(info.nativeId);
     return entry;
   }
 
   function scheduleIdleClose(entry: ManagedSession) {
     clearIdleTimer(entry);
+    entry.lastAccessedAt = now();
     if (!entry.loaded || entry.activeTurn || entry.pendingApprovals.size > 0) return;
     entry.idleTimer = setTimeout(() => {
       entry.idleTimer = undefined;
@@ -287,21 +386,39 @@ export function createSessionRegistry(onSessionUnloaded?: () => void) {
 
   async function unloadSession(entry: ManagedSession) {
     clearIdleTimer(entry);
+    entry.lastAccessedAt = now();
     const rpc = entry.rpc;
     entry.rpc = undefined;
     entry.rpcBypass = undefined;
     entry.unloadAfterTurn = false;
-    if (!entry.loaded) return;
+    if (!entry.loaded) {
+      pruneStaleManaged(entry.nativeId);
+      return;
+    }
     entry.loaded = false;
     try {
       await rpc?.request('session/close', { sessionId: entry.nativeId }, { timeoutMs: 5_000 });
     } catch {
       // Ignore close failures on disconnected transports.
     } finally {
+      pruneStaleManaged(entry.nativeId);
       onSessionUnloaded?.();
     }
   }
 
-  return { managed, getOrCreateManaged, scheduleIdleClose, unloadSession };
+  function clear() {
+    clearPruneTimer();
+    for (const entry of managed.values()) clearIdleTimer(entry);
+    managed.clear();
+  }
+
+  return {
+    managed,
+    getOrCreateManaged,
+    scheduleIdleClose,
+    unloadSession,
+    pruneStaleManaged,
+    clear,
+  };
 }
 export type SessionRegistry = ReturnType<typeof createSessionRegistry>;

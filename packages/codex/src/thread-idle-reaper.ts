@@ -222,7 +222,14 @@ export function createThreadIdleReaper(options: ThreadIdleReaperOptions): Thread
   function handleRpcFrame(rpc: CodexRpc, frame: unknown): void {
     if (closed) return;
     if (frame === null) {
+      const removed: string[] = [];
+      for (const [threadId, entry] of tracked) {
+        if (entry.rpc === rpc) removed.push(threadId);
+      }
       reaper.forgetRpc(rpc);
+      for (const threadId of removed) {
+        options.onUnsubscribed?.(threadId, rpc);
+      }
       return;
     }
     const rec = asRecord(frame);
@@ -235,6 +242,7 @@ export function createThreadIdleReaper(options: ThreadIdleReaperOptions): Thread
 
     if (method === 'thread/closed') {
       reaper.forget(threadId);
+      options.onUnsubscribed?.(threadId, rpc);
       return;
     }
     if (method === 'turn/started') {
@@ -256,6 +264,7 @@ export function createThreadIdleReaper(options: ThreadIdleReaperOptions): Thread
       const flags = Array.isArray(statusObj?.activeFlags) ? statusObj.activeFlags : [];
       if (statusType === 'notLoaded') {
         reaper.forget(threadId);
+        options.onUnsubscribed?.(threadId, rpc);
       } else if (statusType === 'active' || flags.length > 0) {
         reaper.markActive(threadId, rpc);
       } else if (statusType === 'idle' || statusType === 'systemError') {

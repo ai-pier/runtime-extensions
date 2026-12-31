@@ -18,12 +18,13 @@ import {
   type AcpSessionInitResult,
 } from './protocol.ts';
 import { mergePreservedSettings } from './native-settings.ts';
-import type {
-  ActiveTurn,
-  ManagedSession,
-  RecordAcpModels,
-  SessionRegistry,
-  SubmittedTurn,
+import {
+  MAX_SUBMITTED_TURNS_PER_SESSION,
+  type ActiveTurn,
+  type ManagedSession,
+  type RecordAcpModels,
+  type SessionRegistry,
+  type SubmittedTurn,
 } from './session.ts';
 import type { AgyRpc } from './transport.ts';
 import type { AgyTransportPool } from './transport-pool.ts';
@@ -84,7 +85,13 @@ export function trackSubmission(entry: ManagedSession, turn: ActiveTurn) {
     segments: [],
   };
   turn.submittedTurn = submitted;
+  entry.submittedTurns.delete(turn.baseTurnCount);
   entry.submittedTurns.set(turn.baseTurnCount, submitted);
+  while (entry.submittedTurns.size > MAX_SUBMITTED_TURNS_PER_SESSION) {
+    const oldest = entry.submittedTurns.keys().next().value;
+    if (oldest === undefined) break;
+    entry.submittedTurns.delete(oldest);
+  }
 }
 
 export function bindManagedSession(

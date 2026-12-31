@@ -1,7 +1,8 @@
 import { channel } from 'node:diagnostics_channel';
 import { stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import { BinaryReader, WireType } from '@bufbuild/protobuf/wire';
 import { LRUCache } from 'lru-cache';
 import { nativeIdPattern, type Message, type TurnFailureLink } from '@ai-pier/core';
@@ -174,12 +175,32 @@ export function nativeErrorMessage(step: NativeErrorStep, turnId: string): Messa
   };
 }
 
-const errorSets = new LRUCache<string, NativeErrorSet>({ max: 64 });
+export const NATIVE_ERROR_CACHE_MAX = 2048;
+export const NATIVE_ERROR_CACHE_TTL_MS = 30 * 60_000;
 
-async function fileRevision(path: string): Promise<string | undefined> {
+const errorSets = new LRUCache<string, NativeErrorSet>({
+  max: NATIVE_ERROR_CACHE_MAX,
+  ttl: NATIVE_ERROR_CACHE_TTL_MS,
+  updateAgeOnGet: true,
+});
+
+function buildImmutableReadonlyUri(dbPath: string): string {
+  const url = pathToFileURL(resolve(dbPath));
+  url.searchParams.set('immutable', '1');
+  return url.href;
+}
+
+interface FileStatInfo {
+  revision: string;
+  size: bigint;
+}
+
+async function fileStatInfo(path: string): Promise<FileStatInfo | undefined> {
   try {
     const info = await stat(path, { bigint: true });
-    return info.isFile() ? `${info.ino}:${info.size}:${info.mtimeNs}` : undefined;
+    return info.isFile()
+      ? { revision: `${info.ino}:${info.size}:${info.mtimeNs}`, size: info.size }
+      : undefined;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
@@ -187,8 +208,9 @@ async function fileRevision(path: string): Promise<string | undefined> {
   }
 }
 
-function queryErrorSteps(dbPath: string): NativeErrorStep[] {
-  const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+function queryErrorSteps(dbPath: string, immutable: boolean): NativeErrorStep[] {
+  const target = immutable ? buildImmutableReadonlyUri(dbPath) : dbPath;
+  const db = new DatabaseSync(target, { readOnly: true, timeout: 1000 });
   try {
     const rows = db
       .prepare('SELECT idx, step_payload FROM steps WHERE step_type = ? ORDER BY idx')
@@ -218,10 +240,13 @@ function diagnosticCode(error: unknown): string {
 }
 
 /**
- * Read user-facing native error steps for one conversation. The DB and its WAL
- * revisions key the cache, so unchanged conversations cost two `stat` calls.
- * An unreadable DB publishes a diagnostic and is not cached; transcript facts
- * stay authoritative for every other projection.
+ * Read user-facing native error steps for one conversation. The DB and its
+ * non-empty WAL revisions key the cache, so unchanged conversations cost two
+ * `stat` calls. When no non-empty `-wal` sidecar exists on disk (absent or
+ * 0-byte), the DB is opened in SQLite immutable read-only URI mode so reading
+ * WAL-mode DBs never creates or touches `-wal`/`-shm` sidecar files. An
+ * unreadable DB publishes a diagnostic and is not cached; transcript facts stay
+ * authoritative for every other projection.
  */
 export async function readNativeErrorSteps(
   profile: string,
@@ -229,20 +254,24 @@ export async function readNativeErrorSteps(
 ): Promise<NativeErrorSet> {
   if (!nativeIdPattern.test(nativeId)) return emptyErrorSet;
   const dbPath = join(profile, 'conversations', `${nativeId}.db`);
-  const [dbRevision, walRevision] = await Promise.all([
-    fileRevision(dbPath),
-    fileRevision(`${dbPath}-wal`),
+  const [dbInfo, walInfo] = await Promise.all([
+    fileStatInfo(dbPath),
+    fileStatInfo(`${dbPath}-wal`),
   ]);
-  if (!dbRevision) {
+  if (!dbInfo) {
     errorSets.delete(dbPath);
     return emptyErrorSet;
   }
-  const revision = `${dbRevision}|${walRevision ?? '-'}`;
+  // A 0-byte `-wal` holds zero WAL frames (even the WAL header is 32 bytes);
+  // treat it identically to absent so pre-existing empty WAL files neither bust
+  // the cache nor trigger `.db-shm` writes/unlinks via non-immutable opens.
+  const hasActiveWal = walInfo !== undefined && walInfo.size > 0n;
+  const revision = `${dbInfo.revision}|${hasActiveWal ? walInfo.revision : '-'}`;
   const cached = errorSets.get(dbPath);
   if (cached?.revision === revision) return cached;
   let steps: NativeErrorStep[];
   try {
-    steps = queryErrorSteps(dbPath);
+    steps = queryErrorSteps(dbPath, !hasActiveWal);
   } catch (error) {
     diagnostics.publish({ stage: 'read', code: diagnosticCode(error) });
     return { revision: `unavailable:${revision}`, steps: [] };
@@ -254,4 +283,8 @@ export async function readNativeErrorSteps(
 
 export function clearNativeErrorCache(): void {
   errorSets.clear();
+}
+
+export function getNativeErrorCacheSize(): number {
+  return errorSets.size;
 }

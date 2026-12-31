@@ -14,7 +14,12 @@ import {
 } from './legacy-permission.ts';
 import { readLegacyHistorySnapshot, type LegacyScanState } from './legacy-reader.ts';
 import { projectLegacyTurn, type TurnFacts } from './legacy-projection.ts';
-import type { LegacyCall as Call, LegacyItem as Item } from './legacy-tools.ts';
+import {
+  estimateLegacyTurnsBytes,
+  estimatePlanTurnsBytes,
+  type LegacyCall as Call,
+  type LegacyItem as Item,
+} from './legacy-tools.ts';
 import { isChatAgentItem } from './questions.ts';
 import type { FullThread, Thread } from './protocol.ts';
 import type { RolloutFingerprint } from './rollout-scan.ts';
@@ -30,6 +35,19 @@ interface RolloutLocation {
   revision: string;
 }
 
+export const LEGACY_HISTORY_CACHE_MAX_ENTRIES = 24;
+export const LEGACY_HISTORY_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+export const LEGACY_PLAN_CACHE_MAX_ENTRIES = 32;
+export const LEGACY_PLAN_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+export const LEGACY_PERMISSION_CACHE_MAX_ENTRIES = 64;
+export const LEGACY_CACHE_IDLE_TTL_MS = 10 * 60_000;
+
+export interface LegacyHistoryOptions {
+  maxLegacyBytes?: number;
+  maxPlanBytes?: number;
+  ttlMs?: number;
+}
+
 interface LegacyCacheEntry {
   nativeId: string;
   dev: bigint;
@@ -39,6 +57,7 @@ interface LegacyCacheEntry {
   fingerprint?: RolloutFingerprint;
   state: LegacyScanState;
   turns: Map<string, TurnFacts>;
+  estimatedBytes: number;
 }
 
 interface PlanCacheEntry {
@@ -50,6 +69,7 @@ interface PlanCacheEntry {
   fingerprint?: RolloutFingerprint;
   state?: PlanScanState;
   turns: Map<string, Call[]>;
+  estimatedBytes: number;
 }
 
 interface PermissionCacheEntry {
@@ -85,15 +105,39 @@ interface InFlightRead<T> {
  */
 export class LegacyHistory {
   private readonly home: string;
-  private readonly cache = new LRUCache<string, LegacyCacheEntry>({ max: 24 });
-  private readonly planCache = new LRUCache<string, PlanCacheEntry>({ max: 32 });
-  private readonly permissionCache = new LRUCache<string, PermissionCacheEntry>({ max: 64 });
+  private readonly maxLegacyBytes: number;
+  private readonly maxPlanBytes: number;
+  private readonly cache: LRUCache<string, LegacyCacheEntry>;
+  private readonly planCache: LRUCache<string, PlanCacheEntry>;
+  private readonly permissionCache: LRUCache<string, PermissionCacheEntry>;
   private readonly legacyInFlight = new Map<string, InFlightRead<Map<string, TurnFacts>>>();
   private readonly planInFlight = new Map<string, InFlightRead<Map<string, Call[]>>>();
   private readonly permissionInFlight = new Map<string, InFlightRead<RolloutTurnContext>>();
 
-  constructor(home: string) {
+  constructor(home: string, options: LegacyHistoryOptions = {}) {
     this.home = home;
+    this.maxLegacyBytes = Math.max(1024, options.maxLegacyBytes ?? LEGACY_HISTORY_CACHE_MAX_BYTES);
+    this.maxPlanBytes = Math.max(1024, options.maxPlanBytes ?? LEGACY_PLAN_CACHE_MAX_BYTES);
+    const ttl = options.ttlMs ?? LEGACY_CACHE_IDLE_TTL_MS;
+    this.cache = new LRUCache<string, LegacyCacheEntry>({
+      max: LEGACY_HISTORY_CACHE_MAX_ENTRIES,
+      maxSize: this.maxLegacyBytes,
+      sizeCalculation: (entry) => Math.max(1024, entry.estimatedBytes),
+      ttl,
+      updateAgeOnGet: true,
+    });
+    this.planCache = new LRUCache<string, PlanCacheEntry>({
+      max: LEGACY_PLAN_CACHE_MAX_ENTRIES,
+      maxSize: this.maxPlanBytes,
+      sizeCalculation: (entry) => Math.max(1024, entry.estimatedBytes),
+      ttl,
+      updateAgeOnGet: true,
+    });
+    this.permissionCache = new LRUCache<string, PermissionCacheEntry>({
+      max: LEGACY_PERMISSION_CACHE_MAX_ENTRIES,
+      ttl,
+      updateAgeOnGet: true,
+    });
   }
 
   private async runSerialized<T>(
@@ -157,10 +201,22 @@ export class LegacyHistory {
   }
 
   cacheStats(): { legacy: number; plan: number; permission: number } {
+    this.cache.purgeStale();
+    this.planCache.purgeStale();
+    this.permissionCache.purgeStale();
     return {
       legacy: this.cache.size,
       plan: this.planCache.size,
       permission: this.permissionCache.size,
+    };
+  }
+
+  cacheMemoryStats(): { legacyBytes: number; planBytes: number } {
+    this.cache.purgeStale();
+    this.planCache.purgeStale();
+    return {
+      legacyBytes: this.cache.calculatedSize,
+      planBytes: this.planCache.calculatedSize,
     };
   }
 
@@ -271,16 +327,23 @@ export class LegacyHistory {
           : undefined;
       try {
         const snapshot = await readLegacyHistorySnapshot(file, t.id, size, incremental);
-        this.cache.set(file, {
-          nativeId: t.id,
-          dev,
-          ino,
-          size,
-          revision,
-          fingerprint: snapshot.fingerprint,
-          state: snapshot.state,
-          turns: snapshot.turns,
-        });
+        this.cache.purgeStale();
+        const estimatedBytes = estimateLegacyTurnsBytes(snapshot.turns);
+        if (estimatedBytes <= this.maxLegacyBytes) {
+          this.cache.set(file, {
+            nativeId: t.id,
+            dev,
+            ino,
+            size,
+            revision,
+            fingerprint: snapshot.fingerprint,
+            state: snapshot.state,
+            turns: snapshot.turns,
+            estimatedBytes,
+          });
+        } else {
+          this.cache.delete(file);
+        }
         return snapshot.turns;
       } catch (error) {
         this.cache.delete(file);
@@ -313,16 +376,23 @@ export class LegacyHistory {
           : undefined;
       try {
         const snapshot = await readPaginatedPlanSnapshot(file, t.id, size, incremental);
-        this.planCache.set(file, {
-          nativeId: t.id,
-          dev,
-          ino,
-          size,
-          revision,
-          fingerprint: snapshot.fingerprint,
-          state: snapshot.state,
-          turns: snapshot.result,
-        });
+        this.planCache.purgeStale();
+        const estimatedBytes = estimatePlanTurnsBytes(snapshot.result);
+        if (estimatedBytes <= this.maxPlanBytes) {
+          this.planCache.set(file, {
+            nativeId: t.id,
+            dev,
+            ino,
+            size,
+            revision,
+            fingerprint: snapshot.fingerprint,
+            state: snapshot.state,
+            turns: snapshot.result,
+            estimatedBytes,
+          });
+        } else {
+          this.planCache.delete(file);
+        }
         return snapshot.result;
       } catch (error) {
         this.planCache.delete(file);

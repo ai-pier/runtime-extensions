@@ -1,8 +1,9 @@
 import { once } from 'node:events';
 import type { BigIntStats } from 'node:fs';
 import { stat } from 'node:fs/promises';
-import { relative, sep } from 'node:path';
+import { basename, join, relative, resolve, sep } from 'node:path';
 import { watch } from 'chokidar';
+import { LRUCache } from 'lru-cache';
 import { PierError, type NativeChange } from '@ai-pier/core';
 import { readRegistration, type Inventory } from './activity.ts';
 import type { createProfileReader } from './profile-reader.ts';
@@ -10,41 +11,64 @@ import type { createProfileReader } from './profile-reader.ts';
 const transcript = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$/i;
 const processFile = /^([1-9]\d*)\.json$/;
 
+export const CLAUDE_WATCH_BASELINE_MAX = 4096;
+export const CLAUDE_WATCH_SIGNATURES_MAX = 4096;
+export const CLAUDE_WATCH_EMITTED_MAX = 8192;
+export const CLAUDE_WATCH_OWNERS_MAX = 2048;
+
+export interface ObserveClaudeOptions {
+  maxTrackedTranscripts?: number;
+  maxEmittedTerminals?: number;
+  maxTrackedOwners?: number;
+}
+
 /** The CLI result and the filesystem can report the same turn in either order. */
 export async function observeClaude(
   profile: string,
   inventory: () => Promise<Inventory>,
   terminals: ReturnType<typeof createProfileReader>['terminals'],
   publish: (change: NativeChange) => void,
+  options: ObserveClaudeOptions = {},
 ) {
-  const owners = new Map<number, string>();
+  const resolvedProfile = resolve(profile);
+  const sessionsDir = join(resolvedProfile, 'sessions');
+  const maxTracked = Math.max(1, options.maxTrackedTranscripts ?? CLAUDE_WATCH_BASELINE_MAX);
+  const maxEmitted = Math.max(1, options.maxEmittedTerminals ?? CLAUDE_WATCH_EMITTED_MAX);
+  const maxOwners = Math.max(1, options.maxTrackedOwners ?? CLAUDE_WATCH_OWNERS_MAX);
+
+  const owners = new LRUCache<number, string>({ max: maxOwners });
   const base = await inventory();
   if ('sessions' in base) {
     for (const [id, rows] of base.sessions) {
       for (const { pid } of rows) if (typeof pid === 'number') owners.set(pid, id);
     }
   }
-  // Limit traversal to the main transcript files and per-process status registrations.
+  // Limit traversal to main transcript files and a single parent-directory watch on
+  // `sessions/` (avoiding thousands of per-file watches on historical PID `.json` files).
   // Subagent histories, attachments, settings, auth and private peer files are outside the watch.
-  const watcher = watch(profile, {
+  const watcher = watch(resolvedProfile, {
     alwaysStat: true,
     followSymlinks: false,
     depth: 3,
     ignored(path, stats) {
-      const name = relative(profile, path);
+      const name = relative(resolvedProfile, path);
       if (!name || name.startsWith('..' + sep) || name === '..') return false;
       const [folder, project, file, extra] = name.split(sep);
-      if (folder === 'sessions') return !!file || (!!project && !processFile.test(project));
+      // Watch `sessions/` itself as a single directory handle; ignore individual `.json` files
+      // so stale historical PID registrations never allocate per-file OS watches.
+      if (folder === 'sessions') return !!project;
       if (folder !== 'projects' || extra) return true;
       if (!file) return !!project && !!stats && !stats.isDirectory();
       return !transcript.test(file);
     },
   });
   // Record byte boundaries without reading every transcript at startup.
-  const baseline = new Map<string, number>();
+  const baseline = new LRUCache<string, number>({ max: maxTracked });
   // Last successfully scanned bigint stat revision per transcript.
-  const signatures = new Map<string, string>();
-  const emitted = new Set<string>();
+  const signatures = new LRUCache<string, string>({
+    max: Math.max(1, options.maxTrackedTranscripts ?? CLAUDE_WATCH_SIGNATURES_MAX),
+  });
+  const emitted = new LRUCache<string, true>({ max: maxEmitted });
   let ready = false;
   let closed = false;
   let updates = Promise.resolve();
@@ -55,7 +79,7 @@ export async function observeClaude(
   ) {
     const key = nativeId + ':' + turnId;
     if (closed || emitted.has(key)) return;
-    emitted.add(key);
+    emitted.set(key, true);
     publish({
       nativeId,
       scope: 'messages',
@@ -107,13 +131,20 @@ export async function observeClaude(
           report(error);
       });
   }
-  async function changed(event: string, path: string) {
-    const [folder, entry] = relative(profile, path).split(sep);
-    if (folder !== 'sessions' || !processFile.test(entry)) return;
+  async function changedSessionFile(entry: string) {
+    if (!processFile.test(entry)) return;
     const pid = Number.parseInt(entry, 10);
-    const current = event === 'unlink' ? undefined : await readRegistration(profile, pid);
+    const filePath = join(sessionsDir, entry);
+    let exists = true;
+    try {
+      await stat(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') exists = false;
+      else throw error;
+    }
+    const current = exists ? await readRegistration(resolvedProfile, pid) : undefined;
     const old = owners.get(pid);
-    if (event === 'unlink' || current) owners.delete(pid);
+    if (!exists || current) owners.delete(pid);
     if (old && old !== current?.sessionId) hint(old, 'session');
     if (current) {
       owners.set(pid, current.sessionId);
@@ -129,16 +160,26 @@ export async function observeClaude(
     process.emitWarning('Claude 文件监听异常', { code });
   }
   function transcriptId(path: string) {
-    const [folder, , file, extra] = relative(profile, path).split(sep);
+    const [folder, , file, extra] = relative(resolvedProfile, path).split(sep);
     if (folder === 'projects' && file && !extra) return transcript.exec(file)?.[1];
   }
   // Chokidar throttles consecutive change hints. A second append can contain the final stop.
-  watcher.on('raw', (event, _, info) => {
-    if (!ready || event !== 'change' || !info || typeof info !== 'object') return;
-    if ('watchedPath' in info && typeof info.watchedPath === 'string') {
-      const id = transcriptId(info.watchedPath);
-      if (id) scan(id, info.watchedPath);
+  // Directory-level `sessions/` events also arrive here via a single OS watch handle.
+  watcher.on('raw', (event, rawPath, info) => {
+    if (!ready || !info || typeof info !== 'object') return;
+    if (!('watchedPath' in info) || typeof info.watchedPath !== 'string') return;
+    if (info.watchedPath === sessionsDir) {
+      if (typeof rawPath === 'string' && !rawPath.includes(sep)) {
+        const entry = basename(rawPath);
+        if (processFile.test(entry)) {
+          updates = updates.then(() => changedSessionFile(entry)).catch(report);
+        }
+      }
+      return;
     }
+    if (event !== 'change') return;
+    const id = transcriptId(info.watchedPath);
+    if (id) scan(id, info.watchedPath);
   });
   watcher.on('all', (event, path, stats) => {
     if (event === 'add' || event === 'change' || event === 'unlink') {
@@ -156,10 +197,7 @@ export async function observeClaude(
         }
         // Also refresh session membership and metadata such as a rename.
         hint(id, event === 'change' ? 'messages' : 'session');
-        return;
       }
-      // Keep PID reuse and unlink in native event order, including the asynchronous registration read.
-      updates = updates.then(() => changed(event, path)).catch(report);
     }
   });
   try {
@@ -173,6 +211,14 @@ export async function observeClaude(
   return {
     terminal,
     hint,
+    stats() {
+      return {
+        baseline: baseline.size,
+        signatures: signatures.size,
+        emitted: emitted.size,
+        owners: owners.size,
+      };
+    },
     close() {
       closed = true;
       void watcher.close();

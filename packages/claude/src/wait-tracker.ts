@@ -3,10 +3,15 @@ import { parseTaskNotification } from './task-notification-xml.ts';
 import { object } from './tool-step.ts';
 import {
   activeClaudeWaitItems,
+  addBoundedSet,
   booleanField,
+  CLAUDE_WAIT_OPEN_MAP_MAX,
+  CLAUDE_WAIT_PENDING_MAP_MAX,
+  CLAUDE_WAIT_TERMINATED_RUNS_MAX,
   clip,
   cloneRecordMap,
   cloneWaitMap,
+  estimateClaudeWaitScannerBytes,
   isoSince,
   kindForTaskType,
   mergeRunIds,
@@ -14,6 +19,7 @@ import {
   parseJsonRecord,
   resultText,
   runKey,
+  setBoundedMap,
   stringField,
   textBlocks,
   toolBlocks,
@@ -71,14 +77,15 @@ export interface ClaudeWaitScanner {
   entries(): ClaudeWaitEntry[];
   hasPendingToolResults(): boolean;
   hasOpenWaits(): boolean;
+  estimateBytes(): number;
 }
 
 function buildClaudeWaitScanner(state: ClaudeWaitScannerState): ClaudeWaitScanner {
   const { tasks, timers, byToolUse, toolCalls, cronByToolUse, stopTargets, terminatedRuns } = state;
 
   const rememberTool = (toolUseId: string, fact: ToolCallFact) => {
-    toolCalls.set(toolUseId, fact);
-    byToolUse.set(toolUseId, fact.key);
+    setBoundedMap(toolCalls, toolUseId, fact, CLAUDE_WAIT_OPEN_MAP_MAX);
+    setBoundedMap(byToolUse, toolUseId, fact.key, CLAUDE_WAIT_OPEN_MAP_MAX);
   };
 
   const rekeyToolTask = (toolUseId: string, nativeId: string) => {
@@ -137,14 +144,20 @@ function buildClaudeWaitScanner(state: ClaudeWaitScannerState): ClaudeWaitScanne
     const current = currentById ?? currentByTool;
     const effectiveId = id ?? current?.id;
     if (runId) {
-      if (effectiveId) terminatedRuns.add(runKey(effectiveId, runId));
+      if (effectiveId) {
+        addBoundedSet(terminatedRuns, runKey(effectiveId, runId), CLAUDE_WAIT_TERMINATED_RUNS_MAX);
+      }
       if (current?.activeRunIds && current.activeRunIds.size > 0) {
         current.activeRunIds.delete(runId);
         if (current.activeRunIds.size > 0) return;
       }
     } else if (effectiveId && current?.activeRunIds) {
       for (const activeRunId of current.activeRunIds) {
-        terminatedRuns.add(runKey(effectiveId, activeRunId));
+        addBoundedSet(
+          terminatedRuns,
+          runKey(effectiveId, activeRunId),
+          CLAUDE_WAIT_TERMINATED_RUNS_MAX,
+        );
       }
     }
     if (id) removeByTaskId(id);
@@ -179,10 +192,9 @@ function buildClaudeWaitScanner(state: ClaudeWaitScannerState): ClaudeWaitScanne
       label: existing?.label ?? init.label,
       ...(existing?.expiresAt !== undefined ? { expiresAt: existing.expiresAt } : {}),
     };
-    tasks.set(key, next);
+    setBoundedMap(tasks, key, next, CLAUDE_WAIT_OPEN_MAP_MAX);
     if (init.toolUseId) {
-      byToolUse.set(init.toolUseId, key);
-      toolCalls.set(init.toolUseId, { key, background: init.background, kind: init.kind });
+      rememberTool(init.toolUseId, { key, background: init.background, kind: init.kind });
     }
   };
 
@@ -210,15 +222,20 @@ function buildClaudeWaitScanner(state: ClaudeWaitScannerState): ClaudeWaitScanne
   const addCron = (toolUseId: string, input: Record<string, unknown>, since?: string) => {
     const prompt = clip(stringField(input.prompt), 200) ?? 'Scheduled task';
     const key = `timer:tool:${toolUseId}`;
-    timers.set(key, {
+    setBoundedMap(
+      timers,
       key,
-      id: toolUseId,
-      kind: 'timer',
-      label: prompt,
-      since,
-      background: true,
-    });
-    cronByToolUse.set(toolUseId, key);
+      {
+        key,
+        id: toolUseId,
+        kind: 'timer',
+        label: prompt,
+        since,
+        background: true,
+      },
+      CLAUDE_WAIT_OPEN_MAP_MAX,
+    );
+    setBoundedMap(cronByToolUse, toolUseId, key, CLAUDE_WAIT_PENDING_MAP_MAX);
   };
 
   const ingest = (row: ClaudeWaitRow): void => {
@@ -336,39 +353,51 @@ function buildClaudeWaitScanner(state: ClaudeWaitScannerState): ClaudeWaitScanne
           const delay = finitePositiveNumber(input.delaySeconds);
           const key = `timer:${toolUseId}`;
           const sinceMs = since ? Date.parse(since) : NaN;
-          timers.set(key, {
+          setBoundedMap(
+            timers,
             key,
-            id: toolUseId,
-            kind: 'timer',
-            label: clip(stringField(input.reason) ?? stringField(input.prompt)) ?? '定时唤醒',
-            since,
-            background: true,
-            ...(delay !== undefined && Number.isFinite(sinceMs)
-              ? { expiresAt: sinceMs + delay * 1000 }
-              : {}),
-          });
+            {
+              key,
+              id: toolUseId,
+              kind: 'timer',
+              label: clip(stringField(input.reason) ?? stringField(input.prompt)) ?? '定时唤醒',
+              since,
+              background: true,
+              ...(delay !== undefined && Number.isFinite(sinceMs)
+                ? { expiresAt: sinceMs + delay * 1000 }
+                : {}),
+            },
+            CLAUDE_WAIT_OPEN_MAP_MAX,
+          );
           continue;
         }
         if (name === 'taskstop' || name === 'killshell') {
           const targetId = stringField(input.task_id) ?? stringField(input.shell_id);
-          if (targetId) stopTargets.set(toolUseId, targetId);
+          if (targetId) {
+            setBoundedMap(stopTargets, toolUseId, targetId, CLAUDE_WAIT_PENDING_MAP_MAX);
+          }
           continue;
         }
         if (name === 'agent' || name === 'task') {
           const background = booleanField(input.run_in_background);
           const key = `task:tool:${toolUseId}`;
-          tasks.set(key, {
+          setBoundedMap(
+            tasks,
             key,
-            id: toolUseId,
-            kind: 'subagent',
-            label: clip(
-              stringField(input.description) ??
-                stringField(input.name) ??
-                stringField(input.subagent_type),
-            ),
-            since,
-            background,
-          });
+            {
+              key,
+              id: toolUseId,
+              kind: 'subagent',
+              label: clip(
+                stringField(input.description) ??
+                  stringField(input.name) ??
+                  stringField(input.subagent_type),
+              ),
+              since,
+              background,
+            },
+            CLAUDE_WAIT_OPEN_MAP_MAX,
+          );
           rememberTool(toolUseId, { key, background, kind: 'subagent' });
           continue;
         }
@@ -383,15 +412,20 @@ function buildClaudeWaitScanner(state: ClaudeWaitScannerState): ClaudeWaitScanne
             timeoutMs !== undefined && Number.isFinite(sinceMs)
               ? sinceMs + timeoutMs + BASH_TIMEOUT_GRACE_MS
               : undefined;
-          tasks.set(key, {
+          setBoundedMap(
+            tasks,
             key,
-            id: toolUseId,
-            kind: 'task',
-            label: clip(stringField(input.description) ?? stringField(input.command)),
-            since,
-            background: true,
-            ...(expiresAt !== undefined ? { expiresAt } : {}),
-          });
+            {
+              key,
+              id: toolUseId,
+              kind: 'task',
+              label: clip(stringField(input.description) ?? stringField(input.command)),
+              since,
+              background: true,
+              ...(expiresAt !== undefined ? { expiresAt } : {}),
+            },
+            CLAUDE_WAIT_OPEN_MAP_MAX,
+          );
           rememberTool(toolUseId, { key, background: true, kind: 'task' });
         }
       }
@@ -499,6 +533,7 @@ function buildClaudeWaitScanner(state: ClaudeWaitScannerState): ClaudeWaitScanne
     hasPendingToolResults: () =>
       stopTargets.size > 0 || cronByToolUse.size > 0 || toolCalls.size > 0,
     hasOpenWaits: () => tasks.size > 0 || byToolUse.size > 0,
+    estimateBytes: () => estimateClaudeWaitScannerBytes(state),
   };
 }
 

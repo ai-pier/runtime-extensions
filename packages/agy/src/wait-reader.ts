@@ -7,6 +7,7 @@ import {
   verifyPrefixFingerprint,
   type PrefixFingerprint,
 } from './prefix-fingerprint.ts';
+import { estimateStringBytes, estimateUnknownBytes } from './transcript-memory.ts';
 import {
   createWaitScanner,
   type WaitScanResult,
@@ -72,31 +73,33 @@ interface WaitReaderEntry {
   lastScannedAt: number;
   lastExpiresAt: number;
   lastItems: ActivityWaitItem[];
+  estimatedBytes: number;
 }
 
 export const AGY_WAIT_CACHE_MAX = 1024;
-const WAIT_CACHE_IDLE_TTL_MS = 15 * 60_000;
+export const AGY_WAIT_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+export const AGY_WAIT_CACHE_IDLE_TTL_MS = 15 * 60_000;
 
-const cache = new LRUCache<string, WaitReaderEntry>({
-  max: AGY_WAIT_CACHE_MAX,
-  ttl: WAIT_CACHE_IDLE_TTL_MS,
-  updateAgeOnGet: true,
-});
+export interface AgyWaitReaderOptions {
+  max?: number;
+  maxBytes?: number;
+  ttlMs?: number;
+}
 
-const fileQueues = new Map<string, Promise<void>>();
-
-function enqueueWaitRead<T>(filePath: string, task: () => Promise<T>): Promise<T> {
-  const previous = fileQueues.get(filePath) ?? Promise.resolve();
-  const result = previous.then(task);
-  const tail: Promise<void> = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  fileQueues.set(filePath, tail);
-  void tail.finally(() => {
-    if (fileQueues.get(filePath) === tail) fileQueues.delete(filePath);
-  });
-  return result;
+function estimateWaitReaderEntryBytes(entry: Omit<WaitReaderEntry, 'estimatedBytes'>): number {
+  let bytes =
+    576 +
+    estimateStringBytes(entry.lastRevision) +
+    entry.scanner.estimateBytes() +
+    (entry.trailingRow ? estimateUnknownBytes(entry.trailingRow) : 0);
+  for (const item of entry.lastItems) {
+    bytes +=
+      160 +
+      estimateStringBytes(item.id) +
+      estimateStringBytes(item.label) +
+      estimateStringBytes(item.since);
+  }
+  return Math.max(512, bytes);
 }
 
 function isAsciiWhitespace(byte: number): boolean {
@@ -256,55 +259,71 @@ function fileRevisionOf(info: {
   return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 }
 
-export function clearWaitReaderCache(): void {
-  cache.clear();
-}
+export function createAgyWaitReader(options: AgyWaitReaderOptions = {}) {
+  const maxBytes = Math.max(512, options.maxBytes ?? AGY_WAIT_CACHE_MAX_BYTES);
+  const cache = new LRUCache<string, WaitReaderEntry>({
+    max: Math.max(1, options.max ?? AGY_WAIT_CACHE_MAX),
+    maxSize: maxBytes,
+    sizeCalculation: (entry) => Math.max(512, entry.estimatedBytes),
+    ttl: options.ttlMs ?? AGY_WAIT_CACHE_IDLE_TTL_MS,
+    updateAgeOnGet: true,
+  });
+  const fileQueues = new Map<string, Promise<void>>();
 
-export async function readTranscriptWaitItems(
-  profile: string,
-  nativeId: string,
-  nowMs: number = Date.now(),
-): Promise<ActivityWaitItem[]> {
-  const filePath = join(
-    profile,
-    'brain',
-    nativeId,
-    '.system_generated',
-    'logs',
-    'transcript_full.jsonl',
-  );
-
-  // Fast O(1) path before queueing when stat is unchanged and still valid.
-  let outerRevision: string;
-  try {
-    const info = await stat(filePath, { bigint: true });
-    if (!info.isFile() || info.size === 0n) {
-      cache.delete(filePath);
-      return [];
-    }
-    outerRevision = fileRevisionOf(info);
-    const cached = cache.get(filePath);
-    if (
-      cached &&
-      cached.lastRevision === outerRevision &&
-      cached.lastScannedAt <= nowMs &&
-      nowMs < cached.lastExpiresAt
-    ) {
-      return cached.lastItems;
-    }
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
-      cache.delete(filePath);
-      return [];
-    }
-    throw error;
+  function enqueueWaitRead<T>(filePath: string, task: () => Promise<T>): Promise<T> {
+    const previous = fileQueues.get(filePath) ?? Promise.resolve();
+    const result = previous.then(task);
+    const tail: Promise<void> = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    fileQueues.set(filePath, tail);
+    void tail.finally(() => {
+      if (fileQueues.get(filePath) === tail) fileQueues.delete(filePath);
+    });
+    return result;
   }
 
-  return enqueueWaitRead(filePath, async () => {
-    let handle: FileHandle;
+  function clear(): void {
+    cache.clear();
+  }
+
+  function stats(): { entries: number; bytes: number } {
+    return { entries: cache.size, bytes: cache.calculatedSize };
+  }
+
+  async function readTranscriptWaitItems(
+    profile: string,
+    nativeId: string,
+    nowMs: number = Date.now(),
+  ): Promise<ActivityWaitItem[]> {
+    const filePath = join(
+      profile,
+      'brain',
+      nativeId,
+      '.system_generated',
+      'logs',
+      'transcript_full.jsonl',
+    );
+
+    // Fast O(1) path before queueing when stat is unchanged and still valid.
+    let outerRevision: string;
     try {
-      handle = await open(filePath, 'r');
+      const info = await stat(filePath, { bigint: true });
+      if (!info.isFile() || info.size === 0n) {
+        cache.delete(filePath);
+        return [];
+      }
+      outerRevision = fileRevisionOf(info);
+      const cached = cache.get(filePath);
+      if (
+        cached &&
+        cached.lastRevision === outerRevision &&
+        cached.lastScannedAt <= nowMs &&
+        nowMs < cached.lastExpiresAt
+      ) {
+        return cached.lastItems;
+      }
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ENOTDIR') {
@@ -314,74 +333,114 @@ export async function readTranscriptWaitItems(
       throw error;
     }
 
-    try {
-      const info = await handle.stat({ bigint: true });
-      if (!info.isFile() || info.size === 0n) {
-        cache.delete(filePath);
-        return [];
-      }
-      const revision = fileRevisionOf(info);
-      const size = Number(info.size);
-      const cached = cache.get(filePath);
-
-      if (cached && cached.lastRevision === revision) {
-        if (cached.lastScannedAt <= nowMs && nowMs < cached.lastExpiresAt) {
-          return cached.lastItems;
+    return enqueueWaitRead(filePath, async () => {
+      let handle: FileHandle;
+      try {
+        handle = await open(filePath, 'r');
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          cache.delete(filePath);
+          return [];
         }
-        const projected = projectEntry(cached.scanner, cached.trailingRow, nowMs);
-        cached.lastScannedAt = nowMs;
-        cached.lastExpiresAt = projected.expiresAt;
-        cached.lastItems = projected.items;
-        return projected.items;
+        throw error;
       }
 
-      const canAppend =
-        cached !== undefined &&
-        cached.dev === info.dev &&
-        cached.ino === info.ino &&
-        cached.completeOffset > 0 &&
-        size > cached.completeOffset &&
-        info.size > cached.size &&
-        (await verifyPrefixFingerprint(handle, cached.prefix));
+      try {
+        const info = await handle.stat({ bigint: true });
+        if (!info.isFile() || info.size === 0n) {
+          cache.delete(filePath);
+          return [];
+        }
+        const revision = fileRevisionOf(info);
+        const size = Number(info.size);
+        const cached = cache.get(filePath);
 
-      const workingScanner = canAppend
-        ? cached.scanner.clone()
-        : createWaitScanner({ sessionId: nativeId });
-      const startOffset = canAppend ? cached.completeOffset : 0;
-      const scanned = await scanFileRange(handle, startOffset, size, workingScanner);
-      const projected = projectEntry(workingScanner, scanned.trailingRow, nowMs);
+        if (cached && cached.lastRevision === revision) {
+          if (cached.lastScannedAt <= nowMs && nowMs < cached.lastExpiresAt) {
+            return cached.lastItems;
+          }
+          const projected = projectEntry(cached.scanner, cached.trailingRow, nowMs);
+          cached.lastScannedAt = nowMs;
+          cached.lastExpiresAt = projected.expiresAt;
+          cached.lastItems = projected.items;
+          return projected.items;
+        }
 
-      if (scanned.truncated) {
-        cache.delete(filePath);
+        const canAppend =
+          cached !== undefined &&
+          cached.dev === info.dev &&
+          cached.ino === info.ino &&
+          cached.completeOffset > 0 &&
+          size > cached.completeOffset &&
+          info.size > cached.size &&
+          (await verifyPrefixFingerprint(handle, cached.prefix));
+
+        const workingScanner = canAppend
+          ? cached.scanner.clone()
+          : createWaitScanner({ sessionId: nativeId });
+        const startOffset = canAppend ? cached.completeOffset : 0;
+        const scanned = await scanFileRange(handle, startOffset, size, workingScanner);
+        const projected = projectEntry(workingScanner, scanned.trailingRow, nowMs);
+
+        if (scanned.truncated) {
+          cache.delete(filePath);
+          return projected.items;
+        }
+
+        const prefix =
+          canAppend && scanned.completeOffset === cached.completeOffset
+            ? cached.prefix
+            : await capturePrefixFingerprint(handle, scanned.completeOffset);
+
+        const after = await handle.stat({ bigint: true });
+        if (!prefix || fileRevisionOf(after) !== revision) {
+          return projected.items;
+        }
+
+        const baseEntry = {
+          dev: info.dev,
+          ino: info.ino,
+          size: info.size,
+          completeOffset: scanned.completeOffset,
+          prefix,
+          scanner: workingScanner,
+          trailingRow: scanned.trailingRow,
+          lastRevision: revision,
+          lastScannedAt: nowMs,
+          lastExpiresAt: projected.expiresAt,
+          lastItems: projected.items,
+        };
+        const estimatedBytes = estimateWaitReaderEntryBytes(baseEntry);
+        if (estimatedBytes <= maxBytes) {
+          cache.set(filePath, { ...baseEntry, estimatedBytes });
+        } else {
+          cache.delete(filePath);
+        }
         return projected.items;
+      } finally {
+        await handle.close();
       }
+    });
+  }
 
-      const prefix =
-        canAppend && scanned.completeOffset === cached.completeOffset
-          ? cached.prefix
-          : await capturePrefixFingerprint(handle, scanned.completeOffset);
+  return { readTranscriptWaitItems, clear, stats };
+}
 
-      const after = await handle.stat({ bigint: true });
-      if (!prefix || fileRevisionOf(after) !== revision) {
-        return projected.items;
-      }
+const defaultAgyWaitReader = createAgyWaitReader();
 
-      cache.set(filePath, {
-        dev: info.dev,
-        ino: info.ino,
-        size: info.size,
-        completeOffset: scanned.completeOffset,
-        prefix,
-        scanner: workingScanner,
-        trailingRow: scanned.trailingRow,
-        lastRevision: revision,
-        lastScannedAt: nowMs,
-        lastExpiresAt: projected.expiresAt,
-        lastItems: projected.items,
-      });
-      return projected.items;
-    } finally {
-      await handle.close();
-    }
-  });
+export function clearWaitReaderCache(): void {
+  defaultAgyWaitReader.clear();
+}
+
+export function getWaitReaderCacheStats(): { entries: number; bytes: number } {
+  return defaultAgyWaitReader.stats();
+}
+
+export function readTranscriptWaitItems(
+  profile: string,
+  nativeId: string,
+  nowMs: number = Date.now(),
+): Promise<ActivityWaitItem[]> {
+  return defaultAgyWaitReader.readTranscriptWaitItems(profile, nativeId, nowMs);
 }

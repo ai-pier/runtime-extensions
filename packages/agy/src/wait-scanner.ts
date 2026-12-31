@@ -1,6 +1,15 @@
 import { normalizeTimestamp } from '@ai-pier/adapter-acp/core';
 import type { ActivityWaitItem } from '@ai-pier/core';
 import {
+  estimateWaitScannerStateBytes,
+  type OpenSubagent,
+  type OpenTask,
+  type OpenTimer,
+  type PendingRawHint,
+  type PendingTaskStart,
+  type WaitScannerState,
+} from './wait-scanner-state.ts';
+import {
   TASK_HINT_ORDINAL_WINDOW,
   applyTaskLabelSnapshots,
   argString,
@@ -56,58 +65,8 @@ export interface WaitScanner {
   hasOpenSubagents(): boolean;
   hasOpenTimers(): boolean;
   clone(): WaitScanner;
+  estimateBytes(): number;
   finalize(nowMs?: number, onDeadline?: (deadline: number) => void): WaitScanResult;
-}
-
-interface OpenSubagent {
-  id?: string;
-  role?: string;
-  typeName?: string;
-  since?: string;
-}
-
-interface OpenTask {
-  id: string;
-  label?: string;
-  hasSummary?: boolean;
-  since?: string;
-}
-
-interface OpenTimer {
-  key: string;
-  prompt: string;
-  durationSeconds?: number;
-  since?: string;
-  sinceMs?: number;
-  backingTaskId?: string;
-}
-
-interface PendingRawHint {
-  call: { name?: string; args?: Record<string, unknown> };
-  ordinal: number;
-  extracted: boolean;
-}
-
-interface PendingTaskStart {
-  taskId: string;
-  ordinal: number;
-  content: string;
-}
-
-interface WaitScannerState {
-  sessionId?: string;
-  ordinal: number;
-  pendingInvokes: OpenSubagent[];
-  pendingRawHints: PendingRawHint[];
-  pendingTaskHints: PendingTaskHint[];
-  pendingTaskStarts: PendingTaskStart[];
-  subagents: Map<string, OpenSubagent>;
-  tasks: Map<string, OpenTask>;
-  openTimers: Map<string, OpenTimer>;
-  scheduleSeq: number;
-  taskListCallOrdinal?: number;
-  lastScheduleOrdinal?: number;
-  lastScheduleTimer?: OpenTimer;
 }
 
 const UUID_SOURCE = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
@@ -567,6 +526,7 @@ function buildWaitScanner(state: WaitScannerState): WaitScanner {
     hasOpenSubagents: () => state.subagents.size > 0,
     hasOpenTimers: () => state.openTimers.size > 0,
     clone,
+    estimateBytes: () => estimateWaitScannerStateBytes(state),
     finalize,
   };
 }

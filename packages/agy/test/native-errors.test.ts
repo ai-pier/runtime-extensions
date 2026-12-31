@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { subscribe, unsubscribe } from 'node:diagnostics_channel';
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readdir, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,7 +11,14 @@ import { BinaryWriter, WireType } from '@bufbuild/protobuf/wire';
 import { extractLastTurnFailure } from '@ai-pier/core';
 import { createAgyAppAdapter } from '../src/app.ts';
 import { createAgyAdapter } from '../src/index.ts';
-import { decodeNativeErrorStep, readNativeErrorSteps } from '../src/native-errors.ts';
+import {
+  clearNativeErrorCache,
+  decodeNativeErrorStep,
+  getNativeErrorCacheSize,
+  NATIVE_ERROR_CACHE_MAX,
+  NATIVE_ERROR_CACHE_TTL_MS,
+  readNativeErrorSteps,
+} from '../src/native-errors.ts';
 import {
   AgyRpcFailureError,
   buildAgyRpcFailureError,
@@ -547,4 +554,104 @@ test('Agy CLI live ACP RPC VALIDATION_REQUIRED error projects clickable failure 
     (m) => m.presentation?.kind === 'notice' && m.presentation.status === 'failed',
   );
   assert.equal(persistedNotices.length, 1);
+});
+
+test('WAL-mode conversation DB read with no -wal sidecar uses immutable URI and creates zero -wal/-shm files (including special URI chars)', async (t) => {
+  clearNativeErrorCache();
+  const root = await mkdtemp(join(tmpdir(), 'agy-wal-#%? 中文-'));
+  const profile = join(root, 'profile #1?x%20');
+  const convDir = join(profile, 'conversations');
+  await mkdir(convDir, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const nativeId = randomUUID();
+  const dbPath = join(convDir, `${nativeId}.db`);
+
+  // Create a real WAL-mode SQLite DB, insert one error step, and close cleanly so no -wal/-shm remain.
+  const writer = new DatabaseSync(dbPath);
+  writer.exec(`
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE steps (
+      idx INTEGER PRIMARY KEY,
+      step_type INTEGER NOT NULL DEFAULT 0,
+      status INTEGER NOT NULL DEFAULT 0,
+      step_payload BLOB
+    );
+  `);
+  writer
+    .prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 17, 3, ?)')
+    .run(3, errorPayload(quota));
+  writer.close();
+
+  assert.deepEqual(await readdir(convDir), [`${nativeId}.db`]);
+
+  // Immutable read-only open must decode the error step AND leave zero -wal/-shm files on disk.
+  const first = await readNativeErrorSteps(profile, nativeId);
+  assert.equal(first.steps.length, 1);
+  assert.equal(first.steps[0]?.code, 429);
+  assert.deepEqual(
+    await readdir(convDir),
+    [`${nativeId}.db`],
+    'readNativeErrorSteps must not create .db-wal or .db-shm when no WAL exists',
+  );
+
+  // Even when an external process left a 0-byte .db-wal on disk, readNativeErrorSteps must still
+  // use ?immutable=1 (zero .db-shm created, 0-byte .db-wal untouched, cache revision unchanged).
+  const emptyWalPath = `${dbPath}-wal`;
+  await writeFile(emptyWalPath, Buffer.alloc(0));
+  const withEmptyWal = await readNativeErrorSteps(profile, nativeId);
+  assert.equal(withEmptyWal, first, '0-byte .db-wal must not bust errorSets cache');
+  clearNativeErrorCache();
+  const coldWithEmptyWal = await readNativeErrorSteps(profile, nativeId);
+  assert.equal(coldWithEmptyWal.steps.length, 1);
+  assert.deepEqual(
+    (await readdir(convDir)).sort(),
+    [`${nativeId}.db`, `${nativeId}.db-wal`].sort(),
+    '0-byte .db-wal must still open immutable without creating .db-shm or unlinking .db-wal',
+  );
+  await unlink(emptyWalPath);
+
+  // When an active writer holds an uncheckpointed WAL transaction, normal readOnly open reads it.
+  const activeWriter = new DatabaseSync(dbPath);
+  t.after(() => {
+    try {
+      activeWriter.close();
+    } catch {
+      // Ignore already closed DB in test cleanup.
+    }
+  });
+  activeWriter.exec('PRAGMA wal_autocheckpoint=0;');
+  activeWriter
+    .prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 17, 3, ?)')
+    .run(
+      9,
+      errorPayload({
+        message: 'Verification Required',
+        code: 403,
+        reason: 'VALIDATION_REQUIRED',
+      }),
+    );
+  const filesDuringWrite = await readdir(convDir);
+  assert.ok(
+    filesDuringWrite.includes(`${nativeId}.db-wal`),
+    `expected active writer to create -wal sidecar, got ${JSON.stringify(filesDuringWrite)}`,
+  );
+
+  const live = await readNativeErrorSteps(profile, nativeId);
+  assert.deepEqual(
+    live.steps.map((s) => s.stepIndex),
+    [3, 9],
+  );
+  activeWriter.close();
+
+  // Cache capacity must hold well over 64 conversations without LRU thrashing.
+  assert.ok(NATIVE_ERROR_CACHE_MAX >= 2048);
+  assert.ok(NATIVE_ERROR_CACHE_TTL_MS >= 10 * 60_000);
+  clearNativeErrorCache();
+  for (let i = 0; i < 80; i++) {
+    const id = `conv-cache-${String(i).padStart(4, '0')}`;
+    seedConversationDb(profile, id, []);
+    await readNativeErrorSteps(profile, id);
+  }
+  assert.equal(getNativeErrorCacheSize(), 80);
 });

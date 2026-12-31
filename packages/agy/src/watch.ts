@@ -52,7 +52,7 @@ export interface ObserveAgyFilesOptions {
   now?: () => number;
 }
 
-const WATCH_KNOWN_FILES_MAX = 4096;
+export const WATCH_KNOWN_FILES_MAX = 16_384;
 
 function invalidateTranscriptCachesForRewrite(filePath: string): void {
   invalidateTranscriptCacheForFile(filePath);
@@ -179,17 +179,21 @@ export async function observeAgyFiles(
 
   /**
    * Inspect real file identity (dev/ino/size/mtime) and bounded section content hash.
-   * Returns `undefined` when nothing materially changed or when a previously non-empty
-   * file transiently dropped to 0 bytes mid-rewrite.
+   * Returns `undefined` when nothing materially changed, when a previously non-empty
+   * file transiently dropped to 0 bytes mid-rewrite, or when a `.db-wal` sidecar is
+   * empty (0 bytes) or vanishes without ever having recorded non-empty WAL frames.
    */
   const classifyWatchedFileEvent = (
     event: string,
     filePath: string,
     isTranscript: boolean,
+    isWal = false,
   ): FileChangeKind | 'unlink' | undefined => {
     if (event === 'unlink') {
+      const prev = knownFiles.get(filePath);
       knownFiles.delete(filePath);
       if (isTranscript) invalidateTranscriptCachesForRewrite(filePath);
+      if (isWal && (!prev || prev.size === 0n)) return undefined;
       return 'unlink';
     }
     const prev = knownFiles.get(filePath);
@@ -197,8 +201,15 @@ export async function observeAgyFiles(
     if (!probed.exists) {
       knownFiles.delete(filePath);
       if (isTranscript && prev) invalidateTranscriptCachesForRewrite(filePath);
+      if (isWal) return prev && prev.size > 0n ? 'unlink' : undefined;
       // Missing synthetic paths in unit tests (no prior baseline) preserve event delivery.
       return prev ? 'unlink' : 'created';
+    }
+    if (isWal && probed.signature && probed.signature.size === 0n) {
+      // Never emit on 0-byte `.db-wal` creation, touch, or checkpoint truncation;
+      // record the 0-byte baseline so a subsequent `unlink` is also ignored.
+      knownFiles.set(filePath, probed.signature);
+      return undefined;
     }
     if (probed.kind === 'unchanged') {
       if (probed.signature && probed.signature !== prev) {
@@ -267,7 +278,7 @@ export async function observeAgyFiles(
     }
     if (top === 'conversations' && second) {
       const match = dbFilePattern.exec(second);
-      if (match && classifyWatchedFileEvent(event, filePath, false)) {
+      if (match && classifyWatchedFileEvent(event, filePath, false, second.endsWith('.db-wal'))) {
         emit(match[1], event === 'change' ? 'messages' : 'session');
       }
       return;

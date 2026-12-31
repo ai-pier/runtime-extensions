@@ -1,4 +1,4 @@
-import { LRUCache } from 'lru-cache';
+import { createForkSnapshotCaches } from './fork-snapshot-cache.ts';
 import {
   PierError,
   normalizeWaiting,
@@ -103,7 +103,7 @@ export function createHistory({
   forkCapability,
 }: HistoryContext) {
   const { mcp } = options;
-  const inheritedPrefixes = new LRUCache<string, TranscriptSnapshot>({ max: 32 });
+  const forkCaches = createForkSnapshotCaches();
   const { listFromRpc, loadReplaySnapshot } = createHistoryRpc({
     mcp,
     managed,
@@ -246,12 +246,13 @@ export function createHistory({
     const firstStep = local.firstStepIndex;
     if (!firstStep || firstStep <= 0) return undefined;
     const key = `${profile}\0${session.nativeId}\0${firstStep}`;
-    const cached = bypassCache ? inheritedPrefixes.peek(key) : inheritedPrefixes.get(key);
+    const cached = forkCaches.getInheritedPrefix(key, bypassCache);
     if (cached) return cached;
     const entry = managed.get(session.nativeId);
-    if (entry?.preForkReplay) {
-      const prefix = slicePrefixSnapshot(entry.preForkReplay, entry.preForkReplay.ranges.length);
-      if (!bypassCache) inheritedPrefixes.set(key, prefix);
+    const preForkReplay = forkCaches.getPreForkReplay(profile, session.nativeId);
+    if (preForkReplay) {
+      const prefix = slicePrefixSnapshot(preForkReplay, preForkReplay.ranges.length);
+      if (!bypassCache) forkCaches.setInheritedPrefix(key, prefix);
       return prefix;
     }
     // Never run session/load while a turn is active on this session (would intercept live updates).
@@ -260,7 +261,7 @@ export function createHistory({
       const replayed = await loadReplaySnapshot(session.nativeId, session.cwd || profile);
       const prefixTurns = Math.max(0, replayed.ranges.length - local.ranges.length);
       const prefix = slicePrefixSnapshot(replayed, prefixTurns);
-      if (!bypassCache) inheritedPrefixes.set(key, prefix);
+      if (!bypassCache) forkCaches.setInheritedPrefix(key, prefix);
       return prefix;
     } catch (error) {
       diagnostics.publish({
@@ -296,8 +297,9 @@ export function createHistory({
         toolBodies: new Map(),
         images: new Map(),
       });
-      if (entry.preForkReplay) {
-        const prefix = slicePrefixSnapshot(entry.preForkReplay, entry.preForkReplay.ranges.length);
+      const preForkReplay = forkCaches.getPreForkReplay(profile, session.nativeId);
+      if (preForkReplay) {
+        const prefix = slicePrefixSnapshot(preForkReplay, preForkReplay.ranges.length);
         return mergeSnapshots(prefix, liveOnly);
       }
       return liveOnly;
@@ -306,8 +308,8 @@ export function createHistory({
     // Fallback to ACP session/load replay for sessions without transcript_full.jsonl
     // (e.g. zero-turn forked session, failed first turn, or mock RPC).
     const replayed = await loadReplaySnapshot(session.nativeId, session.cwd || profile);
-    if (entry?.forked && !entry.preForkReplay) {
-      entry.preForkReplay = replayed;
+    if (entry?.forked) {
+      forkCaches.rememberPreForkReplay(profile, session.nativeId, replayed);
     }
     return applySubmittedRequestIds(entry, session.nativeId, replayed, true);
   }
@@ -588,7 +590,7 @@ export function createHistory({
     resolveStoredOrRpcSession,
     accessFor,
     steerTarget,
-    clear: () => inheritedPrefixes.clear(),
+    clear: () => forkCaches.clear(),
   };
 }
 
