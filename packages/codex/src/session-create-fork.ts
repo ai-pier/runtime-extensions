@@ -218,14 +218,19 @@ export function createCodexSessionCreateFork(
       const sourceProviderId = assignedProviderId ?? nativeProviderId;
       const targetProviderId = settings?.provider ?? sourceProviderId;
       const sameProvider = targetProviderId === sourceProviderId;
+      const sourceTurnContext =
+        !settings?.model && sameProvider && !sourceThread.model?.trim()
+          ? await legacy.readTurnContext(sourceThread)
+          : undefined;
+      const inheritedSourceModel = sourceThread.model?.trim() || sourceTurnContext?.model;
       const requestedForkModel =
-        settings?.model ?? (sameProvider ? (sourceThread.model ?? undefined) : undefined);
+        settings?.model ?? (sameProvider ? inheritedSourceModel : undefined);
       const target = await lifecycle.openForProvider(targetProviderId, requestedForkModel);
       const effectiveModel =
         settings?.model ??
         (target.isProxy
           ? sameProvider
-            ? (sourceThread.model ?? target.profile?.defaultModel)
+            ? (inheritedSourceModel ?? target.profile?.defaultModel)
             : target.profile?.defaultModel
           : undefined);
       const { effectiveEffort, effectiveServiceTier } = await resolveCodexReplySettings({

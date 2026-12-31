@@ -12,6 +12,7 @@ import {
   hasConfigModelContextWindow,
   prepareProxyLaunch,
   readProviderRemoteCompaction,
+  shouldEmitFallbackCatalogWithoutBundled,
   type CodexHybridCatalogBlueprint,
 } from './model-catalog.ts';
 import { connectCodex, type CodexRpc } from './transport.ts';
@@ -27,6 +28,7 @@ export interface ProxyPoolEntry {
   resolvedRpc?: CodexRpc;
   stopObserving?: () => void;
   release: () => Promise<void>;
+  readonly usesChildProcess: boolean;
   readonly catalogSlugs?: ReadonlySet<string>;
   readonly contextWindows?: ReadonlyMap<string, number>;
   contextWindowPolluted: boolean;
@@ -61,6 +63,7 @@ export interface CodexProxyPoolOptions {
 export interface CodexProxyPool {
   open(providerId: string, requestedModel?: string): Promise<OpenedProxyTarget | undefined>;
   rememberThread(nativeId: string, entry: ProxyPoolEntry): void;
+  forgetThread(nativeId: string, rpc?: CodexRpc): void;
   entryForThread(nativeId: string, providerId: string | undefined): ProxyPoolEntry | undefined;
   entryForRpc(providerId: string | undefined, rpc: CodexRpc): ProxyPoolEntry | undefined;
   ownsRpc(providerId: string | undefined, rpc: CodexRpc): Promise<boolean>;
@@ -99,6 +102,17 @@ const toTarget = (
   contextWindows: entry.contextWindows,
   contextWindowPolluted: entry.contextWindowPolluted,
 });
+
+export function isProxyEntryModelCovered(
+  entry: Pick<ProxyPoolEntry, 'catalogSlugs' | 'usesChildProcess'>,
+  model: string | undefined,
+): boolean {
+  const trimmed = model?.trim();
+  if (!trimmed) return true;
+  if (!entry.usesChildProcess) return true;
+  if (entry.catalogSlugs) return entry.catalogSlugs.has(trimmed);
+  return !shouldEmitFallbackCatalogWithoutBundled([{ id: trimmed }]);
+}
 
 export function createCodexProxyPool(options: CodexProxyPoolOptions): CodexProxyPool {
   const drainIntervalMs = Math.max(
@@ -238,6 +252,7 @@ export function createCodexProxyPool(options: CodexProxyPoolOptions): CodexProxy
     }
 
     const reqModel = requestedModel?.trim() || undefined;
+    rememberModel(resolved.profile.id, reqModel);
     const remoteCompaction = readProviderRemoteCompaction(resolved.profile);
     const usesChildProcess = !options.proxyRpc && !options.injectedRpc;
     const configFingerprint = configFingerprintOf(resolved, remoteCompaction);
@@ -245,12 +260,11 @@ export function createCodexProxyPool(options: CodexProxyPoolOptions): CodexProxy
     const sameConfig = Boolean(
       existing && !existing.closing && existing.configFingerprint === configFingerprint,
     );
-    const reqCovered = !reqModel || !existing?.catalogSlugs || existing.catalogSlugs.has(reqModel);
+    const reqCovered = Boolean(existing && isProxyEntryModelCovered(existing, reqModel));
     if (sameConfig && existing && (!usesChildProcess || reqCovered)) {
       return reuseEntry(existing, resolved, usesChildProcess);
     }
 
-    rememberModel(resolved.profile.id, reqModel);
     const launchModel = resolved.profile.defaultModel?.trim() || 'gpt-5.4';
     let blueprint: CodexHybridCatalogBlueprint | undefined;
     let contextWindowPolluted = false;
@@ -300,6 +314,7 @@ export function createCodexProxyPool(options: CodexProxyPoolOptions): CodexProxy
       configFingerprint,
       catalogFingerprint,
       release: releaseAll,
+      usesChildProcess,
       catalogSlugs: writtenCatalog?.slugs,
       contextWindows: writtenCatalog?.contextWindows,
       contextWindowPolluted,
@@ -345,6 +360,12 @@ export function createCodexProxyPool(options: CodexProxyPoolOptions): CodexProxy
       withProviderLock(providerId, () => openLocked(providerId, requestedModel)),
     rememberThread: (nativeId, entry) => {
       if (!entry.closing) threadOwners.set(nativeId, entry);
+    },
+    forgetThread: (nativeId, rpc) => {
+      const owned = threadOwners.get(nativeId);
+      if (!owned) return;
+      if (rpc && owned.resolvedRpc !== rpc) return;
+      threadOwners.delete(nativeId);
     },
     entryForThread(nativeId, providerId) {
       const owned = threadOwners.get(nativeId);

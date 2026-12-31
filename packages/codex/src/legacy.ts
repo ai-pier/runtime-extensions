@@ -6,7 +6,12 @@ import {
   readPaginatedPlanSnapshot,
   type PlanScanState,
 } from './legacy-plan.ts';
-import { inferCodexPermissionMode, readPermissionModeSnapshot } from './legacy-permission.ts';
+import {
+  inferCodexEffort,
+  inferCodexModel,
+  inferCodexPermissionMode,
+  readPermissionModeSnapshot,
+} from './legacy-permission.ts';
 import { readLegacyHistorySnapshot, type LegacyScanState } from './legacy-reader.ts';
 import { projectLegacyTurn, type TurnFacts } from './legacy-projection.ts';
 import type { LegacyCall as Call, LegacyItem as Item } from './legacy-tools.ts';
@@ -14,7 +19,7 @@ import { isChatAgentItem } from './questions.ts';
 import type { FullThread, Thread } from './protocol.ts';
 import type { RolloutFingerprint } from './rollout-scan.ts';
 
-export { inferCodexPermissionMode };
+export { inferCodexEffort, inferCodexModel, inferCodexPermissionMode };
 export { isRolloutTool, rolloutToolSource } from './legacy-tools.ts';
 
 interface RolloutLocation {
@@ -56,12 +61,17 @@ interface PermissionCacheEntry {
   permissionMode?: string;
   serviceTier?: string;
   serviceTierSeen?: boolean;
+  model?: string;
+  effort?: string;
+  effortSeen?: boolean;
 }
 
 export interface RolloutTurnContext {
   permissionMode?: string;
   serviceTier?: string;
   serviceTierSeen?: boolean;
+  model?: string;
+  effort?: string;
   revision?: string;
 }
 
@@ -164,6 +174,8 @@ export class LegacyHistory {
         permissionMode: cached.permissionMode,
         serviceTier: cached.serviceTier,
         serviceTierSeen: cached.serviceTierSeen,
+        model: cached.model,
+        effort: cached.effort,
         revision,
       };
     }
@@ -173,6 +185,8 @@ export class LegacyHistory {
         permissionMode: snapshot.permissionMode,
         serviceTier: snapshot.serviceTier,
         serviceTierSeen: snapshot.serviceTierSeen,
+        model: snapshot.model,
+        effort: snapshot.effort,
         revision,
       };
     }
@@ -183,6 +197,8 @@ export class LegacyHistory {
           permissionMode: latest.permissionMode,
           serviceTier: latest.serviceTier,
           serviceTierSeen: latest.serviceTierSeen,
+          model: latest.model,
+          effort: latest.effort,
           revision,
         };
       }
@@ -198,6 +214,9 @@ export class LegacyHistory {
               permissionMode: latest.permissionMode,
               serviceTier: latest.serviceTier,
               serviceTierSeen: latest.serviceTierSeen,
+              model: latest.model,
+              effort: latest.effort,
+              effortSeen: latest.effortSeen,
             }
           : undefined;
       const snapshot = await readPermissionModeSnapshot(file, size, incremental);
@@ -210,11 +229,16 @@ export class LegacyHistory {
         permissionMode: snapshot.permissionMode,
         serviceTier: snapshot.serviceTier,
         serviceTierSeen: snapshot.serviceTierSeen,
+        model: snapshot.model,
+        effort: snapshot.effort,
+        effortSeen: snapshot.effortSeen,
       });
       return {
         permissionMode: snapshot.permissionMode,
         serviceTier: snapshot.serviceTier,
         serviceTierSeen: snapshot.serviceTierSeen,
+        model: snapshot.model,
+        effort: snapshot.effort,
         revision,
       };
     });

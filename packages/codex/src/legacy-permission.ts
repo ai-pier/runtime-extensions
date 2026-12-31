@@ -1,4 +1,5 @@
 import { open } from 'node:fs/promises';
+import { normalizeReplyEffortId } from '@ai-pier/core';
 import { objectValue } from './legacy-tools.ts';
 import {
   captureRolloutFingerprint,
@@ -20,6 +21,9 @@ export interface PermissionModeSnapshot {
   permissionMode?: string;
   serviceTier?: string;
   serviceTierSeen?: boolean;
+  model?: string;
+  effort?: string;
+  effortSeen?: boolean;
 }
 
 export function inferCodexServiceTier(payload: unknown): string | undefined {
@@ -31,6 +35,35 @@ export function inferCodexServiceTier(payload: unknown): string | undefined {
 function hasExplicitServiceTierField(payload: unknown): boolean {
   if (!payload || typeof payload !== 'object') return false;
   return Object.hasOwn(payload, 'service_tier') || Object.hasOwn(payload, 'serviceTier');
+}
+
+export function inferCodexModel(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== 'object') return undefined;
+  const raw = (payload as Record<string, unknown>).model;
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed || undefined;
+}
+
+export function inferCodexEffort(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== 'object') return undefined;
+  const record = payload as Record<string, unknown>;
+  return normalizeReplyEffortId(
+    record.effort ??
+      record.reasoning_effort ??
+      record.reasoningEffort ??
+      record.model_reasoning_effort,
+  );
+}
+
+function hasExplicitEffortField(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  return (
+    Object.hasOwn(payload, 'effort') ||
+    Object.hasOwn(payload, 'reasoning_effort') ||
+    Object.hasOwn(payload, 'reasoningEffort') ||
+    Object.hasOwn(payload, 'model_reasoning_effort')
+  );
 }
 
 export function inferCodexPermissionMode(payload: unknown): string | undefined {
@@ -68,9 +101,27 @@ export function inferCodexPermissionMode(payload: unknown): string | undefined {
   return undefined;
 }
 
-function turnContextFromLine(
-  line: Buffer,
-): { permissionMode?: string; serviceTier?: string; hasServiceTier: boolean } | undefined {
+interface LineTurnContext {
+  permissionMode?: string;
+  serviceTier?: string;
+  hasServiceTier: boolean;
+  model?: string;
+  effort?: string;
+  hasEffort: boolean;
+}
+
+function extractLineTurnContext(payload: Record<string, unknown> | undefined): LineTurnContext {
+  return {
+    permissionMode: inferCodexPermissionMode(payload),
+    serviceTier: inferCodexServiceTier(payload),
+    hasServiceTier: hasExplicitServiceTierField(payload),
+    model: inferCodexModel(payload),
+    effort: inferCodexEffort(payload),
+    hasEffort: hasExplicitEffortField(payload),
+  };
+}
+
+function turnContextFromLine(line: Buffer): LineTurnContext | undefined {
   if (!line.length) return undefined;
   if (isIgnorableRolloutLine(line, ALLOWED_EVENTS, NO_RESPONSE_ITEMS)) return undefined;
   const hasTurnContext = line.indexOf(TURN_CONTEXT_NEEDLE) !== -1;
@@ -78,23 +129,14 @@ function turnContextFromLine(
   if (!hasTurnContext && !hasSettingsApplied) return undefined;
   const parsed = objectValue(JSON.parse(line.toString('utf8')) as unknown);
   if (parsed?.type === 'turn_context') {
-    const payload = objectValue(parsed.payload);
-    return {
-      permissionMode: inferCodexPermissionMode(payload),
-      serviceTier: inferCodexServiceTier(payload),
-      hasServiceTier: hasExplicitServiceTierField(payload),
-    };
+    return extractLineTurnContext(objectValue(parsed.payload));
   }
   if (parsed?.type === 'event_msg') {
     const payload = objectValue(parsed.payload);
     if (payload?.type !== 'thread_settings_applied') return undefined;
     const threadSettings = objectValue(payload.thread_settings ?? payload.threadSettings);
     if (!threadSettings) return undefined;
-    return {
-      permissionMode: inferCodexPermissionMode(threadSettings),
-      serviceTier: inferCodexServiceTier(threadSettings),
-      hasServiceTier: hasExplicitServiceTierField(threadSettings),
-    };
+    return extractLineTurnContext(threadSettings);
   }
   return undefined;
 }
@@ -107,9 +149,21 @@ export async function readPermissionModeSnapshot(
     permissionMode?: string;
     serviceTier?: string;
     serviceTierSeen?: boolean;
+    model?: string;
+    effort?: string;
+    effortSeen?: boolean;
   },
 ): Promise<PermissionModeSnapshot> {
-  if (!size) return { permissionMode: undefined, serviceTier: undefined, serviceTierSeen: false };
+  if (!size) {
+    return {
+      permissionMode: undefined,
+      serviceTier: undefined,
+      serviceTierSeen: false,
+      model: undefined,
+      effort: undefined,
+      effortSeen: false,
+    };
+  }
   const handle = await open(file, 'r');
   try {
     if (
@@ -120,6 +174,9 @@ export async function readPermissionModeSnapshot(
       let permissionMode = previous.permissionMode;
       let serviceTier = previous.serviceTier;
       let serviceTierSeen = Boolean(previous.serviceTierSeen);
+      let model = previous.model;
+      let effort = previous.effort;
+      let effortSeen = Boolean(previous.effortSeen);
       const scannedOffset = await scanRolloutLines(
         handle,
         previous.fingerprint.completeOffset,
@@ -132,6 +189,11 @@ export async function readPermissionModeSnapshot(
             serviceTierSeen = true;
             serviceTier = context.serviceTier;
           }
+          if (context.model) model = context.model;
+          if (context.hasEffort) {
+            effortSeen = true;
+            effort = context.effort;
+          }
         },
       );
       const completeOffset = Math.max(previous.fingerprint.completeOffset, scannedOffset);
@@ -139,12 +201,23 @@ export async function readPermissionModeSnapshot(
         completeOffset > previous.fingerprint.completeOffset
           ? await captureRolloutFingerprint(handle, completeOffset)
           : previous.fingerprint;
-      return { fingerprint, permissionMode, serviceTier, serviceTierSeen };
+      return {
+        fingerprint,
+        permissionMode,
+        serviceTier,
+        serviceTierSeen,
+        model,
+        effort,
+        effortSeen,
+      };
     }
 
     let permissionMode: string | undefined;
     let serviceTier: string | undefined;
     let serviceTierSeen = false;
+    let model: string | undefined;
+    let effort: string | undefined;
+    let effortSeen = false;
     const { lastNewlineOffset } = await scanRolloutLinesReverse(handle, size, (line) => {
       const context = turnContextFromLine(line);
       if (!context) return;
@@ -155,10 +228,25 @@ export async function readPermissionModeSnapshot(
       if (!permissionMode && context.permissionMode) {
         permissionMode = context.permissionMode;
       }
-      if (permissionMode && serviceTierSeen) return false;
+      if (!model && context.model) {
+        model = context.model;
+      }
+      if (!effortSeen && context.hasEffort) {
+        effortSeen = true;
+        effort = context.effort;
+      }
+      if (permissionMode && serviceTierSeen && model && effortSeen) return false;
     });
     const fingerprint = await captureRolloutFingerprint(handle, lastNewlineOffset);
-    return { fingerprint, permissionMode, serviceTier, serviceTierSeen };
+    return {
+      fingerprint,
+      permissionMode,
+      serviceTier,
+      serviceTierSeen,
+      model,
+      effort,
+      effortSeen,
+    };
   } finally {
     await handle.close();
   }

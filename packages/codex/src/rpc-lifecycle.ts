@@ -164,10 +164,11 @@ export function createCodexRpcLifecycle(options: RpcLifecycleOptions): CodexRpcL
         throw error;
       }
     },
-    onUnsubscribed(threadId) {
+    onUnsubscribed(threadId, rpc) {
       controlSubscriptions.delete(threadId);
       peerObserver.joined.delete(threadId);
       activeTurnTracker.invalidateThreadAll(threadId);
+      proxyPool.forgetThread(threadId, rpc);
     },
   });
 

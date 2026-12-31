@@ -1,3 +1,4 @@
+import { channel } from 'node:diagnostics_channel';
 import { LRUCache } from 'lru-cache';
 import { z } from 'zod';
 import {
@@ -17,6 +18,7 @@ import {
   codexThreadPermissionSettings,
 } from './permissions.ts';
 import { decode, thread } from './protocol.ts';
+import { isProxyEntryModelCovered } from './proxy-pool.ts';
 import type { CodexRpcLifecycle } from './rpc-lifecycle.ts';
 import {
   hasRawServiceTier,
@@ -29,6 +31,17 @@ import type { CodexSessionProjection } from './session-projection.ts';
 import { owned, readTurns } from './thread-history.ts';
 import { resolveCodexInterruptibleTurn, type ActiveTurnTracker } from './turn-control.ts';
 import { sendExplicitDelivery } from './turn-delivery.ts';
+
+const sendDiagnostics = channel('ai-pier.codex.observation');
+
+function reportSendDiagnostic(stage: string, threadId: string, error: unknown): void {
+  sendDiagnostics.publish({
+    stage,
+    threadId,
+    code: error instanceof PierError ? error.code : 'codex_send_error',
+    errorName: error instanceof Error ? error.name : typeof error,
+  });
+}
 
 export interface SessionSendDeps {
   lifecycle: CodexRpcLifecycle;
@@ -148,7 +161,7 @@ export function createCodexSessionSend(
         !settings?.model && assigned !== nativeProviderId
           ? lifecycle.proxyPool.entryForThread(nativeId, assigned)
           : undefined;
-      const target = retiredOwner?.retired
+      let target = retiredOwner?.retired
         ? await retiredOwner.rpc.then((connected) => {
             lifecycle.borrowRpc(connected);
             return {
@@ -162,10 +175,10 @@ export function createCodexSessionSend(
             };
           })
         : await lifecycle.openForProvider(assigned, settings?.model);
-      const rpc = target.rpc;
-      const t = await readTurns(rpc, nativeId, 'control');
+      let rpc = target.rpc;
+      let t = await readTurns(rpc, nativeId, 'control');
       await lifecycle.requireContext(rpc, t);
-      const route = await resolveReplyRoute(rpc, t, activity, owned);
+      let route = await resolveReplyRoute(rpc, t, activity, owned);
       if (route.mode === 'read-only') throw new PierError('session_read_only', route.reason, 409);
       const input = [
         ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
@@ -179,7 +192,7 @@ export function createCodexSessionSend(
         ...(clientMessageId && { clientUserMessageId: clientMessageId }),
       };
 
-      if (route.mode === 'steer') {
+      const steerActiveTurn = async (turnId: string) => {
         const hasNonPermissionChange = Boolean(
           settings &&
           (settings.model || settings.effort || hasRawServiceTier(settings) || settings.provider),
@@ -199,8 +212,8 @@ export function createCodexSessionSend(
         lifecycle.threadIdleReaper.markActive(nativeId, rpc);
         try {
           const result = decode(
-            z.object({ turnId: z.literal(route.turnId) }),
-            await rpc.request(method, { ...params, expectedTurnId: route.turnId }),
+            z.object({ turnId: z.literal(turnId) }),
+            await rpc.request(method, { ...params, expectedTurnId: turnId }),
             method,
           );
           activeTurnTracker.recordConfirmed(rpc, assigned, t, result.turnId);
@@ -209,28 +222,72 @@ export function createCodexSessionSend(
           activeTurnTracker.invalidateThread(rpc, nativeId);
           throw error;
         }
+      };
+
+      if (route.mode === 'steer') {
+        return steerActiveTurn(route.turnId);
       }
 
+      let preTurnContext = await legacy.readTurnContext(t);
+      const resolvedModel = t.model?.trim() || preTurnContext.model;
+      const needsCatalogCoverage =
+        !settings?.model &&
+        assigned !== nativeProviderId &&
+        target.isProxy &&
+        Boolean(
+          (resolvedModel &&
+            target.proxyEntry &&
+            !isProxyEntryModelCovered(target.proxyEntry, resolvedModel)) ||
+          (target.proxyEntry?.retired && route.mode === 'resume'),
+        );
+      if (needsCatalogCoverage) {
+        const reopened = await lifecycle.openForProvider(assigned, resolvedModel);
+        if (reopened.rpc !== rpc) {
+          if (route.mode === 'start') {
+            await rpc.request('thread/unsubscribe', { threadId: nativeId }).catch((error) => {
+              reportSendDiagnostic('proxy-catalog-upgrade-unsubscribe', nativeId, error);
+            });
+            lifecycle.threadIdleReaper.forget(nativeId);
+            lifecycle.proxyPool.forgetThread(nativeId, rpc);
+          }
+          target = reopened;
+          rpc = reopened.rpc;
+          t = await readTurns(rpc, nativeId, 'control');
+          await lifecycle.requireContext(rpc, t);
+          route = await resolveReplyRoute(rpc, t, activity, owned);
+          if (route.mode === 'read-only') {
+            throw new PierError('session_read_only', route.reason, 409);
+          }
+          if (route.mode === 'steer') {
+            return steerActiveTurn(route.turnId);
+          }
+          preTurnContext = await legacy.readTurnContext(t);
+        } else {
+          target = reopened;
+        }
+      }
+
+      const preTurnRolloutRevision = preTurnContext.revision;
       const effectivePermissionMode =
         settings?.permissionMode ?? rememberedPermissions.get(nativeId);
       const permission = codexPermissionSettings(effectivePermissionMode);
       const threadPermission = codexThreadPermissionSettings(effectivePermissionMode);
+      const effectiveThreadModel = t.model?.trim() || preTurnContext.model || resolvedModel;
       const effectiveModel =
-        settings?.model ?? (target.isProxy ? (t.model ?? target.profile?.defaultModel) : undefined);
+        settings?.model ??
+        (target.isProxy ? (effectiveThreadModel ?? target.profile?.defaultModel) : undefined);
       const { effectiveEffort, effectiveServiceTier } = await resolveCodexReplySettings({
         isProxy: target.isProxy,
         providerId: target.providerId,
         settings,
         hasImages: images.length > 0,
         effectiveModel,
-        fallbackModel: t.model ?? undefined,
+        fallbackModel: effectiveThreadModel,
         providers,
         loadNativeCatalog: () =>
           modelCache.readForThread(rpc, t, { providerId: target.providerId }),
         resolveProxyEffort: resolveCodexProxyEffort,
       });
-      const preTurnContext = await legacy.readTurnContext(t);
-      const preTurnRolloutRevision = preTurnContext.revision;
       const priorServiceTier = resolveAuthoritativeCodexServiceTier({
         threadServiceTier: t.serviceTier,
         rollout: preTurnContext,
@@ -241,7 +298,7 @@ export function createCodexSessionSend(
         (await shouldClearStaleCodexServiceTier({
           isProxy: target.isProxy,
           providerId: target.providerId,
-          targetModel: effectiveModel ?? t.model ?? undefined,
+          targetModel: effectiveModel ?? effectiveThreadModel,
           priorServiceTier,
           providers,
           loadNativeCatalog: () =>
@@ -255,7 +312,7 @@ export function createCodexSessionSend(
       let activeHeader = t;
       if (route.mode === 'resume') {
         const access = mcp?.access(nativeId);
-        const resumeModel = (effectiveModel ?? t.model ?? undefined)?.trim();
+        const resumeModel = (effectiveModel ?? effectiveThreadModel)?.trim();
         const resumeContextWindow =
           target.isProxy && target.contextWindowPolluted && resumeModel
             ? target.contextWindows?.get(resumeModel)
@@ -337,7 +394,7 @@ export function createCodexSessionSend(
           tier: undefined,
           rolloutRevision: preTurnRolloutRevision,
         });
-      } else if (settings?.model && settings.model !== t.model) {
+      } else if (settings?.model && settings.model !== effectiveThreadModel) {
         rememberedServiceTiers.delete(nativeId);
       }
       if (settings?.permissionMode) rememberedPermissions.set(nativeId, settings.permissionMode);

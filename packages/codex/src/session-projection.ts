@@ -149,6 +149,8 @@ export function createCodexSessionProjection(deps: SessionProjectionDeps): Codex
       permissionMode?: string;
       serviceTierSeen?: boolean;
       serviceTier?: string;
+      model?: string;
+      effort?: string;
       revision?: string;
     },
   ): CodexCurrentSelectionSource {
@@ -160,9 +162,17 @@ export function createCodexSessionProjection(deps: SessionProjectionDeps): Codex
       remembered: rememberedServiceTiers.get(currentThread.id),
       onStaleRemembered: () => rememberedServiceTiers.delete(currentThread.id),
     });
+    const threadModel = currentThread.model?.trim() || undefined;
+    const model = threadModel ?? turnContext.model;
+    const threadEffort = currentThread.reasoningEffort?.trim() || undefined;
+    const reasoningEffort =
+      threadEffort ??
+      (!threadModel || !turnContext.model || threadModel === turnContext.model
+        ? turnContext.effort
+        : undefined);
     return {
-      model: currentThread.model,
-      reasoningEffort: currentThread.reasoningEffort,
+      model,
+      reasoningEffort,
       serviceTier,
       permissionMode,
     };
@@ -490,8 +500,8 @@ export function createCodexSessionProjection(deps: SessionProjectionDeps): Codex
           if (providers?.models) {
             const catalog = await providers.models(assigned, {
               refresh: readOptions?.refresh,
-              currentModel: t.model ?? undefined,
-              currentEffort: t.reasoningEffort ?? undefined,
+              currentModel: selectionSource.model ?? undefined,
+              currentEffort: selectionSource.reasoningEffort ?? undefined,
             });
             return attachProxyCurrent(catalog, selectionSource);
           }
