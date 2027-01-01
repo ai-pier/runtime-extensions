@@ -229,7 +229,7 @@ export function createHistory({
   function steerTarget(entry?: ManagedSession) {
     if (isClosed() || !entry?.loaded || entry.pendingApprovals.size || !entry.rpc) return;
     const turn = entry.activeTurn;
-    if (turn?.rpc === entry.rpc && !turn.questions.size) return turn;
+    if (!entry.rpc.closed && turn?.rpc === entry.rpc && !turn.questions.size) return turn;
   }
 
   async function accessFor(session: StoredSession, writers: ReadonlySet<string>): Promise<Access> {

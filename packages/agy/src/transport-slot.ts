@@ -1,4 +1,4 @@
-import { PierError } from '@ai-pier/core';
+import { preWriteRuntimeUnavailable, toPreWriteRuntimeUnavailable } from './disconnect-errors.ts';
 import type { AgyRpc } from './transport.ts';
 
 const MAX_AUTH_REOPENS = 3;
@@ -297,11 +297,10 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
     return undefined;
   };
 
-  const adapterClosedError = () => new PierError('agy_disconnected', 'Agy CLI 适配器已关闭。', 503);
-  const disconnectedError = () =>
-    new PierError('agy_disconnected', 'Agy CLI ACP 连接已关闭。', 503);
+  const adapterClosedError = () => preWriteRuntimeUnavailable('Agy CLI 适配器已关闭。');
+  const disconnectedError = () => preWriteRuntimeUnavailable('Agy CLI ACP 连接已关闭。');
   const reopenExhaustedError = () =>
-    new PierError('agy_disconnected', 'Agy CLI 凭据持续变更，ACP 连接未能稳定建立。', 503);
+    preWriteRuntimeUnavailable('Agy CLI 凭据持续变更，ACP 连接未能稳定建立。');
   const reopenOrThrow = (remainingReopens: number): Promise<AcquiredRpc> => {
     if (remainingReopens > 0) return acquireInternal(remainingReopens - 1);
     throw reopenExhaustedError();
@@ -337,7 +336,7 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
         rpc = await current.promise;
       } catch (error) {
         if (current.retired && !adapterClosed) return reopenOrThrow(remainingReopens);
-        throw error;
+        throw toPreWriteRuntimeUnavailable(error);
       }
       if (adapterClosed) throw adapterClosedError();
       if (current.closed || current.retired || rpc.closed || active !== current) {
@@ -376,9 +375,10 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
     try {
       connectPromise = Promise.resolve(config.connect(() => closeEntry(entry)));
     } catch (error) {
+      const normalized = toPreWriteRuntimeUnavailable(error);
       closeEntry(entry);
-      rejectEntry(error);
-      throw error;
+      rejectEntry(normalized);
+      throw normalized;
     }
 
     const connectLifecycle = connectPromise
@@ -409,7 +409,7 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
         },
         (error) => {
           closeEntry(entry);
-          rejectEntry(error);
+          rejectEntry(toPreWriteRuntimeUnavailable(error));
         },
       )
       .finally(() => {
@@ -422,7 +422,7 @@ export function createTransportSlot(config: TransportSlotConfig): TransportSlotM
       rpc = await entry.promise;
     } catch (error) {
       if (entry.retired && !adapterClosed) return reopenOrThrow(remainingReopens);
-      throw error;
+      throw toPreWriteRuntimeUnavailable(error);
     }
     if (adapterClosed) throw adapterClosedError();
     if (entry.closed || entry.retired || rpc.closed || active !== entry) {

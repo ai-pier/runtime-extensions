@@ -2,7 +2,6 @@ import {
   PierError,
   validateReplySettings,
   type Adapter,
-  type NativeStreamUpdate,
   type Receipt,
   type ReplyImage,
   type ReplyModels,
@@ -11,7 +10,6 @@ import {
 import {
   acpSessionInitResult,
   agyFullAccessModeId,
-  buildAcpPromptParams,
   decodeAcp,
   toAcpMcpServers,
   type AcpSessionInitResult,
@@ -21,13 +19,12 @@ import {
   applySessionSettingsWithReconnect,
   assertSupportedAgySettings,
   bindManagedSession,
-  createActiveTurn,
-  promptTransition,
   restoreSessionSettings,
   resumeManagedAgySession,
-  trackSubmission,
   type ApplySessionSettingsOptions,
 } from './command-helpers.ts';
+import { launchPromptTurn, watchPromptTurn } from './command-prompt.ts';
+import { preWriteRuntimeUnavailable, toPreWriteRuntimeUnavailable } from './disconnect-errors.ts';
 import { readTranscriptSnapshot } from './store.ts';
 import { mergeNativeDefaultForCreate, readNativeSettingsModel } from './native-settings.ts';
 import { type AgyRpc } from './transport.ts';
@@ -40,17 +37,13 @@ import {
   type SessionRegistry,
   type RecordAcpModels,
   type ChangePublisher,
-  asObject,
   validateModeId,
-  clearIdleTimer,
 } from './session.ts';
 import type { ForkCapability } from './fork-capability.ts';
 import type { AgyHistory } from './history.ts';
 import type { createEventHandler } from './events.ts';
 import { type AgyWritersChecker } from './locks.ts';
-import { invalidatePresence } from './presence-snapshot.ts';
 import { executeSteerPrompt } from './command-steer.ts';
-import { resolvePersistedTurnSpan } from './turns.ts';
 
 const admissionMs = 180;
 
@@ -112,28 +105,21 @@ export function createCommands({
     });
   }
 
+  const promptDeps = {
+    profile,
+    admissionMs,
+    isClosed,
+    publish,
+    finishPromptTurn,
+  };
+
   function watchPrompt(
     entry: ManagedSession,
     turn: ActiveTurn,
     prompt: Promise<unknown>,
     onFailure?: (error: unknown) => void,
   ) {
-    const owner = turn.promptOwner;
-    function settle(type: 'turn.completed' | 'turn.interrupted' | 'turn.failed', error?: unknown) {
-      if (entry.activeTurn !== turn || turn.promptOwner !== owner) return;
-      if (type === 'turn.failed') onFailure?.(error);
-      const finish = () => finishPromptTurn(entry, turn, type, error);
-      // Agy detaches the previous prompt before we know whether the steer was admitted.
-      if (turn.handoff) {
-        turn.handoff.finishPrevious = finish;
-        return;
-      }
-      return finish();
-    }
-    prompt.then(
-      (raw) => settle(promptTransition(asObject(raw).stopReason)),
-      (error) => settle('turn.failed', error),
-    );
+    watchPromptTurn(finishPromptTurn, entry, turn, prompt, onFailure);
   }
 
   async function steerPrompt(
@@ -165,78 +151,6 @@ export function createCommands({
     );
   }
 
-  async function launchPromptTurn(
-    rpc: AgyRpc,
-    entry: ManagedSession,
-    text: string,
-    images: readonly ReplyImage[],
-    baseTurnCount: number,
-    localBaseAnchored: boolean,
-    requestId?: string,
-    onStream?: (update: NativeStreamUpdate) => void,
-  ): Promise<Receipt> {
-    clearIdleTimer(entry);
-    const turn = createActiveTurn({
-      rpc,
-      text,
-      images,
-      baseTurnCount,
-      localBaseAnchored,
-      requestId,
-      onStream,
-    });
-    const { turnId } = turn;
-    entry.activeTurn = turn;
-    entry.updatedAt = turn.startedAt;
-    if (requestId || onStream) trackSubmission(entry, turn);
-
-    invalidatePresence(profile);
-    publish({
-      nativeId: entry.nativeId,
-      scope: 'messages',
-      changedTurn: turnId,
-      transition: { type: 'turn.started', turnId },
-    });
-
-    const admission = new Promise<string | undefined>((resolveAdmit, rejectAdmit) => {
-      turn.admitResolve = resolveAdmit;
-      turn.admitReject = rejectAdmit;
-    });
-
-    let immediateFailure: unknown;
-    const prompt = rpc.request(
-      'session/prompt',
-      buildAcpPromptParams(entry.nativeId, text, images),
-    );
-    // Listen to the raw promise so a following update in the same batch cannot mask rejection.
-    watchPrompt(entry, turn, prompt, (error) => {
-      immediateFailure = error;
-    });
-
-    // Wait briefly for first ACP event, immediate completion/rejection, or settle window.
-    const settleTimer = setTimeout(() => {
-      if (!turn.admitted) {
-        turn.admitted = true;
-        turn.admitResolve?.();
-      }
-    }, admissionMs);
-    settleTimer.unref();
-
-    try {
-      const admittedTurnId = await admission;
-      if (immediateFailure) throw immediateFailure;
-      const persistedTurnId =
-        admittedTurnId ?? (await resolvePersistedTurnSpan(profile, entry, turn))?.initialTurnId;
-      return {
-        nativeId: entry.nativeId,
-        ...(persistedTurnId && { turnId: persistedTurnId }),
-        ...(requestId && { clientMessageId: requestId }),
-      };
-    } finally {
-      clearTimeout(settleTimer);
-    }
-  }
-
   return {
     async create(cwd, text, images = [], settings, creation) {
       assertSupportedAgySettings(settings);
@@ -253,7 +167,11 @@ export function createCommands({
       const mcpServers = toAcpMcpServers(mcpAccess ? mcp!.servers(mcpAccess) : undefined);
       const wantBypass = settings?.permissionMode === agyFullAccessModeId;
       return transportPool.withRpc(wantBypass, async (rpc) => {
-        const rawNew = await rpc.request('session/new', { cwd, mcpServers }, { timeoutMs: 25_000 });
+        const rawNew = await rpc
+          .request('session/new', { cwd, mcpServers }, { timeoutMs: 25_000 })
+          .catch((error) => {
+            throw toPreWriteRuntimeUnavailable(error);
+          });
         transportPool.recordSessionOpen(rpc);
         const created = decodeAcp(acpSessionInitResult, rawNew, 'session/new');
         const nativeId = created.sessionId;
@@ -287,6 +205,7 @@ export function createCommands({
         );
 
         const receipt = await launchPromptTurn(
+          promptDeps,
           rpc,
           entry,
           text,
@@ -342,11 +261,11 @@ export function createCommands({
             409,
           );
         }
-        const rawFork = await rpc.request(
-          'session/fork',
-          { sessionId: nativeId, cwd, mcpServers },
-          { timeoutMs: 25_000 },
-        );
+        const rawFork = await rpc
+          .request('session/fork', { sessionId: nativeId, cwd, mcpServers }, { timeoutMs: 25_000 })
+          .catch((error) => {
+            throw toPreWriteRuntimeUnavailable(error);
+          });
         transportPool.recordSessionOpen(rpc);
         const forked = decodeAcp(acpSessionInitResult, rawFork, 'session/fork');
         const forkedId = forked.sessionId;
@@ -397,6 +316,7 @@ export function createCommands({
         }
 
         const receipt = await launchPromptTurn(
+          promptDeps,
           rpc,
           entry,
           text ?? '',
@@ -494,6 +414,9 @@ export function createCommands({
         const effectiveMode =
           settings?.permissionMode ?? entry.preferredMode ?? entry.currentSettings?.permissionMode;
         const wantBypass = effectiveMode === agyFullAccessModeId;
+        if (isClosed()) {
+          throw preWriteRuntimeUnavailable('Agy CLI 适配器已关闭。');
+        }
         const slot = transportPool.slotFor(wantBypass);
         let acquired = await slot.acquire();
         try {
@@ -560,6 +483,7 @@ export function createCommands({
           });
 
           return await launchPromptTurn(
+            promptDeps,
             rpc,
             entry,
             text,

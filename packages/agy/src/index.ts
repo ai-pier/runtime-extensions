@@ -47,6 +47,7 @@ import {
   createSessionRegistry,
   reconcilePendingApprovals,
 } from './session.ts';
+import { postWriteDeliveryUnknown, preWriteRuntimeUnavailable } from './disconnect-errors.ts';
 import { createEventHandler } from './events.ts';
 import { createHistory } from './history.ts';
 import { createCommands } from './commands.ts';
@@ -453,7 +454,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
       const match = questions && [...questions].find(([, q]) => q.card.key === response.key);
       validateQuestionResponse(match?.[1].card, response);
       if (!match || !questions || !entry?.rpc?.respond) {
-        throw new PierError('agy_disconnected', 'Agy CLI 连接已断开。', 503);
+        throw preWriteRuntimeUnavailable('Agy CLI 连接已断开。');
       }
       const [id, question] = match;
       entry.rpc.respond(id, agyQuestionResult(question, response));
@@ -553,7 +554,7 @@ export function createAgyAdapter(options: AgyOptions = {}): Adapter {
         if (entry.activeTurn && !entry.activeTurn.admitted) {
           entry.activeTurn.admitted = true;
           entry.activeTurn.admitReject?.(
-            new PierError('agy_disconnected', 'Agy CLI 适配器已关闭。', 503),
+            postWriteDeliveryUnknown('Agy CLI 适配器已关闭，未确认消息是否送达，请核对原会话。'),
           );
         }
       }

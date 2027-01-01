@@ -264,7 +264,7 @@ test('Agy list() recovers from stale idle ACP disconnect, coalesces concurrent r
   const failed = await failingService.localList('reconcile');
   assert.equal(freshConnects, 1);
   assert.equal(failed.issues.length, 1);
-  assert.equal(failed.issues[0].code, 'agy_disconnected');
+  assert.equal(failed.issues[0].code, 'runtime_unavailable');
 
   // 3. Rejected connectRpc (without calling onClose) and synchronous onClose must never poison the slot.
   let flakyAttempt = 0;
@@ -289,11 +289,11 @@ test('Agy list() recovers from stale idle ACP disconnect, coalesces concurrent r
 
   const issues1: PierError[] = [];
   await flakyAdapter.list((e) => issues1.push(e), 'reconcile');
-  assert.equal(issues1[0]?.code, 'agy_unavailable');
+  assert.equal(issues1[0]?.code, 'runtime_unavailable');
 
   const issues2: PierError[] = [];
   await flakyAdapter.list((e) => issues2.push(e), 'reconcile');
-  assert.equal(issues2[0]?.code, 'agy_disconnected');
+  assert.equal(issues2[0]?.code, 'runtime_unavailable');
 
   const issues3: PierError[] = [];
   const recovered = await flakyAdapter.list((e) => issues3.push(e), 'reconcile');

@@ -1,4 +1,4 @@
-import { PierError } from '@ai-pier/core';
+import { postWriteDeliveryUnknown, preWriteRuntimeUnavailable } from './disconnect-errors.ts';
 import { buildPendingApproval, pickAutoApproveOption } from './approvals.ts';
 import {
   acpSessionUpdateNotice,
@@ -195,12 +195,10 @@ export function createEventHandler({
         if (removedApprovals > 0) publish({ nativeId: entry.nativeId, scope: 'session' });
         const turn = entry.activeTurn;
         if (turn) {
-          void finishPromptTurn(
-            entry,
-            turn,
-            'turn.failed',
-            new PierError('agy_disconnected', 'Agy CLI 连接已断开。', 503),
-          );
+          const disconnectError = turn.admitted
+            ? preWriteRuntimeUnavailable('Agy CLI 连接已断开。')
+            : postWriteDeliveryUnknown('Agy CLI 连接已断开，未确认消息是否送达，请核对原会话。');
+          void finishPromptTurn(entry, turn, 'turn.failed', disconnectError);
         } else {
           registry.pruneStaleManaged(entry.nativeId);
         }

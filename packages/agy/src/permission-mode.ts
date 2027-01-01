@@ -1,4 +1,5 @@
 import { autoApproveOptionId } from './approvals.ts';
+import { toPreWriteRuntimeUnavailable } from './disconnect-errors.ts';
 import { agyFullAccessModeId } from './protocol.ts';
 import {
   reconcilePendingApprovals,
@@ -83,6 +84,8 @@ export async function applyAgyPermissionMode(
           { sessionId: nativeId, modeId: mode },
           { timeoutMs: 10_000 },
         );
+      } catch (error) {
+        throw toPreWriteRuntimeUnavailable(error);
       } finally {
         release();
       }

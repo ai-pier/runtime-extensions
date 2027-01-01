@@ -1,6 +1,7 @@
 import { PierError, type Receipt, type ReplyImage } from '@ai-pier/core';
 import { buildAcpPromptParams, type AcpSessionUpdate } from './protocol.ts';
 import { promptTransition, trackSubmission } from './command-helpers.ts';
+import { isAgyTransportDisconnectError, postWriteDeliveryUnknown } from './disconnect-errors.ts';
 import type { AgyWritersChecker } from './locks.ts';
 import { asObject, type ActiveTurn, type ChangePublisher, type ManagedSession } from './session.ts';
 import type { AgyHistory } from './history.ts';
@@ -73,7 +74,7 @@ export async function executeSteerPrompt(
       }),
     ]);
     if (entry.activeTurn !== turn || turn.rpc.closed || deps.isClosed()) {
-      throw new PierError('agy_disconnected', 'Agy CLI 连接已断开。', 503);
+      throw postWriteDeliveryUnknown('未确认引导消息是否送达，请核对原会话。');
     }
     if (response) {
       const { stopReason } = asObject(response.raw);
@@ -86,11 +87,12 @@ export async function executeSteerPrompt(
     if (
       turn.rpc.closed ||
       entry.rpc !== turn.rpc ||
-      (error instanceof PierError && error.code === 'agy_disconnected')
+      deps.isClosed() ||
+      isAgyTransportDisconnectError(error)
     ) {
       turn.handoff = undefined;
       await deps.finishPromptTurn(entry, turn, 'turn.failed', error);
-      throw new PierError('delivery_unknown', '未确认引导消息是否送达，请核对原会话。', 502);
+      throw postWriteDeliveryUnknown('未确认引导消息是否送达，请核对原会话。');
     }
     replayUpdates();
     if (handoff.finishPrevious) await handoff.finishPrevious();

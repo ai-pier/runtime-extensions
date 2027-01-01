@@ -17,6 +17,11 @@ import {
   toAcpMcpServers,
   type AcpSessionInitResult,
 } from './protocol.ts';
+import {
+  isAgyTransportDisconnectError,
+  preWriteRuntimeUnavailable,
+  toPreWriteRuntimeUnavailable,
+} from './disconnect-errors.ts';
 import { mergePreservedSettings } from './native-settings.ts';
 import {
   MAX_SUBMITTED_TURNS_PER_SESSION,
@@ -181,11 +186,15 @@ export async function applySessionSettings(
     resolved.permissionMode &&
     resolved.permissionMode !== entry.currentSettings?.permissionMode
   ) {
-    const rawMode = await rpc.request(
-      'session/set_mode',
-      { sessionId: entry.nativeId, modeId: resolved.permissionMode },
-      { timeoutMs: 10_000 },
-    );
+    const rawMode = await rpc
+      .request(
+        'session/set_mode',
+        { sessionId: entry.nativeId, modeId: resolved.permissionMode },
+        { timeoutMs: 10_000 },
+      )
+      .catch((error) => {
+        throw toPreWriteRuntimeUnavailable(error);
+      });
     const returnedMode =
       rawMode && typeof rawMode === 'object'
         ? ((rawMode as Record<string, unknown>).currentModeId ??
@@ -212,11 +221,15 @@ export async function applySessionSettings(
     ) {
       throw new PierError('reply_settings_invalid', '所选模型当前不可用。', 409);
     }
-    const raw = await rpc.request(
-      'session/set_config_option',
-      { sessionId: entry.nativeId, configId: 'model', value: resolved.model },
-      { timeoutMs: 10_000 },
-    );
+    const raw = await rpc
+      .request(
+        'session/set_config_option',
+        { sessionId: entry.nativeId, configId: 'model', value: resolved.model },
+        { timeoutMs: 10_000 },
+      )
+      .catch((error) => {
+        throw toPreWriteRuntimeUnavailable(error);
+      });
     if (raw && typeof raw === 'object' && ('configOptions' in raw || 'models' in raw)) {
       const response = raw as AcpSessionInitResult;
       const updated = recordAcpModels(response, entry);
@@ -278,11 +291,15 @@ export async function applySessionSettings(
   }
 
   if (targetEffort && targetEffort !== entry.currentSettings?.effort) {
-    const raw = await rpc.request(
-      'session/set_config_option',
-      { sessionId: entry.nativeId, configId: 'thought_level', value: targetEffort },
-      { timeoutMs: 10_000 },
-    );
+    const raw = await rpc
+      .request(
+        'session/set_config_option',
+        { sessionId: entry.nativeId, configId: 'thought_level', value: targetEffort },
+        { timeoutMs: 10_000 },
+      )
+      .catch((error) => {
+        throw toPreWriteRuntimeUnavailable(error);
+      });
     if (raw && typeof raw === 'object' && ('configOptions' in raw || 'models' in raw)) {
       const updated = recordAcpModels(raw as AcpSessionInitResult, entry);
       const actualEffort = updated.current?.effort ?? entry.currentSettings?.effort;
@@ -375,6 +392,9 @@ export async function resumeManagedAgySession(params: {
   preResumeSettings?: ReplySettings;
 }> {
   const { entry, nativeId, cwd, wantBypass, mcpAccess, mcp, slot, transportPool } = params;
+  if (params.isClosed()) {
+    throw preWriteRuntimeUnavailable('Agy CLI 适配器已关闭。');
+  }
   let acquired = params.acquired;
   let rpc = acquired.rpc;
   // A config_option_update can arrive before either resume attempt returns.
@@ -400,17 +420,17 @@ export async function resumeManagedAgySession(params: {
     try {
       resumed = await resumeOn(rpc);
     } catch (error) {
+      const isDisconnect = isAgyTransportDisconnectError(error);
       if (
         acquired.reused &&
         !params.hasFixedRpc &&
         !params.isClosed() &&
-        error instanceof PierError &&
-        (error.code === 'agy_disconnected' ||
-          (error.code === 'agy_auth_required' && slot.isStale(rpc)))
+        (isDisconnect ||
+          (error instanceof PierError && error.code === 'agy_auth_required' && slot.isStale(rpc)))
       ) {
         const staleRpc = rpc;
         acquired.release();
-        if (error.code === 'agy_disconnected') slot.invalidate(staleRpc);
+        if (isDisconnect) slot.invalidate(staleRpc);
         else slot.retire(staleRpc);
         acquired = await slot.acquire();
         rpc = acquired.rpc;
@@ -420,9 +440,10 @@ export async function resumeManagedAgySession(params: {
       }
     }
   } catch (error) {
+    if (acquired !== params.acquired) acquired.release();
     entry.skipPermissions = prevSkip;
     entry.rpcBypass = prevRpcBypass;
-    throw error;
+    throw toPreWriteRuntimeUnavailable(error);
   }
   entry.loaded = true;
   entry.rpc = rpc;

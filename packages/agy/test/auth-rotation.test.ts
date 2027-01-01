@@ -613,7 +613,7 @@ test('continuous auth churn during connect retries up to bound and never silentl
     },
   });
 
-  await assert.rejects(() => slotB.acquire(), { code: 'agy_disconnected', status: 503 });
+  await assert.rejects(() => slotB.acquire(), { code: 'runtime_unavailable', status: 503 });
   assert.equal(connectsB, 4, 'initial connect + 3 bounded reopens');
   await slotB.close();
   assert.ok(

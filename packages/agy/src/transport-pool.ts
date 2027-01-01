@@ -1,4 +1,9 @@
 import { PierError } from '@ai-pier/core';
+import {
+  isAgyTransportDisconnectError,
+  preWriteRuntimeUnavailable,
+  toPreWriteRuntimeUnavailable,
+} from './disconnect-errors.ts';
 import type { AgyRpc } from './transport.ts';
 import {
   createTransportSlot,
@@ -103,7 +108,7 @@ export function createAgyTransportPool(config: AgyTransportPoolConfig): AgyTrans
 
   const acquire = async (skipPermissions = false): Promise<AcquiredRpc> => {
     if (config.isClosed()) {
-      throw new PierError('agy_disconnected', 'Agy CLI 适配器已关闭。', 503);
+      throw preWriteRuntimeUnavailable('Agy CLI 适配器已关闭。');
     }
     return slotFor(skipPermissions).acquire();
   };
@@ -137,25 +142,27 @@ export function createAgyTransportPool(config: AgyTransportPoolConfig): AgyTrans
       operation: (rpc: AgyRpc) => Promise<T>,
     ): Promise<T> {
       if (config.isClosed()) {
-        throw new PierError('agy_disconnected', 'Agy CLI 适配器已关闭。', 503);
+        throw preWriteRuntimeUnavailable('Agy CLI 适配器已关闭。');
       }
       const slot = slotFor(skipPermissions);
       let acquired = await slot.acquire();
       try {
         return await operation(acquired.rpc);
       } catch (error) {
+        const isDisconnect = isAgyTransportDisconnectError(error);
         if (
           acquired.reused &&
           !config.fixedRpc &&
           !config.isClosed() &&
-          error instanceof PierError &&
-          (error.code === 'agy_disconnected' ||
-            (error.code === 'agy_auth_required' && slot.isStale(acquired.rpc)))
+          (isDisconnect ||
+            (error instanceof PierError &&
+              error.code === 'agy_auth_required' &&
+              slot.isStale(acquired.rpc)))
         ) {
           const staleRpc = acquired.rpc;
           // Release our own lease first so retiring an otherwise-idle transport does not misreport draining: true.
           acquired.release();
-          if (error.code === 'agy_disconnected') slot.invalidate(staleRpc);
+          if (isDisconnect) slot.invalidate(staleRpc);
           else slot.retire(staleRpc);
           acquired = await slot.acquire();
           try {
@@ -163,12 +170,12 @@ export function createAgyTransportPool(config: AgyTransportPoolConfig): AgyTrans
           } catch (retryError) {
             acquired.release();
             reconcileAuth();
-            throw retryError;
+            throw toPreWriteRuntimeUnavailable(retryError);
           }
         }
         acquired.release();
         reconcileAuth();
-        throw error;
+        throw toPreWriteRuntimeUnavailable(error);
       } finally {
         acquired.release();
       }

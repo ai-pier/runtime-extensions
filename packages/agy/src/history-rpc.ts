@@ -1,4 +1,5 @@
 import { PierError, type SessionMcpProvider } from '@ai-pier/core';
+import { toPreWriteRuntimeUnavailable } from './disconnect-errors.ts';
 import {
   acpSessionInitResult,
   acpSessionListResult,
@@ -113,6 +114,8 @@ export function createHistoryRpc({
         if (release) {
           try {
             return await runReplay(entry.rpc, true);
+          } catch (error) {
+            throw toPreWriteRuntimeUnavailable(error);
           } finally {
             release();
           }
