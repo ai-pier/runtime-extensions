@@ -3,7 +3,13 @@ import { constants } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
-import type { Access, Activity, NativeSession } from '@ai-pier/core';
+import {
+  normalizeWaiting,
+  type Access,
+  type Activity,
+  type ActivityWaitItem,
+  type NativeSession,
+} from '@ai-pier/core';
 import { findExecutableOnPath } from './executable.ts';
 
 const exec = promisify(execFile);
@@ -176,6 +182,73 @@ export async function sessionAccess(
     };
   }
   return { mode: 'reply' };
+}
+
+/**
+ * Tolerance for clock skew / JSONL flush jitter between a live process
+ * registration's `startedAt` and background wait timestamps emitted right
+ * around process startup.
+ */
+export const WAIT_PROCESS_START_TOLERANCE_MS = 5_000;
+
+export interface LiveWaitingOwnership {
+  inFlight: boolean;
+  hasRetained: boolean;
+}
+
+function earliestLiveStartMs(registrations: readonly Registration[]): number | undefined {
+  let earliest: number | undefined;
+  for (const registration of registrations) {
+    const startedAt = registration.startedAt;
+    if (typeof startedAt !== 'number' || !Number.isSafeInteger(startedAt) || startedAt <= 0) {
+      return undefined;
+    }
+    earliest = earliest === undefined ? startedAt : Math.min(earliest, startedAt);
+  }
+  return earliest;
+}
+
+/**
+ * Project transcript-scanned wait items against live process ownership.
+ *
+ * In Claude Code and Claude-compatible CLIs, background Bash tasks, subagents,
+ * and session timers live inside the owning CLI process. Once that process
+ * exits, any unclosed wait left in historical JSONL is dead:
+ * - Inventory probe unavailable (`'reason' in inventory`): fail-safe, retain
+ *   normalized waits because process liveness cannot be confirmed.
+ * - Inventory available, no live PID registration, not `inFlight`, and no
+ *   retained writer: process is dead -> drop all historical waits.
+ * - Live PID registration(s) present with valid `startedAt`: filter out stale
+ *   waits from earlier exited processes (`since < earliestStartedAt - 5_000`)
+ *   while keeping waits without `since` or started within this process lifetime.
+ */
+export function resolveLiveWaiting(
+  waits: readonly ActivityWaitItem[] | undefined,
+  inventory: Inventory,
+  nativeId: string,
+  ownership: LiveWaitingOwnership,
+): ActivityWaitItem[] | undefined {
+  const normalized = normalizeWaiting(waits);
+  if (!normalized) return undefined;
+  if ('reason' in inventory) return normalized;
+
+  const registrations = inventory.sessions.get(nativeId);
+  const hasLiveRegistration = Boolean(registrations && registrations.length > 0);
+  if (!hasLiveRegistration && !ownership.inFlight && !ownership.hasRetained) {
+    return undefined;
+  }
+  if (!hasLiveRegistration || !registrations) return normalized;
+
+  const earliestStart = earliestLiveStartMs(registrations);
+  if (earliestStart === undefined) return normalized;
+
+  const cutoff = earliestStart - WAIT_PROCESS_START_TOLERANCE_MS;
+  const live = normalized.filter((item) => {
+    if (!item.since) return true;
+    const sinceMs = Date.parse(item.since);
+    return !Number.isFinite(sinceMs) || sinceMs >= cutoff;
+  });
+  return live.length > 0 ? live : undefined;
 }
 
 /**

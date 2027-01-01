@@ -8,7 +8,6 @@ import {
   PierError,
   agentName,
   nativeProviderId,
-  normalizeWaiting,
   type ActivityWaitItem,
   type Adapter,
   type HistoryObservationRequest,
@@ -26,6 +25,7 @@ import {
 import {
   activeClaudeInventory,
   executablePresent,
+  resolveLiveWaiting,
   sessionActivity,
   sessionForkable,
   type Inventory,
@@ -189,8 +189,12 @@ export function createClaudeCompatibleAdapter(options: CompatibleOptions): Claud
     readOpenTurn = () => history.openTurn(session.nativeId),
     waits?: readonly ActivityWaitItem[],
   ): Promise<NativeSession> {
-    const waiting = normalizeWaiting(waits);
-    if (inFlight.has(session.nativeId)) {
+    const activeInFlight = inFlight.has(session.nativeId);
+    const waiting = resolveLiveWaiting(waits, inventory, session.nativeId, {
+      inFlight: activeInFlight,
+      hasRetained: writers.hasRetained(session.nativeId),
+    });
+    if (activeInFlight) {
       return {
         ...session,
         activity: { state: 'running', ...(waiting && { waiting }) },
