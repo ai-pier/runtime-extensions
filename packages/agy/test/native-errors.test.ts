@@ -703,3 +703,157 @@ test('WAL-mode conversation DB read with no -wal sidecar uses immutable URI and 
   }
   assert.equal(getNativeErrorCacheSize(), 80);
 });
+
+test('non-error WAL writes keep NativeErrorSet.revision stable so incremental transcript caches never bust', async (t) => {
+  const { readTranscriptTailWindow, getAgyTailCacheStats, clearAgyTailCache } =
+    await import('../src/transcript-tail-reader.ts');
+  const { tryReadIncrementalObservedTail } = await import('../src/transcript-observe-reader.ts');
+  const { clearObservedTurnInventoryCache, getObservedTurnInventory } =
+    await import('../src/transcript-observed-inventory.ts');
+  clearNativeErrorCache();
+  clearAgyTailCache();
+  clearObservedTurnInventoryCache();
+
+  const rows: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    rows.push(userRow(i * 2, `question-${i}`));
+    rows.push(plannerRow(i * 2 + 1, `answer-${i}`));
+  }
+  const { root, profile, nativeId } = await setupProfile(rows);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const dbPath = join(profile, 'conversations', `${nativeId}.db`);
+  const filePath = join(
+    profile,
+    'brain',
+    nativeId,
+    '.system_generated',
+    'logs',
+    'transcript_full.jsonl',
+  );
+  const activeWriter = new DatabaseSync(dbPath);
+  t.after(() => {
+    try {
+      activeWriter.close();
+    } catch {
+      /* ignore */
+    }
+  });
+  activeWriter.exec(`
+    PRAGMA journal_mode=WAL;
+    PRAGMA wal_autocheckpoint=0;
+    CREATE TABLE steps (
+      idx INTEGER PRIMARY KEY,
+      step_type INTEGER NOT NULL DEFAULT 0,
+      status INTEGER NOT NULL DEFAULT 0,
+      step_payload BLOB
+    );
+  `);
+  activeWriter
+    .prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 15, 3, ?)')
+    .run(1, Buffer.from('normal-step-1'));
+
+  const errsBefore = await readNativeErrorSteps(profile, nativeId);
+  assert.equal(errsBefore.steps.length, 0);
+  assert.equal(errsBefore.revision, 'none');
+
+  const full1 = await readTranscriptSnapshot(profile, nativeId);
+  assert.ok(full1);
+  const checkpoint = full1.ranges.map((r) => ({ id: r.id, revision: r.revision }));
+  assert.ok(getObservedTurnInventory(filePath));
+
+  // Prime tail cache.
+  const tail1 = await readTranscriptTailWindow(profile, nativeId, {
+    recentTurns: 4,
+    minFileBytes: 0,
+  });
+  assert.ok(tail1);
+
+  // Append a normal non-error step to the active WAL + a new turn to transcript_full.jsonl.
+  activeWriter
+    .prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 15, 3, ?)')
+    .run(12, Buffer.from('normal-step-12-tool-output'));
+  await appendFile(filePath, `${userRow(12, 'question-6')}\n${plannerRow(13, 'answer-6')}\n`);
+
+  const errsAfterNormalWal = await readNativeErrorSteps(profile, nativeId);
+  assert.equal(
+    errsAfterNormalWal.revision,
+    errsBefore.revision,
+    'normal non-error WAL mutation must keep NativeErrorSet.revision identical',
+  );
+
+  // Incremental observe MUST hit warm observedInventory + incremental tail append!
+  const incTail = await tryReadIncrementalObservedTail({
+    profile,
+    nativeId,
+    request: { checkpoint, changedTurns: [] },
+    allowed: true,
+  });
+  assert.ok(incTail, 'tryReadIncrementalObservedTail must succeed across non-error WAL writes');
+  assert.ok(incTail.prefixTurns.length >= 2);
+  assert.equal(incTail.tailSnapshot.ranges.at(-1)?.id, 'turn-12');
+  assert.ok(getAgyTailCacheStats().entries >= 1);
+
+  // Now insert a genuine user-facing ERROR_MESSAGE step (step_type=17): revision MUST change!
+  activeWriter
+    .prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 17, 3, ?)')
+    .run(14, errorPayload(quota));
+  const errsAfterRealError = await readNativeErrorSteps(profile, nativeId);
+  assert.equal(errsAfterRealError.steps.length, 1);
+  assert.notEqual(
+    errsAfterRealError.revision,
+    errsBefore.revision,
+    'new user-facing error step must change NativeErrorSet.revision and invalidate caches',
+  );
+  const fullWithError = await readTranscriptSnapshot(profile, nativeId);
+  assert.equal(fullWithError?.ranges.at(-1)?.status, 'failed');
+});
+
+test('cold snapshot and turn-index still seed caches when transcript grows monotonically during read', async (t) => {
+  const { clearObservedTurnInventoryCache, getObservedTurnInventory } =
+    await import('../src/transcript-observed-inventory.ts');
+  const { buildAndPersistTurnIndex, clearAgyTurnIndexCache } =
+    await import('../src/transcript-turn-index.ts');
+  const { open } = await import('node:fs/promises');
+  clearObservedTurnInventoryCache();
+  clearAgyTurnIndexCache();
+
+  const rows: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    rows.push(userRow(i * 2, `q-${i}`));
+    rows.push(plannerRow(i * 2 + 1, `a-${i}`));
+  }
+  const { root, profile, nativeId } = await setupProfile(rows);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const filePath = join(
+    profile,
+    'brain',
+    nativeId,
+    '.system_generated',
+    'logs',
+    'transcript_full.jsonl',
+  );
+
+  // Simulate concurrent monotonic append while buildAndPersistTurnIndex runs: capture stat BEFORE append,
+  // append a new line, and pass the pre-append stat snapshot (mirroring growth during the chunk scan).
+  const handle = await open(filePath, 'r');
+  try {
+    const beforeInfo = await handle.stat({ bigint: true });
+    await appendFile(filePath, `${userRow(8, 'q-4')}\n${plannerRow(9, 'a-4')}\n`);
+    const built = await buildAndPersistTurnIndex(profile, nativeId, filePath, handle, beforeInfo);
+    assert.ok(
+      built,
+      'buildAndPersistTurnIndex must persist valid prefix index across monotonic same-inode append',
+    );
+    assert.equal(built.size, Number(beforeInfo.size));
+    assert.equal(built.turns.length, 4);
+  } finally {
+    await handle.close();
+  }
+
+  // Also verify cold readTranscriptSnapshot seeds observedInventoryCache.
+  const snap = await readTranscriptSnapshot(profile, nativeId);
+  assert.ok(snap);
+  assert.equal(getObservedTurnInventory(filePath)?.turns.length, 5);
+});

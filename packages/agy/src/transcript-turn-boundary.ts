@@ -22,6 +22,33 @@ export const INITIAL_TURN_BOUNDARY_STATE: TurnBoundaryState = Object.freeze({
   afterFinal: false,
 });
 
+/** Strip any collision disambiguation suffix (`turn-168#2` -> `turn-168`). */
+export function baseTurnIdOf(turnId: string): string {
+  const hashIdx = turnId.indexOf('#');
+  return hashIdx > 0 ? turnId.slice(0, hashIdx) : turnId;
+}
+
+/**
+ * Allocate a strictly unique turn ID within a single transcript projection.
+ * Normal monotonic step indices keep their exact `turn-<stepIndex>` ID; rare
+ * native transcripts with duplicated `step_index` values disambiguate repeat
+ * occurrences deterministically (`turn-168#2`, `turn-168#3`, ...).
+ */
+export function allocateUniqueTurnId(baseTurnId: string, usedCounts: Map<string, number>): string {
+  const count = usedCounts.get(baseTurnId) ?? 0;
+  usedCounts.set(baseTurnId, count + 1);
+  return count === 0 ? baseTurnId : `${baseTurnId}#${count + 1}`;
+}
+
+export function seedUsedTurnIdCounts(turnIds: readonly string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const id of turnIds) {
+    const base = baseTurnIdOf(id);
+    counts.set(base, (counts.get(base) ?? 0) + 1);
+  }
+  return counts;
+}
+
 export function stepStatusFromTranscript(
   status: string | undefined,
   exitCode?: number,

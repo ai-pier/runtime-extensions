@@ -6,7 +6,7 @@ import { selectLatestPlan } from '@ai-pier/core/timeline';
 import type { TranscriptSnapshot } from '@ai-pier/adapter-acp/core';
 import { verifyPrefixFingerprint, type PrefixFingerprint } from './prefix-fingerprint.ts';
 import {
-  captureObservedInventoryFromFile,
+  captureObservedInventoryFromHandle,
   deleteObservedTurnInventory,
 } from './transcript-observed-inventory.ts';
 import { invalidateTurnIndexForFile } from './transcript-turn-index.ts';
@@ -425,14 +425,25 @@ async function readRevision(
       fileRevisionOf(fdAfter) === fileRevision &&
       pathAfter !== undefined &&
       fileRevisionOf(pathAfter) === fileRevision;
+    const sameInodeAppendable =
+      readComplete &&
+      fdAfter.dev === info.dev &&
+      fdAfter.ino === info.ino &&
+      fdAfter.size >= info.size &&
+      pathAfter !== undefined &&
+      pathAfter.dev === info.dev &&
+      pathAfter.ino === info.ino &&
+      pathAfter.size >= info.size &&
+      !(fdAfter.size === info.size && !stable);
     const estimatedBytes = Math.max(
       state.projection.estimatedBytes,
       estimateSnapshotMemoryBytes(snapshot),
     );
-    if (stable) {
+    if (sameInodeAppendable) {
       const latestPlan = selectLatestPlan(snapshot.messages);
-      await captureObservedInventoryFromFile(
+      await captureObservedInventoryFromHandle(
         filePath,
+        handle,
         info,
         errors.revision,
         snapshot.ranges.map((range) => ({

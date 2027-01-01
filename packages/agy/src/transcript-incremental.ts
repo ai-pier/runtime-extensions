@@ -17,6 +17,7 @@ import {
 } from './transcript-memory.ts';
 import {
   advanceTurnBoundary,
+  allocateUniqueTurnId,
   INITIAL_TURN_BOUNDARY_STATE,
   type TurnBoundaryState,
 } from './transcript-turn-boundary.ts';
@@ -160,6 +161,8 @@ export interface IncrementalProjectionState {
   tailOpenRows: RawTranscriptRow[];
   /** Shared turn-boundary state machine persisted across incremental batches. */
   boundaryState: TurnBoundaryState;
+  /** Occurrence counts per base `turn-<stepIndex>` for duplicate-step disambiguation. */
+  usedTurnIdCounts: Map<string, number>;
   /** Incrementally tracked V8 heap estimate (bytes) for frozen messages, tool bodies, and images. */
   estimatedBytes: number;
   reuse: SnapshotReuseIndex;
@@ -172,6 +175,7 @@ export function createIncrementalProjection(
   initialBoundaryState: TurnBoundaryState = INITIAL_TURN_BOUNDARY_STATE,
   initialRowOffset = 0,
   resolveImageKey?: ImageKeyResolver,
+  initialUsedTurnIdCounts?: Map<string, number>,
 ): IncrementalProjectionState {
   return {
     nativeId,
@@ -190,6 +194,7 @@ export function createIncrementalProjection(
     tailHashByStatus: new Map(),
     tailOpenRows: [],
     boundaryState: initialBoundaryState,
+    usedTurnIdCounts: initialUsedTurnIdCounts ? new Map(initialUsedTurnIdCounts) : new Map(),
     estimatedBytes: 4096,
     reuse: {
       messages: new Map<string, Message>(),
@@ -240,6 +245,7 @@ function foldRowsIntoTailFrozen(
   finalErrorCutoffStep?: number,
   closeTrailingRunningTurn = false,
   initialBoundaryState: TurnBoundaryState = INITIAL_TURN_BOUNDARY_STATE,
+  forcedTurnId?: string,
 ): void {
   if (rows.length === 0 && finalErrorCutoffStep === undefined && !closeTrailingRunningTurn) return;
 
@@ -248,6 +254,7 @@ function foldRowsIntoTailFrozen(
     rows,
     rowOffset: state.frozenRowCount,
     initialTurnId: state.tailTurnId,
+    ...(forcedTurnId !== undefined && { forcedTurnId }),
     initialTurnMeta: state.tailMeta,
     initialFocus: state.tailFocus,
     initialFirstStepIndex: state.firstStepIndex,
@@ -321,6 +328,9 @@ function freezeCurrentTailTurn(
 ): void {
   if (state.tailFrozenMessages.length === 0 && state.tailOpenRows.length === 0) return;
 
+  if (!state.usedTurnIdCounts.has(state.tailTurnId)) {
+    state.usedTurnIdCounts.set(state.tailTurnId, 1);
+  }
   flushOpenTailRows(state, nativeErrors, nextUserStepIndex, true);
 
   if (state.tailFrozenMessages.length > 0) {
@@ -390,8 +400,16 @@ export function appendRowsToIncrementalProjection(
         typeof row.step_index === 'number' ? row.step_index : undefined,
         nativeErrors,
       );
-      state.tailTurnId = `turn-${nextStepIndex}`;
-      foldRowsIntoTailFrozen(state, [row], nativeErrors, undefined, false, beforeBoundaryState);
+      state.tailTurnId = allocateUniqueTurnId(`turn-${nextStepIndex}`, state.usedTurnIdCounts);
+      foldRowsIntoTailFrozen(
+        state,
+        [row],
+        nativeErrors,
+        undefined,
+        false,
+        beforeBoundaryState,
+        state.tailTurnId,
+      );
       continue;
     }
 

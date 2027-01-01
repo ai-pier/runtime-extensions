@@ -17,6 +17,7 @@ import {
   materializeIncrementalSnapshot,
 } from './transcript-incremental.ts';
 import { readHandleRangeIntoSink, type LineParseSink } from './transcript-stream.ts';
+import { seedUsedTurnIdCounts } from './transcript-turn-boundary.ts';
 import { tryLoadFreshTurnIndex } from './transcript-turn-index.ts';
 import {
   parseWindowLines,
@@ -359,20 +360,25 @@ export async function tryReadSingleTurnSnapshotForToolBody(
     }
     const index = await tryLoadFreshTurnIndex(profile, nativeId, filePath, handle, info);
     if (!index) return undefined;
-    const target = index.turns.find((entry) => entry.turnId === turnId);
-    if (!target) return undefined;
+    const targetIdx = index.turns.findIndex((entry) => entry.turnId === turnId);
+    if (targetIdx < 0) return undefined;
+    const target = index.turns[targetIdx];
     const endOffset =
       target.turnId === index.turns.at(-1)?.turnId ? Number(info.size) : target.endOffset;
     const len = endOffset - target.startOffset;
     if (len <= 0 || len > AGY_TAIL_CACHE_MAX_BYTES * 2) return undefined;
     const rawBuf = await readExactRange(handle, target.startOffset, len);
     const parsed = parseWindowLines(rawBuf, target.startOffset);
+    const initialUsedTurnIdCounts = seedUsedTurnIdCounts(
+      index.turns.slice(0, targetIdx).map((entry) => entry.turnId),
+    );
     const projection = createIncrementalProjection(
       nativeId,
       errors.revision,
       { afterFinal: target.beforeAfterFinal },
       target.rowOffset,
       resolveImageKey,
+      initialUsedTurnIdCounts,
     );
     if (parsed.lines.length > 0) {
       appendRowsToIncrementalProjection(

@@ -13,6 +13,7 @@ import { corruptHistory, EMPTY_BUFFER, parseTranscriptRecord } from './transcrip
 import {
   findProvedTurnBoundaries,
   INITIAL_TURN_BOUNDARY_STATE,
+  seedUsedTurnIdCounts,
   type TurnBoundaryState,
 } from './transcript-turn-boundary.ts';
 import {
@@ -177,12 +178,16 @@ async function buildTailStateFromTurnIndex(
     : Math.max(requestedTurns, index.turns.length - startTurnIdx);
   const tailCrc32 = crc32(rawBuf, 0) >>> 0;
 
+  const initialUsedTurnIdCounts = seedUsedTurnIdCounts(
+    index.turns.slice(0, startTurnIdx).map((entry) => entry.turnId),
+  );
   const projection = createIncrementalProjection(
     nativeId,
     errors.revision,
     initialBoundaryState,
     startTurn.rowOffset,
     resolveImageKey,
+    initialUsedTurnIdCounts,
   );
   if (parsed.lines.length > 0) {
     appendRowsToIncrementalProjection(
@@ -307,7 +312,23 @@ export async function readColdTailWindow(input: {
           selectedBoundaries.some(
             (boundary) => typeof parsed.lines[boundary.lineIndex].row.step_index !== 'number',
           );
-        if (!missingStepIndex) {
+        // If step_index is repeated or regresses inside a truncated window, fall through
+        // to the full streaming turn index so duplicate turn-ID counts match byte-for-byte.
+        let nonMonotonicStepIndex = false;
+        if (slicedFromEarlier && !missingStepIndex) {
+          let prevStep = Number.NEGATIVE_INFINITY;
+          for (const boundary of boundaries) {
+            const step = parsed.lines[boundary.lineIndex].row.step_index;
+            if (typeof step === 'number') {
+              if (step <= prevStep) {
+                nonMonotonicStepIndex = true;
+                break;
+              }
+              prevStep = step;
+            }
+          }
+        }
+        if (!missingStepIndex && !nonMonotonicStepIndex) {
           const windowStartOffset =
             selectedLines.length > 0 ? selectedLines[0].offset : alignedStart;
           const hasEarlier = windowStartOffset > 0;

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -184,11 +185,21 @@ export function nativeErrorMessage(step: NativeErrorStep, turnId: string): Messa
 export const NATIVE_ERROR_CACHE_MAX = 2048;
 export const NATIVE_ERROR_CACHE_TTL_MS = 30 * 60_000;
 
-const errorSets = new LRUCache<string, NativeErrorSet>({
+interface CachedNativeErrorEntry {
+  fileRevision: string;
+  set: NativeErrorSet;
+}
+
+const errorSets = new LRUCache<string, CachedNativeErrorEntry>({
   max: NATIVE_ERROR_CACHE_MAX,
   ttl: NATIVE_ERROR_CACHE_TTL_MS,
   updateAgeOnGet: true,
 });
+
+function computeNativeErrorContentRevision(steps: readonly NativeErrorStep[]): string {
+  if (steps.length === 0) return 'none';
+  return `sha256:${createHash('sha256').update(JSON.stringify(steps)).digest('base64url')}`;
+}
 
 function buildImmutableReadonlyUri(dbPath: string): string {
   const url = pathToFileURL(resolve(dbPath));
@@ -272,18 +283,26 @@ export async function readNativeErrorSteps(
   // treat it identically to absent so pre-existing empty WAL files neither bust
   // the cache nor trigger `.db-shm` writes/unlinks via non-immutable opens.
   const hasActiveWal = walInfo !== undefined && walInfo.size > 0n;
-  const revision = `${dbInfo.revision}|${hasActiveWal ? walInfo.revision : '-'}`;
+  const fileRevision = `${dbInfo.revision}|${hasActiveWal ? walInfo.revision : '-'}`;
   const cached = errorSets.get(dbPath);
-  if (cached?.revision === revision) return cached;
+  if (cached?.fileRevision === fileRevision) return cached.set;
   let steps: NativeErrorStep[];
   try {
     steps = queryErrorSteps(dbPath, !hasActiveWal);
   } catch (error) {
     diagnostics.publish({ stage: 'read', code: diagnosticCode(error) });
-    return { revision: `unavailable:${revision}`, steps: [] };
+    return { revision: `unavailable:${fileRevision}`, steps: [] };
   }
-  const set: NativeErrorSet = { revision, steps };
-  errorSets.set(dbPath, set);
+  // Key downstream transcript caches by decoded error CONTENT rather than raw
+  // DB/WAL mtime so normal tool/planner WAL writes never invalidate warm
+  // transcript snapshots, build states, tail windows, or observed inventories.
+  const contentRevision = computeNativeErrorContentRevision(steps);
+  if (cached && cached.set.revision === contentRevision) {
+    cached.fileRevision = fileRevision;
+    return cached.set;
+  }
+  const set: NativeErrorSet = { revision: contentRevision, steps };
+  errorSets.set(dbPath, { fileRevision, set });
   return set;
 }
 

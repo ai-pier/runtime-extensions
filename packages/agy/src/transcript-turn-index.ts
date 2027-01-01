@@ -7,14 +7,16 @@ import { LRUCache } from 'lru-cache';
 import type { RawTranscriptRow } from './transcript.ts';
 import {
   advanceTurnBoundary,
+  allocateUniqueTurnId,
   INITIAL_TURN_BOUNDARY_STATE,
+  seedUsedTurnIdCounts,
   type TurnBoundaryState,
 } from './transcript-turn-boundary.ts';
 import { EMPTY_BUFFER, parseTranscriptRecord } from './transcript-stream.ts';
 
 const diagnostics = channel('ai-pier.agy.turn-index');
 
-export const TURN_INDEX_VERSION = 1;
+export const TURN_INDEX_VERSION = 2;
 export const TURN_INDEX_SCAN_CHUNK_BYTES = 256 * 1024;
 export const TURN_INDEX_MAX_LINE_BYTES = 2 * 1024 * 1024;
 export const TURN_INDEX_CACHE_MAX_BYTES = 4 * 1024 * 1024;
@@ -211,6 +213,7 @@ interface ScanMutableState {
   rowCount: number;
   firstStepIndex?: number;
   lastReplyModel?: string;
+  usedTurnIdCounts: Map<string, number>;
   turns: IndexedTurnEntry[];
 }
 
@@ -238,7 +241,7 @@ function ingestIndexedRow(
     const hasExplicitStepIndex = typeof row.step_index === 'number';
     const stepIndex = hasExplicitStepIndex ? (row.step_index as number) : rowIndex;
     state.turns.push({
-      turnId: `turn-${stepIndex}`,
+      turnId: allocateUniqueTurnId(`turn-${stepIndex}`, state.usedTurnIdCounts),
       startOffset: lineStartOffset,
       endOffset: lineEndOffset,
       rowOffset: rowIndex,
@@ -253,7 +256,7 @@ function ingestIndexedRow(
     current.endOffset = lineEndOffset;
   } else {
     state.turns.push({
-      turnId: 'turn-0',
+      turnId: allocateUniqueTurnId('turn-0', state.usedTurnIdCounts),
       startOffset: lineStartOffset,
       endOffset: lineEndOffset,
       rowOffset: rowIndex,
@@ -483,6 +486,7 @@ export async function tryLoadFreshTurnIndex(
       rowCount: candidate.rowCount,
       firstStepIndex: candidate.firstStepIndex,
       lastReplyModel: candidate.lastReplyModel,
+      usedTurnIdCounts: seedUsedTurnIdCounts(candidate.turns.map((turn) => turn.turnId)),
       turns: candidate.turns.map((turn) => ({ ...turn })),
     };
     const scanned = await scanRangeIntoIndex(handle, candidate.completeOffset, bytes, state);
@@ -529,6 +533,7 @@ export async function buildAndPersistTurnIndex(
   const state: ScanMutableState = {
     boundaryState: { ...INITIAL_TURN_BOUNDARY_STATE },
     rowCount: 0,
+    usedTurnIdCounts: new Map(),
     turns: [],
   };
   const scanned = await scanRangeIntoIndex(handle, 0, bytes, state);
@@ -538,12 +543,24 @@ export async function buildAndPersistTurnIndex(
   }
   const samples = await captureBoundarySamples(handle, scanned.completeOffset);
   const after = await handle.stat({ bigint: true });
+  const sameSizeModified =
+    after.size === info.size && (after.mtimeNs !== info.mtimeNs || after.ctimeNs !== info.ctimeNs);
   if (
     after.dev !== info.dev ||
     after.ino !== info.ino ||
-    after.size !== info.size ||
-    after.mtimeNs !== info.mtimeNs ||
-    after.ctimeNs !== info.ctimeNs
+    after.size < info.size ||
+    sameSizeModified
+  ) {
+    return undefined;
+  }
+  if (
+    after.size > info.size &&
+    !(await verifyBoundarySamples(
+      handle,
+      scanned.completeOffset,
+      samples.headSample,
+      samples.tailSample,
+    ))
   ) {
     return undefined;
   }

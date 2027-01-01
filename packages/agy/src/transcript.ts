@@ -20,6 +20,7 @@ import {
 } from './transcript-incremental.ts';
 import {
   advanceTurnBoundary,
+  allocateUniqueTurnId,
   INITIAL_TURN_BOUNDARY_STATE,
   stepStatusFromTranscript,
   type TurnBoundaryState,
@@ -88,6 +89,8 @@ export interface ProjectRowSegmentInput {
   rows: readonly RawTranscriptRow[];
   rowOffset?: number;
   initialTurnId?: string;
+  forcedTurnId?: string;
+  usedTurnIdCounts?: Map<string, number>;
   initialTurnMeta?: TurnMetaEntry;
   initialFocus?: TurnFocus;
   initialFirstStepIndex?: number;
@@ -126,6 +129,7 @@ export function projectRowSegment(input: ProjectRowSegmentInput): ProjectRowSegm
   const toolBodies = new Map<string, StoredToolBody>();
   const images = new Map<string, StoredImage>();
   const turnMeta = new Map<string, TurnMetaEntry>();
+  const usedTurnIdCounts = input.usedTurnIdCounts ?? new Map<string, number>();
   let currentTurnId = input.initialTurnId ?? 'turn-0';
   if (input.initialTurnMeta) {
     turnMeta.set(currentTurnId, { ...input.initialTurnMeta });
@@ -175,7 +179,11 @@ export function projectRowSegment(input: ProjectRowSegmentInput): ProjectRowSegm
     if (decision.boundary === 'user') {
       const prevMeta = turnMeta.get(currentTurnId);
       if (prevMeta?.status === 'running') prevMeta.status = 'completed';
-      currentTurnId = `turn-${stepIndex}`;
+      if (messages.length > 0 && !usedTurnIdCounts.has(currentTurnId)) {
+        usedTurnIdCounts.set(currentTurnId, 1);
+      }
+      currentTurnId =
+        input.forcedTurnId ?? allocateUniqueTurnId(`turn-${stepIndex}`, usedTurnIdCounts);
       focus = undefined;
       const rawContent = str(row.content);
       const cachedUser = reuse?.messages.get(`user:${i}`);
@@ -245,7 +253,11 @@ export function projectRowSegment(input: ProjectRowSegmentInput): ProjectRowSegm
     if (decision.boundary === 'system-wakeup') {
       const prevMeta = turnMeta.get(currentTurnId);
       if (prevMeta?.status === 'running') prevMeta.status = 'completed';
-      currentTurnId = `turn-${stepIndex}`;
+      if (messages.length > 0 && !usedTurnIdCounts.has(currentTurnId)) {
+        usedTurnIdCounts.set(currentTurnId, 1);
+      }
+      currentTurnId =
+        input.forcedTurnId ?? allocateUniqueTurnId(`turn-${stepIndex}`, usedTurnIdCounts);
       focus = undefined;
       const at = row.created_at ? normalizeTimestamp(row.created_at) : undefined;
       turnMeta.set(currentTurnId, { status: 'running', ...(at && { startedAt: at }) });

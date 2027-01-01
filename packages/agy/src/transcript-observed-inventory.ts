@@ -73,8 +73,27 @@ export function deleteObservedTurnInventory(filePath: string): void {
   observedInventoryCache.delete(filePath);
 }
 
-export async function captureObservedInventoryFromFile(
+function isMonotonicSameInode(info: BigIntStats, current: BigIntStats): boolean {
+  if (current.dev !== info.dev || current.ino !== info.ino || current.size < info.size) {
+    return false;
+  }
+  if (
+    current.size === info.size &&
+    (current.mtimeNs !== info.mtimeNs || current.ctimeNs !== info.ctimeNs)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Capture boundary samples directly from an already-open read handle at
+ * `completeOffset = Number(info.size)` so actively appended large transcripts
+ * still seed `observedInventoryCache` after a full cold scan.
+ */
+export async function captureObservedInventoryFromHandle(
   filePath: string,
+  handle: FileHandle,
   info: BigIntStats,
   errorsRevision: string,
   turns: readonly ObservedInventoryTurn[],
@@ -85,19 +104,9 @@ export async function captureObservedInventoryFromFile(
   },
 ): Promise<void> {
   const bytes = Number(info.size);
-  let handle: FileHandle | undefined;
   try {
-    handle = await open(filePath, 'r');
     const current = await handle.stat({ bigint: true });
-    if (
-      current.dev !== info.dev ||
-      current.ino !== info.ino ||
-      current.size !== info.size ||
-      current.mtimeNs !== info.mtimeNs ||
-      current.ctimeNs !== info.ctimeNs
-    ) {
-      return;
-    }
+    if (!isMonotonicSameInode(info, current)) return;
     const { headSample, tailSample } = await captureBoundarySamples(handle, bytes);
     observedInventoryCache.set(filePath, {
       dev: info.dev,
@@ -114,6 +123,29 @@ export async function captureObservedInventoryFromFile(
       ...(extras.latestPlan && { latestPlan: extras.latestPlan }),
       turns: turns.map((turn) => ({ ...turn })),
     });
+  } catch (error) {
+    const code = errorCode(error);
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      diagnostics.publish({ stage: 'capture-inventory', code });
+    }
+  }
+}
+
+export async function captureObservedInventoryFromFile(
+  filePath: string,
+  info: BigIntStats,
+  errorsRevision: string,
+  turns: readonly ObservedInventoryTurn[],
+  extras: {
+    lastReplyModel?: string;
+    firstStepIndex?: number;
+    latestPlan?: TranscriptPage['latestPlan'];
+  },
+): Promise<void> {
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(filePath, 'r');
+    await captureObservedInventoryFromHandle(filePath, handle, info, errorsRevision, turns, extras);
   } catch (error) {
     const code = errorCode(error);
     if (code !== 'ENOENT' && code !== 'ENOTDIR') {

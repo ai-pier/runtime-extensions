@@ -429,3 +429,119 @@ test('answered ask_question follows its introduction across transcript appends a
   assert.equal(reused.messages.at(-1)?.text, 'Thanks');
   assert.deepEqual([...reused.toolBodies.keys()], ['turn-0/step-1-tool-0', 'turn-0/step-1-tool-2']);
 });
+
+test('duplicate step_index boundaries produce strictly unique turn IDs identically across cold, incremental, index, and tail paths', async (t) => {
+  const { readTranscriptTailWindow, clearAgyTailCache, tryReadSingleTurnSnapshotForToolBody } =
+    await import('../src/transcript-tail-reader.ts');
+  const { clearAgyTurnIndexCache } = await import('../src/transcript-turn-index.ts');
+  clearAgyTailCache();
+  clearAgyTurnIndexCache();
+
+  const { profile, file } = await setupProfile();
+  t.after(() => rm(profile, { recursive: true, force: true }));
+
+  const wakeup = (stepIndex: number) =>
+    JSON.stringify({
+      step_index: stepIndex,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      created_at: '2026-12-25T09:56:27Z',
+      content: `<SYSTEM_MESSAGE>wakeup ${stepIndex}</SYSTEM_MESSAGE>`,
+    });
+  const toolPlanner = (stepIndex: number, text: string) =>
+    JSON.stringify({
+      step_index: stepIndex,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-25T09:56:28Z',
+      model: 'example-model-high',
+      content: text,
+      tool_calls: [{ name: 'read_file', args: { path: 'a.txt' } }],
+    });
+  const genericOut = (stepIndex: number, text: string) =>
+    JSON.stringify({
+      step_index: stepIndex,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: text,
+    });
+
+  // Reproduce real interleaved duplicate step_index=168 + regressed step_index (184 -> 180 -> 190).
+  const rawLines = [
+    userRow(0, 'Start'),
+    plannerRow(1, 'Done 0'),
+    wakeup(168),
+    toolPlanner(169, 'Run first 168'),
+    genericOut(170, 'out-1'),
+    plannerRow(171, 'Done first 168'),
+    wakeup(168),
+    toolPlanner(169, 'Run second 168'),
+    genericOut(170, 'out-2'),
+    plannerRow(171, 'Done second 168'),
+    wakeup(184),
+    plannerRow(185, 'Done 184'),
+    wakeup(180),
+    plannerRow(181, 'Done 180'),
+    wakeup(190),
+    plannerRow(191, 'Done 190'),
+  ];
+  await writeFile(file, rawLines.join('\n') + '\n');
+
+  const { buildSnapshotFromRows } = await import('../src/transcript.ts');
+  const inc = await readTranscriptSnapshot(profile, nativeId);
+  assert.ok(inc);
+  const cold = buildSnapshotFromRows(
+    nativeId,
+    rawLines.map((line) => JSON.parse(line)),
+    inc.revision,
+    inc.bytes,
+  );
+
+  const expectedIds = ['turn-0', 'turn-168', 'turn-168#2', 'turn-184', 'turn-180', 'turn-190'];
+  assert.deepEqual(
+    inc.ranges.map((r) => r.id),
+    expectedIds,
+  );
+  assert.deepEqual(
+    cold.ranges.map((r) => r.id),
+    expectedIds,
+  );
+  assert.deepEqual(
+    inc.ranges.map((r) => r.revision),
+    cold.ranges.map((r) => r.revision),
+    'incremental and cold snapshots must produce byte-identical turn hashes',
+  );
+  assert.equal(new Set(inc.ranges.map((r) => r.id)).size, inc.ranges.length);
+
+  // Tail window over last 5 turns MUST fall through non-monotonic probe to full turn index
+  // and reproduce the exact same disambiguated `turn-168#2` ID and revision!
+  const tail = await readTranscriptTailWindow(profile, nativeId, {
+    recentTurns: 5,
+    minFileBytes: 0,
+  });
+  assert.ok(tail);
+  assert.deepEqual(
+    tail.snapshot.ranges.map((r) => r.id),
+    expectedIds.slice(-5),
+  );
+  assert.deepEqual(
+    tail.snapshot.ranges.map((r) => r.revision),
+    inc.ranges.slice(-5).map((r) => r.revision),
+  );
+
+  // Single-turn fast tool-body lookup for the disambiguated turn `turn-168#2`:
+  // 1) Warm tail-cache hit returns the cached tail window containing `turn-168#2`.
+  const warmTurn = await tryReadSingleTurnSnapshotForToolBody(profile, nativeId, 'turn-168#2');
+  assert.ok(warmTurn);
+  assert.ok(warmTurn.ranges.some((r) => r.id === 'turn-168#2'));
+  assert.ok(warmTurn.toolBodies.has('turn-168#2/step-169-tool-0'));
+
+  // 2) Cold index single-turn slice seeds prior turn-ID counts and reproduces `turn-168#2`.
+  clearAgyTailCache();
+  const coldTurn = await tryReadSingleTurnSnapshotForToolBody(profile, nativeId, 'turn-168#2');
+  assert.ok(coldTurn);
+  assert.equal(coldTurn.ranges[0]?.id, 'turn-168#2');
+  assert.ok(coldTurn.toolBodies.has('turn-168#2/step-169-tool-0'));
+});
