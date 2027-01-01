@@ -545,3 +545,152 @@ test('duplicate step_index boundaries produce strictly unique turn IDs identical
   assert.equal(coldTurn.ranges[0]?.id, 'turn-168#2');
   assert.ok(coldTurn.toolBodies.has('turn-168#2/step-169-tool-0'));
 });
+
+test('unindexed >2 MiB cold tail read disambiguates duplicate step_index across >512 KiB boundary and resolves pagination cursors cleanly', async (t) => {
+  const {
+    readTranscriptTailWindow,
+    clearAgyTailCache,
+    tryReadSingleTurnSnapshotForToolBody,
+    buildTailBeforeCursor,
+    resolveTailBeforeCursor,
+  } = await import('../src/transcript-tail-reader.ts');
+  const { clearAgyTurnIndexCache } = await import('../src/transcript-turn-index.ts');
+  const { profile, file } = await setupProfile();
+  t.after(() => {
+    clearAgyTailCache();
+    clearAgyTurnIndexCache();
+    return rm(profile, { recursive: true, force: true });
+  });
+  clearAgyTailCache();
+  clearAgyTurnIndexCache();
+
+  const wakeup = (stepIndex: number, tag: string) =>
+    JSON.stringify({
+      step_index: stepIndex,
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      created_at: '2026-12-31T10:00:00Z',
+      content: `<SYSTEM_MESSAGE>wakeup-${tag}</SYSTEM_MESSAGE>`,
+    });
+  const toolPlanner = (stepIndex: number, label: string) =>
+    JSON.stringify({
+      step_index: stepIndex,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-31T10:00:01Z',
+      model: 'test-model',
+      content: label,
+      tool_calls: [{ name: 'run_command', args: { CommandLine: `echo ${label}` } }],
+    });
+  const genericOut = (stepIndex: number, text: string) =>
+    JSON.stringify({
+      step_index: stepIndex,
+      source: 'TOOL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-31T10:00:02Z',
+      content: text,
+    });
+
+  // First occurrence of step_index=168 follows turn-0's final answer near byte 0, then is
+  // separated by >2.2 MiB of padding (>4x FAST_REVERSE_PROBE_BYTES) before the final 4
+  // strictly-monotonic turns (step_index 168, 180, 190, 200) that fit inside the last 512 KiB.
+  const lines: string[] = [
+    userRow(0, 'Start'),
+    plannerRow(1, 'Done 0'),
+    wakeup(168, 'first-168'),
+    toolPlanner(169, 'first-168-tool'),
+    genericOut(170, 'first-168-output'),
+    plannerRow(171, 'Done first 168'),
+  ];
+  const padPayload = 'x'.repeat(256 * 1024);
+  for (let i = 0; i < 9; i += 1) {
+    const base = 10 + i * 2;
+    lines.push(userRow(base, `pad-turn-${i}`));
+    lines.push(plannerRow(base + 1, padPayload));
+  }
+  lines.push(
+    wakeup(168, 'second-168'),
+    toolPlanner(169, 'second-168-tool'),
+    genericOut(170, 'second-168-output'),
+    plannerRow(171, 'Done second 168'),
+    wakeup(180, 'turn-180'),
+    plannerRow(181, 'Done 180'),
+    wakeup(190, 'turn-190'),
+    plannerRow(191, 'Done 190'),
+    wakeup(200, 'turn-200'),
+    plannerRow(201, 'Done 200'),
+  );
+  await writeFile(file, lines.join('\n') + '\n', 'utf8');
+
+  // 1. Cold unindexed tail read (recentTurns=4) MUST build the full-prefix turn index and
+  //    assign `turn-168#2` instead of colliding with byte-0 `turn-168`.
+  const tail4 = await readTranscriptTailWindow(profile, nativeId, { recentTurns: 4 });
+  assert.ok(tail4 && tail4.hasEarlier);
+  assert.deepEqual(
+    tail4.snapshot.ranges.map((r) => r.id),
+    ['turn-168#2', 'turn-180', 'turn-190', 'turn-200'],
+  );
+
+  // 2. Full snapshot matches tail last 4 turns byte-for-byte in IDs and revisions.
+  const full = await readTranscriptSnapshot(profile, nativeId);
+  assert.ok(full && full.bytes > 2 * 1024 * 1024);
+  assert.deepEqual(
+    tail4.snapshot.ranges.map((r) => r.id),
+    full.ranges.slice(-4).map((r) => r.id),
+  );
+  assert.deepEqual(
+    tail4.snapshot.ranges.map((r) => r.revision),
+    full.ranges.slice(-4).map((r) => r.revision),
+  );
+
+  // 3. Upward pagination cursor from tail resolves to the SECOND `turn-168#2` occurrence
+  //    (and its non-empty previousRevision), NOT the byte-0 `turn-168`.
+  const tailBefore = buildTailBeforeCursor(nativeId, 'turn-168#2', tail4.windowStartOffset);
+  const resolved = resolveTailBeforeCursor(nativeId, tailBefore, full);
+  const second168 = full.ranges.find((r) => r.id === 'turn-168#2');
+  const first168 = full.ranges.find((r) => r.id === 'turn-168');
+  assert.ok(second168 && first168 && second168.previousRevision !== first168.previousRevision);
+  assert.equal(
+    resolved,
+    `${nativeId}.${encodeURIComponent('turn-168#2')}.${second168.previousRevision}`,
+  );
+
+  // 4. Incremental append of a third step_index=168 assigns `turn-168#3` consistently
+  //    in both warm tail cache and cold incremental turn-index extension.
+  await appendFile(
+    file,
+    [wakeup(168, 'third-168'), plannerRow(171, 'Done third 168')].join('\n') + '\n',
+    'utf8',
+  );
+  const afterAppendWarm = await readTranscriptTailWindow(profile, nativeId, { recentTurns: 4 });
+  assert.ok(afterAppendWarm);
+  assert.deepEqual(
+    afterAppendWarm.snapshot.ranges.slice(-4).map((r) => r.id),
+    ['turn-180', 'turn-190', 'turn-200', 'turn-168#3'],
+  );
+  clearAgyTailCache();
+  const afterAppendCold = await readTranscriptTailWindow(profile, nativeId, { recentTurns: 4 });
+  assert.ok(afterAppendCold);
+  assert.deepEqual(
+    afterAppendCold.snapshot.ranges.map((r) => r.id),
+    ['turn-180', 'turn-190', 'turn-200', 'turn-168#3'],
+  );
+
+  // 5. Cold single-turn tool-body lookup distinguishes first `turn-168` from `turn-168#2`.
+  clearAgyTailCache();
+  const bodyFirst = await tryReadSingleTurnSnapshotForToolBody(profile, nativeId, 'turn-168');
+  const bodySecond = await tryReadSingleTurnSnapshotForToolBody(profile, nativeId, 'turn-168#2');
+  assert.ok(bodyFirst && bodySecond);
+  assert.equal(bodyFirst.ranges[0]?.id, 'turn-168');
+  assert.equal(bodySecond.ranges[0]?.id, 'turn-168#2');
+  assert.equal(
+    bodyFirst.toolBodies.get('turn-168/step-169-tool-0')?.body.output,
+    'first-168-output',
+  );
+  assert.equal(
+    bodySecond.toolBodies.get('turn-168#2/step-169-tool-0')?.body.output,
+    'second-168-output',
+  );
+});

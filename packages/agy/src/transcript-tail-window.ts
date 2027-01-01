@@ -10,12 +10,7 @@ import {
   type IncrementalProjectionState,
 } from './transcript-incremental.ts';
 import { corruptHistory, EMPTY_BUFFER, parseTranscriptRecord } from './transcript-stream.ts';
-import {
-  findProvedTurnBoundaries,
-  INITIAL_TURN_BOUNDARY_STATE,
-  seedUsedTurnIdCounts,
-  type TurnBoundaryState,
-} from './transcript-turn-boundary.ts';
+import { seedUsedTurnIdCounts, type TurnBoundaryState } from './transcript-turn-boundary.ts';
 import {
   buildAndPersistTurnIndex,
   tryLoadFreshTurnIndex,
@@ -265,118 +260,10 @@ export async function readColdTailWindow(input: {
     if (indexedState) return indexedState;
   }
 
-  // 2. No turn index yet: try ONE bounded fast reverse probe (<= 512 KiB) for small recentTurns.
-  if (requestedTurns <= 8) {
-    const rawStart = Math.max(0, size - FAST_REVERSE_PROBE_BYTES);
-    const rawBuf = await readExactRange(handle, rawStart, size - rawStart);
-    onBytesRead(rawBuf.length);
-    if (rawBuf.length !== size - rawStart) return undefined;
-
-    let sliceInBuf = 0;
-    let alignedStart = rawStart;
-    let alignedOk = true;
-    if (rawStart > 0) {
-      const firstNl = rawBuf.indexOf(0x0a, 0);
-      if (firstNl === -1) {
-        alignedOk = false;
-      } else {
-        sliceInBuf = firstNl + 1;
-        alignedStart = rawStart + sliceInBuf;
-      }
-    }
-
-    if (alignedOk) {
-      const windowBuf = rawBuf.subarray(sliceInBuf);
-      const parsed = parseWindowLines(windowBuf, alignedStart);
-      const reachedHead = alignedStart === 0;
-      const windowRows = parsed.lines.map((entry) => entry.row);
-      const boundaries = findProvedTurnBoundaries(windowRows, reachedHead);
-
-      if (reachedHead || boundaries.length >= requestedTurns) {
-        let firstLineIdx = 0;
-        let initialBoundaryState: TurnBoundaryState = INITIAL_TURN_BOUNDARY_STATE;
-        let selectedBoundaryIdx = 0;
-        if (
-          boundaries.length > requestedTurns ||
-          (!reachedHead && boundaries.length >= requestedTurns)
-        ) {
-          selectedBoundaryIdx = boundaries.length - requestedTurns;
-          firstLineIdx = boundaries[selectedBoundaryIdx].lineIndex;
-          initialBoundaryState = boundaries[selectedBoundaryIdx].beforeState;
-        }
-        const selectedLines = parsed.lines.slice(firstLineIdx);
-        const selectedBoundaries = boundaries.slice(selectedBoundaryIdx);
-        const slicedFromEarlier = firstLineIdx > 0 || !reachedHead;
-        const missingStepIndex =
-          slicedFromEarlier &&
-          selectedBoundaries.some(
-            (boundary) => typeof parsed.lines[boundary.lineIndex].row.step_index !== 'number',
-          );
-        // If step_index is repeated or regresses inside a truncated window, fall through
-        // to the full streaming turn index so duplicate turn-ID counts match byte-for-byte.
-        let nonMonotonicStepIndex = false;
-        if (slicedFromEarlier && !missingStepIndex) {
-          let prevStep = Number.NEGATIVE_INFINITY;
-          for (const boundary of boundaries) {
-            const step = parsed.lines[boundary.lineIndex].row.step_index;
-            if (typeof step === 'number') {
-              if (step <= prevStep) {
-                nonMonotonicStepIndex = true;
-                break;
-              }
-              prevStep = step;
-            }
-          }
-        }
-        if (!missingStepIndex && !nonMonotonicStepIndex) {
-          const windowStartOffset =
-            selectedLines.length > 0 ? selectedLines[0].offset : alignedStart;
-          const hasEarlier = windowStartOffset > 0;
-          const coveredTurns = !hasEarlier
-            ? Number.POSITIVE_INFINITY
-            : Math.max(requestedTurns, selectedBoundaries.length);
-          const crcStartInRaw = windowStartOffset - rawStart;
-          const tailCrc32 =
-            crcStartInRaw >= 0 && crcStartInRaw <= rawBuf.length
-              ? crc32(rawBuf.subarray(crcStartInRaw), 0) >>> 0
-              : 0;
-          const projection = createIncrementalProjection(
-            nativeId,
-            errors.revision,
-            initialBoundaryState,
-            0,
-            resolveImageKey,
-          );
-          if (selectedLines.length > 0) {
-            appendRowsToIncrementalProjection(
-              projection,
-              selectedLines.map((entry) => entry.row),
-              errors.steps,
-            );
-          }
-          return {
-            projection,
-            size,
-            windowStartOffset,
-            hasEarlier,
-            coveredTurns,
-            estimatedBytes: projection.estimatedBytes,
-            dev: info.dev,
-            ino: info.ino,
-            mtimeNs: info.mtimeNs,
-            ctimeNs: info.ctimeNs,
-            headSample,
-            tailCrc32,
-            pendingBytes: parsed.pendingBytes,
-            badLine: parsed.badLine,
-          };
-        }
-      }
-    }
-  }
-
-  // 3. Build & persist the turn byte-offset index in one fixed 256 KiB streaming pass,
-  // then pread ONLY the exact requested turn slice.
+  // 2. No persisted turn index yet: build & persist the full-prefix turn byte-offset index
+  // in one fixed 256 KiB streaming pass so duplicate step_index turn-ID counts (`turn-N#k`),
+  // rowOffset, and lastReplyModel match full history byte-for-byte, then pread ONLY the
+  // exact requested tail slice. Never synthesize turn IDs from an unindexed truncated suffix.
   const builtIndex = await buildAndPersistTurnIndex(profile, nativeId, filePath, handle, info);
   if (builtIndex) {
     return buildTailStateFromTurnIndex(
