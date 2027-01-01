@@ -786,7 +786,7 @@ test('non-error WAL writes keep NativeErrorSet.revision stable so incremental tr
   const incTail = await tryReadIncrementalObservedTail({
     profile,
     nativeId,
-    request: { checkpoint, changedTurns: [] },
+    request: { checkpoint, changedTurns: [], rewritten: false },
     allowed: true,
   });
   assert.ok(incTail, 'tryReadIncrementalObservedTail must succeed across non-error WAL writes');
