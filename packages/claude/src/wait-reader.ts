@@ -1,13 +1,10 @@
-import { createHash } from 'node:crypto';
+import { createHash, type Hash } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { open, type FileHandle } from 'node:fs/promises';
+import { basename } from 'node:path';
 import { LRUCache } from 'lru-cache';
 import { PierError, type ActivityWaitItem } from '@ai-pier/core';
-import {
-  capturePrefixFingerprint,
-  verifyPrefixFingerprint,
-  type PrefixFingerprint,
-} from './prefix-fingerprint.ts';
+import { fingerprintOf, resumePrefixHash, type PrefixFingerprint } from './prefix-fingerprint.ts';
 import {
   activeClaudeWaitItems,
   createClaudeWaitScanner,
@@ -26,8 +23,10 @@ import {
  *   `queue-operation` `<task-notification>` envelopes are never dropped.
  * - Unchanged file revision returns cached entries in O(1) while evaluating
  *   live wall-clock expiry on every read.
- * - Pure appends (same `dev`/`ino`, `size >= completeOffset`, matching 64-byte
- *   head & tail fingerprints) scan only newly appended bytes in 2 MiB chunks.
+ * - Pure appends (same `dev`/`ino`, `size >= completeOffset`, matching SHA-256
+ *   of the scanned prefix) scan only newly appended bytes in 2 MiB chunks. The
+ *   digest covers exactly the bytes the scanner consumed, so a scan stays reusable
+ *   even when the live session appended to the file in the meantime.
  * - Truncation, inode replacement, or in-place rewrite resets cleanly to a
  *   cold full scan.
  */
@@ -55,9 +54,17 @@ export interface ReadWaitItemsOptions {
 const diagnostics = channel('ai-pier.claude.history');
 const READ_CHUNK_BYTES = 2 * 1024 * 1024;
 const WAIT_BATCH_CONCURRENCY = 16;
+const CATALOG_SCAN_CONCURRENCY = 2;
 export const WAIT_CACHE_MAX = 4096;
 export const WAIT_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 export const WAIT_CACHE_IDLE_TTL_MS = 15 * 60_000;
+
+export interface ClaudeWaitCacheMemoryStats {
+  entries: number;
+  bytes: number;
+  /** Scanner-free results kept for the catalog, also bounded by `maxBytes`. */
+  catalogBytes: number;
+}
 
 export interface ClaudeWaitReaderOptions {
   max?: number;
@@ -93,17 +100,24 @@ interface WaitReaderEntry {
   estimatedBytes: number;
 }
 
-function estimateWaitReaderEntryBytes(entry: Omit<WaitReaderEntry, 'estimatedBytes'>): number {
-  let bytes = 512 + entry.lastRevision.length * 2 + entry.scanner.estimateBytes();
-  if (entry.prefix.kind === 'sha256') bytes += entry.prefix.digest.byteLength + 64;
-  for (const item of entry.entries) {
+/** Result of the last scan without its scanner, so the catalog outlives scanner eviction. */
+type CatalogWaitResult = Pick<WaitReaderEntry, 'dev' | 'ino' | 'entries' | 'lastRevision'>;
+
+function estimateWaitResultBytes(result: CatalogWaitResult): number {
+  let bytes = 512 + result.lastRevision.length * 2;
+  for (const item of result.entries) {
     bytes +=
       160 +
       (item.item.id?.length ?? 0) * 2 +
       (item.item.label?.length ?? 0) * 2 +
       (item.item.since?.length ?? 0) * 2;
   }
-  return Math.max(512, bytes);
+  return bytes;
+}
+
+function estimateWaitReaderEntryBytes(entry: Omit<WaitReaderEntry, 'estimatedBytes'>): number {
+  const prefixBytes = entry.prefix.kind === 'sha256' ? entry.prefix.digest.byteLength + 64 : 0;
+  return estimateWaitResultBytes(entry) + entry.scanner.estimateBytes() + prefixBytes;
 }
 
 function isAsciiWhitespace(byte: number): boolean {
@@ -187,7 +201,6 @@ interface ScanRangeResult {
   trailingRow?: ClaudeWaitRow;
   truncated: boolean;
   bytesRead: number;
-  prefix?: PrefixFingerprint;
 }
 
 async function scanFileRange(
@@ -196,6 +209,8 @@ async function scanFileRange(
   endOffset: number,
   scanner: ClaudeWaitScanner,
   strict: boolean,
+  /** Hash of `[0, startOffset)`; extended with every byte committed into `scanner`. */
+  prefixHash: Hash,
 ): Promise<ScanRangeResult> {
   const remaining = endOffset - startOffset;
   if (remaining <= 0) {
@@ -203,7 +218,6 @@ async function scanFileRange(
       completeOffset: startOffset,
       truncated: false,
       bytesRead: 0,
-      ...(startOffset === 0 && { prefix: { kind: 'empty', completeOffset: 0 } }),
     };
   }
   const chunkSize = Math.min(READ_CHUNK_BYTES, remaining);
@@ -215,8 +229,6 @@ async function scanFileRange(
   let truncated = false;
   let partialSeen = false;
   let totalRead = 0;
-  const hash = startOffset === 0 ? createHash('sha256') : undefined;
-  let hashValid = hash !== undefined;
 
   while (pos < endOffset) {
     const toRead = Math.min(chunkSize, endOffset - pos);
@@ -250,12 +262,8 @@ async function scanFileRange(
       cursor = firstNl + 1;
       if (!partialSeen) {
         completeOffset = chunkStartOffset + cursor;
-        if (hashValid && hash) {
-          for (const chunk of carryChunks) hash.update(chunk);
-          hash.update(slice.subarray(0, cursor));
-        }
-      } else {
-        hashValid = false;
+        for (const chunk of carryChunks) prefixHash.update(chunk);
+        prefixHash.update(slice.subarray(0, cursor));
       }
       carryChunks.length = 0;
       carryBytes = 0;
@@ -272,9 +280,7 @@ async function scanFileRange(
       // append after it re-evaluates and surfaces `source_unavailable` identically to full scan.
       if (!partialSeen) {
         completeOffset = chunkStartOffset + cursor;
-        if (hashValid && hash) hash.update(slice.subarray(lineStart, cursor));
-      } else {
-        hashValid = false;
+        prefixHash.update(slice.subarray(lineStart, cursor));
       }
     }
 
@@ -298,14 +304,7 @@ async function scanFileRange(
     }
   }
 
-  const prefix: PrefixFingerprint | undefined =
-    hashValid && hash && !truncated
-      ? completeOffset > 0
-        ? { kind: 'sha256', completeOffset, digest: hash.digest() }
-        : { kind: 'empty', completeOffset: 0 }
-      : undefined;
-
-  return { completeOffset, trailingRow, truncated, bytesRead: totalRead, prefix };
+  return { completeOffset, trailingRow, truncated, bytesRead: totalRead };
 }
 
 function projectEntries(
@@ -336,6 +335,18 @@ function isAbsentWaitError(error: unknown): boolean {
   );
 }
 
+interface QueuedScan {
+  file: ClaudeWaitFile;
+  promise: Promise<ActivityWaitItem[]>;
+  start(): Promise<ActivityWaitItem[]>;
+}
+
+export interface CatalogWaitItems {
+  items: ActivityWaitItem[];
+  /** The scan did not finish in time; `items` is the last known state and a scan continues. */
+  deferred: boolean;
+}
+
 export function createClaudeWaitReader(options: ClaudeWaitReaderOptions = {}) {
   const maxBytes = Math.max(512, options.maxBytes ?? WAIT_CACHE_MAX_BYTES);
   const cache = new LRUCache<string, WaitReaderEntry>({
@@ -345,6 +356,20 @@ export function createClaudeWaitReader(options: ClaudeWaitReaderOptions = {}) {
     ttl: options.ttlMs ?? WAIT_CACHE_IDLE_TTL_MS,
     updateAgeOnGet: true,
   });
+  // Scanners of a large profile can exceed `maxBytes`. Without these results every catalog read would
+  // then rescan the evicted sessions, evict others, and never list all waits. They hold no scanner,
+  // so they stay small and need no idle expiry.
+  const catalogResults = new LRUCache<string, CatalogWaitResult>({
+    max: Math.max(1, options.max ?? WAIT_CACHE_MAX),
+    maxSize: maxBytes,
+    sizeCalculation: estimateWaitResultBytes,
+  });
+
+  function forget(path: string): void {
+    cache.delete(path);
+    catalogResults.delete(path);
+  }
+
   const fileQueues = new Map<string, Promise<void>>();
   const stats: ClaudeWaitCacheStats = {
     hits: 0,
@@ -369,6 +394,7 @@ export function createClaudeWaitReader(options: ClaudeWaitReaderOptions = {}) {
 
   function clear(): void {
     cache.clear();
+    catalogResults.clear();
     stats.hits = 0;
     stats.incrementalReads = 0;
     stats.fullReads = 0;
@@ -379,8 +405,12 @@ export function createClaudeWaitReader(options: ClaudeWaitReaderOptions = {}) {
     return { ...stats };
   }
 
-  function getMemoryStats(): { entries: number; bytes: number } {
-    return { entries: cache.size, bytes: cache.calculatedSize };
+  function getMemoryStats(): ClaudeWaitCacheMemoryStats {
+    return {
+      entries: cache.size,
+      bytes: cache.calculatedSize,
+      catalogBytes: catalogResults.calculatedSize,
+    };
   }
 
   async function readWaitItems(
@@ -407,14 +437,14 @@ export function createClaudeWaitReader(options: ClaudeWaitReaderOptions = {}) {
         handle = await open(file.path, 'r');
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (code === 'ENOENT' || code === 'ENOTDIR') cache.delete(file.path);
+        if (code === 'ENOENT' || code === 'ENOTDIR') forget(file.path);
         throw error;
       }
 
       try {
         const info = await handle.stat({ bigint: true });
         if (!info.isFile() || info.size === 0n) {
-          cache.delete(file.path);
+          forget(file.path);
           return [];
         }
         const revision = fileRevisionOf(info);
@@ -425,19 +455,29 @@ export function createClaudeWaitReader(options: ClaudeWaitReaderOptions = {}) {
           return activeClaudeWaitItems(cached.entries, nowMs);
         }
 
-        const canAppend =
+        const resumed =
           cached !== undefined &&
           (!strict || cached.strict) &&
           cached.dev === info.dev &&
           cached.ino === info.ino &&
           cached.completeOffset > 0 &&
           size > cached.completeOffset &&
-          info.size > cached.size &&
-          (await verifyPrefixFingerprint(handle, cached.prefix));
+          info.size > cached.size
+            ? await resumePrefixHash(handle, cached.prefix)
+            : undefined;
+        const canAppend = cached !== undefined && resumed !== undefined;
 
         const workingScanner = canAppend ? cached.scanner.clone() : createClaudeWaitScanner();
         const startOffset = canAppend ? cached.completeOffset : 0;
-        const scanned = await scanFileRange(handle, startOffset, size, workingScanner, strict);
+        const prefixHash = resumed ?? createHash('sha256');
+        const scanned = await scanFileRange(
+          handle,
+          startOffset,
+          size,
+          workingScanner,
+          strict,
+          prefixHash,
+        );
 
         stats.bytesRead += scanned.bytesRead;
         if (canAppend) stats.incrementalReads += 1;
@@ -445,31 +485,29 @@ export function createClaudeWaitReader(options: ClaudeWaitReaderOptions = {}) {
 
         const entries = projectEntries(workingScanner, scanned.trailingRow);
         if (scanned.truncated) {
-          cache.delete(file.path);
+          forget(file.path);
           return activeClaudeWaitItems(entries, nowMs);
         }
 
-        const prefix =
-          scanned.prefix ??
-          (canAppend && scanned.completeOffset === cached.completeOffset
-            ? cached.prefix
-            : await capturePrefixFingerprint(handle, scanned.completeOffset));
-        const after = await handle.stat({ bigint: true });
-        if (!prefix || fileRevisionOf(after) !== revision) {
-          return activeClaudeWaitItems(entries, nowMs);
-        }
-
+        // A write during the scan changes the file revision, so the next read verifies this prefix
+        // and either extends it or, after a rewrite, falls back to a cold scan.
         const baseEntry = {
           dev: info.dev,
           ino: info.ino,
           size: info.size,
           completeOffset: scanned.completeOffset,
-          prefix,
+          prefix: fingerprintOf(prefixHash, scanned.completeOffset),
           scanner: workingScanner,
           entries,
           strict,
           lastRevision: revision,
         };
+        catalogResults.set(file.path, {
+          dev: info.dev,
+          ino: info.ino,
+          entries,
+          lastRevision: revision,
+        });
         const estimatedBytes = estimateWaitReaderEntryBytes(baseEntry);
         if (estimatedBytes <= maxBytes) {
           cache.set(file.path, { ...baseEntry, estimatedBytes });
@@ -481,6 +519,101 @@ export function createClaudeWaitReader(options: ClaudeWaitReaderOptions = {}) {
         await handle.close();
       }
     });
+  }
+
+  /**
+   * Scans running on behalf of the catalog, by path. At most one runs per file, so repeated catalog
+   * refreshes never pile up full reads, and few run at once so they cannot starve other requests.
+   */
+  const catalogScans = new Set<string>();
+  const queuedScans = new Map<string, QueuedScan>();
+
+  function pumpCatalogScans(): void {
+    for (const [path, queued] of queuedScans) {
+      if (catalogScans.size >= CATALOG_SCAN_CONCURRENCY) return;
+      if (catalogScans.has(path)) continue;
+      queuedScans.delete(path);
+      const finished = () => {
+        catalogScans.delete(path);
+        pumpCatalogScans();
+      };
+      catalogScans.add(path);
+      queued.start().then(finished, finished);
+    }
+  }
+
+  /** Scan the file once a slot is free, sharing a scan that is still waiting for one. */
+  function queueCatalogScan(file: ClaudeWaitFile): Promise<ActivityWaitItem[]> {
+    const waiting = queuedScans.get(file.path);
+    if (waiting) {
+      waiting.file = file;
+      return waiting.promise;
+    }
+    let release!: () => void;
+    const slot = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const queued: QueuedScan = {
+      file,
+      promise: slot.then(() => readWaitItems(queued.file)),
+      start() {
+        release();
+        return queued.promise;
+      },
+    };
+    queuedScans.set(file.path, queued);
+    pumpCatalogScans();
+    return queued.promise;
+  }
+
+  /**
+   * Catalog variant of `readWaitItems` that never waits past `deadline` (`performance.now()` clock).
+   *
+   * A cold scan reads whole transcripts, so a large profile can need minutes. Waiting for all of it
+   * exceeds the catalog and worker timeouts, and restarting the worker discards every finished scan.
+   * Past the deadline the scan keeps running in this worker, so later catalog reads pick it up.
+   */
+  async function readCatalogWaitItems(
+    file: ClaudeWaitFile,
+    deadline: number,
+  ): Promise<CatalogWaitItems> {
+    const settled = catalogResults.get(file.path);
+    if (settled?.lastRevision === file.revision) {
+      stats.hits += 1;
+      return { items: activeClaudeWaitItems(settled.entries, Date.now()), deferred: false };
+    }
+    const remaining = deadline - performance.now();
+    // Past the deadline, a scan already running for this file is enough progress: a live transcript
+    // changes on every read and would otherwise always have another scan queued behind it.
+    const scan = remaining <= 0 && catalogScans.has(file.path) ? undefined : queueCatalogScan(file);
+    if (scan && remaining > 0) {
+      let timer: NodeJS.Timeout | undefined;
+      const expired = new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), remaining);
+      });
+      try {
+        const items = await Promise.race([scan, expired]);
+        if (items) return { items, deferred: false };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    // Nobody waits for this scan any more, so its failure has to be reported here.
+    scan?.catch((error: unknown) => {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return;
+      diagnostics.publish({
+        stage: 'wait-scan',
+        code: code ?? 'unknown',
+        sessionId: basename(file.path, '.jsonl'),
+      });
+    });
+    const known = catalogResults.get(file.path);
+    const usable = known && known.dev === file.dev && known.ino === file.ino;
+    return {
+      items: usable ? activeClaudeWaitItems(known.entries, Date.now()) : [],
+      deferred: true,
+    };
   }
 
   async function readWaitItemsBatch(
@@ -520,7 +653,14 @@ export function createClaudeWaitReader(options: ClaudeWaitReaderOptions = {}) {
     return result;
   }
 
-  return { clear, getStats, getMemoryStats, readWaitItems, readWaitItemsBatch };
+  return {
+    clear,
+    getStats,
+    getMemoryStats,
+    readWaitItems,
+    readCatalogWaitItems,
+    readWaitItemsBatch,
+  };
 }
 
 const defaultClaudeWaitReader = createClaudeWaitReader();
@@ -533,7 +673,7 @@ export function getClaudeWaitCacheStats(): Readonly<ClaudeWaitCacheStats> {
   return defaultClaudeWaitReader.getStats();
 }
 
-export function getClaudeWaitCacheMemoryStats(): { entries: number; bytes: number } {
+export function getClaudeWaitCacheMemoryStats(): ClaudeWaitCacheMemoryStats {
   return defaultClaudeWaitReader.getMemoryStats();
 }
 
@@ -543,6 +683,14 @@ export function readWaitItems(
   options?: ReadWaitItemsOptions,
 ): Promise<ActivityWaitItem[]> {
   return defaultClaudeWaitReader.readWaitItems(file, nowMs, options);
+}
+
+/** Catalog variant of `readWaitItems` that never waits past `deadline`. */
+export function readCatalogWaitItems(
+  file: ClaudeWaitFile,
+  deadline: number,
+): Promise<CatalogWaitItems> {
+  return defaultClaudeWaitReader.readCatalogWaitItems(file, deadline);
 }
 
 /**

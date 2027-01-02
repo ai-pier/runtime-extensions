@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -89,6 +89,65 @@ test('createClaudeWaitReader enforces maxBytes budget eviction and TTL expiry', 
   await delay(70);
   assert.equal((await reader.readWaitItems(f3)).length, 8);
   assert.equal(reader.getStats().fullReads, fullBefore + 1);
+});
+
+test('catalog waits settle when scanners exceed maxBytes and expire', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-claude-catalog-bounds-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const started = (id: string) =>
+    JSON.stringify({
+      type: 'system',
+      subtype: 'task_started',
+      timestamp: at,
+      task_id: id,
+      task_type: 'local_bash',
+      description: 'd'.repeat(80),
+    }) + '\n';
+  const names = Array.from({ length: 12 }, (_, i) => join(dir, `s${i}.jsonl`));
+  for (const name of names) await writeFile(name, started('task'));
+
+  const reader = createClaudeWaitReader({ maxBytes: 40_000, ttlMs: 20 });
+  // Terminated runs make the scanners far larger than their results.
+  const files = await Promise.all(
+    names.map(async (name) => {
+      const ended = Array.from({ length: 60 }, (_, i) =>
+        JSON.stringify({
+          type: 'system',
+          subtype: 'task_notification',
+          timestamp: at,
+          task_id: `ended-${i}`,
+          run_id: `run-${i}-${'x'.repeat(40)}`,
+          status: 'completed',
+        }),
+      );
+      await appendFile(name, ended.join('\n') + '\n');
+      return waitFileFor(name);
+    }),
+  );
+  const list = (deadline: number) =>
+    Promise.all(files.map((file) => reader.readCatalogWaitItems(file, deadline)));
+
+  await list(performance.now() + 10_000);
+  assert.ok(reader.getMemoryStats().entries < files.length, 'scanners must not all fit');
+  assert.ok(reader.getMemoryStats().catalogBytes <= 40_000);
+  await delay(40);
+
+  // Evicted and expired scanners neither hide waits nor cause rescans of unchanged transcripts.
+  const { fullReads } = reader.getStats();
+  for (const { items, deferred } of await list(0)) {
+    assert.deepEqual(
+      items.map(({ id }) => id),
+      ['task'],
+    );
+    assert.equal(deferred, false);
+  }
+  assert.equal(reader.getStats().fullReads, fullReads);
+
+  // A vanished transcript drops its result too.
+  const [gone] = files;
+  await unlink(gone.path);
+  await assert.rejects(reader.readWaitItems({ ...gone, revision: 'changed' }), { code: 'ENOENT' });
+  assert.deepEqual((await reader.readCatalogWaitItems(gone, 0)).items, []);
 });
 
 test('ClaudeWaitScanner bounds terminatedRuns and orphan cronByToolUse / stopTargets maps', () => {
